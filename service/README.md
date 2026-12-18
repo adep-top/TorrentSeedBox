@@ -1,18 +1,18 @@
 # TorrentSeedBox Service
 
-当前进度：**S1 骨架与网关签名、M1 最小切片、M2（S2 目录聚合 + S3 目录发布）、S6 完整 Vue 3 SPA、S5 增强（访问密码 + 单分享限速 + 静态资源 HEAD）均已实现并真机联调（2026-12-19，生产镜像 `r9`）**。已实现 FastAPI、配置、SQLite 迁移（001+002+003）、网关签名校验、`/api/me`、`/healthz`、libtorrent 任务引擎、分享（令牌/密码/Cookie/限速/Range）、目录同步/聚合/发布、可热生效设置、`/api/ws`、SPA 静态托管（GET/HEAD）；生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r9`，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布目录。待验证：真实小种子互传做种与公网 IPv6 直连下载（D12/D10）、真实 TorrentShopNX 客户端与 12h 周期同步（D13）、真实 Hub OAuth 浏览器登录回跳（D14）；见 `../docs/07-roadmap.md` 与 `../docs/13-verification-debt.md`。
+当前进度：**S1 骨架与网关签名、M1 最小切片、M2（S2 目录聚合 + S3 目录发布 + D13 定时调度）、S6 完整 Vue 3 SPA、S5 增强（访问密码 + 单分享限速 + 静态资源 HEAD）、S4/D12 真实小种子下载→做种与重启恢复（libtorrent 2.1 元数据 fastresume）均已实现并真机联调（2026-12-19，生产镜像 `r12`）**。已实现 FastAPI、配置、SQLite 迁移（001+002+003）、网关签名校验、`/api/me`、`/healthz`、libtorrent 任务引擎、分享（令牌/密码/Cookie/限速/Range）、目录同步/聚合/发布、可热生效设置、`/api/ws`、SPA 静态托管（GET/HEAD）；生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r12`，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布目录。真实种子 `D12 Real Sample` 经 tracker 下载→做种、分享 Range/完整下载与重启恢复已验证，D13 定时调度自动同步已验证；待验证：公网 IPv6 外部客户端直连下载（D12/D10 剩余）、真实 TorrentShopNX 客户端拉取（D13 剩余）、真实 Hub OAuth 浏览器登录回跳（D14）；见 `../docs/07-roadmap.md` 与 `../docs/13-verification-debt.md`。
 
 ## 目录
 
 - `app/config.py`：环境变量 + `<data-root>/config/config.toml` 配置加载；`ADEP_GATEWAY_SECRET` 缺失/为空启动 fail loud。
 - `app/auth.py`：Hub 网关签名（`/api/*`，HMAC-SHA256 + 时间窗）与直连基地址短签名（`X-Adep-Direct-*`，失败静默忽略）。
 - `app/db.py` + `app/migrations/001_init.sql`、`002_catalog.sql`、`003_share_limits.sql`：SQLite（WAL）初始化与迁移；业务表见 `../docs/04-data-model.md`（002 新增 games.lang/raw_json、catalog_meta.content_hash、published_catalogs(lang) 唯一索引、published_topics；003 新增 share_links.download_limit）。
-- `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表、fastresume、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
+- `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表（兼容 2.1 索引 API 并过滤 `.pad`）、fastresume（`save_resume_data` 告警流 + `save_info_dict` 含元数据）、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
 - `app/settings.py`：`/api/settings` 可热生效设置（全局下载/上传限速、磁盘阈值、做种开关、活跃下载上限、同步间隔、分享默认有效期/全局限速）校验读写与引擎全局限速热应用。
 - `web/`：Vue 3 + Vite + Naive UI 前端源码（六页面 + WebSocket 实时 + 移动端适配；`bunfig.toml` npmmirror；本地 `bun install && bun run build` 产出 `dist/`，Dockerfile 两阶段自动构建到 `/app/static`）。
 - `app/catalog.py`：目录上游源 CRUD/校验（`json_url`/`local_file`、镜像、条件请求、headers 掩码）、抓取/解析/坏条与重复计数、同源/跨源去重合并与稳定 `exported_topic_id`、事务重建 `games`+FTS5、搜索/筛选/分页/详情；`sync_due_sources` 供后台调度。
 - `app/publish.py`：按语言流式导出整包与 diff（临时文件原子替换、强 ETag/304/HEAD/IMS、墓碑增删、内容未变不改 ETag）、发布配置/预览/令牌轮换、公开 `/catalog` 与 `/c/{token}` 服务（语言/文件名白名单拒绝穿越）。
-- `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 预留、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、`system_stats`）。
+- `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 支持、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、进入 `seeding` 时保存 fastresume、`system_stats`）。
 - `app/shares.py`：分享链接（创建/撤销/过期/限次/可选访问密码 PBKDF2-HMAC-SHA256 加盐 hash/单分享限速 `download_limit`）、Cookie 名 `tsb_s_<hash>` 与 `HMAC(gateway_secret, token+password_hash)` 校验、有效限速合成（全局与单分享取较小非零值）、文件列表（引擎元数据/目录扫描回退）、路径安全校验、Range/206/416/HEAD/If-Range、下载次数与流量统计、动态 `direct_url`（`X-Adep-Direct-Base` 短签名）。
 - `app/web/share.py`：`/` 最小管理页（内联 JS/CSS，磁力输入、2s 轮询进度、暂停/恢复/重校验/删除、创建/撤销分享；不依赖 SPA `/assets/*`）、`render_share_password_form` 密码验证入口页（不泄露标题/文件/链接）与 `/s/{token}` 独立分享页（进度、文件列表与直连/相对下载链接）。
 - `app/main.py`：FastAPI 应用工厂 `create_app(settings, engine=None)` 与 `app = create_app()`（uvicorn 入口）；生命周期初始化数据库、构造引擎/目录/发布/设置服务、恢复任务、启动后台定时同步调度（真实进程，60s tick，启动即检查到期源），退出时保存 fastresume；`/api/settings`、`/api/ws`（网关签名鉴权，1s snapshot）、`POST /s/{token}/verify`（密码验证，form/JSON，成功种 Path=/s/{token} 的 HttpOnly Cookie）、`/assets/*` 静态托管（GET/HEAD，长缓存 immutable）与 SPA 路由；分享下载按全局限速节流；安装访问日志令牌脱敏过滤器（`/c/{token}`、`/s/{token}` → `<redacted>`）。
@@ -81,7 +81,7 @@ public_base_url = "https://box.adep.top"
 
 ```bash
 cd service
-python -m pytest   # 2026-12-19：68 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源；WebSocket/设置/SPA 后端测试见 test_settings_ws_spa.py；分享密码/单分享限速见 test_shares.py）
+python -m pytest   # 2026-12-19：72 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源；WebSocket/设置/SPA 后端测试见 test_settings_ws_spa.py；分享密码/单分享限速见 test_shares.py；libtorrent 2.1 文件列表/fastresume 见 test_engine.py）
 # 或：uv venv && uv pip install -e '.[dev]' && .venv/bin/pytest
 ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
   uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --workers 1
@@ -93,7 +93,7 @@ ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
 
 ## 构建
 
-构建上下文为 `service/`（含 `app/` 与 `web/`，打包时排除 `web/node_modules`、`web/dist`、`bun.lock`），由 Hub `POST /api/v1/projects/:projectId/builds`（`imageRef=adep/torrentseedbox:rN`）经 Agent 构建流构建；D9 结论：Python 阶段基础镜像 `python:3.11-slim-bookworm`、pip 固定清华源；Dockerfile 两阶段：`oven/bun:1.3.14-alpine AS web-builder` 用 npmmirror（`web/bunfig.toml`）安装依赖并 `bun run build`，产物拷贝到 `/app/static`。本地前端开发：`cd web && bun install && bun run build`（或 `bun run dev` 代理到本机 8080）。当前生产镜像 `r9`（`sha256:cfb796b63286363134c7302f13cc1567a75e95e8167934f9553e416108f3922a`）。
+构建上下文为 `service/`（含 `app/` 与 `web/`，打包时排除 `web/node_modules`、`web/dist`、`bun.lock`），由 Hub `POST /api/v1/projects/:projectId/builds`（`imageRef=adep/torrentseedbox:rN`）经 Agent 构建流构建；D9 结论：Python 阶段基础镜像 `python:3.11-slim-bookworm`、pip 固定清华源；Dockerfile 两阶段：`oven/bun:1.3.14-alpine AS web-builder` 用 npmmirror（`web/bunfig.toml`）安装依赖并 `bun run build`，产物拷贝到 `/app/static`。本地前端开发：`cd web && bun install && bun run build`（或 `bun run dev` 代理到本机 8080）。当前生产镜像 `r12`（`sha256:07c53a50b9d04fc64466cf2fe9513d3e1e6662415061dc1766481f40b6e39140`；r10 修文件列表 API、r11 修 resume 告警流、r12 加 `save_info_dict` 元数据）。
 
 - **构建权限注意（2026-12-19 实测）**：Agent classic builder 下构建上下文目录可能以 0700 进入镜像，Dockerfile 必须在 `COPY` 后对非 root 用户目录显式 `chmod -R a+rX`（已对 `/app/app` 处理；否则 uid 10001 运行时报 `PermissionError`）。
 - **部署声明**：`ports` 同时声明 `http`（8080、protocol `http`、`exposure=hub_http`，供 `box.adep.top` 网关）与 `direct`（8080、protocol `http`、`exposure=ipv6_direct`、`publicPort=18080`，供 IPv6 直连）；`volumes` 挂载 `/var/lib/torrentseedbox`；`secretRefs: ["ADEP_GATEWAY_SECRET"]`；`healthcheck: {httpGet: "/healthz", intervalSec: 5}`。

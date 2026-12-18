@@ -198,7 +198,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | --- | --- | --- |
 | GET | `/api/tasks` | 任务列表实时快照（状态、进度、速率、已上传、分享率、peers、seeds、大小、保存路径、分享摘要） |
 | POST | `/api/tasks` | `{game_id}` 或 `{magnet, title?}` 创建；重复 infohash 返回已有任务并标记 `duplicate: true` |
-| GET | `/api/tasks/{id}` | 详情（文件列表、trackers、peers 摘要） |
+| GET | `/api/tasks/{id}` | 详情（`task.files` 元数据文件列表：元数据就绪后返回，libtorrent 2.1 索引 API 并过滤 `.pad` 填充文件；S2 起关联 `game_id` 任务） |
 | POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验 |
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
 | DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |

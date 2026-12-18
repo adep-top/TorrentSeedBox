@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -210,18 +211,38 @@ class LibtorrentEngine:
         result: list[TorrentFile] = []
         try:
             storage = info.files()
-            count = int(storage.num_files()) if hasattr(storage, "num_files") else len(storage)
+            num_files = getattr(storage, "num_files", None)
+            count = int(num_files()) if callable(num_files) else len(storage)
+            # libtorrent 2.1 file_storage 新 API：file_path/file_size/file_flags(index)；
+            # 旧绑定使用 file_at(index) 返回带 path/size 的对象。
+            use_index_api = callable(getattr(storage, "file_path", None)) and callable(
+                getattr(storage, "file_size", None)
+            )
+            pad_flag = getattr(storage, "flag_pad_file", None)
+            file_flags = getattr(storage, "file_flags", None)
             for index in range(count):
-                if hasattr(storage, "file_at"):
-                    entry = storage.file_at(index)
+                if use_index_api:
+                    if pad_flag is not None and callable(file_flags):
+                        try:
+                            if int(file_flags(index)) & int(pad_flag):
+                                continue
+                        except Exception:
+                            pass
+                    raw_path = storage.file_path(index)
+                    size = int(storage.file_size(index))
                 else:
-                    entry = storage[index]
-                path_value = getattr(entry, "path", None)
-                if path_value is None:
+                    entry = storage.file_at(index) if hasattr(storage, "file_at") else storage[index]
+                    if getattr(entry, "pad_file", False):
+                        continue
+                    raw_path = getattr(entry, "path", None)
+                    size = int(getattr(entry, "size", 0))
+                if raw_path is None:
                     continue
-                result.append(TorrentFile(path=str(path_value), size=int(entry.size)))
+                if isinstance(raw_path, (bytes, bytearray)):
+                    raw_path = bytes(raw_path).decode("utf-8", "replace")
+                result.append(TorrentFile(path=str(raw_path), size=size))
         except Exception:
-            return []
+            return result
         return result
 
     def files(self, btih: str) -> list[TorrentFile]:
@@ -374,21 +395,95 @@ class LibtorrentEngine:
             except Exception as cause:
                 raise EngineError(f"应用全局限速失败：{cause}") from cause
 
+    @staticmethod
+    def _resume_hash(params: Any) -> str | None:
+        """从 add_torrent_params 提取 v1 info hash（40 位小写 hex）。"""
+        if params is None:
+            return None
+        candidates: list[Any] = []
+        try:
+            hashes = getattr(params, "info_hashes", None)
+            if hashes is not None:
+                candidates.append(getattr(hashes, "v1", None))
+        except Exception:
+            pass
+        candidates.append(getattr(params, "info_hash", None))
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                text = str(candidate)
+            except Exception:
+                continue
+            if len(text) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in text):
+                return text.lower()
+        return None
+
     def save_fastresume(self, btih: str) -> bool:
+        """异步请求 resume data 并落盘（libtorrent 2.1：save_resume_data → pop_alerts）。"""
         with self._lock:
             handle = self._handles.get(btih)
             if handle is None:
                 return False
-            writer = getattr(self._lt, "write_resume_data", None)
-            if not callable(writer):
+            lt = self._lt
+            requester = getattr(handle, "save_resume_data", None)
+            if not callable(requester):
+                return False
+            # libtorrent 2.x 默认 resume data 不含 info 字典；必须带 save_info_dict 才能在重启后
+            # 无 peer 时仍恢复元数据并校验本地数据进入做种。
+            flags = getattr(getattr(lt, "save_resume_flags_t", None), "save_info_dict", None)
+            try:
+                if flags is not None:
+                    requester(flags)
+                else:
+                    requester()
+            except TypeError:
+                try:
+                    requester()
+                except Exception:
+                    return False
+            except Exception:
+                return False
+            deadline = time.monotonic() + 2.0
+            data: bytes | None = None
+            pop_alerts = getattr(self._session, "pop_alerts", None)
+            write_buf = getattr(lt, "write_resume_data_buf", None)
+            while time.monotonic() < deadline and data is None:
+                alerts: list[Any] = []
+                if callable(pop_alerts):
+                    try:
+                        alerts = list(pop_alerts() or [])
+                    except Exception:
+                        alerts = []
+                for alert in alerts:
+                    name = type(alert).__name__
+                    if "save_resume_data_failed_alert" in name:
+                        return False
+                    if "save_resume_data_alert" not in name:
+                        continue
+                    params = getattr(alert, "params", None)
+                    alert_hash = self._resume_hash(params)
+                    if alert_hash is not None and alert_hash != btih:
+                        continue
+                    raw: Any = None
+                    try:
+                        if callable(write_buf) and params is not None:
+                            raw = write_buf(params)
+                        elif params is not None:
+                            raw = lt.bencode(params)
+                        else:
+                            raw = getattr(alert, "resume_data", None)
+                    except Exception:
+                        raw = getattr(alert, "resume_data", None)
+                    if isinstance(raw, (bytes, bytearray)):
+                        data = bytes(raw)
+                        break
+                if data is None:
+                    time.sleep(0.02)
+            if not data:
                 return False
             try:
-                data = writer(handle)
-                if isinstance(data, tuple):
-                    data = data[0]
-                if not isinstance(data, (bytes, bytearray)):
-                    return False
-                _atomic_write(self._fastresume_path(btih), bytes(data))
+                _atomic_write(self._fastresume_path(btih), data)
                 return True
             except Exception:
                 return False

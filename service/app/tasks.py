@@ -189,6 +189,12 @@ class TaskService:
             updates["error"] = error_value
         if snapshot.state == "seeding" and row["completed_at"] is None:
             updates["completed_at"] = now
+        if snapshot.state == "seeding" and row["state"] != "seeding":
+            # 首次进入做种（下载完成或重启校验通过）时立即落盘 resume data（含 info 字典）。
+            try:
+                self.engine.save_fastresume(str(row["btih"]))
+            except Exception:
+                pass
         if row["started_at"] is None and snapshot.state not in ("queued",):
             updates["started_at"] = now
         if updates:

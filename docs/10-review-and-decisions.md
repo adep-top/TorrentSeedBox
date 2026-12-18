@@ -212,3 +212,13 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | 单分享下载限速 | 迁移 `003_share_limits.sql` 增加 `share_links.download_limit`（字节/秒，0 跟随全局）；有效限速规则：全局与单分享均 0 不限、仅一个非零用该值、均非零取较小值；下载流按 `DownloadPlan.download_limit` 线性节流 | 真机 1 MiB 文件 `download_limit=262144` 直连下载 4.044s；再设全局 1048576 后仍 4.023s（取小生效）；列表 `download_count/traffic_bytes` 统计正确；单测覆盖合成规则与校验 |
 | `/assets/*` HEAD | 复用静态资源解析与 MIME/长缓存头，HEAD 仅返回 `Content-Length` 无响应体；路径穿越/缺失仍 404 | 真机匿名 `HEAD /assets/index-Bz0z_fvd.js` 200 `Content-Length: 740111`；单测断言 HEAD 200 空体与缺失 404 |
 | 真实浏览器 OAuth 登录回跳（D14 剩余） | 匿名访问 `https://box.adep.top/` 已确认 302 到 `https://adep.top/login?callbackURL=https://box.adep.top/`，登录页（微信/账户密码/邮箱/Passkey）渲染正常、无 page error；本地无交互登录凭据（CLI 凭据仅 encodedToken Bearer），真实登录回跳留给人工完成；D14 标 `in_progress` | Playwright 匿名跳转验证；见 12「S5 增强」未验证项与 13 D14 |
+
+## 十三、2026-12-19 S4 真实种子端到端与 libtorrent 2.1 适配修复（r10–r12）
+
+| 事项 | 决策 / 实现 | 证据 |
+| --- | --- | --- |
+| libtorrent 2.1 元数据文件列表 API 适配 | 真实多文件种子暴露 `torrent_file().files()` 在 2.1 为索引式 API；`LibtorrentEngine._files_locked` 优先 `num_files/file_path/file_size/file_flags` 并按 `file_storage.flag_pad_file` 跳过 pad 文件，保留旧 API 回退；新增 `tests/test_engine.py` | 真机 `D12 Real Sample` 返回 2 个文件（payload 2,097,152 B、readme 140 B）且无 `.pad`；单测 72 passed |
+| fastresume 落盘与元数据持久化 | `write_resume_data(handle)` 在 2.1 不合法 → 改异步 `save_resume_data(save_info_dict)` + `pop_alerts` 匹配 `save_resume_data_alert`（按 v1 info hash 校验）→ `write_resume_data_buf(params)` 原子写 `state/<btih>.fastresume`；用 `save_info_dict` 确保 resume 含 `info` 字典；首次/再次进入 `seeding` 保存 + `close()` 保存 | 真机 fastresume 7,057 B/48 键含 `info`；重启 Hub Service 后无 peer 1.33s 由 `fetching_metadata` 恢复为 `seeding`、文件列表与 2,097,292 B 数据完整；单测覆盖成功/失败告警 |
+| D12 真实小种子测试方法 | 无公网 peer 环境下，**仅测试期间**在 TSB 容器内临时运行最小 HTTP tracker(16969) 与独立 libtorrent seeder(16882)，构造 `D12 Real Sample`（2 文件 2,097,292 B，32 KiB piece）经磁力 tracker 发现完成真实下载→做种；验证后删除容器内脚本/数据/状态并清理任务，不留生产残留 | 0.18s 完成并 `seeding`；tracker 日志 started/completed；seeder 上传 ≈2.1 MB；分享匿名页/直连 Range 206/完整 2 MiB SHA-256 `c1b153e6…` 一致；`download_count=3 traffic_bytes=2,097,356`；见 12「S4 真实种子端到端」 |
+| D13 调度周期验证方法 | 不等待 12h 墙钟：源设 `sync_interval_hours=1` 后于容器 SQLite 回拨 `last_synced_at` 模拟到期，验证真实 60s 调度 tick 自动同步与自动发布无内容变化时不重写（ETag/published_at 稳定）；随后恢复源间隔 null | 观察 12.9s 自动同步：`last_synced_at` 前进、`last_status=ok`、`count=7387`、源 ETag 与发布 ETag 均未变；见 12「D13 定时同步调度」 |
+| 剩余边界 | 公网 IPv6 外部客户端直连（Mac 无公网 IPv6 源、Hub 无 IPv6 出网；仅 NAS `[::1]:18080` 与 Hub 路径验证）与真实 TorrentShopNX 客户端拉取仍待外部环境/人工完成；`max_active_seeds` 强制与导入已有数据做种未实现 | 13 D12/D13/D10 维持 `in_progress`；不阻塞其余交付 |
