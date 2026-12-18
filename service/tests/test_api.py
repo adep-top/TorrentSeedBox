@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app, origin_form_target
+from tests.conftest import TEST_SECRET, direct_headers, sign_headers
+
+
+def test_healthz_public_and_db_initialized(client: TestClient, settings: Settings) -> None:
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "service": "torrentseedbox", "version": "0.1.0"}
+    assert settings.db_path.is_file()
+
+
+def test_api_me_requires_valid_gateway_signature(client: TestClient) -> None:
+    unauthorized = client.get("/api/me")
+    assert unauthorized.status_code == 401
+    body = unauthorized.json()
+    assert body["error"]["code"] == "TSB_AUTH_MISSING"
+    assert "message" in body["error"]
+
+    headers = sign_headers(path="/api/me")
+    ok = client.get("/api/me", headers=headers)
+    assert ok.status_code == 200
+    assert ok.json() == {
+        "authenticated": True,
+        "user_id": "user-1",
+        "email": "ops@example.test",
+        "service": "proj/torrentseedbox",
+        "permissions": {},
+    }
+
+    bad = client.get("/api/me", headers={**headers, "X-Adep-Signature": "deadbeef"})
+    assert bad.status_code == 401
+    assert bad.json()["error"]["code"] == "TSB_AUTH_BAD_SIGNATURE"
+
+
+def test_signature_binds_query_and_method(client: TestClient) -> None:
+    headers = sign_headers(path="/api/me?x=1")
+    assert client.get("/api/me?x=1", headers=headers).status_code == 200
+    # 同一签名用于无 query 路径必须失败
+    assert client.get("/api/me", headers=headers).status_code == 401
+    # 方法也参与签名
+    headers_post = sign_headers(method="POST", path="/api/me")
+    assert client.get("/api/me", headers=headers_post).status_code == 401
+
+
+def test_unknown_api_path_is_401_before_404_and_authed_404_is_envelope(client: TestClient) -> None:
+    no_auth = client.get("/api/does-not-exist")
+    assert no_auth.status_code == 401
+    authed = client.get("/api/does-not-exist", headers=sign_headers(path="/api/does-not-exist"))
+    assert authed.status_code == 404
+    assert authed.json()["error"]["code"] == "TSB_NOT_FOUND"
+
+    public = client.get("/does-not-exist")
+    assert public.status_code == 404
+    assert public.json()["error"]["code"] == "TSB_NOT_FOUND"
+
+
+def test_landing_page_standalone_html(client: TestClient) -> None:
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "TorrentSeedBox" in response.text
+    assert "/assets/" not in response.text
+
+
+def test_share_page_relative_without_valid_direct_base(client: TestClient) -> None:
+    response = client.get("/s/tok_ABC-123")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-store"
+    assert 'data-mode="relative"' in response.text
+    assert 'href="/s/tok_ABC-123"' in response.text
+    assert "/assets/" not in response.text
+
+    # 伪造/过期直连基地址头必须被忽略，保持相对链接
+    forged = client.get(
+        "/s/tok_ABC-123",
+        headers={
+            "X-Adep-Direct-Base": "http://[2001:db8::9]:18080",
+            "X-Adep-Direct-Ts": "1",
+            "X-Adep-Direct-Signature": "bad",
+        },
+    )
+    assert forged.status_code == 200
+    assert 'data-mode="relative"' in forged.text
+    assert "2001:db8::9" not in forged.text
+
+
+def test_share_page_valid_direct_base_emits_direct_link(client: TestClient) -> None:
+    base = "http://[2001:db8:6ce9:8200::1]:18080"
+    response = client.get("/s/tok_ABC-123", headers=direct_headers(base))
+    assert response.status_code == 200
+    assert 'data-mode="direct"' in response.text
+    assert f'href="{base}/s/tok_ABC-123"' in response.text
+
+
+def test_share_page_invalid_token_returns_404_envelope(client: TestClient) -> None:
+    response = client.get("/s/bad.token")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "TSB_SHARE_NOT_FOUND"
+
+
+def test_origin_form_target_preserves_raw_path_and_query() -> None:
+    assert (
+        origin_form_target({"raw_path": b"/api/me", "query_string": b"a=1&b=%20"})
+        == "/api/me?a=1&b=%20"
+    )
+    assert origin_form_target({"path": "/healthz", "query_string": b""}) == "/healthz"
+
+
+def test_lifespan_initializes_database_for_fresh_app(tmp_path: Path) -> None:
+    settings = Settings(data_root=tmp_path / "fresh", gateway_secret=TEST_SECRET)
+    with TestClient(create_app(settings)) as fresh:
+        assert fresh.get("/healthz").status_code == 200
+        assert settings.db_path.is_file()

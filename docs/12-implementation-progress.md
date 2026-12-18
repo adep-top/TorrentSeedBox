@@ -58,6 +58,20 @@
   - 剩余/决策点：Agent 容器经 `docker-socket-proxy`（HAProxy）无法透传 buildx 所需 HTTP/2 `/grpc`（`POST /grpc` 返回 500 `no upgrade proto in request`），Agent 容器内构建改用 classic builder，仍成功完成 Service 镜像构建；buildx 已在 NAS 主机（D9）实测可用。若要求 Agent 容器内也用 buildx，需换支持 HTTP/2 gRPC 的代理或改为直挂 `/var/run/docker.sock`（后者打破 06 的 socket-proxy 安全边界，需用户决策）。外部 IPv6 入站未用外部探测复测（仅验证 HostIp `::` 绑定、宿主监听与 Hub directUrls）。
 - 未开始：无（D3 剩余项见上，需用户决策是否接受 classic builder 或将 socket-proxy 换为支持 gRPC 的代理）。
 
+## 1b 业务线进展（2026-12-19，S1 骨架与网关签名）
+
+- 源码落 `service/`（`app/config.py`、`app/auth.py`、`app/db.py` + `app/migrations/001_init.sql`、`app/main.py`、`app/web/share.py`、`app/errors.py`、`requirements.txt`、`Dockerfile`、`README.md`、`tests/`、`pyproject.toml`）。
+- 配置：`ADEP_GATEWAY_SECRET` 缺失/为空在 `create_app()`（uvicorn `--factory` 启动）阶段 fail loud（`ConfigError`，进程退出非 0）；`TSB_DATA_ROOT` 默认 `/var/lib/torrentseedbox`；`TSB_GATEWAY_MAX_SKEW_SEC`/`TSB_PUBLIC_BASE_URL` 与 `<data-root>/config/config.toml` 可选，环境变量优先，非法值抛 `ConfigError`。
+- 鉴权：`/api/*` 全部经 Hub 网关身份签名中间件（`METHOD
+PATH
+X-Adep-User-Id
+X-Adep-Ts` 的 HMAC-SHA256 + 时间窗 ±60s，PATH 为 origin-form `pathname+search`，缺失/过期/伪造返回 401 统一信封 `TSB_AUTH_*`）；`/api/me` 返回 `{authenticated,user_id,email,service,permissions}`；`/healthz` 公开返回 `{status:"ok",service,version}`；`/s/{token}` 独立分享页 HTML（不引用 `/assets/*`），校验 `X-Adep-Direct-Base`/`-Ts`/`-Signature` 短签名（`direct-base
+BASE
+TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token}`，有效时输出直连链接 `{base}/s/{token}`。
+- SQLite：Volume 内 `config/app.db`，WAL + foreign_keys + busy_timeout；`schema_migrations` 记录迁移，`001_init` 建 settings/catalog_sources/games/games_fts(FTS5)/catalog_meta/published_catalogs/catalog_tombstones/tasks/share_links，默认设置按 04 文档种子（`INSERT OR IGNORE` 幂等）；忽略 macOS `._*` AppleDouble 迁移文件；每请求连接短生命周期（S1 无 DB 路由，healthz 做 `SELECT 1`）。
+- 自验证：`cd service && python3 -m pytest`（沙箱内临时目录受限，设 `TMPDIR=<workspace>/service/.pytest-tmp`）→ **33 passed**（config 8 / db 4 / auth 13 / api 8 等）；NAS 真机 Dockerfile 构建（`python:3.11-slim-bookworm` + 清华 pip 固定 `fastapi==0.168.3`/`uvicorn==0.58.0`）成功；容器实测：缺 `ADEP_GATEWAY_SECRET` 启动 `ConfigError` 退出码 1；带 dummy secret 运行 `/healthz` 200 返回 JSON、未签名 `/api/me` 401 信封、`/s/tok_abc-123` 200；测试容器/镜像/临时构建目录已清理。
+- 剩余：`box.adep.top` 经 Hub 网关登录联调（需 Hub compose 配置 `BOX_GATEWAY_SECRET_FILE` 与 `BOX_GATEWAY_SERVICE` 指向部署的 `torrentseedbox` Service，并完成 OpenResty `box.adep.top` vhost；S1 验收此条待联调）；S2–S6 未开始。
+
 ## 单元记录原文（自 07-roadmap v2 迁入）
 
 ### 1a 实施进度（按可验证单元）

@@ -62,7 +62,7 @@
 
 | 单元 | 内容 | 验收要点 | 状态 |
 | --- | --- | --- | --- |
-| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | pending |
+| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | in_progress（2026-12-19 代码/单测 33 passed/NAS 容器实测通过：`service/`；剩余 `box.adep.top` 经 Hub 网关登录联调） |
 | **S2** 目录上游与聚合 | 上游源 CRUD（`json_url`/`local_file`、镜像列表、语言、优先级、启停）、单源测试/同步、条件请求、单源失败隔离、去重合并、FTS 搜索/筛选/分页 | Gitea `zh_hans` 主源同步 7,387 条；多源（含故意错误源）互不影响；搜索/分页/详情正确；坏条目计数 | pending |
 | **S3** 目录发布 | 按语言导出 `ZH_Hans_catalog.json` + `catalog_diff.json`、ETag/304/HEAD、墓碑、令牌前缀 `/c/{token}/...`、原子替换 | TorrentShopNX 兼容；`If-None-Match` 304/200；撤销/令牌错误 404；路径穿越拒绝 | pending |
 | **S4** 引擎与任务 | libtorrent session、magnet 添加、状态机、自动做种、暂停/恢复/重校验/删除（可选删数据）、全局/任务限速、fastresume 持久化与重启恢复、磁盘阈值暂停新任务 | 小种子互传下载→自动做种；重启 Service/Agent 后任务与做种恢复；低于 50 GB 暂停新任务 | pending |
@@ -114,4 +114,4 @@
 - 本轮审查与决策见 [10-review-and-decisions.md](10-review-and-decisions.md) §九。
 - Phase 0 实测见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）。
 - 1a 详细进度见 [12-implementation-progress.md](12-implementation-progress.md)；验证债与清债清单见 [13-verification-debt.md](13-verification-debt.md)。
-- 当前状态（2026-12-19）：Phase 0 已完成；1a 单元 A–R 已实现、带 P0 清债项（D1/D1b/D2/D3/D9）；1b 未开始（S1–S6 待建，M1 先行）；单元 S 中转降级实验项。
+- 当前状态（2026-12-19）：Phase 0 已完成；1a 单元 A–R 已实现，D1/D1b/D2/D9 已清（D3 真机全链路通过，剩 Agent 容器内 buildx 引擎选型）、D4/D6/D10/D11 为 P1；1b S1 骨架与网关签名已落地（`service/`，单测 + NAS 容器实测），剩余 `box.adep.top` 网关联调，S2–S6 待建（M1 先行）；单元 S 中转降级实验项。

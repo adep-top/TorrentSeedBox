@@ -1,0 +1,123 @@
+"""SQLite（Volume 内 config/app.db，WAL）初始化/迁移与默认设置种子（S1）。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+from .config import Settings
+
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """打开 SQLite 连接并设置 WAL / 外键 / busy_timeout。"""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        " version TEXT PRIMARY KEY,"
+        " applied_at INTEGER NOT NULL"
+        ")"
+    )
+
+
+def apply_migrations(conn: sqlite3.Connection, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
+    """按文件名顺序应用未执行的 `.sql` 迁移；返回本次应用的版本列表。"""
+    _ensure_migrations_table(conn)
+    applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
+    applied = {str(row["version"]) for row in applied_rows}
+    newly_applied: list[str] = []
+    files = sorted(
+        (path for path in migrations_dir.glob("*.sql") if not path.name.startswith("._")),
+        key=lambda item: item.name,
+    )
+    for path in files:
+        version = path.stem
+        if version in applied:
+            continue
+        sql = path.read_text(encoding="utf-8")
+        conn.executescript(sql)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            (version, int(time.time())),
+        )
+        newly_applied.append(version)
+    return newly_applied
+
+
+def default_settings(settings: Settings) -> dict[str, Any]:
+    """docs/04-data-model.md §二 settings 默认值（JSON 值存 TEXT）。"""
+    return {
+        "bt.listen_port": 6881,
+        "bt.dht": True,
+        "bt.pex": True,
+        "bt.lsd": True,
+        "bt.upnp": True,
+        "bt.global_download_limit": 0,
+        "bt.global_upload_limit": 0,
+        "bt.max_active_downloads": 3,
+        "bt.max_active_seeds": 0,
+        "bt.seed_after_download": True,
+        "bt.min_free_space_gb": 50,
+        "catalog.sync_interval_hours": 12,
+        "catalog.default_lang": "zh_hans",
+        "publish.enabled": True,
+        "publish.public_base_url": settings.public_base_url,
+        "publish.languages": ["zh_hans"],
+        "publish.access_token_enabled": False,
+        "publish.auto_publish": True,
+        "share.default_expire_days": 0,
+        "share.global_download_limit": 0,
+        "auth.gateway_max_skew_sec": settings.gateway_max_skew_sec,
+    }
+
+
+def seed_settings(conn: sqlite3.Connection, settings: Settings) -> None:
+    now = int(time.time())
+    for key, value in default_settings(settings).items():
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            (key, json.dumps(value, ensure_ascii=False), now),
+        )
+
+
+def initialize_database(settings: Settings) -> list[str]:
+    """建目录、迁移、写默认设置；幂等。返回本次应用的迁移版本。"""
+    settings.ensure_directories()
+    conn = connect(settings.db_path)
+    try:
+        applied = apply_migrations(conn)
+        seed_settings(conn, settings)
+        return applied
+    finally:
+        conn.close()
+
+
+def read_setting(conn: sqlite3.Connection, key: str) -> Any | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    return json.loads(str(row["value"]))
+
+
+def write_settings(conn: sqlite3.Connection, values: Mapping[str, Any]) -> None:
+    now = int(time.time())
+    for key, value in values.items():
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (key, json.dumps(value, ensure_ascii=False), now),
+        )

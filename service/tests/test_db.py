@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.config import Settings
+from app.db import apply_migrations, connect, initialize_database, read_setting, write_settings
+
+TEST_SECRET = "test-gateway-secret-0123456789"
+
+
+def make_settings(tmp_path: Path) -> Settings:
+    return Settings(data_root=tmp_path / "data", gateway_secret=TEST_SECRET)
+
+
+def table_names(path: Path) -> set[str]:
+    conn = connect(path)
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+        return {str(row["name"]) for row in rows}
+    finally:
+        conn.close()
+
+
+def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    applied = initialize_database(settings)
+    assert applied == ["001_init"]
+    for directory in (
+        settings.config_dir,
+        settings.cache_dir,
+        settings.exports_dir,
+        settings.data_dir,
+        settings.state_dir,
+    ):
+        assert directory.is_dir()
+    assert settings.db_path.is_file()
+
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        versions = [row["version"] for row in conn.execute("SELECT version FROM schema_migrations")]
+        assert versions == ["001_init"]
+        names = table_names(settings.db_path)
+        assert {
+            "settings",
+            "catalog_sources",
+            "games",
+            "games_fts",
+            "catalog_meta",
+            "published_catalogs",
+            "catalog_tombstones",
+            "tasks",
+            "share_links",
+            "schema_migrations",
+        } <= names
+        assert read_setting(conn, "auth.gateway_max_skew_sec") == 60
+        assert read_setting(conn, "publish.public_base_url") == "https://box.adep.top"
+        assert read_setting(conn, "bt.listen_port") == 6881
+    finally:
+        conn.close()
+
+
+def test_initialize_is_idempotent_and_keeps_user_settings(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"bt.listen_port": 6999, "custom.flag": {"a": 1}})
+    finally:
+        conn.close()
+
+    assert initialize_database(settings) == []
+    conn = connect(settings.db_path)
+    try:
+        assert apply_migrations(conn) == []
+        assert read_setting(conn, "bt.listen_port") == 6999
+        assert read_setting(conn, "custom.flag") == {"a": 1}
+        assert read_setting(conn, "missing.key") is None
+    finally:
+        conn.close()
+
+
+def test_migration_foreign_keys_and_share_links_schema(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO tasks (btih, title, magnet, save_path, added_at, updated_at) "
+            "VALUES ('abc', 't', 'magnet:?xt=urn:btih:abc', 'data/abc', 1, 1)"
+        )
+        task_id = conn.execute("SELECT id FROM tasks WHERE btih = 'abc'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO share_links (task_id, token, created_at) VALUES (?, 'tok', 1)",
+            (task_id,),
+        )
+        assert conn.execute("SELECT COUNT(*) FROM share_links").fetchone()[0] == 1
+        # 外键开启：不存在的 task_id 被拒绝
+        try:
+            conn.execute(
+                "INSERT INTO share_links (task_id, token, created_at) VALUES (9999, 'bad', 1)"
+            )
+        except Exception as error:  # sqlite3.IntegrityError
+            assert "FOREIGN KEY" in str(error)
+        else:
+            raise AssertionError("expected FOREIGN KEY constraint failure")
+    finally:
+        conn.close()
+
+
+def test_apply_migrations_ignores_appledouble_files(tmp_path: Path) -> None:
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001_demo.sql").write_text("CREATE TABLE demo (id INTEGER PRIMARY KEY);", encoding="utf-8")
+    (migrations / "._001_demo.sql").write_bytes(b"\x00\x05\x16\x07binary-appledouble\xa3")
+    conn = connect(tmp_path / "app.db")
+    try:
+        assert apply_migrations(conn, migrations) == ["001_demo"]
+        assert conn.execute("SELECT COUNT(*) FROM demo").fetchone()[0] == 0
+        assert apply_migrations(conn, migrations) == []
+    finally:
+        conn.close()

@@ -146,7 +146,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout` |
+| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout`。S1 实现返回 `{authenticated,user_id,email,service,permissions}` |
 
 - 浏览器登录/登出由 Hub 负责；Service 不设置独立会话 Cookie，不做密码校验。
 

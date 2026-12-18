@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Mapping
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.auth import direct_base_signature, gateway_signature
+from app.config import Settings
+from app.main import create_app
+
+TEST_SECRET = "test-gateway-secret-0123456789"
+
+
+@pytest.fixture()
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_root=tmp_path / "data",
+        gateway_secret=TEST_SECRET,
+        gateway_max_skew_sec=60,
+        public_base_url="https://box.adep.top",
+    )
+
+
+@pytest.fixture()
+def client(settings: Settings) -> TestClient:
+    with TestClient(create_app(settings)) as test_client:
+        yield test_client
+
+
+def sign_headers(
+    *,
+    secret: str = TEST_SECRET,
+    method: str = "GET",
+    path: str = "/api/me",
+    user_id: str = "user-1",
+    email: str = "ops@example.test",
+    service: str = "proj/torrentseedbox",
+    ts: int | None = None,
+    signature: str | None = None,
+) -> dict[str, str]:
+    timestamp = str(int(time.time()) if ts is None else ts)
+    digest = signature or gateway_signature(secret, method, path, user_id, timestamp)
+    return {
+        "X-Adep-User-Id": user_id,
+        "X-Adep-Email": email,
+        "X-Adep-Service": service,
+        "X-Adep-Ts": timestamp,
+        "X-Adep-Signature": digest,
+    }
+
+
+def direct_headers(
+    base: str,
+    *,
+    secret: str = TEST_SECRET,
+    ts: int | None = None,
+    signature: str | None = None,
+) -> dict[str, str]:
+    timestamp = str(int(time.time()) if ts is None else ts)
+    digest = signature or direct_base_signature(secret, base, timestamp)
+    return {
+        "X-Adep-Direct-Base": base,
+        "X-Adep-Direct-Ts": timestamp,
+        "X-Adep-Direct-Signature": digest,
+    }
+
+
+def header_pairs(headers: Mapping[str, str]) -> list[tuple[bytes, bytes]]:
+    return [(key.lower().encode("latin-1"), value.encode("latin-1")) for key, value in headers.items()]
