@@ -48,10 +48,10 @@
 | S | BT TCP 中转（16881） | ⏸ 实验项 | — | E1（Phase 2） |
 
 **平台线联调前必须清零（P0，见 13）**：
-1. **D1 共享密钥注入 + 签名链路**：Hub/Agent 同值配置；Agent 按 `secretRefs` 注入 `ADEP_GATEWAY_SECRET`；Service 校验签名与时间窗；缺失 fail loud。（2026-12-19 平台侧完成 adep `ff510a8d`；Service 侧在 S1）
-2. **D1b 公开分享页资源**：M1 分享页用独立 HTML；若走 SPA 则 `/assets/*` 进公开白名单。（网关白名单与直连基地址头已完成 adep `ff510a8d`；M1 页面渲染在 S1）
+1. **D1 共享密钥注入 + 签名链路**：Hub/Agent 同值配置；Agent 按 `secretRefs` 注入 `ADEP_GATEWAY_SECRET`；Service 校验签名与时间窗；缺失 fail loud。（平台侧 adep `ff510a8d`；2026-12-19 S1 真机联调完成：本仓 Service 经 `box.adep.top` 登录 200、未登录 401、直连 18080 伪造签名/过期 401，容器注入 64 位密钥）
+2. **D1b 公开分享页资源**：M1 分享页用独立 HTML；若走 SPA 则 `/assets/*` 进公开白名单。（网关白名单与直连基地址头 adep `ff510a8d`；2026-12-19 未登录 `/s/{token}` 200 并输出 `X-Adep-Direct-Base` 校验后的 IPv6 直连链接）
 3. **D2 healthcheck + 生命周期**：Agent 本地 HTTP 探活（不转 Docker `HEALTHCHECK`）+ `stop/restart/delete` Service API 与 desired 对账联动（delete 软删保留 Volume）。（2026-12-19 平台侧完成 adep `4d59ef9e`；真实 NAS 冒烟在 D3）
-4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、构建、卷删除回收全链路实测。（2026-12-19 NAS 实测已完成加入→上线→构建→部署→卷→IPv6 端口→日志→健康切换→stop/restart/delete→卷回收回收站；部署约束见 06；**剩余**：Agent 容器内 buildx 受 socket-proxy `/grpc` 限制，当前用 classic builder，引擎选型待决策）
+4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、构建、卷删除回收全链路实测。（2026-12-19 NAS 实测已完成加入→上线→构建→部署→卷→IPv6 端口→日志→健康切换→stop/restart/delete→卷回收回收站；同日 TSB 真实项目 `torrentseedbox` 经 build API 构建 r2、声明部署 Service `running`（classic builder）；部署约束见 06；**剩余**：Agent 容器内 buildx 受 socket-proxy `/grpc` 限制，当前用 classic builder，引擎选型待决策）
 5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。（2026-12-19 NAS 实测完成：基础镜像 `python:3.11-slim-bookworm` + 清华 pip 装 `libtorrent==2.1.3` + npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 冒烟 16s，见 13/12）
 
 **1a 收尾（1c 前，P1）**：D4 构建与全量门禁（nitro build、全量 test、覆盖率）；D5 PG 契约按 ADR-0038 冻结豁免并记录；D6 流控/背压记录；D10 IPv6 地址变化长期验证；D11 最小 CLI `adep services deploy/logs`（控制台面板可后置）。
@@ -62,7 +62,7 @@
 
 | 单元 | 内容 | 验收要点 | 状态 |
 | --- | --- | --- | --- |
-| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | in_progress（2026-12-19 代码/单测 33 passed/NAS 容器实测通过：`service/`；剩余 `box.adep.top` 经 Hub 网关登录联调） |
+| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | done（2026-12-19 单测 33 passed；NAS 项目 `torrentseedbox`/Service `torrentseedbox`（镜像 r2）真机部署；`box.adep.top` 登录 200、未登录 401、直连 18080 401/伪造签名 401、分享页浏览器未登录完整渲染且输出 IPv6 直连链接；证据见 12） |
 | **S2** 目录上游与聚合 | 上游源 CRUD（`json_url`/`local_file`、镜像列表、语言、优先级、启停）、单源测试/同步、条件请求、单源失败隔离、去重合并、FTS 搜索/筛选/分页 | Gitea `zh_hans` 主源同步 7,387 条；多源（含故意错误源）互不影响；搜索/分页/详情正确；坏条目计数 | pending |
 | **S3** 目录发布 | 按语言导出 `ZH_Hans_catalog.json` + `catalog_diff.json`、ETag/304/HEAD、墓碑、令牌前缀 `/c/{token}/...`、原子替换 | TorrentShopNX 兼容；`If-None-Match` 304/200；撤销/令牌错误 404；路径穿越拒绝 | pending |
 | **S4** 引擎与任务 | libtorrent session、magnet 添加、状态机、自动做种、暂停/恢复/重校验/删除（可选删数据）、全局/任务限速、fastresume 持久化与重启恢复、磁盘阈值暂停新任务 | 小种子互传下载→自动做种；重启 Service/Agent 后任务与做种恢复；低于 50 GB 暂停新任务 | pending |
@@ -70,7 +70,7 @@
 | **S6** 前端 SPA | Vue 3 + Vite + Naive UI：目录浏览 `/games`、任务、分享、上游源、目录发布、设置；WebSocket 实时刷新；构建产物由 Service 托管 | 经 Hub 登录使用全功能；`/assets/*` 公开白名单生效；WS 快照 1s 刷新；移动端可用 | pending |
 
 **业务线里程碑**：
-- **M1（单游戏端到端切片，最小 Web）**：S1 + S4 最小 + S5 最小 + 最小页面（输入/选择单游戏、看进度、创建分享）+ 独立分享页 HTML；**不包含**多上游/聚合/发布/完整 SPA/分享密码限次。M1 在平台线 D1/D1b/D2/D3/D9 清零后联调验收。
+- **M1（进行中）**：S1 已完成联调；**待做** S4 最小（libtorrent 下载/做种）+ S5 最小（分享下载）+ 最小页面（输入/选择单游戏、看进度、创建分享）+ 独立分享页扩展；**不包含**多上游/聚合/发布/完整 SPA/分享密码限次。M1 在平台线 D1/D1b/D2/D3/D9 清零后联调验收。
 - **M2**：S2 + S3（目录同步/聚合/发布，TorrentShopNX 目录源兼容）。
 - **M3**：S6 完整 SPA + S5 增强 + 1c 十条全过。
 

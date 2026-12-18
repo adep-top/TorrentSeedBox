@@ -10,7 +10,7 @@
 
 > 当前状态（2026-12-19 审查 v3）：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 双线并行进行中**。
 > - **平台线 1a**：单元 A–R 已实现（Hub `nodes`/`services`/`builds`/`volumes`/HTTP 网关、`@adep/agent` 隧道/Docker 适配/对账/构建/日志/卷等），详细证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)；**带 P0 验证债**（共享密钥注入+签名、公开分享页资源、healthcheck+生命周期、真实 NAS 冒烟、NAS 构建依赖源实测），见 [docs/13-verification-debt.md](docs/13-verification-debt.md)。单元 S（BT TCP 16881 中转）降级为实验项，移出 Phase 1 验收。
-> - **业务线 1b**：尚未开始；已拆为 S1–S6 完整单元，先交付 **M1 最小 Web 单游戏端到端切片**（独立分享页，不依赖完整 SPA），源码落本仓 `service/`。
+> - **业务线 1b**：**S1 骨架与网关签名已完成真机联调验收（2026-12-19）**——Hub 项目 `torrentseedbox`、Service `torrentseedbox`（镜像 `adep/torrentseedbox:r2`，NAS classic builder 构建，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连）；`https://box.adep.top` 公开 `/healthz` 200、`/s/{token}` 独立分享页输出 IPv6 直连链接、未登录 `/api/me` 401、登录态经网关 `/api/me` 200、直连伪造/过期签名 401。下一步 **M1** 的 S4 最小 + S5 最小 + 最小页面，随后 M2（S2+S3）、M3（S6）；源码落本仓 `service/`，证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)。
 > - **关键口径**：Phase 1 BT 只承诺出站做种 + IPv6 直连（6881 TCP/UDP、18080 HTTP）；**IPv4-only 用户无 HTTP 分享兜底、无 BT 入站兜底**；分享 `page_url` 稳定为 `https://box.adep.top/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入签名头（明文 HTTP 风险已接受，旧直连链接随地址变化失效）。
 > - 实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)；四轮审查决策见 [docs/10-review-and-decisions.md](docs/10-review-and-decisions.md) §九。
 
