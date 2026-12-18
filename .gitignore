@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+config/config.toml
+config/app.db
+config/state/
+data/
+cache/
+web/node_modules/
+web/dist/
+.DS_Store
