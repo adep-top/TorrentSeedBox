@@ -19,6 +19,7 @@
 | [05-api-design.md](docs/05-api-design.md) | REST / WebSocket 接口、目录发布接口与 HTTP 分享协议 |
 | [06-deployment.md](docs/06-deployment.md) | 部署形态、Docker、网络与安全、客户端配置步骤 |
 | [07-roadmap.md](docs/07-roadmap.md) | 里程碑拆分与验收标准 |
+| [08-adep-feasibility.md](docs/08-adep-feasibility.md) | adep 后端 + Vue 3 前端可行性评估与混合架构方案 |
 
 ## 与 TorrentShopNX 的关系
 
