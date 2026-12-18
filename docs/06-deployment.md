@@ -87,6 +87,8 @@ box.example.com {
 
 ### 2. Compose 示意（NAS 上）
 
+落地模板见 adep 仓 `packages/agent/deploy/docker-compose.yml` 与 `packages/agent/deploy/.env.example`；镜像用 `packages/agent/Dockerfile` 就地构建（境内可加 `--build-arg CN_MIRROR=1 --build-arg DOCKER_IMAGE_REGISTRY=docker.m.daocloud.io`，见 Dockerfile 头注释）：
+
 ```yaml
 services:
   docker-proxy:
@@ -98,6 +100,7 @@ services:
       - NETWORKS=1
       - BUILD=1
       - POST=1
+      - VERSION=1
       - EXEC=0
       - PRIVILEGED=0
       - HOST=0
@@ -109,16 +112,24 @@ services:
   adep-agent:
     image: adep-agent:local
     environment:
-      - ADEP_HUB_URL=wss://adep.example.com/api/v1/agent/tunnel
+      - ADEP_HUB_URL=wss://adep.example.com/api/v1/agent/tunnel   # 根地址或完整隧道地址均可（自动归一化）
+      - ADEP_AGENT_NAME=nas-agent                                 # 可选，节点名（缺省主机名）
+      - ADEP_AGENT_LABELS=                                        # 可选，a=b,c=d（placement.labels 匹配用）
+      - ADEP_AGENT_STATE_FILE=/adep/agent/state.json              # 节点状态（持久卷，重启复用不重复 join）
+      - ADEP_AGENT_TOKEN_FILE=/run/secrets/agent_token            # 一次性加入令牌（仅首次启动读取）
+      - ADEP_DATA_ROOT=/adep                                      # 容器内数据根
+      - ADEP_HOST_DATA_ROOT=/vol1/adep                            # 宿主机数据根（bind mount 源前缀）
       - DOCKER_HOST=tcp://docker-proxy:2375
-      - ADEP_DATA_DIR=/adep
-      - ADEP_AGENT_TOKEN_FILE=/run/secrets/agent_token
     secrets:
       - agent_token
     volumes:
       - /vol1/adep:/adep
     networks: [adep-net]
     depends_on: [docker-proxy]
+    read_only: true
+    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     restart: unless-stopped
 
 networks:
@@ -129,6 +140,9 @@ secrets:
   agent_token:
     file: /opt/adep/agent_token
 ```
+
+- 容器入口为 `adep-agent start`：首次启动无状态文件时读取令牌文件调 Hub 注册并保存 `/adep/agent/state.json`（0600，含长期节点密钥，不写日志/仓库），随后进入出站 WSS 隧道并执行期望状态对账；重启复用状态文件，不再重复加入。宿主机 `/vol1/adep` 需对容器 uid 10001 可写。
+- 镜像内置 Node 22、`docker` CLI 28.5.2 与 `buildx` 0.29.1（供后续 build 流在容器内构建 Service 镜像）。
 
 - `adep-net` 是共享 bridge 网络：Agent 容器与 Agent 创建的 TorrentSeedBox 容器都接入该网络，Agent 按容器名访问 Service 的 8080 端口；默认不向宿主机/LAN 暴露 8080。
 - Agent 镜像获取：Phase 1 可先在开发机/CI 构建后通过 NAS 本机 `docker load` 导入（镜像 `adep-agent:local`），或放私有 registry/GHCR；镜像本身较小，不占阿里云磁盘。
