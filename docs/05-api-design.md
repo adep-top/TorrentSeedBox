@@ -2,8 +2,9 @@
 
 ## 约定
 
-- 前缀：管理接口 `/api`，公开分享 `/s`，健康检查 `/healthz`。
+- 前缀：管理接口 `/api`，公开分享 `/s`，对外目录源 `/catalog`（令牌模式 `/c/{token}`），健康检查 `/healthz`。
 - 管理接口使用登录后的 HttpOnly Session Cookie；写操作校验 CSRF 令牌（`X-CSRF-Token` 或同源头）。未登录返回 401。
+- `/catalog/*`、`/c/{token}/*`、`/s/*`、`/healthz` 为公开只读接口，不要求登录与 CSRF。
 - 请求 / 响应均为 JSON（下载流除外）；时间戳为 Unix 秒；速率单位字节/秒。
 - 错误统一格式：`{"error": {"code": "task_not_found", "message": "..."}}`。
 
@@ -21,9 +22,37 @@
 | --- | --- | --- |
 | GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance / size_desc / size_asc / updated`）、`page`、`page_size`（默认 24，最大 100）。返回条目与总数、可选筛选值 |
 | GET | `/api/catalog/games/{id}` | 游戏详情（含截图、简介、磁力、当前关联任务状态） |
-| POST | `/api/catalog/sync` | 立即同步所有启用的目录源，返回任务结果 |
-| GET | `/api/catalog/sources` | 列出目录源与同步状态、最后同步时间 |
-| POST / PUT / DELETE | `/api/catalog/sources[/{id}]` | 管理目录源（新增本地文件或 URL、启停） |
+| POST | `/api/catalog/sync` | 立即同步：`{}` 同步所有启用的源；`{source_id}` 只同步指定源。返回各源结果（新增 / 更新 / 删除 / 错误） |
+| GET | `/api/catalog/sources` | 列出全部上游源：配置、启用状态、优先级、上次同步时间、状态、条目数、最近错误、是否命中缓存（304） |
+| POST | `/api/catalog/sources` | 新增上游源：`{name, type, url, mirrors?, lang, priority?, enabled?, sync_interval_hours?, headers?}` |
+| PUT | `/api/catalog/sources/{id}` | 修改上游源（含启停、调优先级、换地址/镜像、改语言标签） |
+| DELETE | `/api/catalog/sources/{id}` | 删除上游源（其贡献的条目在下次聚合时移除） |
+| POST | `/api/catalog/sources/{id}/test` | 只抓取并解析不入库，返回状态码、条目数、耗时与样例条目，用于添加前验证 |
+| POST | `/api/catalog/sources/{id}/sync` | 单独同步某个源 |
+
+## 目录发布（对外提供 TorrentShopNX 目录源）
+
+管理接口：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/publish` | 发布状态与配置：`enabled`、`public_base_url`、`languages`、令牌开关、每个语言的 `client_url`（完整可复制地址）、条目数、`published_at`、`etag`、`catalog_version` |
+| PUT | `/api/publish/settings` | 修改发布配置：`enabled`、`public_base_url`、`languages`、`access_token_enabled`、`auto_publish`；开启令牌时可轮换令牌 |
+| POST | `/api/publish/rebuild` | 立即按当前聚合结果重新生成发布文件（内容未变则不改 ETag） |
+| GET | `/api/publish/preview/{lang}` | 返回发布文件前若干条的摘要与字段检查结果（验证客户端兼容性），不返回整包 |
+| POST | `/api/publish/access-token/rotate` | 轮换访问令牌，旧令牌立即失效 |
+
+公开接口（免登录，只读静态快照，与 TorrentShopNX 客户端兼容）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET / HEAD | `/catalog/{lang}/{FileName}_catalog.json` | 目录整包，如 `/catalog/zh_hans/ZH_Hans_catalog.json`。支持 `If-None-Match` → 304；返回 `ETag`、`Last-Modified`、`Cache-Control: no-cache`、`Content-Type: application/json; charset=utf-8` |
+| GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 客户端自动派生的增量地址。结构与客户端 `applyCatalogDiff` 对齐：`deleted_topic_ids` + `added_or_updated`（含所有已发布语言 key，当前全量）；同样支持 ETag / 304 |
+| GET / HEAD | `/c/{token}/{lang}/{FileName}_catalog.json` | 开启令牌前缀后的整包地址（同目录下 `catalog_diff.json` 同理由 `/c/{token}/{lang}/catalog_diff.json` 提供） |
+
+- 令牌前缀关闭时 `/catalog/{lang}/...` 直接可用；开启后无令牌或令牌错误返回 404（不暴露存在性）。
+- 请求的 `lang` 或文件名不存在返回 404 JSON。
+- 目录源接口不返回管理端敏感头；响应不做 gzip 压缩（避免客户端 HTTP 实现兼容问题），由反代按需处理。
 
 ## 任务
 
@@ -80,6 +109,7 @@ WebSocket 消息示例：
 
 ## 静态资源与前端路由
 
-- `/` 及前端路由（`/catalog`、`/tasks`、`/shares`、`/settings`）返回 SPA 入口。
+- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。
 - `/assets/*` 返回构建产物，带长缓存头。
-- `/api/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免被 SPA 兜底。
+- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免被 SPA 兜底。
+- 前端目录浏览页使用 `/games`，把 `/catalog/*` 完整让给对外目录源接口，避免路由冲突。

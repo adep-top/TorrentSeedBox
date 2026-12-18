@@ -28,7 +28,8 @@ services:
     volumes:
       - ./config:/config       # config.toml、app.db、state/
       - ./data:/data           # 种子数据（大容量盘）
-      - ./cache:/cache         # 目录缓存
+      - ./cache:/cache         # 上游目录原文缓存
+      - ./exports:/exports     # 对外发布的目录快照（可重建）
     restart: unless-stopped
 ```
 
@@ -44,6 +45,19 @@ services:
 | DHT | 依赖 UDP 6881 可达；不可达时仍可通过 Tracker 工作 |
 | Web 管理端 | 默认监听内网；公网访问必须经 HTTPS 反向代理并保留登录认证 |
 | 分享链接 | 可公网暴露 `/s/*`，管理接口 `/api/*` 建议在反代层限制来源 IP 或额外认证 |
+| 目录源发布 | 供 TorrentShopNX 客户端拉取时需公网或局域网可达 `/catalog/*`（或开启令牌后 `/c/{token}/*`）；仅内网使用可不映射公网 |
+| 上游访问 | 本机需能访问所配置的上游地址（GitHub raw 不通时可配 jsDelivr/GitLab/GitVerse 镜像或本地文件源） |
+
+## 给 TorrentShopNX 客户端配置目录源
+
+1. 在 TorrentSeedBox 管理端「目录源」页添加并启用一个或多个上游源，同步完成。
+2. 打开「目录发布」页，确认已发布语言与 `public_base_url`，复制客户端配置地址，例如：
+   `http://<服务器地址>:8080/catalog/zh_hans/ZH_Hans_catalog.json`
+   （开启访问令牌后为 `http://<服务器地址>:8080/c/<token>/zh_hans/ZH_Hans_catalog.json`）
+3. 在 TorrentShopNX 的设置中把「目录源 URL」填为上述地址。
+4. 客户端会按自身逻辑：根据 URL 中的文件名识别语言与缓存槽位；请求该 URL 并用 `If-None-Match` 判断整包更新；自动请求同目录下的 `catalog_diff.json` 做增量更新。无需修改 TorrentShopNX 代码。
+
+反向代理（Nginx/Caddy）只需透传 `/catalog/*` 与 `/c/{token}/*` 的 `GET/HEAD`，保留 `ETag`、`Last-Modified`、`If-None-Match` 头，不要改写响应内容或强加 gzip。
 
 ## 安全设计
 
@@ -56,6 +70,7 @@ services:
 7. **凭据管理**：密码哈希、代理凭据只存在运行目录配置文件或环境变量，不提交仓库、不写入日志。
 8. **日志脱敏**：不打印完整磁力中的私密 tracker 凭据与分享令牌。
 9. **最小暴露**：`/healthz` 只返回 ok；错误响应不包含堆栈与绝对路径。
+10. **目录源发布访问控制**：默认只读公开，可通过 `/c/{token}/...` 令牌前缀限制访问并随时轮换；公开路由只读取 `/exports` 下已发布快照，不能访问其他路径；上游源地址仅管理员可配置（防 SSRF 时限制为 http/https 及可选域名白名单）。
 
 ## 备份与运维
 
@@ -66,5 +81,5 @@ services:
 
 ## 目录权限
 
-- 进程用户对 `/data` 需读写权限（下载、校验、删除），对 `/config` 读写，对 `/cache` 读写。
+- 进程用户对 `/data` 需读写权限（下载、校验、删除），对 `/config` 读写，对 `/cache`、`/exports` 读写。
 - 分享服务只对 `/data` 下已登记任务的子目录只读访问，不提供任意目录浏览。
