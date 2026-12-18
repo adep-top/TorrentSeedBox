@@ -43,9 +43,13 @@ docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file
 | GET | `/api/v1/projects/:projectId/services/:name/releases` | ✅ | release 列表 |
 | GET | `/api/v1/projects/:projectId/services/:name/logs?tail=200` | ✅ | 经隧道 `logs` 流拉取日志尾部 |
 | GET | `/api/v1/projects/:projectId/services/:name/ports` | ✅ | 端口与公网入口（见下） |
-| POST | `/api/v1/projects/:projectId/services/:name/stop` / `restart` | ❌ 计划（清债 D2） | 停止/重启容器（保留 Volume） |
+| POST | `/api/v1/projects/:projectId/services/:name/stop` | ✅ | 停止容器并保留容器与 Volume：`desiredRevision+1`、`status=stopped`，期望态 `desiredState='stopped'`，Agent 停容器；未部署 409 `SERVICES_NOT_DEPLOYED`，已 `stopped` 幂等 |
+| POST | `/api/v1/projects/:projectId/services/:name/restart` | ✅ | 重启容器：`desiredRevision+1`、`status=deploying`，期望态 `restartRequested=true`，Agent 对运行中未漂移容器执行一次性 `restart`（未运行则启动）；未部署 409 `SERVICES_NOT_DEPLOYED` |
+| DELETE | `/api/v1/projects/:projectId/services/:name` | ✅ | 删除 Service（软删 `deletedAt` + `status=stopped`）：期望态剔除该 Service → Agent 孤儿回收容器，Volume 保留；同名重新声明可复活 |
 | PATCH | `/api/v1/projects/:projectId/services/:name/ports/:name` | ❌ 计划 | 开关 IPv6 直连、设置展示端口 |
 | GET | `/api/v1/projects/:projectId/services/:name/status` | ❌ 计划 | 聚合实例/健康/隧道状态（当前用 `/instances` + 列表） |
+
+> 健康检查（清债 D2，adep `4d59ef9e`）：`healthcheck.httpGet` 由 Agent 本地 HTTP 探活执行（`GET http://adep-<service>:<port><path>`，2xx/3xx 视为健康，间隔 `intervalSec ?? 10`，不转 Docker `HEALTHCHECK`）；探活失败状态回传 `unhealthy`（`services.status` 与 `service_instances.status` 取值均含 `unhealthy`），进入/恢复分别记 `health_check_failed` / `health_recovered` 事件；`probeHealth` 结果不写 `service_ports.probe_status/probe_at`（仍未实现）。`stop`/`restart`/`delete` 事件为 `stop_requested` / `restart_requested` / `delete_requested`。
 
 构建接口实际挂在项目级（不按 Service 分组；与 Service 的关联由 `image_ref`/调用方维护）：
 
@@ -119,7 +123,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `logs` | Hub → Agent | ✅ | 日志尾部拉取 |
 | `volumes` | Hub → Agent | ✅ | 卷用量统计、删除移入回收目录 |
 | `tcp` | Hub → Agent | ❌ 实验项（未实现） | BT TCP 中转端口到 Service 6881；仅保留默认关闭的实验开关 |
-| `rpc` | 双向 | ❌ 计划（清债 D2） | 重启/探活/停止等临时操作 |
+| `rpc` | 双向 | ❌ 计划 | 重启/探活/停止等临时操作（清债 D2 已改走 Agent 本地探活 + desired 对账，不经 `rpc`） |
 | `metrics` | Agent → Hub | ❌ 计划 | CPU/内存/磁盘/IPv6/容器状态采样（IPv6 当前随心跳上报） |
 | `udp` | 双向 | ❌ Phase 2 | BT UDP 中转数据报（长度前缀封装，后续评估 QUIC） |
 

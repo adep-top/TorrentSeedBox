@@ -50,7 +50,7 @@
 **平台线联调前必须清零（P0，见 13）**：
 1. **D1 共享密钥注入 + 签名链路**：Hub/Agent 同值配置；Agent 按 `secretRefs` 注入 `ADEP_GATEWAY_SECRET`；Service 校验签名与时间窗；缺失 fail loud。（2026-12-19 平台侧完成 adep `ff510a8d`；Service 侧在 S1）
 2. **D1b 公开分享页资源**：M1 分享页用独立 HTML；若走 SPA 则 `/assets/*` 进公开白名单。（网关白名单与直连基地址头已完成 adep `ff510a8d`；M1 页面渲染在 S1）
-3. **D2 healthcheck + 生命周期**：Docker healthcheck/本地探活 + `stop/restart/delete` Service API 与 desired 对账联动。
+3. **D2 healthcheck + 生命周期**：Agent 本地 HTTP 探活（不转 Docker `HEALTHCHECK`）+ `stop/restart/delete` Service API 与 desired 对账联动（delete 软删保留 Volume）。（2026-12-19 平台侧完成 adep `4d59ef9e`；真实 NAS 冒烟在 D3）
 4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、buildx、卷删除回收全链路实测。
 5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。
 

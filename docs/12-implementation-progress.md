@@ -11,8 +11,8 @@
 | B | WSS 隧道 + `@adep/agent` | ✅ | ⚠️ 真实 WSS e2e（本机）；容器 join 未在 NAS 实测 | 镜像待重建 |
 | C | Agent Docker 适配层 | ✅ | ❌ 假 Unix socket daemon；未连真实 Docker/socket-proxy | 真实 NAS 冒烟必测 |
 | D | 本地目录卷管理 | ✅ | ❌ 临时目录单测；未在 NAS `/vol1/adep` 实跑 | 真实 NAS 冒烟必测 |
-| E | Hub `services` 域 | ✅ | ⚠️ 单测；未下发 reconcile（后续 G 已接） | 见 D2 生命周期 |
-| F | Agent desired-current 对账器 | ✅ | ❌ 假 Docker daemon | `secretRefs` 注入已补（清债 D1 平台侧，adep `ff510a8d`）；`healthcheck` 仍透传未转 Docker（D2） |
+| E | Hub `services` 域 | ✅ | ⚠️ 单测；未下发 reconcile（后续 G 已接） | stop/restart/软删与健康事件已补（清债 D2 平台侧，adep `4d59ef9e`） |
+| F | Agent desired-current 对账器 | ✅ | ❌ 假 Docker daemon | `secretRefs` 注入已补（清债 D1 平台侧，adep `ff510a8d`）；`healthcheck` 本地 HTTP 探活 + stop/restart 对账已补（清债 D2 平台侧，adep `4d59ef9e`），真实 Docker 待 D3 |
 | G | 隧道 desired/current 闭环 | ✅ | ⚠️ Bun WSS e2e（假对账回调） | 真实 Docker 待冒烟 |
 | H | Agent 镜像/Dockerfile/Compose | ✅ | ⚠️ 真实 Docker 构建冒烟（本机）；NAS 未重建 | 含单元 R 需重建镜像 |
 | I | Agent buildx 执行器 | ✅ | ⚠️ 真实 buildx 冒烟（本机 Docker Desktop）；NAS 容器内未测 | 依赖源未验证（D9） |
@@ -36,7 +36,13 @@
   - Hub：`BOX_GATEWAY_SECRET_FILE` 支持（`BOX_GATEWAY_SECRET` 缺失时读文件，不可读/为空 fail loud；`.env.example` 同步）；box 网关对全部请求（含公开路由）注入 `X-Adep-Direct-Base` / `-Ts` / `-Signature`（`hex(HMAC-SHA256(secret, "direct-base\n" + BASE + "\n" + TS))`），由节点最新 IPv6 + 启用 `ipv6_direct`+`http` 端口的 `publicPort ?? containerPort` 生成，无 IPv6 或未声明直连端口时不下发；公开白名单加入 `/assets/*`、`/favicon.ico`，`isBoxPublicPath` 拒绝 `.`/`..`/反斜杠。
   - Agent：新增 `packages/agent/src/secrets.ts`（`ADEP_GATEWAY_SECRET` 环境变量优先，`ADEP_GATEWAY_SECRET_FILE` 回落，文件不可读/为空启动 fail loud）；仅对 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 的 Service 注入同名 env；未知 ref 或缺密钥时该 Service 对账记 `failed` 且不创建容器；CLI `run`/`start` 加载密钥；compose 模板挂载 `gateway_secret`。
   - 自验证：`pnpm vitest run server/domains/gateway/__tests__/box.test.ts server/wiring/__tests__/box-gateway.test.ts server/__tests__/config.test.ts server/__tests__/env-contract.test.ts packages/agent/src/__tests__/secrets.test.ts packages/agent/src/__tests__/reconcile.test.ts` → 6 files / 210 tests passed；`typecheck`、`lint`（0/0）、`db:check-parity`（153/153）、`validate:docs`、`validate:arch`（23 门 0 违规）、`test:contracts`、`audit:gate` 通过。全量 `pnpm run test` 1128 files passed / 11 files failed（44 tests）均为沙箱环境限制（`Broker request timed out while waiting for an IPC slot` / `cp` 受限），与本次改动无关，登记于 D4。
-  - 未完成：Service 侧签名校验（1b S1）、真实 NAS 容器注入冒烟（D3）、M1 分享页浏览器验证（1b S1）；D2/D3/D9 未开始。
+  - 未完成：Service 侧签名校验（1b S1）、真实 NAS 容器注入冒烟（D3）、M1 分享页浏览器验证（1b S1）。
+- **D2 平台侧（adep `4d59ef9e`）**：
+  - Agent：新增 `packages/agent/src/health.ts`（`defaultHealthProbe`：`node:http` GET，2xx/3xx 健康，其余/超时/连接失败返回 `ok=false` 与原因；`/healthz` 指向 `http://adep-<service>:<port><path>`）；`reconciler.ts` 新增 `probeHealth`（仅对声明 `healthcheck.httpGet` 且已运行、找到启用 http 端口的 Service 探活，按 `intervalSec ?? 10` 节流，状态变化才落 `current-state.json`；失败记 `unhealthy` 与 `健康检查失败（GET ...）`，恢复 `running` 并清 error）；`desiredState='stopped'` 停容器并保留容器与卷（无容器/已停为 `unchanged`）；`restartRequested` 对运行中未漂移容器执行一次性 `restart`；`current-state` 状态枚举加入 `unhealthy`；CLI 每 5s 调 `probeHealth`，变化时经 `tunnel-client.reportCurrentState` 上行 `current_state`。
+  - Hub：`services` 域新增 `stopService`（未部署 409 `SERVICES_NOT_DEPLOYED`；已 `stopped` 幂等返回；`desiredRevision+1`；`stop_requested` 事件）、`restartService`（`status='deploying'` + `restart_requested`，期望态 `restartRequested=true` 触发 Agent 重启）、`deleteService`（软删 `deletedAt` + `status='stopped'` + `delete_requested`）；`findServiceOrThrow` / `listServices` 隐藏软删行；`declareService` 同名复活软删行（清 `deletedAt`/`currentReleaseId`，`status='draft'`，`created=true`）；`buildDesiredState` 跳过软删行并输出 `desiredState`（`stopped` → `'stopped'`，否则 `running`）与 `restartRequested`（`status='deploying'`）；`applyReportedState` 忽略软删行、映射 `unhealthy`，进入 `unhealthy` 记 `health_check_failed`、`unhealthy → running` 记 `health_recovered` 事件；隧道 `current_state` 状态白名单加入 `unhealthy`；路由新增 `POST .../stop`、`POST .../restart`、`DELETE .../services/:name`（manage 权限），`docs:endpoints` 重新生成 `rest.md`。
+  - 自验证：`pnpm vitest run packages/agent/src/__tests__/health.test.ts packages/agent/src/__tests__/tunnel-client.test.ts packages/agent/src/__tests__/reconcile.test.ts packages/agent/src/__tests__/secrets.test.ts server/domains/services/__tests__/services.test.ts server/domains/nodes/__tests__ server/wiring/__tests__/box-gateway.test.ts` → 9 files / 142 tests passed；改动 server 文件覆盖率 `service.ts` 90.08% lines / 81.1% branches、`routes.ts` 91.91% / 80%、`tunnel.ts` 94.92% / 89.21%；`typecheck`、`lint`（0/0）、`db:check-parity`（153/153）、`validate:docs`、`validate:arch`（23 门 0 违规）、`test:contracts`、`audit:gate` 通过。全量 `test` / `build` / `test:e2e` / `test:mutation` 未跑（D4 跟踪）。
+  - 未完成：真实 NAS 冒烟（D3）；`healthcheck` 走 Agent 本地探活而非 Docker `HEALTHCHECK`，`rpc` 流仍未实现（探活/重启/停止走 desired 对账）；健康检查失败后的按策略自动重启未实现（重启由 Hub `restart` 触发）。
+- 未开始：D3 / D9。
 
 ## 单元记录原文（自 07-roadmap v2 迁入）
 

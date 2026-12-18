@@ -86,7 +86,7 @@
 - 加入流程：Hub 控制台生成一次性加入令牌 → NAS 配置 `agent_token` secret → `docker compose up -d` → Agent 用令牌向 Hub 注册，生成节点 ID 与长期密钥（保存在节点状态文件 `state.json`，默认 `~/.config/adep-agent/state.json`，容器内挂载持久化）→ 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel` → 上报主机名、架构、CPU/内存/磁盘、标签（`arch=amd64`、`builder=true` 等）、IPv6 地址 → online。
 
 **职责**：
-1. **隧道**：维护出站 WSS（Phase 1 单连接多路复用；后续可多连接池化），已实现 control/http/build/logs/volumes 流；tcp/rpc/metrics 尚未实现（tcp 为实验项、rpc 属清债 D2）；心跳与断线指数退避重连。
+1. **隧道**：维护出站 WSS（Phase 1 单连接多路复用；后续可多连接池化），已实现 control/http/build/logs/volumes 流；tcp/rpc/metrics 尚未实现（tcp 为实验项；rpc 仍未实现，清债 D2 的探活/重启/停止已改走 Agent 本地探活 + desired 对账）；心跳与断线指数退避重连。
 2. **Docker 适配**：经 `docker-socket-proxy` 调用 Docker API；只操作带 `adep.*` 标签的容器/卷/网络；创建共享 bridge 网络 `adep-net` 并让 Service 容器加入；容器以非 root、只读根文件系统（Volume/临时目录除外）、drop capabilities、no-new-privileges 运行；按声明发布实现双栈端口绑定（实测 `[::]` 单独发布是 IPv6-only，需要 LAN IPv4 时同时加 `0.0.0.0` binding）；健康检查本地执行；日志环形缓冲。
 3. **镜像构建**：镜像内置 docker CLI + buildx 插件，经宿主机 Docker 通道调用 BuildKit 执行 `docker buildx build --load`；接收构建上下文 tar、回传日志/镜像 tag/digest；支持超时与取消（详见 §4.6）。
 4. **Volume**：在 `/adep/volumes/<name>` 创建目录并只挂载白名单路径；统计用量；删除默认移入 `/adep/trash/<name>-<ts>` 延迟清理；Phase 2 增配额/快照驱动。
@@ -158,7 +158,8 @@ export default {
 **运行时**：
 - Hub 下发 `reconcile`（完整期望状态 + revision）→ Agent 执行创建/重建/启动/健康检查 → 回传状态/事件。
 - 容器安全：非 root、只读根文件系统（除 Volume 与 tmpfs）、drop caps、no-new-privileges；CPU/内存 cgroup 限额；日志轮转限制。
-- 健康检查本地执行，失败按策略重启并上报；连续失败事件通知 Hub。
+- 健康检查由 Agent 本地 HTTP 探活执行（`healthcheck.httpGet`，间隔 `intervalSec ?? 10`，2xx/3xx 健康；不转 Docker `HEALTHCHECK`），失败上报 `unhealthy` 并记 `health_check_failed` 事件、恢复记 `health_recovered`；按策略自动重启未实现，重启由 Hub `restart`（`restartRequested`）触发。
+- 生命周期经 desired 对账联动（清债 D2）：`stop` 下发 `desiredState=stopped`（停容器，保留容器与 Volume）、`restart` 下发 `restartRequested`（一次性重启，未运行则启动）、`delete` 软删并从期望态剔除（Agent 孤儿回收容器，Volume 保留；同名再声明可复活）。
 - 发布/回滚：构建成功 → 新 release → Agent 重建容器（保留 Volume）→ 健康通过更新当前版本；失败保留旧 release。
 
 ### 4.2 Volume（节点本地持久卷）
@@ -187,7 +188,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | `logs` | Hub → Agent | ✅ | 日志尾部拉取 |
 | `volumes` | Hub → Agent | ✅ | 卷用量统计、删除移入回收目录 |
 | `tcp` | Hub → Agent | ❌ 实验项（未实现） | BT TCP 中转端口 → 容器 6881；默认关闭 |
-| `rpc` | 双向 | ❌ 计划（清债 D2） | 探活、重启、停止、状态查询 |
+| `rpc` | 双向 | ❌ 计划 | 探活、重启、停止、状态查询（清债 D2 已用本地探活 + desired 对账实现，不经 `rpc`） |
 | `metrics` | Agent → Hub | ❌ 计划 | CPU/内存/磁盘/容器状态采样（IPv6 当前随心跳上报） |
 | `udp` | 双向 | ❌ Phase 2 | BT UDP 中转数据报（长度前缀封装；后续评估 QUIC） |
 
@@ -326,7 +327,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 
 1. `packages/agent`：Docker 镜像（amd64）、加入/隧道/心跳/资源与 IPv6 周期上报、Docker 适配（socket-proxy、标签限制、`adep-net`、双栈端口绑定）、目录 Volume、日志/状态、自治对账。
 2. `nodes` 域：一次性令牌、注册、在线状态、标签/资源、控制台节点列表、IPv6 地址更新。
-3. `services` + `builds` 域：Service 声明/部署/停止/重启/删除、reconcile、健康检查；`build_jobs`/`build_logs` 状态机与日志。（1a 已实现 A–R 大部分能力，停止/重启/删除/健康检查与真实 NAS 验证见清债 D2/D3）
+3. `services` + `builds` 域：Service 声明/部署/停止/重启/删除、reconcile、健康检查；`build_jobs`/`build_logs` 状态机与日志。（1a 已实现 A–R 大部分能力；停止/重启/删除/健康检查平台侧已补（清债 D2，adep `4d59ef9e`），真实 NAS 验证见 D3）
 4. Agent 端 buildx 构建：上下文传输、`--load`、缓存、超时/取消、镜像回传。
 5. 隧道汇聚 + HTTP 网关：`box.<域名>` 路由（经现有 1Panel OpenResty）、Range/304/HEAD/WS、统一 Hub 登录与签名头注入、Service 端校验；**大文件分享代理默认关闭**；清债 D1（共享密钥注入 + 签名链路）与 D1b（公开分享页 `/assets/*` 与 `X-Adep-Direct-Base` 注入）必须先闭环；`direct_url` 由 Hub 动态生成。
 6. IPv6 地址上报（已实现）与直连端口发布（HTTP 18080、BT 6881 TCP/UDP）；路由器动态 IPv6 放行脚本（已安装 `tsb_nas6` + `TSB-NAS-*` 规则，按 NAS MAC 维护 nft set，只放行固定端口；Phase 1 做长期验证与清理旧 `kf_all`）。**BT TCP 中转不在 Phase 1**（实验项、默认关闭，16881 从默认 compose 移除）。
@@ -364,7 +365,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 阿里云内存/磁盘有限 | available 内存 ~656 MiB（现有 adep-app RSS ~302 MiB）；根盘可用 9.2 GB（Docker 镜像 7.5 GB 可回收）；不能加 Caddy/独立 DB | 复用现有 adep-app 与 1Panel OpenResty；Hub 只存元数据与短日志；游戏/导出/缓存只在 NAS；日志环形缓冲在节点；relay 进程内限额；上线前清镜像/空闲 pool 容器或升配 |
 | 节点离线/休眠/重启 | NAS 关机、断网导致 Service 不可达 | Agent/容器自动重启策略；Hub 断连本地继续做种；重连对账；页面提示 unreachable；fastresume 恢复 |
 | 单节点单盘故障 | Volume 绑定单节点，坏盘丢数据 | 提示重要数据备份；SQLite 在线备份到另一磁盘；P2 快照/导出迁移；游戏数据可重新下载 |
-| 隧道实现复杂 | 多路复用 + 流控 + 大流量转发门槛高 | Phase 1 只做 control/http/build/logs/volumes（已实现）；tcp/rpc/metrics 未实现（tcp 为实验项、rpc 属 D2）；复用成熟 mux/流控设计；协议类型进 `@adep/types` 并有契约测试；UDP/QUIC 后置 |
+| 隧道实现复杂 | 多路复用 + 流控 + 大流量转发门槛高 | Phase 1 只做 control/http/build/logs/volumes（已实现）；tcp/rpc/metrics 未实现（tcp 为实验项；rpc 仍未实现，D2 改走 desired 对账）；复用成熟 mux/流控设计；协议类型进 `@adep/types` 并有契约测试；UDP/QUIC 后置 |
 | 网关签名/伪造头 | 客户端伪造 `X-Adep-*` 绕过鉴权 | 网关先剥离再注入；Service 校验 HMAC + 时间窗；Phase 1a 共享密钥（env/secret 文件，缺失 fail loud）仅注入声明了 `secretRefs` 的容器；公开路由白名单最小化（含 `/assets/*` 只读）；直连基地址头带短签名；安全抽查 |
 | 分享页匿名资源被拦 / 直连链接不一致 | 公开 `/s/*` 页面加载 SPA 资源 `/assets/*` 若被登录拦截则分享页白屏；`direct_url` 生成方与 IPv6 获取方式原不一致 | 清债 D1b：`/assets/*` 匿名只读放行；Hub 对所有 box 请求注入 `X-Adep-Direct-Base` + 短签名，Service 校验后生成链接、失败回退相对链接；`direct_url` 由 Hub 动态生成；直连 18080 用相对链接；接受明文 HTTP 与旧链接失效 |
 | NAS 构建依赖不可用 | NAS 上 apt/pip/npm 镜像与 libtorrent 未实测，Dockerfile 可能无法构建 | 清债 D9：先实测依赖源与 libtorrent，再定 Dockerfile；失败回退开发机预构建基础镜像后 `docker load`/私有 registry，NAS 只做薄层构建 |

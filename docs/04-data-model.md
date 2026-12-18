@@ -33,11 +33,11 @@
 
 | 表 | 关键字段 | 说明 |
 | --- | --- | --- |
-| services | id、project_id、name、desired_revision、current_release_id、placement_json（node/labels）、status、created_at/updated_at | 一个 Service 的期望声明与当前指针；实际 status：`draft / deploying / running / failed / stopped`（1a 已写入 `draft`/`deploying`，`running/failed/stopped` 由对账回写，属清债 D2） |
+| services | id、project_id、name、desired_revision、current_release_id、placement_json（node/labels）、status、deleted_at、created_at/updated_at | 一个 Service 的期望声明与当前指针；实际 status：`draft / deploying / running / unhealthy / failed / stopped`（1a 已写入 `draft`/`deploying`，`running/failed/stopped/unhealthy` 由对账回写；清债 D2 新增 `unhealthy` 与软删 `deleted_at`：`stop` → `desiredState=stopped`，`DELETE` → `deleted_at` 非空且 `status=stopped`，列表/详情隐藏，期望态剔除） |
 | service_releases | id、service_id、revision、image_ref、image_digest、command_json、ports_json、volumes_json、resources_json、env_json（仅非敏感配置）、secret_refs_json（仅引用名，如 `["ADEP_GATEWAY_SECRET"]`）、healthcheck_json、restart_policy、created_at | 不可变版本（`(service_id, revision)` 唯一），支持回滚；镜像由 Agent 本地构建时 `image_ref` 为本地 tag |
-| service_instances | id、project_id、service_id、node_id、release_id、revision、container_name、container_id、image、docker_state、status、error、hub_revision、observed_at、created_at/updated_at | 由 Agent `current_state` 回报 upsert，`(service_id, node_id)` 唯一；实际 `status`：`running / stopped / created / failed / skipped / unknown`（原文档列出的 pending/starting/unhealthy/unreachable 未采用） |
-| service_ports | id、instance_id、name、position、container_port、protocol（`http/tcp/udp`）、exposure、public_port、enabled | **实际按 `instance_id` + `position` 组织**（每次回报按当前 Release 的 ports 全量替换，先删后插，无唯一索引），不是按 `service_id` 直接关联；`probe_status/probe_at` 未实现（清债 D2/后续） |
-| service_events | id、service_id、type（`declared/deploy_requested/rollback_requested/...`）、payload_json、created_at | 审计与排障 |
+| service_instances | id、project_id、service_id、node_id、release_id、revision、container_name、container_id、image、docker_state、status、error、hub_revision、observed_at、created_at/updated_at | 由 Agent `current_state` 回报 upsert，`(service_id, node_id)` 唯一；实际 `status`：`running / stopped / created / failed / skipped / unknown / unhealthy`（`unhealthy` 为清债 D2 健康探活失败状态，`error` 记「健康检查失败（GET ...）：原因」；原文档列出的 pending/starting/unreachable 未采用） |
+| service_ports | id、instance_id、name、position、container_port、protocol（`http/tcp/udp`）、exposure、public_port、enabled | **实际按 `instance_id` + `position` 组织**（每次回报按当前 Release 的 ports 全量替换，先删后插，无唯一索引），不是按 `service_id` 直接关联；`probe_status/probe_at` 仍未实现（清债 D2 探活结果记在 `service_instances.status` / `services.status`，不写端口级字段） |
+| service_events | id、service_id、type（`declared/deploy_requested/rollback_requested/stop_requested/restart_requested/delete_requested/reconcile_reported/health_check_failed/health_recovered/...`）、payload_json、created_at | 审计与排障 |
 
 ### volumes
 

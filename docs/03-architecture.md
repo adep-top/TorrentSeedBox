@@ -92,8 +92,8 @@
 2. 调度到目标节点（Phase 1：唯一在线节点；偏好 Service 数据所在节点）；经隧道 `build` 流下发构建上下文 tar（或按授权的 git 引用拉取，Phase 1 用源码 tar 足够）。
 3. Agent 在临时目录解包，执行 `docker buildx build --load -t adep/<project>-<service>:<releaseId> ...`；日志实时经 `logs`/`build` 流回传；成功返回镜像 tag/digest。
 4. Hub 写入 `service_releases`（`image_ref`、`image_digest`），再下发 `reconcile`。
-5. Agent 用本地镜像创建容器：接入 `adep-net`，挂载 Volume，应用资源限制/健康检查，若声明了 IPv6 直连端口则显式发布到宿主机（`[::]:18080` HTTP 公开路由、`[::]:6881 tcp/udp`；需 LAN IPv4 时另加 `0.0.0.0` binding，因实测 `-p [::]` 为 IPv6-only）；回传实例状态。首次部署创建 Volume 目录并写入必需配置。
-6. 失败回滚：保留上一 release；健康检查不通过时 Agent 按策略重启并上报，Hub 标记 `unhealthy/failed`。
+5. Agent 用本地镜像创建容器：接入 `adep-net`，挂载 Volume，应用资源限制/重启策略，若声明了 IPv6 直连端口则显式发布到宿主机（`[::]:18080` HTTP 公开路由、`[::]:6881 tcp/udp`；需 LAN IPv4 时另加 `0.0.0.0` binding，因实测 `-p [::]` 为 IPv6-only）；回传实例状态。首次部署创建 Volume 目录并写入必需配置。
+6. 失败回滚：保留上一 release；健康检查由 Agent 本地 HTTP 探活（`healthcheck.httpGet`，不转 Docker `HEALTHCHECK`）执行，不通过时上报 `unhealthy`（Hub 标记 `unhealthy` 并记 `health_check_failed`，恢复记 `health_recovered`），按策略自动重启未实现，重启由 Hub `restart` 触发。
 
 ### 2. 管理访问与统一鉴权
 
