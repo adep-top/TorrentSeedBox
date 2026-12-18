@@ -1,12 +1,12 @@
 # 07 里程碑与验收（v2）
 
-> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；当前处于文档与前置项阶段，尚未落地业务代码。
+> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；Phase 1 前置项已基本落地（16881 安全组实测可达、路由器动态 IPv6 放行已安装、Gitea 上游镜像已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18；`adep.top` 续期权限待补），当前仍处于文档与准备阶段，尚未落地业务代码。
 
 ## Phase 0：实测验证门（已完成，2026-12-18）
 
 - 结果见 [11-phase0-validation.md](11-phase0-validation.md)：阿里云出方向 ~3.6 Mbps、入方向 ≥10 Mbps；家宽上行 ≥28.7 Mbps、下行 ≥100 Mbps（镜像）；IPv6 外部 TCP 入站验证通过但地址动态；NAS amd64、buildx 0.85 s、`/vol1` 可用 395 GB；Hub available 内存 ~596 MiB；GitHub raw/免费镜像不可用；`*.jajabjbj.top` 证书已过期；16881 安全组未放行。
 - 定值：`ipv6_direct=true`（有条件，需路由器动态 IPv6 放行 + Agent 周期上报）；`ADEP_BT_RELAY_MAX_KBPS=1024`；`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`；Hub 大文件分享代理默认关闭；数据根 `/vol1/adep`；复用现有 adep-app + 1Panel OpenResty。
-- 前置项（见文档 11 §八动作表）：安全组放行 16881；证书续期；动态 IPv6 放行脚本；`local_file`/自建上游准备；内存/磁盘检查；任一 IPv6 条件未就绪时关闭 `ipv6_direct` 不阻塞其余 Phase 1。
+- 前置项（详见 [11-phase0-validation.md](11-phase0-validation.md) §十）：安全组 `16881/tcp` 已放行并用临时监听实测可达；路由器动态 IPv6 放行已安装（`tsb_nas6` set + `TSB-NAS-*` 规则，外部 TCPLab 实测 18080/6881 open）；Gitea 上游镜像 `a/switch-game-collection` 已发布（`zh_hans` 整包 21,832,563 B，NAS 下载 0.23 s，git blob 与上游一致）；1Panel `*.jajabjbj.top` 证书于 2026-12-18 18:02 自动续期成功（至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证）；`adep.top` 证书（2026-12-25 到期）续期因 Cloudflare 账号权限未覆盖该域而阻塞，需在 Cloudflare 补授权后验收，不影响 `box.jajabjbj.top`。仍需：Cloudflare 对 `adep.top` 授权、Hub 扩展前内存/磁盘检查、Agent 周期上报实现、真实地址变化/整机重启长期验证；任一 IPv6 条件未就绪时关闭 `ipv6_direct` 不阻塞其余 Phase 1。
 - 临时测试规则、容器、监听均已清理；**Phase 1 编码尚未开始**。
 
 ## Phase 1：Hub + 单 Agent 最小闭环（自用私有化）
@@ -30,13 +30,13 @@
    - 隧道汇聚 + `http` 网关：`https://box.<域名>` 路由到 Service 8080；支持 Range/HEAD/304/WebSocket；不落 Hub 磁盘；**大文件分享代理默认关闭**，分享页/API 返回 IPv6 直连 URL。
    - 统一 Hub 登录与网关注入签名头；Service 端校验（与 1b 联调）。
    - BT TCP 固定端口中转（默认 `16881/tcp`）→ 隧道 `tcp` 流 → Service 6881；`max_kbps=1024` 与月预算 `100 GB`、开关、流量统计（安全组放行后验收）。
-   - IPv6 直连：宿主 `6881/tcp+udp`（BT）与 `18080/tcp`（HTTP 公开路由）；Agent 周期上报地址；**路由器动态 IPv6 放行脚本**（按 NAS MAC/DUID 维护 nft set，只放行固定端口；默认拒绝其他入站），不写死地址；未就绪时 `ipv6_direct=false` 降级。
+   - IPv6 直连：宿主 `6881/tcp+udp`（BT）与 `18080/tcp`（HTTP 公开路由）；**路由器动态 IPv6 放行已安装**（`/usr/sbin/tsb-nas6-sync` + S99 init + cron 每分钟维护 `tsb_nas6`，仅放行固定端口，不写死地址）；Phase 1 实现 Agent 周期上报默认路由接口地址并在变化时刷新分享直连 URL，真实前缀变化/重启长期验证；未就绪时 `ipv6_direct=false` 降级。
 5. CLI/配置：Agent 加入/诊断命令，`adep services deploy/logs` 最小命令；配置段（nodes/services/tunnel/relay）与 `.env.example`；部署模板复用现有 `/opt/adep` 与 OpenResty。
 
 ### 1b. TorrentSeedBox Service MVP
 
 - 骨架：FastAPI、配置加载、SQLite 初始化与迁移、网关签名校验（无独立登录）。
-- 多上游目录：上游源 CRUD（URL/本地文件/镜像列表/语言/优先级/启停）、单源测试与同步、去重合并聚合 → 入库 → 搜索/筛选/分页接口；**Phase 1 主源须为 `local_file` 或自建/代理镜像**（官方 GitHub raw 在 NAS 实测不可用），保留多上游能力。
+- 多上游目录：上游源 CRUD（URL/本地文件/镜像列表/语言/优先级/启停）、单源测试与同步、去重合并聚合 → 入库 → 搜索/筛选/分页接口；**Phase 1 主源使用已就绪的 Gitea 镜像**（`https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json`，NAS 整包 0.23 s），保留 `local_file` 与多上游能力；官方 GitHub raw 在 NAS 实测不可用。
 - 目录发布：按语言导出 `ZH_Hans_catalog.json` 与 `catalog_diff.json`，ETag/304/HEAD，管理端可复制客户端配置地址；可另配 IPv6 直连目录地址。
 - 引擎：libtorrent session 封装，添加 magnet、状态轮询、暂停/恢复/删除、下载完成自动做种、全局限速与端口/DHT 设置、fastresume 持久化与重启恢复。
 - 数据管理与分享：存储统计、删除（保留/删除数据）、分享链接创建/撤销/过期/限次、文件列表、Range 断点续传、限速与流量统计（分享默认返回 IPv6 直连 URL；对应旧 M3；导入已有数据放 1b 后段/Phase 2）。
@@ -45,14 +45,14 @@
 
 ### 1c. 端到端验收（全部通过才算 Phase 1 完成）
 
-1. 阿里云 Hub 在现有 `/opt/adep`/OpenResty 上启动、HTTPS 正常（证书已续期）；NAS 上 Agent（`/vol1/adep`）使用一次性令牌加入并显示 online；`docker-socket-proxy` 生效；Hub 扩展内存增量在预算内。
+1. 阿里云 Hub 在现有 `/opt/adep`/OpenResty 上启动、HTTPS 正常（`*.jajabjbj.top` 证书续期已恢复且有效期正常）；NAS 上 Agent（`/vol1/adep`）使用一次性令牌加入并显示 online；`docker-socket-proxy` 生效；Hub 扩展内存增量在预算内。
 2. 从 Hub 控制台触发 TorrentSeedBox 构建：Agent 本地 buildx 构建成功（amd64），镜像/日志/digest 在 Hub 可见；构建过程不依赖公网不可达基础镜像。
 3. 部署 Service：Volume 创建在 NAS `/vol1/adep/volumes/...`，容器启动健康；阿里云磁盘无明显增长（游戏数据只在 NAS）。
 4. 浏览器经 `https://box.<域名>` 登录 Hub 后可使用 TorrentSeedBox；未登录访问 `/api/*` 返回 401/redirect；伪造 `X-Adep-*` 头无效；Hub 文件代理默认关闭。
-5. 添加两个以上上游（至少一个 `local_file`/自建镜像可用，其中一个故意错误地址）互不影响完成聚合；中文目录同步成功；搜索并开始下载小体量种子；重启 Agent/Service 后任务与做种自动恢复。
+5. 添加两个以上上游（至少一个为可用的 Gitea 镜像或 `local_file`，其中一个故意错误地址）互不影响完成聚合；中文目录同步成功；搜索并开始下载小体量种子；重启 Agent/Service 后任务与做种自动恢复。
 6. 分享默认走 `http://[IPv6]:18080/s/...`：用 `curl -r` 经 IPv6 直连验证 206；经 Hub 分享页可拿到 `direct_urls`；带 `If-None-Match` 验证目录整包与 diff 304/200；撤销/过期分享返回 404/410；路径穿越请求被拒绝。
 7. 经 TorrentShopNX 客户端填 `https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 能拉取目录并触发增量更新（首次 ~48 s，第二次 304）。
-8. BT 连通：动态 IPv6 防火墙 + Agent 上报就绪后，从外部经 `[NAS IPv6]:6881` TCP/UDP 直连可用；安全组 16881 放行后 `<阿里云IP>:16881` 可中转至 Service 6881；中转限速 1024 kbps 与流量统计生效，超 100 GB 月预算自动拒绝新连接/可一键关闭；IPv6 条件未就绪时 `ipv6_direct` 可关闭且其余验收通过。
+8. BT 连通：外部经 `[NAS IPv6]:6881` TCP/UDP 直连可用（路由器动态放行已安装，TCP 外部探测已通过，UDP 待 Service 实测）；安全组 `16881/tcp` 已放行并实测端口可达，Phase 1 启动 relay 后 `<阿里云IP>:16881` 可中转至 Service 6881；中转限速 1024 kbps 与流量统计生效，超 100 GB 月预算自动拒绝新连接/可一键关闭；IPv6 条件未就绪时 `ipv6_direct` 可关闭且其余验收通过。
 9. 断开 Hub（或停 Hub 容器）时 NAS 做种继续；恢复 Hub 后节点重连并对账；停掉 Agent 容器再启动，托管容器与做种恢复；NAS IPv6 地址变化后 Agent 上报与分享直连地址刷新（动态防火墙脚本更新，不写死地址）。
 10. 安全抽查：Service 容器非 privileged、无 host network；Agent 容器未挂宿主机业务目录；secret/令牌未出现在日志与仓库；路由器只放行固定端口，默认拒绝其他入站。
 
@@ -82,4 +82,4 @@
 
 - 本轮评审与决策见 [10-review-and-decisions.md](10-review-and-decisions.md)。
 - Phase 0 实测结果见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）；Phase 1 参数已按实测更新（中转 1024 kbps / 100 GB、IPv6 有条件启用、大文件不走 Hub、数据根 `/vol1/adep`）。
-- 当前状态：**Phase 0 已完成，文档已按实测统一；下一步准备前置项（安全组 16881、证书续期、动态 IPv6 放行脚本、本地上游）后进入 Phase 1 编码；仍不落地业务代码。**
+- 当前状态：**Phase 0 已完成、前置项已基本落地（16881 安全组、路由器动态 IPv6 放行、Gitea 上游镜像、`*.jajabjbj.top` 证书续期成功；`adep.top` 续期待 Cloudflare 授权）；下一步完成 Hub 内存/磁盘检查后进入 Phase 1 编码；仍不落地业务代码。**

@@ -205,6 +205,6 @@ WebSocket 消息示例：
 
 ## 四、网关与中转流量控制接口
 
-- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（安全组 16881 放行后启用）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。依据 Phase 0 实测阿里云出方向 ~3.6 Mbps，保守取 1024 kbps / 100 GB。
+- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（安全组 16881 已放行并实测可达，relay 服务 Phase 1 启动后启用）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。依据 Phase 0 实测阿里云出方向 ~3.6 Mbps，保守取 1024 kbps / 100 GB。
 - 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。
 - 分享直连限速：IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` / 单令牌限速自行控制；Hub 仅统计上报的流量。

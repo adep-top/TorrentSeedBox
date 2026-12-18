@@ -4,7 +4,7 @@
 >
 > 前提与约束（Phase 0 实测更新，2026-12-18，详见 `11-phase0-validation.md`）：
 > - 允许修改/扩展 `~/works/adep` 平台源码。
-> - 阿里云主服务器：Alibaba Cloud Linux 3，2 vCPU / 1870 MiB RAM（available ~596 MiB），根盘可用 ~9.2 GB；现有 `adep-app`（RSS ~347 MiB，`/opt/adep`，`127.0.0.1:3000`）与 1Panel OpenResty（占用 80/443）为生产现状；**实测公网出方向约 3.6 Mbps、入方向 ≥10 Mbps**；安全组仅 80/443/22 等可达，16881 未放行；无公网 IPv6；证书/内存紧张。
+> - 阿里云主服务器：Alibaba Cloud Linux 3，2 vCPU / 1870 MiB RAM（available ~596 MiB），根盘可用 ~9.2 GB；现有 `adep-app`（RSS ~347 MiB，`/opt/adep`，`127.0.0.1:3000`）与 1Panel OpenResty（占用 80/443）为生产现状；**实测公网出方向约 3.6 Mbps、入方向 ≥10 Mbps**；安全组 80/443/22 等可达，`16881/tcp` 已放行并实测端口可达（relay 服务待 Phase 1）；无公网 IPv6；`*.jajabjbj.top` 证书已于 2026-12-18 自动续期成功（至 2027-03-18）；`adep.top` 续期待 Cloudflare 账号授权（2026-12-25 到期，不影响 `box.jajabjbj.top`）；内存紧张。
 > - 家里 NAS：`NAS-01`，Debian 12，x86_64/amd64，32 核 / 124 GiB RAM；Docker 28.5.2、buildx 可用（0.85 s 冒烟成功）；数据根 `/vol1/adep`（`/vol1` 可用 ~395 GB，80% used；CIFS `/vol02` 5 TB 不作默认）；LAN 有公网 IPv6 `2001:db8:6ce9:8200::/60`，外部 TCP 入站可经路由器放行后访问；但 IPv6 地址/前缀动态变化，Docker `-p [::]` 仅监听 IPv6。
 > - 定位：**先自用私有化**（单管理员），接口与模块按可演进设计；平台化能力后置。
 > - 「去掉本机 Seeder」的边界：**NAS 上仍需常驻 adep-agent（Docker 容器）与由其托管的 TorrentSeedBox 容器**，用户不再手工维护 Seeder；不追求完全零本地常驻组件。
@@ -20,7 +20,7 @@
 - **公网路径**：
   - 管理/元数据/目录源：客户端 → 阿里云 443（OpenResty → `box.<域名>` Hub 网关，登录校验 + 签名头）→ WSS 隧道 → NAS Agent → Service 8080（流式，不缓冲）。**大文件分享默认不走 Hub 代理**（阿里云出方向仅 ~3.6 Mbps）。
   - HTTP 分享文件：默认返回 `http://[NAS IPv6]:18080/s/...` 直连（不占阿里云带宽）；Hub 仅提供分享页/元数据；`share.hub_proxy_enabled=false` 默认关闭；仅小文件/测试显式开启并限速。
-  - BT 入站：优先 `[NAS IPv6]:6881` TCP/UDP 直连（Phase 0 已通过，需路由器动态 IPv6 放行 + Agent 上报地址）；IPv4 兜底走 `<阿里云IP>:16881/tcp` 固定端口中转（`max_kbps=1024` + `monthly_budget_gb=100`，安全组放行后启用，可关闭）；出站做种始终可用。
+  - BT 入站：优先 `[NAS IPv6]:6881` TCP/UDP 直连（Phase 0 已通过，路由器 `tsb_nas6` 动态放行已安装并实测 TCP 18080/6881 外部可达，Agent 上报地址待 Phase 1）；IPv4 兜底走 `<阿里云IP>:16881/tcp` 固定端口中转（`max_kbps=1024` + `monthly_budget_gb=100`，安全组已放行，relay 服务 Phase 1 启动，可关闭）；出站做种始终可用。
 - **安全边界**：Agent 挂载 Docker 通道接近宿主 root 权限，属于自用场景明确接受的残余风险；通过 docker-socket-proxy、标签白名单、专属目录、非特权容器等收敛，平台化前需 rootless BuildKit/gVisor 等强化。
 
 **设计原则**：
@@ -112,7 +112,7 @@
 | Volume 元数据（新域 `volumes`） | 卷绑定节点、挂载关系、用量、删除保护；配额/快照 Phase 2 |
 | Tunnel Hub（`tunnel` 域或独立进程 `adep-hub-relay`） | 接受 Agent WSS；维护节点连接与流表；为 HTTP 网关与 BT TCP 中转打开流；流控、限速、流量统计。Phase 1 可同机进程，内存受限；Phase 2/3 可拆独立进程/独立 VPS |
 | HTTP 网关 + 鉴权（`gateway` + `deploy/edge`） | `box.<域名>` 路由、Hub 登录检查、剥离伪造头、注入签名头、流式转发、WS 升级；目录 JSON 不 gzip；**大文件分享代理默认关闭**（`share.hub_proxy_enabled=false`），仅返回分享页/元数据与直连 URL |
-| BT TCP 中转（Hub 或 relay 进程内） | 固定端口（默认 16881）监听 → 查服务映射 → 隧道 `tcp` 流 → Service 6881；`max_kbps=1024`、`monthly_budget_gb=100`、开关、统计；安全组放行后启用 |
+| BT TCP 中转（Hub 或 relay 进程内） | 固定端口（默认 16881）监听 → 查服务映射 → 隧道 `tcp` 流 → Service 6881；`max_kbps=1024`、`monthly_budget_gb=100`、开关、统计；安全组已放行并实测端口可达，relay 服务 Phase 1 启动 |
 | 控制台 | adep 控制台新增「工作节点」「服务」「存储卷」「构建/日志」「流量与中转」面板；TorrentSeedBox SPA 由 Service 自己托管 |
 | 镜像/制品 | Phase 1 无 registry：Agent 本地构建并 `--load`；Agent 镜像本身提前构建后 `docker load`/私有 registry；Phase 2 增跨节点同步或外部 registry |
 
@@ -211,7 +211,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 
 **BT TCP 兜底中转（Phase 1）**：
 - Hub/relay 监听固定端口 `16881/tcp`（可配）→ 查表 → 隧道 `tcp` 流 → Agent → Service `6881/tcp`。
-- Phase 0 实测阿里云公网出方向约 **3.6 Mbps（~0.45 MB/s）**；安全组当前未放行 16881（公网超时）。因此 Phase 1 默认：`max_kbps=1024`（约 1 Mbps）、`monthly_budget_gb=100`，超限拒绝新连接并事件告警，支持一键关闭；**安全组放行后才从公网可用**，未放行时保持关闭。
+- Phase 0 实测阿里云公网出方向约 **3.6 Mbps（~0.45 MB/s）**；安全组 `16881/tcp` 已放行并用临时监听实测可达（测后清理）。因此 Phase 1 默认：`max_kbps=1024`（约 1 Mbps）、`monthly_budget_gb=100`，超限拒绝新连接并事件告警，支持一键关闭；**Phase 1 relay 服务启动后从公网可用**。
 - 固定单端口，不做通用多端口 L4 端口池（Phase 2）；不进 80/443。只作为 IPv4/直连失败兜底，不能承载大流量。
 - **带宽方向提醒**：NAS 上传给 peer 的数据路径为 NAS →（阿里云入方向）→ 阿里云 →（出方向）→ peer；阿里云**出方向带宽**是瓶颈/计费点；实测 3.6 Mbps 下中转仅应急，主路径必须是 IPv6 直连/出站做种。
 
@@ -273,7 +273,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 管理 API | Service 容器 `/api`；业务数据只在 Service SQLite（Volume） |
 | 多上游目录同步与聚合 | Service 容器内执行（大内存、可写缓存）；定时任务在 Service 进程内 |
 | 下载 / 做种 / fastresume | Service 容器（Python 3.11 + libtorrent），Volume 挂 `/var/lib/torrentseedbox` |
-| BT 连通 | 出站做种 + IPv6 直连（Phase 0 已通过，默认有条件启用，依赖动态 IPv6 防火墙与 Agent 上报）+ Hub 固定 TCP 中转兜底（1024 kbps / 100 GB / 开关；安全组 16881 放行后启用） |
+| BT 连通 | 出站做种 + IPv6 直连（Phase 0 已通过，默认有条件启用，依赖动态 IPv6 防火墙与 Agent 上报）+ Hub 固定 TCP 中转兜底（1024 kbps / 100 GB / 开关；安全组 16881 已放行并实测端口可达，relay 服务 Phase 1 启动） |
 | 数据管理 | Service 读写 Volume；删除/清理在节点本地；Hub 只做 Volume 删除确认 |
 | HTTP 分享 `/s/{token}` | 分享页/元数据经 Hub 443；**文件字节默认直连 `http://[IPv6]:18080/s/...`**（Range 由 Service 吐流并限速）；Hub 大文件代理默认关闭（`share.hub_proxy_enabled=false`） |
 | 目录源 `/catalog/{lang}/...` | 经 Hub 443（客户端兼容；首次整包 ~21.8 MB 约 48 s，ETag/304、不 gzip）；可配 `public_base_url` 与 IPv6 直连前缀 |
@@ -284,7 +284,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 流量与配额 | Phase 1 仅记录中转/分享流量与月预算门限；计费配额 Phase 2/3 |
 
 **用户流程**：
-1. 在阿里云现有 `/opt/adep` 升级/部署改造后的 Hub（复用 1Panel OpenResty 的 `adep.<域名>`/`box.<域名>` vhost 与证书）；控制台登录；确认安全组 16881 与证书续期。
+1. 在阿里云现有 `/opt/adep` 升级/部署改造后的 Hub（复用 1Panel OpenResty 的 `adep.<域名>`/`box.<域名>` vhost 与证书）；控制台登录；确认 `16881` 端口（已放行并实测可达）与证书（`*.jajabjbj.top` 已续期至 2027-03-18；`adep.top` 需先补 Cloudflare 账号权限）。
 2. 控制台生成 Agent 加入令牌 → 在 NAS（数据根 `/vol1/adep`）上配置 `agent_token` 并 `docker compose up -d` → Agent 上线；路由器配置动态 IPv6 放行（按 NAS MAC/DUID 维护 nft set）。
 3. 控制台创建 Service（或导入 `adep.config.ts`）→ 发起构建 → Agent 本地 buildx 构建并启动 → 自动创建 Volume 与 `box.<域名>` 路由；发布宿主 `18080`（HTTP 公开路由）与 `6881`（BT）。
 4. 浏览器打开 `https://box.<域名>`（Hub 登录后）→ 配置上游目录（优先本地文件/自建镜像）→ 同步 → 选游戏下载/做种/分享/发布目录源。
@@ -325,7 +325,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 3. `services` + `builds` 域：Service 声明/部署/停止/重启/删除、reconcile、健康检查；`build_jobs` 状态机与日志。
 4. Agent 端 buildx 构建：上下文传输、`--load`、缓存、超时/取消、镜像 tag/digest 回传。
 5. 隧道汇聚 + HTTP 网关：`box.<域名>` 路由（经现有 1Panel OpenResty）、Range/304/HEAD/WS、统一 Hub 登录与签名头注入、Service 端校验；**大文件分享代理默认关闭**，分享页/API 返回 IPv6 直连 URL。
-6. BT TCP 固定端口中转（默认 16881）+ 1024 kbps 限速 + 100 GB 月预算 + 开关 + 统计（安全组放行后验收）；IPv6 地址上报与直连端口发布（HTTP 18080、BT 6881 TCP/UDP）；路由器动态 IPv6 放行脚本（按 MAC/DUID 维护 nft set，只放行固定端口）。
+6. BT TCP 固定端口中转（默认 16881）+ 1024 kbps 限速 + 100 GB 月预算 + 开关 + 统计（安全组放行后验收）；IPv6 地址上报与直连端口发布（HTTP 18080、BT 6881 TCP/UDP）；路由器动态 IPv6 放行脚本（已安装 `tsb_nas6` + `TSB-NAS-*` 规则，按 NAS MAC 维护 nft set，只放行固定端口；Phase 1 做长期验证与清理旧 `kf_all`）。
 7. CLI/配置：Agent 加入与诊断、`adep services deploy/logs`、配置段与 Compose 示例（复用 `/opt/adep` 与 OpenResty，不新增 Caddy）。
 8. TorrentSeedBox Service MVP：见 `07-roadmap.md` 1b（多上游、目录发布、libtorrent 下载/自动做种/fastresume、数据管理、IPv6 直连分享、Vue 3 SPA、签名校验）；上游优先 `local_file`/自建镜像。
 9. 端到端验收：见 `07-roadmap.md` 1c 的 10 条（含阿里云磁盘不增长、IPv6 直连 206、目录源 304、安全组 16881 中转、重启恢复、鉴权拒绝伪造头等）。
@@ -350,7 +350,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 
 | 风险 | 说明 | 应对 |
 | --- | --- | --- |
-| 阿里云出方向带宽不足 | Phase 0 实测出方向仅 ~3.6 Mbps（~0.45 MB/s）；无公网 IPv4 时大文件 HTTP 分享与 BT 入站若经阿里云会极慢且产生流量费；16881 安全组当前未放行 | 大文件默认直连 NAS IPv6（`ipv6_direct=true`）；Hub 大文件代理默认关闭；BT TCP 中转仅 1024 kbps / 100 GB 月预算，安全组放行后启用、可关闭；目录源经 Hub 但首次约 48 s、304 后流量小；长期可拆独立大带宽 relay（P2/3） |
+| 阿里云出方向带宽不足 | Phase 0 实测出方向仅 ~3.6 Mbps（~0.45 MB/s）；无公网 IPv4 时大文件 HTTP 分享与 BT 入站若经阿里云会极慢且产生流量费；16881 安全组已放行并实测端口可达，但出方向仍仅 ~3.6 Mbps | 大文件默认直连 NAS IPv6（`ipv6_direct=true`）；Hub 大文件代理默认关闭；BT TCP 中转仅 1024 kbps / 100 GB 月预算，安全组放行后启用、可关闭；目录源经 Hub 但首次约 48 s、304 后流量小；长期可拆独立大带宽 relay（P2/3） |
 | 阿里云计费/峰值未确认 | 元数据/CLI 无法读取带宽峰值与计费方式，3.6 Mbps 为端到端实测保守值 | 控制台确认峰值/流量单价；中转超预算自动关闭；监控流量；不把大文件流量放上云 |
 | 大陆云厂商 BT 风控/合规 | 中转 BT 流量可能被警告/封禁；版权合规责任 | 非 80/443 固定端口、限速限额、可一键关闭；优先直连/出站；遵守法律与版权；监控流量异常 |
 | 家宽 IPv6 动态变化 | 外部 TCP 入站实测可通过，但 LAN 前缀租期约 2.8 天、NAS DHCPv6 地址会变化，旧静态防火墙规则已失效 | Phase 1 路由器按 NAS MAC/DUID 维护动态 nft set，只放行固定端口；Agent 周期上报 IPv6；若更新不可靠则关闭 `ipv6_direct`，退回出站做种 + 低限速 TCP 中转；DDNS 自动化 P2 |
@@ -362,7 +362,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 单节点单盘故障 | Volume 绑定单节点，坏盘丢数据 | 提示重要数据备份；SQLite 在线备份到另一磁盘；P2 快照/导出迁移；游戏数据可重新下载 |
 | 隧道实现复杂 | 多路复用 + 流控 + 大流量转发门槛高 | Phase 1 只做 control/http/tcp/build/logs/rpc；复用成熟 mux/流控设计；协议类型进 `@adep/types` 并有契约测试；UDP/QUIC 后置 |
 | 网关签名/伪造头 | 客户端伪造 `X-Adep-*` 绕过鉴权 | 网关先剥离再注入；Service 校验 HMAC + 时间窗；secret 仅注入容器；公开路由白名单最小化；安全抽查 |
-| 上游 GitHub raw 不通 | Phase 0 实测 NAS 访问 GitHub raw 仅 ~21 KB/s 并超时，jsDelivr 403、常见免费镜像失败/3 KB/s | 必须支持 `local_file` 与自建/代理镜像并作为 Phase 1 主源；多上游与镜像故障转移；验收用可用源 |
+| 上游 GitHub raw 不通 | Phase 0 实测 NAS 访问 GitHub raw 仅 ~21 KB/s 并超时，jsDelivr 403、常见免费镜像失败/3 KB/s | 已自建 Gitea 镜像 `a/switch-game-collection`（`zh_hans`，NAS 整包 0.23 s）作为 Phase 1 主源；仍支持 `local_file` 与多上游/镜像故障转移；验收用可用源 |
 | 端口被滥用/扫描 | 16881 与 IPv6 6881 暴露公网 | 固定单端口、限速限额、可关闭、连接与流量监控；目录源令牌前缀默认关闭可开启；阿里云安全组限制 22 来源 |
 | 数据只在节点/无多副本 | 「分布式扩容」当前仅单节点，多副本需 P2 | 文档明确 Phase 1 单节点；多节点调度/快照迁移 P2；不承诺有状态服务自动迁移 |
 

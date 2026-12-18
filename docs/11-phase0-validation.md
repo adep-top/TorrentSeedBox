@@ -215,12 +215,12 @@ ss -lntup | grep -E ':(80|443|16881)\b' || true
 
 | 项 | 动作 | 状态 |
 | --- | --- | --- |
-| 阿里云安全组 | 在控制台放行 `16881/tcp`（BT TCP 中转）；确认 22 限制来源；记录带宽峰值/计费方式与月流量单价 | 待用户/控制台操作 |
+| 阿里云安全组 | 在控制台放行 `16881/tcp`（BT TCP 中转）；确认 22 限制来源；记录带宽峰值/计费方式与月流量单价 | **16881 已完成**（2026-12-18 临时监听 + Mac 连接验证通过，测后清理）；带宽峰值/计费方式仍待控制台确认 |
 | 阿里云内存 | 复用 `/opt/adep` 现有 `adep-app` 与 1Panel OpenResty；评估扩展后 RSS；必要时清理无用 Docker 镜像（约 7.5 GB 可回收）或停空闲 `adep-pool` 容器；不足则升配 | 待落地前检查 |
-| 证书 | 修复 1Panel/OpenResty 自动续期（`*.jajabjbj.top` 已过期，`adep.top` 2026-12-25 到期），再新增 `box` 子域 | 待运维操作 |
-| 路由器 IPv6 动态放行 | 用路由器脚本/热插拔按 NAS MAC/DUID 更新 nft set（只放行 6881 TCP/UDP 与 HTTP 直连端口）；重启与地址变化后自动恢复 | Phase 1 1a 前/中实现 |
-| Agent IPv6 上报 | 周期采集默认路由接口的全局 IPv6 并上报 Hub；地址变化更新分享/目录展示 | Phase 1 1a 实现 |
-| 上游目录 | 准备可用 `local_file` 或自建镜像源作为 `zh_hans` 主源；验证至少一个源可同步 | Phase 1 1b 前准备 |
+| 证书 | 修复 1Panel/OpenResty 自动续期（`*.jajabjbj.top` 已过期，`adep.top` 2026-12-25 到期），再新增 `box` 子域 | **`*.jajabjbj.top` 已续期并验证**（2026-12-18 18:02，至 2027-03-18）；`adep.top`（至 2026-12-25）因域名 NS 的 Cloudflare 账号未授权而阻塞，待补 token 权限（见 §十） |
+| 路由器 IPv6 动态放行 | 用路由器脚本/热插拔按 NAS MAC/DUID 更新 nft set（只放行 6881 TCP/UDP 与 HTTP 直连端口）；重启与地址变化后自动恢复 | **已完成基础落地**（2026-12-18：`tsb_nas6` set + 三条规则 + 每分钟同步脚本 + S99 init；外部 TCPLab 18080/6881 open、18081 closed；整机重启/前缀切换长期验证待做） |
+| Agent IPv6 上报 | 周期采集默认路由接口的全局 IPv6 并上报 Hub；地址变化更新分享/目录展示 | Phase 1 1a 实现（尚未开始） |
+| 上游目录 | 准备可用 `local_file` 或自建镜像源作为 `zh_hans` 主源；验证至少一个源可同步 | **已完成**（2026-12-18：Gitea 镜像 `a/switch-game-collection` 已发布，`zh_hans` 整包/增量 git blob 与上游一致，NAS 整包 0.23 s） |
 | 数据盘 | 使用 `/vol1/adep`；监控剩余空间（395 GB 起），长期扩容另议 | 已确认路径 |
 
 > 结论：**调整后 Go**。Phase 1 按以上约束执行：复用现有阿里云 adep/OpenResty；IPv6 直连为默认主路径但依赖动态地址/防火墙与 Agent 上报；不在阿里云代理大文件；BT TCP 中转默认 `max_kbps=1024`、`monthly_budget_gb=100`（安全组放行后启用）；上游先走本地/自建源。若地址动态更新或证书修复无法完成，则先关闭 `ipv6_direct` 或暂缓分享域名，但可继续 Phase 1 控制面/Service 本地联调。
@@ -231,3 +231,52 @@ ss -lntup | grep -E ':(80|443|16881)\b' || true
 2. 已据实测同步更新 `01`–`07`、`09`、`10` 与 `README.md`：`/vol1/adep` 数据根、amd64 构建、复用现有 `/opt/adep` + 1Panel OpenResty（不新增 Caddy）、`ipv6_direct=true`（有条件）、Hub 大文件代理默认关闭、BT TCP 中转 `1024 kbps / 100 GB`、本地/自建上游为主、证书与安全组前置项。
 3. 下一步：完成 §八 动作表的前置项（控制台放行 16881、修复证书续期、路由器动态 IPv6 放行脚本 + Agent 上报、准备可用上游源、Hub 内存/磁盘检查）后，按 `07-roadmap.md` Phase 1（1a 平台最小闭环、1b Service MVP、1c 十条验收）开始编码；**当前仍不落地业务代码**。
 4. 临时测试资源（路由器 nft 规则、NAS 监听/容器、阿里云 `/tmp` 文件）已清理；若后续某项（如动态 IPv6 或证书）无法完成，按对应降级开关记录并请用户决策，不带假设进入开发。
+
+## 十、Phase 1 前置项落地记录（2026-12-18）
+
+> 本记录为 Phase 0 之后、Phase 1 编码之前的前置项处理结果；仅基础设施/运维配置与上游镜像准备，**未落地业务代码**。未记录任何密码、私钥、token 或 PPPoE 凭据。
+
+### 1. 阿里云安全组与 `16881/tcp`
+
+- 2026-12-18 在阿里云启动临时 Python TCP 监听 `0.0.0.0:16881`，从 Mac 执行 `nc -vz -w 5 203.0.113.10 16881` 成功（来源 `198.51.100.20`），确认控制台安全组已放行且主机防火墙允许。
+- 临时进程与 `/tmp/tsb-16881.*` 已删除；当前 `16881` 无监听（`18080` 无监听属预期，大文件不由 Hub 代理）。正式 BT TCP 中转服务仍属 Phase 1 实现与验收。
+
+### 2. 自建上游目录镜像（Gitea）
+
+- Gitea 地址 `https://git.a.jajabjbj.top:6602`（版本 28.3.2，用户 `a`）；新建 public 仓库 `a/switch-game-collection`（默认分支 `main`，commit `e39dd6f`），内容来自 GitHub `Langegen/switch-game-collection` 的 `main`：
+  - `zh_hans/ZH_Hans_catalog.json`：21,832,563 B，JSON 数组 7,387 条，git blob SHA1 `52485f4cf986925f81258ee86e58a2916d5a3575`（与上游 tree 一致）。
+  - `zh_hans/catalog_diff.json`：163,856 B，JSON 对象（`version, generated_at, window_hours, deleted_topic_ids, added_or_updated`），git blob SHA1 `d94083b20a999f0404e0fbd21243b91e65fe81cd`。
+  - `README.md`：注明镜像范围（当前仅 `zh_hans`，未镜像源仓库 `covers/`、`homebrew/` 等）。
+- 下载说明：Mac 直连 GitHub 单连接约 40–150 KB/s，并行分片被限流/超时失败；最终经 `https://gh-proxy.com/https://raw.githubusercontent.com/...` 6 分片并发下载成功并用 git blob SHA1 校验一致。该过程仅用于一次导入，不代表 NAS 运行时上游可用。
+- 可用地址（Mac 与 NAS 均实测 HTTP 200、content-length 正确）：
+  - `https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`
+  - `https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/catalog_diff.json`
+- 性能：NAS 拉取整包 21,832,563 B 用时 0.23 s（约 95 MB/s，可能命中本机/局域网缓存），256 KB Range 约 4.4 MB/s，diff 约 3.7 MB/s；Mac 约 0.81 MB/s。作为 `zh_hans` 上游可用；Phase 1 仍保留 `local_file`、多上游与镜像列表能力，建议后续在 TorrentSeedBox 内支持定时从该 Gitea 拉取/校验。
+- 未镜像源仓库其余目录（covers/homebrew 等）；多语言按需再补。
+
+### 3. 路由器动态 IPv6 放行
+
+- 设备：OpenWrt 24.10.5（`ssh -p 2233 root@192.168.1.1`），LAN `br-lan`；NAS 两个 MAC：`02:00:5e:10:00:01`（`eth0`，默认路由，192.168.1.234）与 `02:00:5e:10:00:02`（`wlan0`，192.168.1.249），hostname `NAS-01`；LAN IPv6 前缀 `2001:db8:6ce9:8200::/60`。
+- 防火墙配置备份：`/root/firewall.bak-20261218-1720`。新增 UCI：
+  - `firewall.@ipset[0]`：`name='tsb_nas6'`、`family='ipv6'`、`match='dest_ip'`、`reload_set='1'`。
+  - `firewall.@rule[11]` `TSB-NAS-HTTP-18080`、`@rule[12]` `TSB-NAS-BT-TCP-6881`、`@rule[13]` `TSB-NAS-BT-UDP-6881`：`family=ipv6 src=wan dest=lan ipset=tsb_nas6 target=ACCEPT`，协议/端口分别为 `tcp/18080`、`tcp/6881`、`udp/6881`。规则生成在 `forward_wan` 的 `reject_to_wan` 之前；`dest='lan'` 必不可少（缺失时会错误落入 `input_wan` 导致全部 closed）。
+- 同步脚本 `/usr/sbin/tsb-nas6-sync`（POSIX sh，幂等）：确认 `inet fw4 tsb_nas6` 存在后，汇总 `ip -6 neigh show dev br-lan` 中匹配两个 NAS MAC 的全局 IPv6、`/tmp/hosts/odhcpd` 中 `NAS-01` 的 DHCPv6 地址、可选 `/etc/tsb-nas6-hints`（每行一个 IPv6，未创建），排序去重；与 set 当前元素比较，有变化才 `flush set` + `add element`，经 `logger -t tsb-nas6` 记录。
+- 持久化：`/etc/init.d/tsb-nas6`（START=99/STOP=10，boot/start/reload 调用同步脚本，已 enable，`/etc/rc.d/S99tsb-nas6` 存在）；`/etc/crontabs/root` 增加 `*/1 * * * * /usr/sbin/tsb-nas6-sync >/dev/null 2>&1`；`crond` 原本运行；无变化时不重复写日志。
+- 实测：NAS 临时监听双栈 `18080/18081/6881`，从阿里云调用 `POST https://tcp.lc/api/v2/port/check`（`Content-Type: application/json`，带 Origin/Referer；测完已停止监听并清理临时文件）：`18080 open`、`6881 open`、未放行对照 `18081 closed`；路由器 `forward_wan` 规则计数器命中。`fw4 check` 通过，`firewall reload` 保留 set；`firewall restart` 后 set 变空，由脚本重建并重新填充。当时 set 含 3 个全局地址（`2001:db8:6ce9:8200::bf0`、`...:2001:db8:f00d:b5b0`、`...:f6c7:82be:dcbe:3dc2`，来自 NAS 两个接口）。
+- 边界与待验证：未整机重启路由器/真实前缀切换（不主动断家庭网络），长期恢复依赖 S99 init + cron；UDP 6881 未做外部 UDP 探测；当前 set 可能同时包含 `wlan0` 地址，后续 Agent 上报/分享只使用默认路由接口地址，可考虑同步脚本只保留默认路由接口；`/etc/tsb-nas6-hints` 尚未创建；旧静态规则 `kf_all` 仍指向过期地址（未删除，当前无流量），Phase 1 可清理。
+
+### 4. 1Panel 证书续期修复
+
+- 环境：阿里云 1Panel 以系统服务运行（`1panel-core`/`1panel-agent`，监听 `0.0.0.0:34057`），OpenResty 容器 `openresty` 使用 1Panel 站点证书；证书记录位于 `/opt/1panel/db/agent.db` 的 `website_ssls` 表；1Panel 自动证书任务每 6 小时运行（00/06/12/18 点）。
+- 根因：
+  1. `website_ssls` id=4（`*.jajabjbj.top` 通配）：原 `primary_domain=adep.jajabjbj.top`、`domains=*.jajabjbj.top,jajabjbj.top,*.adep.jajabjbj.top`，1Panel 将 `primary_domain` 前置拼入 SAN，导致 `adep.jajabjbj.top` 与 `*.jajabjbj.top` 同请求，Let's Encrypt 返回 `400 malformed: Domain name "adep.jajabjbj.top" is redundant with a wildcard domain in the same request`；该证书已于 2026-12-17 10:46:36 UTC 过期。日志：`/opt/1panel/log/ssl/adep.jajabjbj.top-ssl-4.log`。
+  2. `website_ssls` id=3（`adep.top`，`domains=*.adep.top`，`dns_account_id=<id>` AliYun）：续期 DNS-01 传播校验使用系统递归 DNS `100.100.2.136`/`100.100.2.138` 超时，清理阶段 AliYun API `context deadline exceeded`；证书有效期至 2026-12-25 08:19:15 UTC。日志：`/opt/1panel/log/ssl/adep.top-ssl-3.log`。
+- 修复（2026-12-18 约 17:12）：先备份数据库到 `/root/1panel-agent.db.bak-<时间戳>`（Python sqlite3 版本较旧无 `backup`/`VACUUM INTO`，使用 `iterdump` 导出备份），再更新 `website_ssls`：
+  - id=4：`primary_domain='jajabjbj.top'`，`domains='*.jajabjbj.top,*.adep.jajabjbj.top'`，`nameserver1='223.5.5.5'`，`nameserver2='119.29.29.29'`，更新 `updated_at`；SAN 变为 `jajabjbj.top, *.jajabjbj.top, *.adep.jajabjbj.top`，覆盖 `adep.jajabjbj.top` 及二级子域且无冗余。
+  - id=3：`nameserver1='223.5.5.5'`，`nameserver2='119.29.29.29'`。
+  - 执行 `pragma wal_checkpoint(FULL)` 后 `1pctl restart core`，`1pctl status core` 运行正常；未改动 1Panel 管理密码、DNS 凭据或站点配置。
+- 站点引用：website 3 `adep.jajabjbj.top`（Running，ssl 4）、website 5 `adepdoc.jajabjbj.top`（Stopped，ssl 4）、website 2 `test.adep.top`（Running，ssl 3）、website 12 `adep.top`（Running，ssl 3）。
+- 18:00 自动续期结果（2026-12-18 18:02–18:09）：
+  - **`*.jajabjbj.top` 续期成功**：日志 `/opt/1panel/log/ssl/jajabjbj.top-ssl-4.log` 显示 `Validations succeeded`、`Server responded with a certificate`、`更新网站证书成功`；`website_ssls` id=4 `status=ready`、`expire_date=2027-03-18 09:03:55 UTC`（`notBefore=2026-12-18 09:03:56 UTC`，SAN `jajabjbj.top,*.jajabjbj.top,*.adep.jajabjbj.top`）。`/opt/1panel/www/sites/adep.jajabjbj.top/ssl/fullchain.pem` 与 `adepdoc...` 均更新；从 Mac 外部 `openssl s_client` 验证 `adepdoc.jajabjbj.top:443` 返回新证书（serial `0665FC1B...`，至 2027-03-18）。
+  - **`adep.top` 仍在 DNS-01 传播阶段卡住**：18:00 任务把 TXT 写入 AliYun 账号，但 `adep.top` 的权威 NS 是 Cloudflare（`aldo.ns.cloudflare.com`/`ivy.ns.cloudflare.com`，与 `jajabjbj.top` 的 `dawn/anton` 不同账号），公网查不到 TXT。进一步测试 1Panel `website_dns_accounts` id=<id>（`cf`）的凭据对 Cloudflare API 仅返回 `jajabjbj.top` zone（`adep.top` zone_count=0），无法管理 `adep.top`。尝试切到 `cf` 账号后验证不可用，已恢复 id=3 `dns_account_id=<id>`、`status=ready` 并写入阻塞说明；`/root/1panel-agent.db.bak-<时间戳>` 为再次备份。`adep.top` 当前证书至 2026-12-25 08:19:15 UTC；**待用户在 Cloudflare 为 `cf` token 增加 `adep.top` 的 Zone/DNS 编辑权限（或提供管理 `adep.top` 的 CF token / 改回 AliYun DNS）后在 12-25 前验收续期**，不影响使用 `*.jajabjbj.top` 的 `box.jajabjbj.top`。
+  - 观察：`/opt/1panel/www/conf.d/` 中 `adep.jajabjbj.top.conf` 活动文件不存在（仅历史 `.bak-*`），website 3 在 1Panel 中仍显示 Running；因此外部 SNI `adep.jajabjbj.top` 落到默认 `adep.top` 站点并返回 `adep.top` 证书（serial `063FEC63...`）。`adepdoc.jajabjbj.top` 活动 conf 存在且已使用新通配证书。Phase 1 新增 `box.jajabjbj.top` vhost 时必须显式引用 `jajabjbj.top` 证书（ssl id=4）并验证；是否恢复 `adep.jajabjbj.top` 站点另行确认。

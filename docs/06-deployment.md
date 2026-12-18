@@ -7,8 +7,8 @@
 | Hub | 阿里云现有 adep 实例（`/opt/adep/docker-compose.yml`，容器 `adep-app`，`127.0.0.1:3000`）上扩展；**复用 1Panel OpenResty 的 80/443**，不另起 Caddy；只存元数据，不存游戏数据 |
 | 数据面 | 家里 NAS 上 Docker Compose 运行 `adep-agent`（容器）+ 可选的 `docker-socket-proxy`；Agent 托管 TorrentSeedBox Service 容器（x86_64/amd64） |
 | 数据根 | NAS 宿主机 `/vol1/adep/`（可配；当前实测可用约 395 GB），挂载到 Agent 容器 `/adep`；Service Volume 映射到容器 `/var/lib/torrentseedbox` |
-| 公网入口 | `https://adep.<域名>`（控制台）与 `https://box.<域名>`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行，**`16881/tcp` 尚需在控制台手工放行**；新增 `box` 子域前需修复已过期的 `*.jajabjbj.top` 证书自动续期 |
-| BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`，但依赖动态 IPv6 防火墙与 Agent 地址上报）；阿里云固定 TCP 中转兜底：`max_kbps=1024`、`monthly_budget_gb=100`（安全组放行后启用，一键关闭）；UDP 中转 Phase 2 |
+| 公网入口 | `https://adep.<域名>`（控制台）与 `https://box.<域名>`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行、**`16881/tcp` 已放行并实测可达**；`*.jajabjbj.top` 已于 2026-12-18 自动续期成功（至 2027-03-18）；`adep.top` 仍待补 Cloudflare 账号权限（2026-12-25 到期，不影响 `box.jajabjbj.top`） |
+| BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**，待 Phase 1 实现 Agent 地址上报）；阿里云固定 TCP 中转兜底：`max_kbps=1024`、`monthly_budget_gb=100`（安全组已放行，relay 服务待 Phase 1 实现，一键关闭）；UDP 中转 Phase 2 |
 | 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头 |
 | 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s） |
 | 磁盘保护 | Volume 剩余低于 `50 GB` 暂停新任务并提示，不自动删数据 |
@@ -19,10 +19,10 @@
 
 ## 部署拓扑与前置条件
 
-1. **阿里云**：安全组放行 22（限制来源）、80、443（已实测可连）；`16881/tcp` 当前从公网超时，需在控制台放行后才能启用 BT TCP 中转。内存 available 约 596 MiB、根盘可用 9.2 GB（Docker 镜像约 7.5 GB 可回收）；**复用现有 `/opt/adep` 的 adep 部署与 1Panel OpenResty**，不新增 Caddy/独立数据库容器。域名 A 记录指向 `203.0.113.10`；`adep.top` 证书 2026-12-25 到期、`*.jajabjbj.top` 已过期，先修复自动续期。
+1. **阿里云**：安全组放行 22（限制来源）、80、443（已实测可连）；**`16881/tcp` 已放行并实测可达**（2026-12-18 用临时监听 + Mac 连接验证，测后已清理；正式 relay 服务 Phase 1 启动后验收）。内存 available 约 596 MiB、根盘可用 9.2 GB（Docker 镜像约 7.5 GB 可回收）；**复用现有 `/opt/adep` 的 adep 部署与 1Panel OpenResty**，不新增 Caddy/独立数据库容器。域名 A 记录指向 `203.0.113.10`；证书由 1Panel 管理：原 `*.jajabjbj.top` 已过期，2026-12-18 修复 `website_ssls` id=4 SAN 冗余后于 18:02 自动续期成功（有效至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证新证书）；`adep.top`（2026-12-25 到期）续期因域名 NS 所在 Cloudflare 账号未授权给 1Panel `cf` 账号而阻塞，需补 token 权限；详见 `11-phase0-validation.md` §十。
 2. **NAS**：实测 x86_64（amd64）、Debian 12、32 核、124 GiB RAM；Docker 28.5.2、buildx 0.29.1、cgroup v2、overlay2（data-root `/vol1/docker`）；`/vol1` 可用约 395 GB（80% used），低于长期建议的 500 GB；`/vol02` 为 CIFS 网络盘（可用约 5 TB，不作为默认数据根）。建议剩余空间 ≥ 50 GB 再启动新任务；长期扩容可加本地盘。
-3. **路由/宽带**：OpenWrt 24.10.5，LAN IPv6 前缀 `2001:db8:6ce9:8200::/60`（租期约 2.8 天，会变化）；NAS `eth0` 地址动态续租（实测 preferred_lft 约 4 分钟）；路由器 `forward` 默认 drop，原有 `kf_all` 规则指向过期地址。必须改为**动态放行**（按 NAS MAC/DUID 维护 nft set，只允许固定端口），不能写死当前 IPv6 地址。
-4. **出网**：NAS 需能访问 Hub 443（实测 WSS/HTTPS 正常）；GitHub raw 及测试的免费镜像源均不可用或极慢（约 3–21 KB/s 或超时/403），上游目录源必须支持 `local_file` 或自建/代理镜像。
+3. **路由/宽带**：OpenWrt 24.10.5，LAN IPv6 前缀 `2001:db8:6ce9:8200::/60`（租期约 2.8 天，会变化）；NAS `eth0` 地址动态续租（实测 preferred_lft 约 4 分钟）；路由器 `forward` 默认 drop，原有 `kf_all` 静态规则指向过期地址。**已安装动态放行**（2026-12-18）：fw4 named set `tsb_nas6` + 规则 `TSB-NAS-HTTP-18080` / `TSB-NAS-BT-TCP-6881` / `TSB-NAS-BT-UDP-6881`（仅 WAN→LAN IPv6），由 `/usr/sbin/tsb-nas6-sync` 维护——从 NDP 邻居表按 NAS 网卡 MAC（`02:00:5e:10:00:01`、`02:00:5e:10:00:02`）、odhcpd 租约主机名 `NAS-01` 及可选 `/etc/tsb-nas6-hints` 收集当前全局地址并更新 set；cron 每分钟执行，`/etc/init.d/tsb-nas6`（S99）在启动时填充。已实测外部 TCPLab：`18080/tcp` open、`6881/tcp` open、对照 `18081/tcp` closed；`firewall reload` 保留 set，`firewall restart` 后脚本可重建；整机重启未做实测。
+4. **出网与上游**：NAS 需能访问 Hub 443（实测 WSS/HTTPS 正常）；GitHub raw 及常见免费镜像实测不可用或极慢（约 3–21 KB/s 或超时/403）。已在自建 Gitea 发布 `zh_hans` 目录镜像 `a/switch-game-collection`（`https://git.a.jajabjbj.top:6602`）：主源 `https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`，增量 `.../catalog_diff.json`；NAS 实测整包 21,832,563 B 用时 0.23 s（约 95 MB/s），JSON 为 7,387 条，git blob 与上游一致。仍保留 `local_file` 与多上游能力，镜像当前仅含 `zh_hans`。
 5. **Docker IPv6 发布**：实测 `-p '[::]:port:containerPort'` 仅监听 IPv6（IPv4 本地连接被拒）；需局域网 IPv4 时同时发布 `0.0.0.0` 与 `[::]`，公网直连只使用 IPv6。
 
 ## 一、阿里云 Hub 部署
@@ -31,7 +31,7 @@
 
 - **adep Hub**：基于扩展后的 adep 源码构建镜像（`adep-hub`，也可自现有 `adep-app` 升级），复用 `/opt/adep` 的 compose 与 `/app/data` 数据卷，运行 API/控制台/节点与服务管理/隧道汇聚（Phase 1 同机进程，不拆独立 relay 进程；**不再部署 Caddy**）。
 - **OpenResty（1Panel 现有）**：继续占用 80/443；`adep.<域名>` 反代至 Hub 控制台（现有 `127.0.0.1:3000` 或新 Hub 端口），`box.<域名>` 反代至 Hub gateway（同一 Hub 端口即可，由 Hub 按 Host 路由）；保留 `Range`、`ETag`、`If-None-Match`、`Upgrade` 等头，不对目录 JSON 开 gzip 或缓冲大响应。
-- **BT TCP 中转**：Phase 1 由 Hub/relay 固定监听 `16881/tcp`，查表转发到隧道 `tcp` 流；不放在 80/443；**需先在阿里云安全组放行 `16881/tcp`（当前从公网不可达）**。
+- **BT TCP 中转**：Phase 1 由 Hub/relay 固定监听 `16881/tcp`，查表转发到隧道 `tcp` 流；不放在 80/443；**阿里云安全组 `16881/tcp` 已放行并实测端口可达**（临时监听验证，测后清理；正式服务待 Phase 1 启动）。
 - **数据库**：复用 adep 的 SQLite（WAL），数据目录挂载卷，定期备份；不新增 PostgreSQL/Redis 容器以节省内存。
 
 ### 2. Compose 示意（在现有 `/opt/adep/docker-compose.yml` 上增量调整，落地时核对实际入口）
@@ -52,13 +52,13 @@ services:
       - /opt/adep/hub/config:/app/config
     ports:
       - "127.0.0.1:3000:3000"          # 仅本机监听，由 1Panel OpenResty 反代
-      - "16881:16881"                  # BT TCP 兜底中转（安全组放行后才可从公网访问）
+      - "16881:16881"                  # BT TCP 兜底中转（安全组已放行；服务未起时端口不可用）
     restart: unless-stopped
 ```
 
 > 不要新增占用 80/443 的 Caddy/nginx 容器：主机 80/443 已由 1Panel OpenResty 占用，且阿里云可用内存仅约 596 MiB。现有 adep 部署已挂载 `/var/run/docker.sock`，扩展 Hub 时保持最小权限与内存预算；若扩展后 OOM，优先清理 Docker 无用镜像或停掉空闲的 `adep-pool` 容器，仍不足再升配。
 
-OpenResty 路由示意（在 1Panel 站点配置中新增/复用 vhost；证书由 1Panel 管理，先修复自动续期）：
+OpenResty 路由示意（在 1Panel 站点配置中新增/复用 vhost；`*.jajabjbj.top` 证书已续期至 2027-03-18，新增 `box.jajabjbj.top` vhost 时显式引用 ssl id=4 并验证证书链；注意 `adep.jajabjbj.top` 的活动 conf 当前缺失，见 11 §十）：
 
 ```text
 adep.example.com {
@@ -72,7 +72,7 @@ box.example.com {
 ```
 
 - 不建议在 OpenResty 层对目录源 JSON 开 gzip；不要缓存 `/api/*`；保留 `Range`、`ETag`、`If-None-Match`、`Upgrade` 头。
-- 阿里云安全组务必限制 22 来源；`16881/tcp` 当前未放行，需控制台手工开放给 BT 客户端并保留一键关闭能力。
+- 阿里云安全组务必限制 22 来源；`16881/tcp` 已放行并实测可达（正式 relay 服务未启动前无监听）；保留一键关闭能力与风控评估。
 - **Phase 0 实测阿里云出方向仅约 3.6 Mbps（~0.45 MB/s）**：HTTP 大文件分享默认不走 Hub 代理，对外返回 NAS IPv6 直连 URL；Hub 只承担管理 API、分享页/元数据、目录 JSON（首次整包约 21.8 MB 约 48 s，304 命中后流量可忽略）。Phase 2 可考虑独立大带宽 relay。
 
 ## 二、NAS 上部署 adep-agent
@@ -139,7 +139,7 @@ secrets:
 
 - **实测结论**：外部 IPv6 可访问 NAS 的 18080（Python）与 18081（Docker 发布 nginx）——加路由器临时 nft 规则前 TCPLab 返回 closed，加规则后均 open；NAS `curl -6` 出站正常；Docker `-p '[::]:18081:80'` 仅监听 IPv6（本地 IPv4 被拒）。
 - **固定端口约定**：Service 容器内 HTTP 仍为 `8080`，IPv6 直连发布到宿主机推荐 `18080/tcp`（可配，避开 NAS 现有 8080 服务）；BT 为 `6881/tcp` 与 `6881/udp`。公网仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`）；`/api/*` 无 Hub 签名仍被 Service 拒绝。
-- **动态 IPv6 防火墙（必须）**：路由器 `fw4` 的 `forward` 默认 drop；旧 `kf_all` 规则指向历史地址已失效，且家中前缀/地址会变化（LAN 前缀租期约 2.8 天；NAS 地址 DHCPv6 续租）。不要在路由器写死单个 IPv6 地址；采用动态 nft set（按 NAS 网卡 MAC/DUID 从邻居/租约表更新，仅加入当前全局地址），仅放行 `6881 tcp/udp` 与 `18080/tcp`，默认拒绝其他入站；路由器重启与地址变化后自动恢复。该脚本/热插拔属于部署前置项（随 Phase 1 提供）。
+- **动态 IPv6 防火墙（已落地）**：路由器 `fw4` 的 `forward` 默认 drop；旧 `kf_all` 规则指向历史地址已失效，且家中前缀/地址会变化（LAN 前缀租期约 2.8 天；NAS 地址 DHCPv6 续租）。**2026-12-18 已安装**：named set `tsb_nas6`（`family=ipv6`、`match=dest_ip`、`reload_set=1`）+ 仅 WAN→LAN、`dest='lan'` 的三条 ACCEPT 规则（`18080/tcp`、`6881/tcp`、`6881/udp`），只允许这三个固定端口；`/usr/sbin/tsb-nas6-sync` 从 `ip -6 neigh show dev br-lan`（按 NAS MAC）、`/tmp/hosts/odhcpd`（`NAS-01` 租约）及可选 hints 文件 `/etc/tsb-nas6-hints` 汇总全局地址，变化时才 `flush set` + 重新 `add element`；cron 每分钟 + `/etc/init.d/tsb-nas6`（S99，已 enable）在启动/reload 时执行。已实测：外部 TCPLab `18080/tcp`、`6881/tcp` open，未放行对照 `18081/tcp` closed；`fw4 reload` 保留 set、`firewall restart` 后由脚本重建；测后 NAS 临时监听已清理。未做路由器整机重启和真实前缀切换等待测试；若 NAS 的 SLAAC 地址在邻居缓存老化后变化且无租约，可由运维写入 `/etc/tsb-nas6-hints` 或由 Agent 侧触发同步兜底。
 - **Docker 双栈发布**：`-p '[::]:18080:8080'` 只监听 IPv6；若需家庭局域网 IPv4 访问，Agent 创建容器时同时声明 `0.0.0.0:18080 -> 8080` 与 `[::]:18080 -> 8080` 两个 host binding（或由独立双栈监听），公网只走 IPv6。Phase 1 需实际验证同端口双绑定不冲突。
 - **地址上报**：Agent 周期采集默认路由接口（当前 `eth0`）的全局 IPv6，上报 Hub 并在地址变化时更新展示与分享直连 URL（Phase 1 实现周期上报；路由器动态 set 独立更新）。不要选用随机的私有/ULA/Tailscale 地址。
 - **公网验证**：从外部 IPv6 网络（或 TCPLab 等外部 IPv6 探测服务）检查 `18080/tcp` 开放，并 `curl -6 "http://[IPv6]:18080/healthz"`；`6881/tcp+udp` 用 Service 启动后实测。若动态防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，只保留出站做种与低限速 TCP 中转。
@@ -148,7 +148,7 @@ secrets:
 
 - Hub 固定端口（默认 `16881/tcp`）→ 隧道 `tcp` 流 → Agent → Service `6881/tcp`。
 - **默认参数（依据 Phase 0 实测阿里云出方向 ~3.6 Mbps）**：`ADEP_BT_RELAY_MAX_KBPS=1024`（约 1 Mbps，约为实测出方向的 28%），`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`，一键关闭；超预算自动拒绝新连接并记录事件。该中转只作 IPv4/直连失败兜底，不能承载大流量。
-- **前置条件**：阿里云安全组当前未放行 `16881/tcp`（实测超时），需在控制台手工添加规则后才能从公网验收；未放行前保持中转关闭。
+- **前置条件**：阿里云安全组 `16881/tcp` 已放行并实测端口可达（2026-12-18 临时监听 + Mac `nc` 验证成功后已清理）；Phase 1 启动 relay 后做端到端转发、限速与预算验收。
 - 建议在 NAS 上由 Service 正常监听 6881（Docker 内），IPv6 发布与中转共用容器端口；两者互不影响。
 
 ### 5. 开发/Phase 0 临时形态（已完成，不作为生产方案）
@@ -163,17 +163,17 @@ secrets:
 | 管理端 `/api` | 仅经 `https://box.<域名>`（Hub 登录 + 签名头） | 不能直连访问（无签名被拒） | 保证管理统一入口 |
 | 分享 `/s/*` | 分享页/元数据经 Hub 443；**文件字节默认不由 Hub 代理** | 分享文件默认返回 `http://[IPv6]:18080/s/...` 直连，不占阿里云带宽 | 阿里云出方向仅 ~3.6 Mbps；Hub 大文件代理默认关闭 `share.hub_proxy_enabled=false` |
 | 目录源 `/catalog/*` | 经 Hub 443（兼容客户端：首次整包 ~21.8 MB 约 48 s，304 命中流量小） | 可另提供 `http://[IPv6]:18080/catalog/...` 直连 | 上游抓取由 NAS 主动出网 |
-| BT 入站 | 阿里云 `16881/tcp` 中转兜底（安全组放行后启用，1024 kbps / 100 GB） | NAS `[IPv6]:6881` TCP/UDP 直连优先 | 出站做种始终可用 |
-| BT TCP 中转 | Hub 安全组放行 `16881/tcp` | 可保留兜底或按需关闭 | 限速 1 Mbps + 月预算 100 GB，可一键关闭 |
-| BT UDP | 无中转；依赖出站/直连 | NAS 动态放行 `6881/udp` | UDP 中转 Phase 2 |
-| 上游目录源 | NAS 主动出网；**GitHub raw/常见镜像实测不可用** | 同左 | 使用 `local_file` 或自建/代理镜像；至少准备一个可用源 |
+| BT 入站 | 阿里云 `16881/tcp` 中转兜底（安全组已放行并实测端口可达，relay 服务待 Phase 1，1024 kbps / 100 GB） | NAS `[IPv6]:6881` TCP/UDP 直连优先（路由器动态放行已安装） | 出站做种始终可用 |
+| BT TCP 中转 | Hub 安全组已放行 `16881/tcp`（服务 Phase 1 启动） | 可保留兜底或按需关闭 | 限速 1 Mbps + 月预算 100 GB，可一键关闭 |
+| BT UDP | 无中转；依赖出站/直连 | NAS 动态放行 `6881/udp`（规则已安装，外部 UDP 探测待 Phase 1） | UDP 中转 Phase 2 |
+| 上游目录源 | NAS 主动出网；**主源用自建 Gitea 镜像**（`zh_hans` 已就绪，NAS 整包 0.23 s）；GitHub raw/免费镜像不可用 | 同左 | 保留 `local_file` 与多上游；至少准备一个可用源 |
 | NAS 出站 WSS | 到 `adep.<域名>:443` | 同左 | 无需路由器端口映射即可建隧道 |
-| 阿里云入站/出站 | 80/443 已通；16881 待安全组放行；出方向 ~3.6 Mbps、入方向 ≥10 Mbps | 同左 | 出方向是分享与大流量瓶颈，数据面走 NAS IPv6 直连 |
+| 阿里云入站/出站 | 80/443/16881 已通；出方向 ~3.6 Mbps、入方向 ≥10 Mbps | 同左 | 出方向是分享与大流量瓶颈，数据面走 NAS IPv6 直连 |
 
 ## 给 TorrentShopNX 客户端配置目录源
 
 1. 在 Hub 控制台完成 Service 部署，进入 TorrentSeedBox（`https://box.<域名>`，先登录 Hub）。
-2. 「目录源」页添加并启用一个或多个上游源（**优先 `local_file` 或自建/代理镜像**；官方 GitHub raw 在 NAS 实测超时/极慢），完成同步。
+2. 「目录源」页添加并启用一个或多个上游源（**推荐使用已就绪的 Gitea 镜像** `https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`，同目录 `catalog_diff.json`；也支持 `local_file` 与其他镜像；官方 GitHub raw 在 NAS 实测超时/极慢），完成同步。
 3. 「目录发布」页确认 `public_base_url` 为 `https://box.<域名>`，复制客户端配置地址，例如：
    `https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`
    （开启访问令牌后为 `https://box.<域名>/c/<token>/zh_hans/ZH_Hans_catalog.json`；也可另配 IPv6 直连 `http://[IPv6]:18080/catalog/...`）

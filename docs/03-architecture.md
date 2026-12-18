@@ -115,13 +115,13 @@
 
 1. **出站做种**：libtorrent 默认主动连接 tracker/DHT/peer 并上传，不依赖入站端口，是基础能力。
 2. **IPv6 直连（Phase 0 已通过，默认启用，有条件）**：外部经路由器临时放行后验证 NAS 18080/18081 可达，NAS IPv6 出站正常；Docker 发布 `6881/tcp`、`6881/udp`（以及 HTTP `18080/tcp`）到 `[::]`。**地址是动态的**（LAN 前缀约 2.8 天租期、NAS DHCPv6 续租，旧静态规则已失效）：路由器按 NAS MAC/DUID 维护动态 nft set，只放行固定端口；Agent 周期采集并上报最新默认路由接口 IPv6，Hub 自动更新展示与直连链接（Phase 1 实现周期上报，完整 DDNS Phase 2）。
-3. **IPv4 兜底 TCP 中转**：Hub/relay 监听固定端口（默认 `16881/tcp`，可配）→ 查 Service 映射 → 打开隧道 `tcp` 流 → Agent → Service `6881/tcp`；受 `max_kbps=1024` 与 `monthly_budget_gb=100` 约束，超限拒绝新连接并告警，可一键关闭。**阿里云安全组当前未放行 16881（实测超时）**，需控制台放行后才能公网验收；未放行时保持关闭。该端口只作 IPv4/直连失败兜底，不能承载大流量。
+3. **IPv4 兜底 TCP 中转**：Hub/relay 监听固定端口（默认 `16881/tcp`，可配）→ 查 Service 映射 → 打开隧道 `tcp` 流 → Agent → Service `6881/tcp`；受 `max_kbps=1024` 与 `monthly_budget_gb=100` 约束，超限拒绝新连接并告警，可一键关闭。**阿里云安全组 `16881/tcp` 已放行并用临时监听实测可达**（测后清理），Phase 1 启动 relay 后做端到端验收；服务未起时端口无监听。该端口只作 IPv4/直连失败兜底，不能承载大流量。
 4. **UDP（µTP/DHT）**：Phase 1 不做中转，依赖 IPv6 直连与出站；Phase 2 评估 WSS 数据报封装或 QUIC。
-5. 端口对客户端展示：`<阿里云 IP>:16881`（TCP 中转，安全组放行后）与 `[NAS IPv6]:6881`（直连优先）；Hub 标记可用性由 Agent 上报与端口探测决定。若动态 IPv6 防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，退回出站做种 + 低限速中转。
+5. 端口对客户端展示：`<阿里云 IP>:16881`（TCP 中转，安全组已放行、relay 服务 Phase 1 启动）与 `[NAS IPv6]:6881`（直连优先）；Hub 标记可用性由 Agent 上报与端口探测决定。若动态 IPv6 防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，退回出站做种 + 低限速中转。
 
 ### 5. 多上游目录同步与聚合
 
-1. **上游源（catalog_sources）**：可配置任意多个：名称、类型（`json_url` / `local_file`）、主地址与备用镜像列表、语言标签（`zh_hans`/`en`/`ru`/`auto`）、优先级、启停、同步间隔、可选请求头。**Phase 0 实测 NAS 无法稳定访问 GitHub raw，免费镜像也不可用；Phase 1 主源必须支持 `local_file` 或自建/代理镜像**，官方 raw 仅作可选配置。
+1. **上游源（catalog_sources）**：可配置任意多个：名称、类型（`json_url` / `local_file`）、主地址与备用镜像列表、语言标签（`zh_hans`/`en`/`ru`/`auto`）、优先级、启停、同步间隔、可选请求头。**Phase 0 实测 NAS 无法稳定访问 GitHub raw，免费镜像也不可用；已自建 Gitea 镜像 `a/switch-game-collection`（`zh_hans` catalog/diff，NAS 整包 0.23 s）作为 Phase 1 主源，并保留 `local_file`/多上游**，官方 raw 仅作可选配置。
 2. **触发**：启动时（缓存过期）、定时任务（默认 12 小时）、管理端手动同步。
 3. **单源抓取**：按镜像顺序尝试，带 `If-None-Match`/`If-Modified-Since`；304 跳过；超时/重试/失败记录在该源；**单源失败不影响其他源**并保留上次成功数据。
 4. **解析规范化**：流式解析 JSON 数组；从 magnet 提取 `btih`（40 位小写 hex，兼容 base32）；解析 `size`；记录语言；坏条目跳过计数。
@@ -229,12 +229,12 @@ Hub 数据：
 | Agent 容器内构建依赖宿主 BuildKit | Phase 0 实测 NAS 为 amd64、buildx 0.85 s 构建成功；Phase 1 构建本机架构；失败保留应急预构建镜像；Phase 2 支持独立 buildkitd/registry |
 | Hub 不可达/节点离线 | Agent 本地自治继续做种；重连按 revision 对账；页面标注 unreachable；管理操作排队或提示 |
 | 单节点单盘故障 | Volume 绑定节点；文档提示重要数据备份/快照；Phase 2 支持快照与迁移导出 |
-| 目录 JSON 体积大/上游不通 | 流式解析；本地缓存；失败保留旧数据；**Phase 0 实测 GitHub raw 及常见镜像不可用/极慢**，必须配置 `local_file`/自建镜像并作为主源；多上游与主备切换 |
+| 目录 JSON 体积大/上游不通 | 流式解析；本地缓存；失败保留旧数据；**Phase 0 实测 GitHub raw 及常见镜像不可用/极慢**，已配置 Gitea 镜像 `a/switch-game-collection` 为主源，并保留 `local_file`/多上游与主备切换 |
 | 客户端增量更新断链 | diff 全量 + 删除墓碑；ETag 未变 304 |
 | 导出 `topic_id` 冲突 | 稳定来源前缀并持久化 |
 | 冷门种子无元数据/无 peer | 展示状态与 peer 数；支持手动 tracker；可取消 |
 | 磁盘写满 | 50GB 阈值暂停新任务并提示；不自动删数据 |
 | 公网暴露管理端/分享 | 管理仅经 Hub 登录 + 签名头；公开路由只读；分享令牌随机可撤销；路径穿越防护；目录源令牌前缀可选 |
 | 大文件下载占满上行 | 分享按令牌/全局限速；BT 上传限速；IPv6 直连分流；流量统计；家宽实测上行 ≥28.7 Mbps（到 Cloudflare），分享默认经 IPv6 直连 |
-| 证书与公开入口 | `*.jajabjbj.top` 已过期、`adep.top` 2026-12-25 到期；部署 `box` 子域前修复 1Panel/OpenResty 自动续期并监控；80/443 继续由现有 OpenResty 提供 |
+| 证书与公开入口 | 原 `*.jajabjbj.top` 已过期、`adep.top` 2026-12-25 到期；已修复 1Panel `website_ssls` id=4 SAN 冗余，`*.jajabjbj.top` 于 2026-12-18 18:02 自动续期成功（有效至 2027-03-18；`adepdoc.jajabjbj.top` 外部验证；备份 `/root/1panel-agent.db.bak-<时间戳>`）；`adep.top` 证书 2026-12-25 到期，因域名 NS 的 Cloudflare 账号未授权给 1Panel `cf` 账号，续期待补权限（不影响 `box.jajabjbj.top`）；部署 `box` 子域时显式引用 `jajabjbj.top` 证书（ssl id=4）并复核证书链；80/443 继续由现有 OpenResty 提供 |
 | 跨域/子域 Cookie 与网关签名 | `box.<域名>` 子域隔离；网关剥离外部 `X-Adep-*` 再签名；Service 时间窗校验；secret 不入日志/仓库 |

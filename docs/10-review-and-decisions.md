@@ -110,3 +110,17 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | 7 | Phase 0 测试用的路由器 nft 规则、NAS 监听/容器、阿里云临时文件均已清理，未改路由器 UCI/安全组/证书/生产服务 | 记录「调整后 Go」与 Phase 1 前置动作清单；未完成前置项（16881、证书、动态 IPv6 脚本、可用上游、内存/磁盘检查）作为启动编码前的检查项，不阻塞文档；仍不落地业务代码 | 07/11 |
 
 **更新后的结论**：文档已按 Phase 0 实测统一（v2.1）；**下一步按 `11-phase0-validation.md` §八动作表完成前置项，再进入 Phase 1 编码；当前仍不落地业务代码。**
+
+## 八、Phase 1 前置项落地（2026-12-18 晚）
+
+在用户授权接管阿里云、家里宽带路由器与 NAS 后，完成 Phase 1 编码前的前置项（仅运维/基础设施配置与上游目录镜像，**不改业务代码**；详细证据见 `11-phase0-validation.md` §十）：
+
+| # | 前置项 | 处理结果 | 对计划/文档的影响 |
+| --- | --- | --- | --- |
+| 1 | 阿里云安全组 `16881/tcp` | 控制台放行后，在阿里云起临时监听 + Mac `nc` 实测连通（来源 `198.51.100.20`），测后清理；当前无生产监听 | 06/07/11 中“16881 未放行/超时”全部改为“已放行并实测端口可达；relay 服务 Phase 1 验收”；保留一键关闭与带宽/风控待确认项 |
+| 2 | 上游目录源 | 自建 Gitea 仓库 `a/switch-game-collection`（public，main）：`zh_hans/ZH_Hans_catalog.json`（21,832,563 B，7,387 条，git blob 与上游一致）与 `catalog_diff.json`（163,856 B）；raw 地址可直接作为上游；NAS 整包下载 0.23 s | 06/07/11 中“需准备 local_file/自建镜像”改为“Gitea 镜像已就绪并作为 `zh_hans` 主源”；保留 `local_file` 与多上游；注明当前仅镜像 `zh_hans` |
+| 3 | 路由器动态 IPv6 放行 | 安装 `tsb_nas6` named set + 三条仅 WAN→LAN 规则（18080/tcp、6881/tcp、6881/udp）；`/usr/sbin/tsb-nas6-sync` + S99 init + cron 每分钟维护；备份 `/root/firewall.bak-20261218-1720`；外部 TCPLab 实测 18080/6881 open、对照 18081 closed；测后 NAS 临时监听已清理 | 06/07/11 中“动态放行脚本待 Phase 1 提供/实现”改为“已安装并实测 TCP”；Agent 周期上报仍为 Phase 1 1a；标注整机重启/前缀切换/UDP 探测未长期验证，保留 `ipv6_direct=false` 降级开关 |
+| 4 | 1Panel 证书续期 | 定位 `website_ssls` id=4 SAN 冗余（`adep.jajabjbj.top` 与 `*.jajabjbj.top` 冲突导致 LE 400）；备份 DB 后修正 id=4 `primary_domain=jajabjbj.top`、`domains=*.jajabjbj.top,*.adep.jajabjbj.top`、公共 DNS（223.5.5.5/119.29.29.29），重启 1panel-core。**18:02 自动续期成功**：`*.jajabjbj.top` 新证书 `notAfter=2027-03-18 09:03:55 UTC`，`adepdoc.jajabjbj.top` 外部验证新证书。另查明 `adep.top` 证书 DNS 账号绑定 AliYun 但域名 NS 在另一 Cloudflare 账号（`cf` token 仅可见 `jajabjbj.top`），已记录为阻塞并恢复原账号绑定，待用户给 `cf` token 授予 `adep.top` 权限（2026-12-25 到期） | 06/07/11/01/02/03/09 回填续期结果；06 提醒：`adep.jajabjbj.top.conf` 活动配置当前缺失（外部 SNI 落到 `adep.top` 默认站点），新增 `box.jajabjbj.top` vhost 时须显式引用 ssl id=4 并验证证书链；备份 `/root/1panel-agent.db.bak-<时间戳>` |
+| 5 | 仍待处理 | Hub 扩展前内存/磁盘检查（available ~596 MiB、根盘可用 9.2 GB、Docker 镜像 ~7.5 GB 可回收）；阿里云公网带宽峰值/计费方式控制台确认；路由器旧 `kf_all` 规则清理 | 保留在 11 §八动作表，不阻塞文档；Phase 1 编码尚未开始 |
+
+**结论**：前置项 1–4 已落地（`*.jajabjbj.top` 已续期至 2027-03-18；`adep.top` 续期待 Cloudflare 账号授权；其它前置项已实测/就绪），文档同步回填；**仍不落地业务代码**，下一步经用户确认后按 `07-roadmap.md` Phase 1 开始编码。
