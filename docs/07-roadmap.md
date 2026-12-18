@@ -1,6 +1,6 @@
 # 07 里程碑与验收（v2）
 
-> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；Phase 1 前置项已基本落地（16881 安全组实测可达、路由器动态 IPv6 放行已安装、Gitea 上游镜像已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18；`adep.top` 续期权限待补），Phase 1 编码已启动（按可验证单元推进，见 1a 实施进度）。
+> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；Phase 1 前置项已基本落地（16881 安全组实测可达、路由器动态 IPv6 放行已安装、Gitea 上游镜像已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18；`adep.top` 续期权限待补），Phase 1 编码进行中（1a 最小闭环「注册 + WSS + 心跳」已通，按可验证单元推进，见 1a 实施进度）。
 
 ## Phase 0：实测验证门（已完成，2026-12-18）
 
@@ -36,7 +36,7 @@
 ### 1a 实施进度（按可验证单元）
 
 - [x] **单元 A：Hub 侧 `nodes` 域**（adep `f9fe93fa`）——`nodes` / `node_join_tokens` / `node_events` 三表（SQLite+PG 迁移 0130/0113）、一次性加入令牌（`adep_jt_`，默认 30 分钟 TTL，只存 sha256）、Agent 注册（`adep_nk_` 节点密钥只存摘要）、心跳（Bearer 节点密钥，刷新状态/资源快照，cordoned/draining 不被改回 online，超时折算 offline）、节点列表/详情（不回传摘要）、审计事件；配置 `NODES_JOIN_TOKEN_TTL_S` / `NODES_HEARTBEAT_INTERVAL_S` / `NODES_HEARTBEAT_TIMEOUT_S`。自验证：nodes 域测试 7 passed、repo 契约与迁移测试通过、typecheck/lint/db:check-parity/validate:arch/validate:docs/docs-parity 通过；build 的 server/client 打包通过，nitro 复制静态资源因沙箱文件系统错误未完成；PG 契约未跑（无 PG 实例），repo.test.ts 既有 wechat-app-rewards 1 例失败（非本改动引入）。
-- [ ] 单元 B：WSS 隧道端点 + `packages/agent`（注册、出站 WSS、心跳、指数退避重连）
+- [x] **单元 B：WSS 隧道端点 + `packages/agent`**（adep `2e8d88f1`）——`@adep/agent` 包（`adep-agent join/run/help/version`）：`join` 读取一次性令牌文件（`--token-file`，不落日志）调用 `/api/v1/agent/register` 并把节点状态写入 `~/.config/adep-agent/state.json`（目录 0700、文件 0600、原子 rename）；`run` 读取状态建立出站 WSS（`/api/v1/agent/tunnel`，握手子协议携带 `adep.agent.v1` + `adep_nk_*` 节点密钥，亦支持 `Authorization: Bearer`，禁止 query 传密钥）→ `hello` → `welcome` → 周期 `heartbeat`/`heartbeat_ack`；`4401`/`4409` 终止不重连，其余断开按指数退避（1s 起、上限 60s）重连；主机快照（arch/os/cpu/内存/可选 labels/ipv6）。Hub 侧 `server/domains/nodes/tunnel.ts` 实现握手鉴权、同节点新连接替换旧连接（旧连接 4409）、帧解析与校验失败回 `error` 帧、`hello` nodeId 不匹配 4401、`closeAll` 在插件卸载时 1001 关闭；`ws.ts` 挂载 `/api/v1/agent/tunnel`（Bun-only，挂顶层 app，覆盖率排除同 `realtime/ws.ts`）；`@adep/types` 新增隧道帧类型；`scripts/build-package.ts` 支持纯 bin 包 agent（产物带 shebang、不产 d.ts）。自验证：nodes 域与 agent 包测试 8 files / 36 tests passed（含 `tunnel.bun-e2e.ts` 真实 WS 端到端：注册 → 连接 → online → heartbeat_ack → stop 断开 → 审计事件）；wiring/api-app/docs-parity/env-contract/migrate 回归 5 files / 33 tests passed；typecheck、lint、db:check-parity（145/145，本单元未改 schema）、validate:arch（23 门 0 违规）、validate:docs 通过；`build-package.ts agent` 产物 node 冒烟通过。未验证：全量 `pnpm run test` 与覆盖率阈值未重跑；`pnpm run build` 的 nitro 产物受沙箱文件系统错误未完成；PG 契约未跑（无 PG 实例）；真实 `docker compose run adep-agent join` 容器链路属后续单元。
 - [ ] 单元 C 及后续：Docker 适配 / buildx / Volume / 网关 / 日志缓冲 / 对账 / BT 中转 / IPv6 周期上报等
 
 ### 1b. TorrentSeedBox Service MVP
@@ -88,4 +88,4 @@
 
 - 本轮评审与决策见 [10-review-and-decisions.md](10-review-and-decisions.md)。
 - Phase 0 实测结果见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）；Phase 1 参数已按实测更新（中转 1024 kbps / 100 GB、IPv6 有条件启用、大文件不走 Hub、数据根 `/vol1/adep`）。
-- 当前状态：**Phase 0 已完成、前置项已落地；Phase 1 1a 编码进行中（Hub 侧 nodes 域已落地，WSS 隧道与 adep-agent 包待续）。**
+- 当前状态：**Phase 0 已完成、前置项已落地；Phase 1 1a 编码进行中（Hub 侧 nodes 域与 WSS 隧道 + adep-agent 包已落地，「注册 + WSS + 心跳」最小闭环已通，Docker 适配/buildx/Volume/网关/日志缓冲/对账/BT 中转/IPv6 周期上报等后续单元待续）。**
