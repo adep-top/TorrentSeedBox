@@ -47,10 +47,11 @@ docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET / POST | `/api/v1/projects/:projectId/volumes` | 列表 / 创建 `{name, nodeId, sizeLimitGb?}`（Phase 1 目录卷） |
-| GET | `/api/v1/projects/:projectId/volumes/:volumeId` | 用量、状态、挂载关系 |
-| POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | Phase 2（Phase 1 仅记录上限） |
-| DELETE | `/api/v1/projects/:projectId/volumes/:volumeId` | 删除（需二次确认；Agent 移入回收目录） |
+| GET | `/api/v1/projects/:projectId/volumes?service=&status=` | 项目卷列表（用量、状态；可筛选 service/status） |
+| GET | `/api/v1/projects/:projectId/volumes/:volumeId` | 卷详情（用量、状态、节点） |
+| GET | `/api/v1/projects/:projectId/services/:name/volumes` | 指定 Service 的卷列表 |
+| DELETE | `/api/v1/projects/:projectId/services/:name/volumes/:volumeName` | 删除到回收目录（需 owner/admin；经隧道 `volumes` 流调用 Agent 移入回收目录，状态置 `trash`） |
+| POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | Phase 2（Phase 1 卷随 Service 声明与部署自动创建，仅记录用量） |
 | GET | `/api/v1/projects/:projectId/services/:name/ports` | 端口与公网入口：`hub_http` / `ipv6_direct` / `bt_tcp_relay` 及探测状态 |
 | GET | `/api/v1/projects/:projectId/relay/stats` | BT TCP 中转当前速率、本月流量、预算状态（Phase 1 可简化为 Hub 配置统计） |
 

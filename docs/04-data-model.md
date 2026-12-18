@@ -39,21 +39,19 @@
 | service_ports | id、service_id、name、protocol（`http/tcp/udp`）、container_port、exposure（`hub_http/ipv6_direct/bt_tcp_relay`）、public_port、enabled、probe_status、probe_at | 端口与公网入口映射；BT 直连端口与中转端口均在此登记 |
 | service_events | id、service_id、type（`deploy/build_failed/unhealthy/restart/route_changed...`）、payload_json、created_at | 审计与排障 |
 
-### volumes / volume_mounts
+### volumes
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | id | TEXT PK | Volume ID |
-| project_id | TEXT | 所属项目 |
-| name | TEXT | 卷名，如 `torrentseedbox` |
-| node_id | TEXT | 绑定节点（创建后不迁移；迁移走导出/快照） |
-| driver | TEXT | Phase 1：`dir`；Phase 2：`project-quota / zfs / btrfs / loop` |
-| size_limit_gb / used_gb | REAL | 上限（Phase 1 仅记录与告警）与最近用量 |
-| host_path | TEXT | 节点上相对 data-dir 的路径（如 `volumes/torrentseedbox`） |
-| status | TEXT | `creating / ready / deleting / deleted / error` |
-| created_at / updated_at | INTEGER | 时间戳 |
-
-- `volume_mounts`：volume_id、service_id、mount_path（如 `/var/lib/torrentseedbox`）、read_only。Phase 1 一个 Service 挂一个主卷即可，但表结构保留多卷挂载。
+| project_id | TEXT | 所属项目（FK cascade） |
+| service_id | TEXT | 所属 Service（FK cascade）；卷归属到 Service，不单独建挂载表（挂载路径见 `service_releases.volumes_json`） |
+| name | TEXT | 卷名，如 `torrentseedbox`（`(service_id, name)` 唯一，软删账本 `revive`） |
+| node_id | TEXT NULL | 最近上报/删除操作的节点 |
+| size_bytes / file_count | INTEGER | 最近用量（Agent 上报，缺省 0） |
+| status | TEXT | `active / trash / deleting / deleted` |
+| used_at | TIMESTAMP NULL | 用量采样时间 |
+| created_at / updated_at / deleted_at | TIMESTAMP | 时间戳；移入回收目录时记 `deleted_at` |
 
 ### build_jobs
 
