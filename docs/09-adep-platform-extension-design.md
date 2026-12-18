@@ -1,49 +1,96 @@
-# 09 adep 平台扩展设计：让 TorrentSeedBox 全生命周期跑在 adep 上（去掉本机 Seeder）
+# 09 adep 平台扩展设计：Hub + adep-agent 分布式架构（去掉本机 Seeder）
 
-> 前提：允许修改 / 扩展 `~/works/adep` 平台源码。目标是把「本机常驻 Seeder」变成 adep 平台的一等能力（托管常驻服务 + 持久卷 + 公网端口 + 流式 HTTP），TorrentSeedBox 不再需要用户自备 Mac mini / Docker，部署、运行、做种、分享、目录源发布、备份、导出、销毁全部在 adep 内完成。
+> 前提：允许修改 / 扩展 `~/works/adep` 平台源码；主服务器是内存/磁盘有限的阿里云（有公网 IP，负责 80/443 与入口），家庭局域网有 NAS（大磁盘、大内存，无公网 IP，处于 NAT 后）。目标是用「中心控制面 + 可注册工作节点（adep-agent）」把 TorrentSeedBox 的全部功能和生命周期跑在 adep 上，不再要求用户在主服务器或本机常驻 Seeder。
 
-## 1. 结论
+## 1. 总体结论
 
-仅靠现有云函数（10–60s、128MB、无入站网络、无本地盘、存储单文件 50MB）无法承载 BT 引擎。需要在 adep 平台新增一组**有状态应用原语**，把平台从「Serverless 函数 + 静态托管」扩展到「Serverless 函数 + 常驻服务（容器）」两类计算形态：
+平台扩展为 **Hub（控制面，阿里云）+ Agent（工作节点，家庭 NAS/Linux/Mac/Windows）** 两层：
 
-| 新原语 | 解决的问题 | TorrentSeedBox 对应能力 |
-| --- | --- | --- |
-| **Service（常驻服务容器）** | 进程长驻、可重启、有状态、可暴露多协议端口 | libtorrent 做种进程、Web/API、本地调度 |
-| **Volume（持久卷）** | 大容量持久块存储（百 GB–TB 级），跨发布保留 | 游戏数据、SQLite、fastresume、导出快照 |
-| **L4 Port（TCP/UDP 公网端口）** | 入站裸 TCP/UDP 转发（BT 需要 TCP + UDP） | 6881 做种、µTP、DHT、入站 peer |
-| **Streaming HTTP Gateway** | 大文件 Range、长连接、不缓冲的反代 | `/s/{token}` 分享、`/catalog/*` 目录源 |
-| **Service Bridge（服务↔平台能力）** | 容器访问项目数据库/实时/日志/内部调用 | 控制面与数据面同库同权限 |
-| **Lifecycle & Metering** | 发布/回滚/健康检查/指标/备份/配额计费 | 生命周期完整闭环 |
+- **Hub** 只保存元数据、调度与公网入口：登录/OIDC、项目与函数、Service/Volume 元数据、节点注册与调度、公网 HTTP 网关、L4 端口池、反向隧道接入、计费配额。运行在阿里云，内存占用小，不存游戏数据。
+- **adep-agent** 是部署在 NAS 上的轻量守护进程：主动**出站**连接 Hub（无需公网 IP、无需路由器端口映射），上报资源、拉取镜像、运行常驻容器 Service、在本地大磁盘上管理 Volume、采集日志与指标；同时作为反向隧道终点，把 Service 端口通过隧道暴露给 Hub。
+- **公网流量路径**：浏览器 / TorrentShopNX 客户端 / 下载客户端 → 阿里云 80/443（或 6881 等分配端口）→ Hub 网关 / L4 转发 → 反向隧道 → NAS 上的 adep-agent → 容器端口。
+- **节点自治**：Hub 不可达时 NAS 上的 Service 继续运行（做种不中断），Agent 恢复连接后与 Hub 对账；容器与数据均不落在阿里云磁盘。
 
-「本机 Seeder」被替代为平台上的一个 **Service 实例**（OCI 容器，镜像里打包 Python 3.11 + libtorrent + 后端），挂载 Volume、绑定 TCP/UDP 端口、由平台网关暴露 HTTP。
+这组能力仍然需要上一版列出的原语（Service、Volume、L4 端口、流式 HTTP、Bridge、计费），但全部改为「面向多节点」：Service 调度到节点、Volume 绑定节点本地盘、端口在 Hub 路由、隧道由 Agent 主动建立。
 
-## 2. 现状约束（源码证据）
+## 2. 现有平台约束（源码证据）
 
 | 现状 | 源码位置 | 影响 |
 | --- | --- | --- |
-| 函数容器一次性执行，`docker run` 后即销毁；默认 `--network=none`、内存/超时限制 | `server/domains/functions/runtime/container-executor.ts` | 无法常驻、无法接收入站连接 |
-| 函数默认 10s、上限 60s，内存 128MB | `server/config-sections/ops.ts`（`FUNCTIONS_EXEC_TIMEOUT_MAX_MS`、`FUNCTIONS_ASYNC_MAX_INFLIGHT_PER_PROJECT`） | 无法长时间做种与等待元数据 |
-| 已有 OCI 镜像构建能力（发布时为带自定义依赖的函数构建镜像） | `server/domains/functions/runtime/image-builder.ts`，`deploy/docker/adep-runtime.Dockerfile` | 可复用为 Service 镜像构建，补 Python/自定义 Dockerfile 支持 |
-| 存储单文件 50MiB、项目桶配额 1GiB；公开托管非 HTML 支持单段 Range | `server/domains/storage/routes.ts`（`MAX_UPLOAD_BYTES`）、`server/domains/storage/hosting/*` | 放不下游戏与长期增长的目录源，但 Range 语义已有实现可参考 |
-| HTTP 网关只做域名/路径 → 函数或静态托管路由 | `server/domains/gateway/*`（`routing.ts` / `route-table.ts` / `handle.ts`） | 需扩展 L7 流式反代 + 新 L4 转发层 |
-| 容器编排与边缘已有资产：K8s/Helm、Docker Compose、Caddy/OpenResty 边缘层 | `deploy/k8s/`、`deploy/helm/`、`docker-compose.yml`、`deploy/edge/` | Service/Volume 有了天然落点，不需要从零造调度 |
-| 长驻进程与当前 serverless 计费/伸缩模型存在冲突（已有评估结论） | `docs/plans/chenfei-travel-migration-assessment.md` | 需要新增「常驻服务」计费维度与生命周期模型，不混入函数模型 |
-| 已有长任务编排（jobs）、实时通道、OIDC、项目数据库、导出包（appexport） | `server/domains/jobs/`、`realtime/`、`appexport/` | 可直接复用为 Service 的控制面、鉴权、进度推送与自托管导出 |
+| 函数为一次性 `docker run`，默认 `--network=none`、超时与内存限制 | `server/domains/functions/runtime/container-executor.ts` | 无法常驻、无法接收入站连接 |
+| 函数默认 10s、上限 60s、128MB | `server/config-sections/ops.ts` | 无法长期做种 |
+| 已有 OCI 镜像构建与运行时镜像 | `server/domains/functions/runtime/image-builder.ts`、`deploy/docker/adep-runtime.Dockerfile` | 可复用于 Service 镜像构建 |
+| 存储单文件 50MiB、项目桶 1GiB | `server/domains/storage/routes.ts`（`MAX_UPLOAD_BYTES`） | 不能存游戏；不能替代 Volume |
+| 网关只支持域名/路径 → 函数或静态托管 | `server/domains/gateway/*` | 需扩展服务上游与隧道转发 |
+| 已有 `deploy/k8s`、`deploy/helm`、`deploy/edge`、`docker-compose.yml` | 仓库部署目录 | 可作为 Hub 部署与边缘层基础 |
+| 长驻进程与 serverless 计费/伸缩模型有冲突（已有评估） | `docs/plans/chenfei-travel-migration-assessment.md` | Service 需独立计费维度与生命周期模型 |
+| 已有 `jobs`、`realtime`、`appexport`、OIDC | `server/domains/*` | 复用为 Service 控制面、进度推送、导出与登录 |
 
-## 3. 核心原语设计
+## 3. Hub / Agent 架构
 
-### 3.1 Service（常驻服务容器）
+```text
+                浏览器（Vue 3 SPA，控制台 / TorrentSeedBox 页面）
+                                    │ HTTPS
+                    ┌───────────────▼──────────────────────────┐
+                    │  阿里云 Hub（内存/磁盘受限，无业务数据）  │
+                    │  ┌────────────────┐  ┌────────────────┐  │
+                    │  │ adep API/控制台 │  │ 调度器 / 配额   │  │
+                    │  │ 函数·OIDC·DB    │  │ Volume 元数据   │  │
+                    │  └────────────────┘  └────────────────┘  │
+                    │  ┌────────────────┐  ┌────────────────┐  │
+                    │  │ HTTP 流式网关  │  │ L4 TCP/UDP 入口 │  │
+                    │  │ + 隧道汇聚     │  │ （端口池）      │  │
+                    │  └───────┬────────┘  └───────┬────────┘  │
+                    └──────────┼───────────────────┼───────────┘
+                               │  反向隧道（Agent 主动出站 WSS/QUIC）
+                 ┌─────────────┴───────────────────┴─────────────┐
+                 │        adep-agent（家里 NAS，大磁盘/大内存）    │
+                 │  ┌────────────┐ ┌──────────┐ ┌────────────┐   │
+                 │  │ 隧道客户端 │ │ 容器运行时│ │ Volume 管理│   │
+                 │  │ + 本地 HTTP │ │ Docker/  │ │ 本地磁盘   │   │
+                 │  │   /L4 代理 │ │ containerd│ │ 配额/快照  │   │
+                 │  └────────────┘ └──────────┘ └────────────┘   │
+                 │  Service 容器：Python 3.11 + libtorrent（做种） │
+                 │  Volume：/data（大容量硬盘）                   │
+                 └───────────────────────────────────────────────┘
+```
 
-**定位**：项目内的一个长期运行 OCI 容器（后续可支持多副本，BT 场景固定 1 副本），与函数并列的第二种计算形态。
+### 3.1 adep-agent（工作节点守护进程）
 
-**声明方式**（`adep.config.ts` 增补，`adep init` 模板同步）：
+**形态**：
+- 新增 `packages/agent`（TypeScript + Bun，`bun build --compile` 产出 Linux/Mac/Windows 单文件二进制），仓库与平台共享 `@adep/types` 中的隧道/调度协议类型；后续若中转性能成为瓶颈，可把隧道数据面换成 Go/Rust 实现但协议不变。
+- 部署方式：`systemd` 服务、Docker 容器（挂载 `/var/run/docker.sock` 与数据盘目录）或 NAS 套件（Synology/TrueNAS 用 Docker 即可）。
+- 注册流程：控制台「工作节点」生成一次性加入令牌 → 在 NAS 执行 `adep-agent join --hub https://<hub> --token <token> --data-dir /volume1/adep`（或 Docker 一行命令）→ Agent 生成节点 ID 与长期节点密钥 → 主动出站连接 Hub 隧道端点 → 上报主机名、架构、CPU/内存/磁盘容量、标签、IPv6 可达性 → 上线。
+
+**职责**：
+1. **隧道**：与 Hub 维持一条（或按需多条）出站长连接，承载控制 RPC、日志/指标上报、HTTP 代理流、L4 TCP 流、UDP 数据报；断线自动退避重连。
+2. **容器运行时**：通过 Docker Engine API（默认，兼容 Podman）或 containerd 启动/停止/重启常驻容器；控制健康检查、资源限额（cgroup v2）、日志轮转、镜像拉取（优先 Hub 镜像仓库/内网缓存，其次公共源）。
+3. **Volume 管理**：在 `--data-dir` 下按 Volume 创建目录/块设备（默认目录 + 配额；可选 ext4/xfs project quota、ZFS/btrfs dataset、loop 文件）；执行挂载、扩容、删除、用量统计、本地快照（有 ZFS/LVM 时）。
+4. **本地代理**：只监听 `127.0.0.1` 随机端口；隧道客户端把 Hub 转发的连接/数据流转发到本机容器端口；L4 TCP/UDP 由隧道流经本地代理入容器端口，避免暴露 NAS 到整个局域网。
+5. **可观测**：容器 stdout/stderr 采集（本地环形缓冲 + 批量上报），CPU/内存/磁盘/网络指标采样，健康状态上报；支持 `adep-agent logs/tail` 经隧道实时拉取。
+6. **本地自治与对账**：持久化期望状态（desired state）与当前状态；与 Hub 断连时继续维持容器运行与定时任务，重连后按 revision 对账（重建/迁移/删除）；节点重启后自动恢复所有 `restartPolicy: always` 的 Service。
+
+**节点安全**：节点密钥只用于隧道认证与节点作用域 API；Agent 不持有 Hub 数据库凭据与平台主密钥；Hub 永不需要主动拨号到 Agent（全部出站）；隧道 TLS 由 Hub 边缘终结（可选证书固定）。
+
+### 3.2 Hub 新增组件
+
+- **Node Registry & Scheduler（新域 `server/domains/nodes/`）**：节点注册/令牌、心跳、标签、资源快照、在线状态；调度器为 Service 选节点（见 §4.3）。
+- **Tunnel Hub（新模块 `server/domains/tunnel/` 或独立进程 `adep-hub-relay`）**：接受 Agent 出站连接，维护 `nodeId ↔ 连接` 映射与多路复用流表；为 HTTP 网关和 L4 入口打开到指定节点/容器端口的流。建议**独立进程/服务**（而非塞进 Bun API 进程）：数据面转发占用连接与内存，独立后可按需重启、限制内存、避免影响控制面（也便于用 Go/Rust 实现高吞吐转发）。
+- **镜像分发（可选）**：Hub 上运行轻量 registry 或缓存代理（NAS 出站拉取），镜像层只在节点落盘；阿里云磁盘有限时可直接让 Agent 从公共 registry/私有 registry 拉取，Hub 只存镜像引用与 digest。
+- **控制面轻量化**：日志与指标默认存在节点本地（环形缓冲），Hub 仅保存指标聚合与最近 N 条日志，按需拉取完整日志；目录发布文件与游戏数据只在节点卷上，不占阿里云磁盘；静态前端可放 Hub 或节点不敏感。
+
+## 4. 核心原语（面向多节点重新设计）
+
+### 4.1 Service（常驻服务，调度到节点）
+
+**声明**（`adep.config.ts`）：
 
 ```ts
 export default {
   name: 'torrentseedbox',
   services: {
     box: {
-      dockerfile: './service/Dockerfile', // 或 image: 'registry/xxx:tag'
+      dockerfile: './service/Dockerfile', // 或 image
       command: ['python', '-m', 'app'],
       ports: [
         { name: 'http', containerPort: 8080, protocol: 'http', public: true },
@@ -51,6 +98,7 @@ export default {
       ],
       volumes: [{ name: 'data', mountPath: '/data' }],
       resources: { cpu: 2, memoryMb: 2048 },
+      placement: { labels: ['disk=large'], node: 'nas-01' }, // 可选：指定节点或标签
       healthcheck: { httpGet: '/healthz', intervalSec: 15 },
       restartPolicy: 'always',
     },
@@ -58,150 +106,159 @@ export default {
 }
 ```
 
-**数据模型**（新域 `server/domains/services/`，表进 `server/db/schema/`）：
-- `services`：项目、名称、当前版本、副本数、启用状态、创建/更新时间。
-- `service_releases`：不可变版本（镜像 digest、命令、端口、卷挂载、资源、健康检查、环境变量快照），支持回滚。
-- `service_instances`：实例状态（pending/starting/running/unhealthy/stopped/failed）、所在节点、容器 ID、启动时间、最近退出码。
-- `service_ports`：分配的公网 TCP/UDP 端口、协议、边缘节点、状态。
-- `service_events`：生命周期事件审计（发布、重启、OOM、健康检查失败等）。
+**数据模型**（`server/db/schema/service*.ts`）：
+- `services`：项目、名称、期望 revision、目标节点约束、状态。
+- `service_releases`：不可变版本（镜像 digest、命令、端口、卷、资源、健康检查、环境变量快照），支持回滚。
+- `service_instances`：实例（service_id、node_id、容器 ID/名称、状态 `pending/starting/running/unhealthy/stopped/failed/unreachable`、退出码、时间戳）。
+- `service_ports`：协议、容器端口、公网端口（或 HTTP 路径/域名）、隧道状态、可达性探测结果。
+- `service_events`：审计事件。
 
-**运行时**（`server/domains/services/runtime/`）：
-- 抽象 `ServiceDriver`：`DockerServiceDriver`（单机，复用现有 Docker 能力）与 `K8sServiceDriver`（StatefulSet/Deployment + PVC + Service，对应 `deploy/k8s`）。
-- 与函数容器执行的差别：长驻、`restart: always`、健康检查、优雅停止（SIGTERM + 超时 SIGKILL）、资源限额（cgroup v2：CPU/内存/磁盘 IO/pid 数）、日志轮转。
-- 安全隔离：用户镜像为不可信代码，默认非 root、只读 rootfs（除挂载卷）、去掉特权能力、seccomp/AppArmor；生产推荐 gVisor / Kata / Firecracker 级隔离（与 `docs/adr/0020-m6-elastic-deployment-shape.md` 的隔离路线一致）。
-- 镜像来源：构建（Dockerfile 构建，产物 push 到平台镜像仓库）或预构建镜像（私有 registry 凭据走 secret）。
-- 部署事务：构建镜像 → 创建 release 记录 → 拉取启动 → 健康检查通过 → 切流；失败保留旧版本并回滚。
+**运行时**：
+- 调度到节点后，Hub 通过隧道下发 `reconcile` 指令（携带完整期望状态与 revision）；Agent 执行 `docker pull` / 创建 / 启动 / 健康检查；状态与事件回传。
+- 资源限额：cgroup v2 CPU/内存、pids、磁盘 IO 权重；日志大小/份数限制；容器非 root、只读根文件系统（除挂载卷）、去掉特权能力、seccomp。
+- 健康检查：HTTP/TCP 探针由 Agent 本地执行，失败按策略重启并上报；连续失败通知 Hub。
+- 发布/回滚：构建（或拉取）新镜像 → 新 release → Agent 用新配置重建容器（保留 Volume）→ 健康通过后更新当前版本；失败回滚旧 release。
+- 隔离：NAS 上默认 Docker 容器隔离；平台可对不可信多租户场景升级 gVisor/Kata 选项。
 
-**管理 API / CLI**：`POST/GET/PATCH/DELETE /api/v1/projects/:id/services`，`POST .../services/:name/deploy|start|stop|restart|rollback`，`GET .../logs?tail=`；CLI `adep services deploy|list|logs|stop|restart|scale`。
+### 4.2 Volume（节点本地持久卷）
 
-### 3.2 Volume（持久卷）
+- **归属**：Volume 创建时绑定目标节点（默认调度到满足 placement 的节点，创建后不可跨节点漂移；需要迁移时走快照/导出，而不是热迁移）。
+- **数据模型**：`volumes`（项目、名称、node_id、容量上限、已用、driver、状态、路径标识）、`volume_mounts`（service ↔ volume ↔ mountPath ↔ 读写）、`volume_snapshots`（节点支持时）。
+- **驱动**（在 Agent 内）：`dir`（默认，目录 + 配额/用量统计）、`project-quota`（ext4/xfs project quota 强制限额）、`zfs` / `btrfs`（dataset + 快照）、`loop`（块文件 + 文件系统，跨平台兜底）。Hub 只记录元数据与配额，实际数据落在 NAS 大磁盘上。
+- **生命周期**：创建 → 挂载到 Service → 发布保留 → 扩容（Agent 在线时执行；离线时排队）→ 快照/恢复 → 删除（二次确认；节点离线时记录待执行，Agent 上线后执行）。
+- **配额与计量**：Hub 配额限制单卷/项目总容量；Agent 上报用量（定时 + 变更时），接入计费（GB·月）。
+- **数据保护**：节点支持快照时按策略定时快照；删除默认延迟清理（回收站目录保留 N 天可配）。
 
-**定位**：服务可挂载的持久块存储，独立于容器生命周期，支持大容量与配额管理。
+### 4.3 调度（Placement）
 
-- **驱动**：`local`（宿主机目录 / 本地 SSD，单机）、`block`（云盘，如阿里云 ESSD / 腾讯云 CBS，按需挂载）、后续 `csi`（K8s PVC）。
-- **数据模型**：`volumes`（项目、名称、容量上限、已用、状态、挂载节点）、`volume_mounts`（service ↔ volume ↔ mountPath 只读/读写）、`volume_snapshots`（可选，定时/手动快照）。
-- **配额与计量**：按项目/空间限制单卷大小与卷总量；用量按 GB·月计量接入 `billing` 域；支持扩容（在线扩容）与阈值告警（80%/90%/已满）。
-- **生命周期**：创建 → 挂载到服务 → 重发布时保留 → 卸载/删除（二次确认，带回收站保护期可选）→ 快照恢复。
-- **性能**：BT 需要随机读写与 fsync，不能放在对象存储；Volume 必须落在本地盘/云盘上。
+- **约束优先**：显式 `node` 指定 > 标签匹配（`disk=large`、`arch=arm64`、`ipv6=true`、`region=home`）> 项目默认节点。
+- **有状态服务**：已挂载 Volume 的 Service 固定在其 Volume 所在节点；仅当该节点下线时允许人工迁移（通过快照/重新下载到新节点），不自动迁移。
+- **无状态服务**：可调度到任意满足资源的在线节点，支持在线扩容/滚动发布。
+- **资源门槛**：过滤内存/CPU 不足、磁盘剩余低于阈值的节点；支持节点 `cordon/drain`（停止新调度、迁移无状态服务、等待任务结束）。
+- **节点离线**：`unreachable` → 服务保留为「未知运行」（Agent 本地继续运行）；Hub 网关对经隧道路由的请求返回 503 并提示节点离线；Agent 重连后按 revision 对账恢复。
 
-### 3.3 L4 Port（TCP/UDP 公网接入）
+### 4.4 反向隧道协议（核心）
 
-BT 做种需要入站 **TCP + UDP（µTP、DHT）**，这是与云函数差别最大的能力。
+Agent 主动连接 `wss://<hub>/api/v1/agent/tunnel`（443 出站，穿透家用 NAT 与公司网络），TLS 由 Hub 边缘终结，使用节点令牌鉴权。单条连接内**多路复用**多条流：
 
-- **架构**：在边缘节点（复用 `deploy/edge` / 网关机群）增加 L4 转发进程：`adep-l4`。
-  - 维护「公网端口 ↔ 边缘 ↔ 服务实例内网地址:容器端口」映射表（来自平台控制面）。
-  - **TCP**：监听分配端口 → 按映射转发到服务实例（长连接、半关闭透传、空闲超时）。
-  - **UDP**：监听端口 → 按源地址维护会话表（例如 60s 超时）转发到实例，回包按表反向转发。
-  - 端口池：平台配置可用端口区间（例如 30000–39999，或高端口/专用端口段，避开 80/443/3080 等），按项目分配、释放回收、冲突检测。
-  - 实例重启/迁移时更新映射（UDP 会话自然失效重建，TCP 重连）。
-- **展示**：`service_ports` 暴露 `host:port`、协议、可达性探测结果（从公网回连测试端口是否开放）。
-- **安全**：服务级开关（默认关闭公网端口），允许来源端口白名单可选；防止用户扫描/滥用平台端口，可加连接数与新建速率限制；绑定 License/套餐能力。
-- **替代/补充**：私网部署时可用内网端口或自托管 `adep serve` 部署包直接映射宿主机端口。
+| 流类型 | 方向 | 用途 |
+| --- | --- | --- |
+| `control` | 双向 | 心跳、reconcile 指令、状态/事件上报（JSON 帧） |
+| `logs` / `metrics` | Agent → Hub | 日志批量上报 / 指标采样 |
+| `http` | Hub → Agent | 一个 HTTP 请求/响应（含 Range 流式转发、WebSocket 升级） |
+| `tcp` | Hub → Agent | L4 公网 TCP 端口转发到容器端口 |
+| `udp` | 双向数据报 | L4 公网 UDP（µTP/DHT）数据报，按源地址会话封装 |
+| `rpc` | 双向 | 控制台发起的临时操作：拉日志、探测端口、重启、查看容器状态 |
 
-### 3.4 Streaming HTTP Gateway（大文件流式反代）
+- **多路复用实现**：基于 WebSocket 二进制帧 + 自定义流帧（`OPEN / DATA / END / RST / WINDOW`）或 yamux 风格库；每流独立流控窗口，避免大文件下载阻塞控制心跳。
+- **吞吐**：HTTP/TCP 流零拷贝或分块转发（16–64KB 块），不落盘；大文件 Range 下载全程流式通过隧道，不进入 Hub 内存缓冲。
+- **UDP 封装**：Phase 1 在 WSS 上以长度前缀帧封装 UDP 数据报，Hub 维护 `(公网端口, 客户端源地址) → 隧道/会话` 表，60s 空闲超时；Phase 2 可切到 QUIC 连接承载数据报以减少开销（Agent 出站 UDP 443/8443，需 NAT 允许 UDP 出站）。
+- **多连接**：大流量节点可按需开多条隧道（池化），Hub 按负载分配流；心跳与控制在独立流，互不阻塞。
+- **安全**：节点令牌作用域仅限本节点；隧道只允许访问被调度到该节点的容器端口与卷；Hub 校验流目标在允许列表内，禁止任意端口探测/内网穿透（与「内网穿透产品」区分开）。
 
-服务容器的 HTTP 端口（8080）通过平台域名暴露，例如 `https://{slug}.{platform-domain}/api/...` 走函数、`https://{slug}.{platform-domain}/s/...` 与 `/catalog/...` 走服务（按路径前缀路由）。
+### 4.5 公网 HTTP / L4 入口（阿里云）
 
-对现有 `gateway` 的扩展：
-- 路由表新增「service HTTP 上游」目标类型（实例内网地址 + 端口）。
-- **流式透传**：`requestBody`/`responseBody` 不落盘不缓冲（流式管道），透传 `Range` / `If-Range` / `Content-Range` / `Content-Length` / `Content-Disposition` / `ETag` / `If-None-Match` / `304`。
-- 放宽超时与响应大小限制（普通函数网关的 10s/响应体限制不适用于服务路由）；支持 WebSocket 升级（实时日志/进度可选）。
-- 可配置路径前缀剥离、上游健康检查、失败返回 502/503 页面。
-- 保留现有静态托管与函数路由优先级；避免与 `/api/{fn}` 冲突（服务路由使用显式前缀或独立子域，例如 `box.{slug}.{domain}` / `/{service}/...`）。
+Hub 上的入口层（复用 `deploy/edge` 的 Caddy/OpenResty 或独立 `adep-hub-relay`）：
 
-### 3.5 Service Bridge（服务 ↔ 平台能力互通）
+- **HTTP/HTTPS（80/443）**：`/{service}` 路径或子域（如 `box.<slug>.<域名>`）路由到隧道 `http` 流 → Agent → 容器 HTTP 端口。**流式不缓冲**，透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/304`、支持大响应、长连接、WebSocket；路由超时独立于云函数网关。
+- **L4 TCP（6881 等）**：从平台端口池（如 30000–39999，或按需指定段）分配公网端口给 Service；入口按端口查表打开 `tcp` 流到节点容器端口；空闲超时、连接数上限、可选来源限速。
+- **L4 UDP（6881/udp）**：入口监听 UDP 端口，按源地址建会话表，经 `udp` 流封装给 Agent；Agent 侧以临时 socket 向容器端口发包并回传响应。
+- **端口地址展示**：控制台显示 `<阿里云公网 IP 或域名>:<分配端口>` 与协议，并自动从公网回连探测 TCP/UDP 可达性。
+- **流量现实与直连增强**（重要）：家用宽带无公网 IP 时，所有 Inbound 流量必须经阿里云中转，会消耗阿里云带宽。平台提供以下缓解与增强：
+  1. **按量限速与预算**：分享下载、L4 转发按 Service/令牌限速，配置月度流量上限（接入计费/配额）。
+  2. **目录源流量很小**：目录 JSON + diff 仅 MB 级且 ETag 命中 304，经隧道中转成本可忽略。
+  3. **BT 出站做种**：BT 节点本身可主动出站连接其他 peer 并上传（不依赖入站）；L4 中转用于补齐入站连通性，可单独开关/限制。
+  4. **IPv6 直连**：若家庭宽带分配了公网 IPv6（国内宽带常见），Agent 上报 AAAA/端口，Hub 展示 `[IPv6]:端口` 直连地址，可绕过阿里云中转；TorrentShopNX 与下载客户端支持 IPv6 时优先直连。
+  5. **同局域网直连 / 用户自定义隧道**：家庭内客户端可直连 NAS 局域网地址；高级用户可自行把 NAS 上的 `frp/Cloudflare Tunnel` 指向 Agent 本地端口，Hub 仅登记直连 URL。
+  6. **大带宽中继可选**：如阿里云带宽不足，可将 `adep-hub-relay` 单独部署到带宽更大的 VPS（只做隧道汇聚与转发，不存数据、不跑控制面）。
 
-服务容器不是函数沙箱，需要访问项目数据库、实时通道、日志、平台鉴权，同时不能让任意容器拿到平台主密钥。
+### 4.6 Service ↔ 平台能力（Bridge）
 
-- 注入到服务容器的环境变量：`ADEP_SERVICE_ID`、`ADEP_SERVICE_TOKEN`（短期/可轮换，绑定项目与服务名）、`ADEP_INTERNAL_URL`（平台内网 API）。
-- 内网 API 能力：`project db` 代理（受限 SQL / 链式，或直接给项目独立 DB 连接串，推荐后者，项目 DB 本就按项目隔离）、`realtime.publish`、`logs.write`、`secrets.get`（仅绑定给该服务的环境变量）、`storage.*`（如可读项目桶）。
-- 反向通道：云函数可通过 `ctx.cloud.service.invoke(serviceName, { method, path, body, headers })` 调用服务内网端口（走内网，不绕公网），用于管理面快速操作（可选，TorrentSeedBox 若全部逻辑在服务内则不需要）。
-- 统一身份：浏览器携带平台 OIDC access token 调服务路由时，网关可透传 `X-Adep-User`（签名）或服务自行调平台 userinfo 验证；分享页 `/s/*` 与 `/catalog/*` 设为公开路由，无需登录。
+- Agent 注入到容器的环境变量：`ADEP_SERVICE_ID`、`ADEP_NODE_ID`、`ADEP_SERVICE_TOKEN`（短期、可轮换、作用域=本服务）、`ADEP_INTERNAL_URL`。
+- 节点隧道提供内网能力代理：项目数据库（受限 SQL/链式或项目直连串）、`realtime.publish`、`secrets.get`（仅本服务绑定）、`storage.*`、日志写入；由 Hub 校验服务身份。
+- 云函数可通过 `ctx.cloud.service.invoke(serviceName, ...)` 经隧道调用服务内网端口（可选；TorrentSeedBox 全逻辑在服务内时不需要）。
+- OIDC：浏览器访问 Service 公网路由时携带平台 access token，Hub 网关校验后透传签名身份头 `X-Adep-User`，Service 自行做权限；`/s/*`、`/catalog/*` 设为公开路由。
 
-### 3.6 Lifecycle、可观测、数据安全与计费
+## 5. TorrentSeedBox 在 Hub + Agent 上的映射
 
-- **状态机**：`draft → deploying → running → (unhealthy|stopped|failed) → running`，支持启停、重启、版本回滚、删除（软删+定时清理卷/镜像）。
-- **健康检查与自愈**：HTTP/TCP 探针、失败阈值、自动重启（退避）、连续失败告警；BT 服务还需暴露「已连接 peer 数 / 做种数」业务指标。
-- **日志与指标**：容器 stdout/stderr 采集（复用函数日志链路或独立服务日志存储 + 轮转）；CPU/内存/磁盘/网络流量/连接数指标；`/healthz` 面板。
-- **备份**：Volume 快照（按项目策略定时 + 手动），导出包可带数据；恢复时新建卷并挂载。
-- **配额与计费**：Service 运行时长（CPU/内存规格）、Volume 容量与快照、L4 流量与端口数、服务 HTTP 出站流量，接入 `billing` / `wallet` / 配额闸（超限暂停服务并提示，保留数据）。
-- **导出与自托管**（扩展 `server/domains/appexport`）：`adep export` 包新增 `services/`（Dockerfile、compose 片段含 ports/volumes/healthcheck）、`volumes/` 数据导出选项；`adep serve`（本地/导出包运行时）也支持启动服务容器与映射本地端口，使线上/本地语义一致。
-- **K8s / Helm**：`deploy/k8s` 与 `deploy/helm` 增加 `Service`/`StatefulSet`/`PVC`/`Service(LoadBalancer 或 hostPort)` 资源模板与 L4 边缘 DaemonSet。
-
-## 4. TorrentSeedBox 功能与生命周期映射
-
-| TorrentSeedBox 能力 | adep 承载方式 |
+| 能力 | 承载位置 |
 | --- | --- |
-| Web UI（Vue 3 SPA） | 平台静态托管，或由服务容器的 HTTP 端口提供；推荐 SPA 走平台托管/网关，API 走服务 |
-| 管理 API、登录 | 平台 OIDC（管理员白名单）+ 服务内 API；或全部在服务的 `/api` 内，网关透传 OIDC 身份 |
-| 多上游目录同步、聚合 | 服务内定时任务（或平台 cron 触发器调用服务 HTTP 接口触发） |
-| 选游戏下载、暂停/恢复/删除 | 服务内 libtorrent 引擎，控制面经服务 HTTP API |
-| 自动做种、fastresume | 服务常驻进程 + Volume（`/config/state`、`/data/<btih>`） |
-| BT 入站连通性 | L4 Port：6881 TCP + UDP 公网映射到服务 |
-| 数据管理（磁盘占用、清理） | 服务 API 读 Volume 用量/目录；删除走服务与卷内文件 |
-| HTTP 分享 `/s/{token}`（Range 大文件） | Streaming HTTP Gateway → 服务 8080 端口，流式透传 |
-| 目录源发布 `/catalog/{lang}/...`（含 diff、ETag/304） | 同上，由服务生成并直接提供；无需依赖 50MB 对象存储 |
-| 重启/升级 | adep Service 发布/回滚 + Volume 保留 + 健康检查；重启后 libtorrent fastresume 恢复做种 |
-| 7×24 在线 | 平台服务常驻 + restartPolicy + 健康自愈 |
-| 备份/迁移 | Volume 快照 + `adep export --with-data` 导出包迁移到其他 adep 实例/本机 |
-| 配额与费用 | 服务规格 + 卷容量 + 端口/流量计费；磁盘阈值低于阈值由服务自身暂停新任务，超配额平台侧暂停 |
+| Vue 3 SPA | Hub 静态托管（API 走函数或 Service 路由） |
+| 管理 API、登录 | Hub 函数 + OIDC 管理员白名单；或全部在 Service 容器 `/api` 内，网关透传身份 |
+| 多上游目录同步与聚合 | NAS 上的 Service 容器内执行（大内存；定时任务在容器内或 Hub cron 经隧道触发） |
+| 下载 / 做种 / fastresume | NAS Service 容器（Python 3.11 + libtorrent），Volume 挂载 `/data`、`/config/state` |
+| BT 连通性 | Agent 出站 + Hub L4 端口转发（TCP/UDP）；IPv6 直连优先；出站做种兜底 |
+| 数据管理 | Service API 读 Volume 用量与目录；删除/清理在节点本地执行 |
+| HTTP 分享 `/s/{token}` | Hub 443 流式网关 → 隧道 → NAS Service 8080；大文件 Range 流式透传（带宽经阿里云，受限速/预算控制，或 IPv6/局域网直连） |
+| 目录源 `/catalog/{lang}/...` | 同上；文件仅 MB 级，304 命中后几乎无流量 |
+| 重启/升级/回滚 | Hub 发布 release → 隧道下发 → Agent 重建容器（保留 Volume）→ 健康检查；fastresume 恢复做种 |
+| 节点离线 | NAS 上做种继续；Hub 显示 `unreachable`，页面提示；重连对账 |
+| 备份/迁移 | Volume 本地快照；`adep export --with-data` 打包配置+卷数据；迁到新节点/新 Hub |
+| 计费与配额 | 节点资源（CPU/内存/卷容量）+ Hub 中转流量（分享/L4）+ 端口数，按项目计量 |
 
-**部署后用户流程**：`adep publish`（或控制台发布 Service）→ 分配公网 `https` 域名 + `host:6881` TCP/UDP 端口 → 创建并挂载 Volume `/data` → 服务启动后打开 Web 界面 → 配置上游 → 下载做种 → 分享链接/目录源地址直接可用。全程无需用户本机常驻任何进程。
+**用户流程**：阿里云部署 Hub → 在 NAS 上用一行命令安装并注册 `adep-agent`（生成加入令牌）→ 控制台创建项目/发布 Service（选择节点标签 `disk=large`，自动建卷并挂载、分配 HTTP 路由与 6881 端口）→ 等待 Agent 拉镜像启动 → 浏览器打开 TorrentSeedBox → 选游戏下载/做种/分享/发布目录源。阿里云全程只跑轻量控制面与隧道转发，不落游戏数据。
 
-## 5. 代码落点（adep 仓库）
+## 6. 代码落点（adep 仓库）
 
 | 变更 | 位置 | 说明 |
 | --- | --- | --- |
-| 新域 `services` | `server/domains/services/{index,routes,service,runtime,releases,logs,events}.ts`，`server/db/schema/service*.ts` | 插件按 AGENTS.md 四导出、zod 校验、契约同步；不 import 其他域内部文件 |
-| 新域 `volumes` | `server/domains/volumes/*` + schema | 卷 CRUD、挂载、快照、用量、配额 |
-| L4 转发 | `server/domains/gateway/l4/*` + 边缘组件（`deploy/edge` 或新进程） | 端口池、TCP/UDP 映射、健康探测、控制面下发 |
-| HTTP 流式反代 | `server/domains/gateway/handle.ts`、`routing.ts`、`route-table.ts` 扩展上游类型 | 不缓冲、Range/304 透传、长连接/WS、独立超时 |
-| 服务内网桥 | `server/domains/cloud/*` 或新 `serverbridge` 路由 + 容器环境变量注入 | 项目 DB、realtime、日志、secrets、service.invoke |
-| 运行时驱动 | `server/domains/services/runtime/docker.ts`、`k8s.ts` | 复用 `image-builder.ts` 思路，支持 Dockerfile/预构建镜像 |
-| 配置 | `server/config-sections/services.ts`（端口池、卷根目录、默认规格、配额开关、边缘地址） | 新增 Config 段须 fail loud + 同步 `.env.example` |
-| CLI / 配置模型 | `packages/cli`（`adep services ...`）、`adep.config.ts` 类型（`packages/types`） | `adep dev/serve` 本地也要能起服务容器（语义对齐） |
-| 导出/自托管 | `server/domains/appexport/*`、`packages/cli` | 导出包包含服务 compose、卷数据；`adep serve` 支持 services |
-| 部署制品 | `deploy/k8s`、`deploy/helm`、`docker-compose.yml` | StatefulSet/PVC/Service/L4 DaemonSet |
-| 计费配额 | `server/domains/billing/*`、`server/domains/license/*` | 服务规格、卷 GB·月、流量计量 |
-| 控制台 UI | `app/` 项目工作台新增「服务」「存储卷」「端口」面板 | 复用 `docs/design-spec.md` token |
+| 新包 `packages/agent` | 隧道客户端/多路复用、容器运行时（Docker API）、Volume 驱动、日志指标采集、本地代理、CLI（`join/status/logs/leave`） | `bun build --compile` 发布多平台二进制；Docker 镜像入口；协议类型来自 `packages/types` |
+| 新域 `nodes` | `server/domains/nodes/*` + `server/db/schema/node*.ts` | 节点令牌/注册/心跳/标签/资源/在线状态/`cordon/drain` |
+| 新域 `services` | `server/domains/services/*` + `server/db/schema/service*.ts` | Service/Release/Instance/Ports/Events、调度器、reconcile 下发 |
+| 新域 `volumes` | `server/domains/volumes/*` + schema | 卷绑定节点、配额、快照、用量 |
+| 隧道汇聚 | `server/domains/tunnel/*` 或独立进程 `adep-hub-relay`（推荐独立进程） | 接受 Agent 出站连接、流表、HTTP/TCP/UDP 转发、流控与限速 |
+| HTTP 网关扩展 | `server/domains/gateway/*`、`deploy/edge/*` | 服务路由类型、流式透传、WebSocket、路由到隧道 |
+| L4 入口 | 新 L4 监听模块（Hub 或 relay 进程）+ 端口池配置 | TCP/UDP 监听、与端口映射表、会话表、探测 |
+| 配置 | `server/config-sections/nodes.ts` / `services.ts` / `tunnel.ts`（端口池、隧道、卷配额、中转限速开关） | 新增 Config 段 fail loud + `.env.example` 同步 |
+| CLI / 配置模型 | `packages/cli`（`adep nodes ...`、`adep services ...`）、`packages/types` | `adep.config.ts` 增补 `services`、`placement` |
+| 导出/自托管 | `server/domains/appexport/*`、`adep serve` | 导出包包含服务 compose、Agent 可选、Volume 数据导出；`adep serve` 本地也能起服务容器 |
+| 部署制品 | `deploy/k8s`、`deploy/helm`、`docker-compose.yml` | Hub 组件拆分（API / edge / relay）；Agent 安装脚本与 systemd 单元 |
+| 计费配额 | `server/domains/billing/*`、`license/*` | 节点资源、卷、流量（中转/直连区分）、端口计量 |
+| 控制台 UI | `app/` 新增「工作节点」「服务」「存储卷」「端口」面板 | 复用 `docs/design-spec.md` token |
 
-## 6. 分期落地
+## 7. 分期落地
 
-### Phase 1：最小闭环（能取代本机 Seeder）
+### Phase 1：Hub + 单 Agent 最小闭环
 
-1. Service 单机 Docker 驱动：Dockerfile/镜像构建、长驻运行、健康检查、重启、启停、日志尾部。
-2. Volume 本地/云盘驱动：创建、挂载、扩容、删除、用量统计、配额。
-3. L4 TCP/UDP 端口：端口池分配、边缘转发（单边缘节点即可）、端口连通性探测。
-4. HTTP 流式反代：服务端口按路径/子域暴露，Range/304/长连接正常。
-5. CLI/配置：`adep services deploy|logs|restart`，`adep.config.ts` services 段。
-6. 验收：用一个打包了 Python 3.11 + libtorrent 的 TorrentSeedBox 镜像部署；外网用 `curl` 验证 `/s/` 的 206 Range；`nc -vz` / BT 客户端验证 6881 TCP/UDP 入站；重启服务后做种恢复；删除服务后卷保留/删除可控。
+1. `packages/agent`：注册、出站 WSS 隧道、心跳、Docker 容器生命周期、日志尾部、本地目录 Volume。
+2. `nodes` 域：节点令牌、在线状态、资源上报、控制台列表。
+3. `services` 域最小版：发布/启动/停止/重启/删除、健康检查、单节点调度、reconcile。
+4. Hub 隧道汇聚 + HTTP 流式路由：Service 的 8080 端口经 Hub `https://...` 暴露，Range/304 流式透传。
+5. L4 TCP 转发（先支持 TCP；UDP 作为下一步）：分配公网端口 → 隧道 `tcp` 流 → 容器 6881。
+6. CLI/配置：`adep-agent` 安装命令、`adep services deploy/logs`。
+7. 验收：在阿里云 Hub + 家里 NAS Agent 环境部署 TorrentSeedBox 容器；外网 `curl -r` 验证 `/s/` 206；BT 客户端经 `<HubIP>:<端口>` 验证 TCP 做种入站；重启 Agent 后容器与做种自动恢复；阿里云磁盘基本不增长（游戏数据只在 NAS）。
 
-### Phase 2：生产化与全生命周期
+### Phase 2：分布式扩容与生产化
 
-1. 服务与平台能力互通（项目 DB 代理/直连、realtime、日志、secrets、service.invoke）。
-2. Volume 快照/恢复、告警、容量阈值；服务指标与监控面板。
-3. 计费/配额接入：运行时长、卷、流量、端口；超限暂停策略。
-4. 导出包与 `adep serve` 支持 services + volumes；K8s/Helm 驱动与多节点调度。
-5. 安全加固：gVisor/Kata 隔离、镜像扫描、端口防滥用限流、审计。
-6. 验收：版本升级与回滚不丢卷；快照恢复后可继续做种；导出包在本机 `docker compose up` 一键起；多节点迁移后服务恢复。
+1. 多节点调度（标签/资源/节点亲和、`cordon/drain`、多 Agent 扩容）、节点离线自治与对账。
+2. Volume driver 增强（project quota、ZFS/btrfs 快照、扩容、回收站）、用量与快照。
+3. UDP 转发（WSS 数据报封装，后评估 QUIC）、IPv6 直连上报、端口可达性探测。
+4. Service Bridge（项目 DB、realtime、secrets、日志、`service.invoke`）、指标与面板。
+5. 计费/配额（节点资源、卷、Hub 中转流量限速与预算）、告警。
+6. 导出包与 `adep serve` 支持 services/volumes；安全加固（容器隔离选项、节点令牌轮换、审计）。
+7. 验收：两个 NAS Agent 分别跑不同 Volume 的 Service 并正常调度；拔掉一个节点网络时其容器继续做种、恢复后对账；Volume 扩容/快照恢复；流量限额生效。
 
 ### Phase 3：体验与生态
 
-1. 服务模板市场（含 TorrentSeedBox 模板：一键部署、自动建卷、分配端口、生成访问地址）。
-2. 边缘节点扩展（用户自有服务器/NAS 注册为 adep edge worker，跑 L4 与 Volume，适合大磁盘与家宽上行）——可作为给不想用平台云盘的用户的高阶选项。
-3. 大文件对象存储增强（分片上传、>50MB、预签名直传、Range 优化）用于封面/日志归档等非做种数据。
+1. Service 模板市场（TorrentSeedBox 一键模板：建卷、端口、HTTP 路由、节点选择）。
+2. 大带宽独立 relay 部署包（`adep-hub-relay` 可单装到另一台 VPS）。
+3. 边缘节点高级形态：Home Assistant 类 NAS 套件、节点监控告警推送。
+4. 大文件对象存储增强（分片上传 >50MB、预签名直传、Range 优化）用于封面/日志归档等非做种数据。
 
-## 7. 风险与取舍
+## 8. 风险与取舍
 
 | 风险 | 说明 | 应对 |
 | --- | --- | --- |
-| 平台定位与成本 | 常驻容器 + 大容量卷与 serverless 计费模型不同，已有评估指出「长驻进程与服务端伸缩冲突」 | 独立「服务」计费维度与配额；固定 1 副本、按规格（CPU/内存/磁盘）套餐售卖；不混用函数免费额度 |
-| 资源滥用与安全 | 用户容器可执行任意代码、长期占用 CPU 与带宽 | 强隔离运行时（gVisor/microVM）、cgroup 限额、出/入流量限速、端口默认关闭、审计与滥用封禁 |
-| 公网端口被扫描/攻击 | 用户服务暴露任意 TCP/UDP 端口 | 端口池白名单、服务声明式申请、异常流量告警、可封禁端口；不做任意端口透传 |
-| 大文件分享带宽 | 游戏分享消耗平台上行 | 按量计费/限速、分享令牌、可配置并发上限；目录源缓存与 ETag 复用 |
-| 卷数据可靠性 | 单机本地盘故障丢数据 | 生产用云盘驱动 + 快照；重要项目启用定时快照；导出包备份 |
-| 迁移学习成本 | 现有函数项目模型与新增服务模型并存 | `adep.config.ts` 统一声明，CLI/导出包把 services 当作项目一等成员 |
+| 阿里云中转带宽 | 无公网 IP 时分享与 BT 入站流量都经阿里云，带宽与流量成本高 | 转接限速与月度预算；目录源本身小；优先 IPv6 直连；BT 支持出站做种；relay 可独立部署到大带宽 VPS |
+| 阿里云内存/磁盘有限 | 控制面 + 隧道 + 数据库要轻量 | 游戏数据与日志只在节点；Hub 只存元数据与短期指标；relay 独立进程定内存上限；静态前端可外置；不用 Hub 托管大文件 |
+| 节点离线 / 机器休眠 | NAS 关机、断网或重启导致 Service 不可达 | Agent 重启自启；节点离线保留运行态与数据；重连对账；页面明确提示；BT 做种在 Agent 本地不受 Hub 影响 |
+| 数据只在单节点 | Volume 绑定节点，节点坏盘丢数据 | 支持 ZFS/btrfs/云盘快照；导出包备份；重要项目定时快照；镜像可重新下载 |
+| 用户容器安全 | 平台在用户机器上跑任意容器，Node 上执行不受信代码 | 容器非 root/只读根fs/能力裁剪/seccomp；可选 gVisor；节点令牌作用域限制；隧道只允许访问已调度容器端口，不能当内网穿透工具 |
+| 端口被滥用 | 分配公网 TCP/UDP 端口可能被扫描/滥用 | 端口池白名单、默认不公网、按服务申请与限速、异常连接告警、可一键封禁端口 |
+| NAT/UDP 穿透 | 部分家用网络限制 UDP 出站或要求特殊配置 | UDP 隧道走 WSS（TCP 443）作为默认；QUIC 仅作为优化；不可用时降级为仅 TCP 做种与出站连接 |
+| 协议复杂度 | 隧道多路复用 + HTTP/TCP/UDP 流控实现门槛高 | Phase 1 聚焦 HTTP 流 + TCP 流 + 控制流，UDP 后置；复用成熟 mux 库；协议类型收敛在 `@adep/types` 并有契约测试 |
 
-## 8. 备选方案（不改造平台时）
+## 9. 备选方案（不改造平台时）
 
-- 保留上一版评估的混合架构：adep 控制面 + 用户侧 Seeder；或在 adep 所在的同一台宿主机上以 systemd/Docker 侧车运行 Seeder。两者都无法做到「用户零本机依赖」，只作为 Platform Extension 落地前的过渡。
+- 上一版混合架构（adep 控制面 + 用户本机 Seeder）或阿里云同机 Docker 侧车，作为 Platform Extension 落地前的过渡。
+- 若只想要「立刻可用」而不等平台扩展：先在阿里云 Hub 之外，用一条现成的 frp/反向隧道把 NAS 上的 TorrentSeedBox 服务映射到阿里云端口，同时把 adep 作为前端/控制面——这验证了本方案的流量路径与带宽预期，但不具备节点调度、卷管理、一键部署等平台能力。
