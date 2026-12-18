@@ -1,13 +1,13 @@
 # 07 里程碑与验收（v2）
 
-> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；Phase 1 前置项已基本落地（16881 安全组实测可达、路由器动态 IPv6 放行已安装、Gitea 上游镜像已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18；`adep.top` 续期权限待补），当前仍处于文档与准备阶段，尚未落地业务代码。
+> 旧版 M0–M4（Mac mini 单机 Python/FastAPI 路线）已被下方 Phase 0–3 取代；TorrentSeedBox Service 的业务功能仍沿用原 M1–M4 的功能拆解，但纳入 Phase 1 的 Service 里程碑中实现。**Phase 0 已于 2026-12-18 完成（结论：调整后 Go）**；Phase 1 前置项已基本落地（16881 安全组实测可达、路由器动态 IPv6 放行已安装、Gitea 上游镜像已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18；`adep.top` 续期权限待补），Phase 1 编码已启动（按可验证单元推进，见 1a 实施进度）。
 
 ## Phase 0：实测验证门（已完成，2026-12-18）
 
 - 结果见 [11-phase0-validation.md](11-phase0-validation.md)：阿里云出方向 ~3.6 Mbps、入方向 ≥10 Mbps；家宽上行 ≥28.7 Mbps、下行 ≥100 Mbps（镜像）；IPv6 外部 TCP 入站验证通过但地址动态；NAS amd64、buildx 0.85 s、`/vol1` 可用 395 GB；Hub available 内存 ~596 MiB；GitHub raw/免费镜像不可用；`*.jajabjbj.top` 证书已过期；16881 安全组未放行。
 - 定值：`ipv6_direct=true`（有条件，需路由器动态 IPv6 放行 + Agent 周期上报）；`ADEP_BT_RELAY_MAX_KBPS=1024`；`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`；Hub 大文件分享代理默认关闭；数据根 `/vol1/adep`；复用现有 adep-app + 1Panel OpenResty。
 - 前置项（详见 [11-phase0-validation.md](11-phase0-validation.md) §十）：安全组 `16881/tcp` 已放行并用临时监听实测可达；路由器动态 IPv6 放行已安装（`tsb_nas6` set + `TSB-NAS-*` 规则，外部 TCPLab 实测 18080/6881 open）；Gitea 上游镜像 `a/switch-game-collection` 已发布（`zh_hans` 整包 21,832,563 B，NAS 下载 0.23 s，git blob 与上游一致）；两张证书均于 2026-12-18 续期成功并外部验证（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 2027-03-18；`box.adep.top` 已解析到 Hub。Hub 资源检查已完成：available 内存约 656 MiB、根盘可用 9.2 GB、旧镜像约 7.5 GB 可回收、`adep-app` RSS 约 302 MiB。仍需：Agent 周期上报实现、真实地址变化/整机重启长期验证；任一 IPv6 条件未就绪时关闭 `ipv6_direct` 不阻塞其余 Phase 1。
-- 临时测试规则、容器、监听均已清理；**Phase 1 编码尚未开始**。
+- 临时测试规则、容器、监听均已清理；**Phase 1 编码已启动**（见 1a 实施进度）。
 
 ## Phase 1：Hub + 单 Agent 最小闭环（自用私有化）
 
@@ -32,6 +32,12 @@
    - BT TCP 固定端口中转（默认 `16881/tcp`）→ 隧道 `tcp` 流 → Service 6881；`max_kbps=1024` 与月预算 `100 GB`、开关、流量统计（安全组放行后验收）。
    - IPv6 直连：宿主 `6881/tcp+udp`（BT）与 `18080/tcp`（HTTP 公开路由）；**路由器动态 IPv6 放行已安装**（`/usr/sbin/tsb-nas6-sync` + S99 init + cron 每分钟维护 `tsb_nas6`，仅放行固定端口，不写死地址）；Phase 1 实现 Agent 周期上报默认路由接口地址并在变化时刷新分享直连 URL，真实前缀变化/重启长期验证；未就绪时 `ipv6_direct=false` 降级。
 5. CLI/配置：Agent 加入/诊断命令，`adep services deploy/logs` 最小命令；配置段（nodes/services/tunnel/relay）与 `.env.example`；部署模板复用现有 `/opt/adep` 与 OpenResty。
+
+### 1a 实施进度（按可验证单元）
+
+- [x] **单元 A：Hub 侧 `nodes` 域**（adep `f9fe93fa`）——`nodes` / `node_join_tokens` / `node_events` 三表（SQLite+PG 迁移 0130/0113）、一次性加入令牌（`adep_jt_`，默认 30 分钟 TTL，只存 sha256）、Agent 注册（`adep_nk_` 节点密钥只存摘要）、心跳（Bearer 节点密钥，刷新状态/资源快照，cordoned/draining 不被改回 online，超时折算 offline）、节点列表/详情（不回传摘要）、审计事件；配置 `NODES_JOIN_TOKEN_TTL_S` / `NODES_HEARTBEAT_INTERVAL_S` / `NODES_HEARTBEAT_TIMEOUT_S`。自验证：nodes 域测试 7 passed、repo 契约与迁移测试通过、typecheck/lint/db:check-parity/validate:arch/validate:docs/docs-parity 通过；build 的 server/client 打包通过，nitro 复制静态资源因沙箱文件系统错误未完成；PG 契约未跑（无 PG 实例），repo.test.ts 既有 wechat-app-rewards 1 例失败（非本改动引入）。
+- [ ] 单元 B：WSS 隧道端点 + `packages/agent`（注册、出站 WSS、心跳、指数退避重连）
+- [ ] 单元 C 及后续：Docker 适配 / buildx / Volume / 网关 / 日志缓冲 / 对账 / BT 中转 / IPv6 周期上报等
 
 ### 1b. TorrentSeedBox Service MVP
 
@@ -82,4 +88,4 @@
 
 - 本轮评审与决策见 [10-review-and-decisions.md](10-review-and-decisions.md)。
 - Phase 0 实测结果见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）；Phase 1 参数已按实测更新（中转 1024 kbps / 100 GB、IPv6 有条件启用、大文件不走 Hub、数据根 `/vol1/adep`）。
-- 当前状态：**Phase 0 已完成、前置项已基本落地（16881 安全组、路由器动态 IPv6 放行、Gitea 上游镜像、两张证书均续期至 2027-03-18、`box.adep.top` 已解析、Hub 资源检查完成）；下一步进入 Phase 1 编码（Hub 资源检查已完成）；仍不落地业务代码。**
+- 当前状态：**Phase 0 已完成、前置项已落地；Phase 1 1a 编码进行中（Hub 侧 nodes 域已落地，WSS 隧道与 adep-agent 包待续）。**
