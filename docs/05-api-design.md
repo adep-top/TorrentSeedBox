@@ -91,8 +91,8 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 控制帧示例（概念）：
 
 ```json
-{"type":"hello","nodeId":"nas-01","agentVersion":"0.1.0","labels":["arch=arm64","disk=large","builder=true"],"ipv6":["2001:db8:..."]}
-{"type":"reconcile","revision":7,"services":[{"name":"torrentseedbox","image":"adep/torrentseedbox:r7","ports":[{"name":"http","containerPort":8080,"ipv6Direct":true},{"name":"bt","containerPort":6881,"ipv6Direct":true}],"volumes":[{"name":"torrentseedbox","mountPath":"/var/lib/torrentseedbox"}],"envRefs":["ADEP_GATEWAY_SECRET"]}]}
+{"type":"hello","nodeId":"nas-01","agentVersion":"0.1.0","labels":["arch=amd64","disk=large","builder=true"],"ipv6":["2001:db8:..."]}
+{"type":"reconcile","revision":7,"services":[{"name":"torrentseedbox","image":"adep/torrentseedbox:r7","ports":[{"name":"http","containerPort":8080,"hostPort":18080,"ipv6Direct":true},{"name":"bt","containerPort":6881,"hostPort":6881,"ipv6Direct":true}],"volumes":[{"name":"torrentseedbox","mountPath":"/var/lib/torrentseedbox"}],"envRefs":["ADEP_GATEWAY_SECRET"]}]}
 {"type":"state","revision":7,"instances":[{"name":"torrentseedbox","status":"running","containerId":"...","health":"healthy"}]}
 ```
 
@@ -146,7 +146,7 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 | GET / HEAD | `/c/{token}/{lang}/...` | 开启令牌前缀后的地址；令牌错误/缺失返回 404 |
 
 - 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON。
-- 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`；IPv6 直连：`http://[IPv6]:8080/catalog/...`（若启用）。
+- 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`（首次整包约 21.8 MB 约 48 s，之后 ETag/304 流量小）；IPv6 直连：`http://[IPv6]:18080/catalog/...`（若启用，不占阿里云带宽）。
 
 ### 任务
 
@@ -164,12 +164,12 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回令牌与完整 URL（优先 Hub 域名，可附 IPv6 直连） |
-| GET | `/api/shares` | 全部分享及下载次数、流量、状态 |
+| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回 `page_url`（`https://box.<域名>/s/{token}`）、`direct_urls`（IPv6 直连 `http://[IPv6]:18080/s/{token}`，默认主下载路径）与令牌；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
+| GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量） |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
-| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；有密码先返回验证入口 |
+| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态、`direct_url`（IPv6 直连）；有密码先返回验证入口 |
 | — | 公开 `POST /s/{token}/verify` | 密码校验，成功后种 Cookie（仅分享路径作用域） |
-| — | 公开 `GET /s/{token}/{path}` | 下载：`HEAD`、`Range`（206/416）、`If-Range`；流式、限速、记录流量 |
+| — | 公开 `GET /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；流式、限速、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
 
 响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
 
@@ -205,6 +205,6 @@ WebSocket 消息示例：
 
 ## 四、网关与中转流量控制接口
 
-- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`、`bt_relay.public_port=16881`、`bt_relay.max_kbps`、`bt_relay.monthly_budget_gb`、`bt_relay.port`（指向目标 Service 端口）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。
-- 分享流限速：Hub 侧按 Service/令牌桶限速；IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` 自行控制。
-- 所有中转流量计入 Hub 统计（日/月字节数），供 Phase 0 校准限速与预算。
+- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（安全组 16881 放行后启用）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。依据 Phase 0 实测阿里云出方向 ~3.6 Mbps，保守取 1024 kbps / 100 GB。
+- 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。
+- 分享直连限速：IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` / 单令牌限速自行控制；Hub 仅统计上报的流量。

@@ -97,7 +97,7 @@ uname -m
 docker version
 docker info --format 'Cgroup={{.CgroupVersion}} Driver={{.Driver}}'
 docker buildx version
-df -h /volume1   # 实际挂载路径按 NAS 调整
+df -h /vol1   # 实际挂载路径按 NAS 调整（本次实测为 /vol1）
 free -h
 ```
 
@@ -118,10 +118,10 @@ cd / && rm -rf /tmp/adep-buildtest && docker rmi adep-buildtest:local
 - 测 Docker 数据网络与卷挂载（可选）：
   ```bash
   docker network create adep-test-net
-  docker run --rm --network adep-test-net -v /volume1/adep-test:/data alpine sh -c 'echo ok > /data/t && cat /data/t'
-  docker network rm adep-test-net && rm -rf /volume1/adep-test
+  docker run --rm --network adep-test-net -v /vol1/adep-test:/data alpine sh -c 'echo ok > /data/t && cat /data/t'
+  docker network rm adep-test-net && rm -rf /vol1/adep-test
   ```
-- 同时检查NAS 是否能拉取 Python/libtorrent 基础镜像或访问 Docker Hub/镜像加速；记录构建耗时（告警线：单次空镜像构建 > 2 分钟或 arm64 buildx 失败视为需要先修复）。
+- 同时检查NAS 是否能拉取 Python/libtorrent 基础镜像或访问 Docker Hub/镜像加速；记录构建耗时（告警线：单次空镜像构建 > 2 分钟或本机架构 buildx 失败视为需要先修复；本次实测 NAS 为 amd64）。
 - 检查 ext4/xfs 是否启用 project quota / 是否为 btrfs/zfs（Phase 2 用，仅记录）。
 
 ## 五、Hub 轻量与域名/端口检查
@@ -160,45 +160,74 @@ ss -lntup | grep -E ':(80|443|16881)\b' || true
 | 阿里云出方向带宽 | 记录实测值；建议 ≥ 10 Mbps 可常规支持 HTTP 分享与 BT TCP 中转（仍限速 ≤ 60–70% 带宽）；3–10 Mbps 仅少量分享 + 低限速 BT 中转；< 3 Mbps 不建议大文件分享/中转 | 调整 `ADEP_BT_RELAY_MAX_KBPS` / `MONTHLY_BUDGET_GB`；关闭或极低限速中转；依赖 IPv6 直连/出站；考虑升配或 Phase 2 独立大带宽 relay |
 | 家宽上行 | 记录实测值；建议 ≥ 10 Mbps 以获得可用做种/分享 | 记录预期，必要时在 Service 设上传/分享限速 |
 | IPv6 直连 | 外部 IPv6 可访问 NAS 18080；Docker 能 `[::]` 发布；测试期前缀稳定；路由器可放行端口 | 关闭 `ipv6_direct` 默认；仅用 BT TCP 中转与出站做种；作为 Phase 1 非阻塞项记录 |
-| NAS Docker/buildx | arm64/x86 本机架构 `docker buildx build --load` 成功；构建耗时合理；磁盘剩余 ≥ 500 GB | 先修环境/换镜像源；若仍失败，Phase 1 需临时启用「预构建镜像 load」兜底并请用户确认（与「首版 Agent 构建」决策冲突，需显式记录） |
-| Hub 资源 | 阿里云有足够可用内存/磁盘运行 Hub + Caddy + 轻量 relay；80/443/16881 可放行；域名 HTTPS 可用 | 升配、精简 Hub 组件、延迟加载控制台或拆 relay；记录阻塞项 |
-| 上游访问 | NAS 能访问至少一个可用上游源或镜像；能拉取构建基础镜像 | 配镜像源/代理/本地文件源；调整默认上游 |
+| NAS Docker/buildx | 本机架构（本次 amd64）`docker buildx build --load` 成功；构建耗时合理；磁盘剩余建议 ≥ 500 GB（本次实际 395 GB，低于建议但够 Phase 1 测试，已记录风险） | 先修环境/换镜像源；若失败，Phase 1 需临时启用「预构建镜像 load」兜底并请用户确认（与「首版 Agent 构建」决策冲突，需显式记录）；磁盘不足扩容或规划冷归档 |
+| Hub 资源 | 阿里云有足够内存/磁盘运行 Hub（本次要求改为复用现有 adep-app + 1Panel OpenResty，不新增 Caddy）+ 轻量 relay；80/443/16881 可放行；域名 HTTPS 可用；available 内存建议 ≥1 GB、根盘 ≥10 GB 可用 | 本次实测 available ~596 MiB、根盘可用 ~9.2 GB、16881 未放行、通配证书过期 → 按「调整后 Go」：复用现有进程与 OpenResty、控制 RSS 增量、清理无用镜像/空闲 pool 容器或升配；安全组/证书作为 Phase 1 前置项 |
+| 上游访问 | NAS 能访问至少一个可用上游源或镜像；能拉取构建基础镜像 | 本次实测 GitHub raw 与常见镜像不可用/极慢 → Phase 1 必须配置 `local_file` 或自建/代理镜像；调整默认上游 |
 | 临时隧道 | 可选：路径可达、吞吐接近预期 | 作为参考，不直接阻塞；Phase 1 隧道实现后必须补验收 |
 
-**结论填写**：☐ Go（按推荐参数进入 Phase 1） ☐ 调整后 Go（列出调整项） ☐ No-Go（列出阻塞项与需用户决策事项）。
+**结论填写**：☐ Go（按推荐参数进入 Phase 1） ☑ 调整后 Go（列出调整项） ☐ No-Go（列出阻塞项与需用户决策事项）
 
-## 八、实测记录模板（测完回填）
+> 实测日期：2026-12-18（UTC+8）。临时测试规则、容器与监听均已清理；未修改路由器 UCI 配置、阿里云安全组、证书或现有生产服务。测试未写入任何密码、私钥、token；路由器 PPPoE 凭据等敏感输出未落盘。
+>
+> 测试环境备注：阿里云默认 SSH 公钥认证单次握手约 10 秒（服务端响应慢），带宽测试使用 SSH ControlMaster 复用连接后再计时；非 iperf3。阿里云无公网 IPv6；Mac 无公网 IPv6；外部 IPv6 入站使用 TCPLab 的远程 TCP 端口探测 API（从阿里云调用，探测节点在外部 IPv6 网络）。
+
+## 八、实测记录（已回填）
 
 | 项目 | 实测值 / 结果 | 备注 |
 | --- | --- | --- |
-| 测试日期与网络环境 | | |
-| 阿里云实例规格（CPU/内存/磁盘/地域） | | |
-| 阿里云公网带宽规格与计费方式 | | 控制台 |
-| 阿里云出方向吞吐（Mbps） | | iperf3 -R / curl |
-| 阿里云入方向吞吐（Mbps） | | iperf3 |
-| 阿里云磁盘剩余（GB） | | |
-| 阿里云可用内存（MB） | | |
-| 家宽下行 / 上行（Mbps） | | |
-| NAS 型号 / 架构 / 内存 | | |
-| NAS 数据盘剩余（GB）/ 文件系统 | | |
-| NAS Docker / compose / buildx 版本 | | |
-| Cgroup / 存储驱动 | | |
-| buildx 本机构建冒烟（成功/耗时） | | |
-| 基础镜像拉取是否可用/加速 | | |
-| 全局 IPv6 地址与前缀长度 | | |
-| 前缀 30–60 分钟是否变化 | | |
-| 外部 IPv6 访问 NAS 18080 | | |
-| Docker `[::]` 发布 18080 | | |
-| 6881 TCP/UDP 测试（有客户端时） | | |
-| 临时隧道吞吐（可选） | | |
-| GitHub raw / 上游可用性 | | |
-| 域名解析 / HTTPS 可用性 | | |
-| 80/443/16881 端口放行检查 | | |
-| 结论（Go/调整/No-Go）与参数建议 | | 建议 `ADEP_BT_RELAY_MAX_KBPS`、`ADEP_BT_RELAY_MONTHLY_BUDGET_GB`、`ipv6_direct` 开关 |
+| 测试日期与网络环境 | 2026-12-18；Mac 出口 `198.51.100.20`（无公网 IPv6）；阿里云 `203.0.113.10`；家宽出口 IPv4 `198.51.100.30`，LAN IPv6 前缀 `2001:db8:6ce9:8200::/60` | 阿里云、路由器、NAS 均通过 SSH 操作 |
+| 阿里云实例规格（CPU/内存/磁盘/地域） | 2 vCPU（Intel Xeon）/ 1870 MiB RAM / 根盘 40 GB；系统 Alibaba Cloud Linux 3（Anolis，内核 5.10，x86_64）；主机名 `iZexample0000000000000Z` | 地域需控制台确认；实例无公网 IPv6（只有 Tailscale ULA） |
+| 阿里云公网带宽规格与计费方式 | **未从元数据/CLI 读取成功**（`100.100.100.200` 元数据超时、`aliyun` CLI 未配置）；需控制台确认峰值与计费方式 | 本次按实测吞吐做保守设计 |
+| 阿里云出方向吞吐（Mbps） | **约 3.6 Mbps（~0.45 MB/s）**：Mac 与 NAS 经 HTTPS 下载同一静态文件（721,067 B 用 1.60–1.75 s，约 0.41–0.45 MB/s）；SSH 复用连接测得 3.57 Mbps | 两个不同网络结果一致；显著低于 10 Mbps 门槛，属于「3–10 Mbps：仅少量分享 + 低限速中转」档 |
+| 阿里云入方向吞吐（Mbps） | SSH 复用连接 Mac→Aliyun 约 **10.8 Mbps**；Aliyun 从阿里云镜像站下载约 **91 Mbps**（11.4 MB/s） | 入方向明显高于出方向；公网入方向真实峰值仍受测试路径影响 |
+| 阿里云磁盘剩余（GB） | 根盘 40 GB 已用 29 GB，**可用 9.2 GB（76% used）**；Docker 镜像 60 个共 9.58 GB，其中 **可回收 7.5 GB（78%）** | 上线前可清理无用镜像/构建缓存（需运维窗口确认）；Hub 元数据与日志必须小且轮转 |
+| 阿里云可用内存（MB） | 总 1870 MiB，已用 1274.8 MiB，free 439.1 MiB，**available 596.2 MiB**；Swap 10 GiB 已用约 1 GiB；现有 `adep-app` RSS 约 **346.5 MiB**、CPU 1.34%，healthy | available < 1 GB，内存紧张是 Hub 首要资源约束；建议复用现有 `adep-app` 进程扩展，不新增 Caddy/独立 DB/额外容器 |
+| 家宽下行 / 上行（Mbps） | NAS 下行：Cloudflare `2.9 MB/s`（~23 Mbps）、阿里云镜像 `12.56 MB/s`（~100 Mbps）；NAS 上行（到 Cloudflare，10 MB POST）：`3.59 MB/s`（**~28.7 Mbps**） | 家宽上行满足 ≥ 10 Mbps；实际运营商套餐/峰值未确认；家庭数据面应作为主路径 |
+| NAS 型号 / 架构 / 内存 | 主机 `NAS-01`，Debian 12 bookworm，内核 `6.18.x`，**x86_64 / amd64**，32 核，124 GiB RAM（可用约 59 GiB），Swap 15 GiB | 用户 `wyq` 有 `docker` 组与免密 sudo；默认路由经 `eth0`（192.168.1.234）；Tailscale `100.64.0.10` |
+| NAS 数据盘剩余（GB）/ 文件系统 | `/vol1`：btrfs 1.9 TB，已用 1.5 TB，**可用 395 GB（80% used）**；`/vol1/docker` 为 Docker data-root；`/vol02` 为 CIFS（SMB 3.1.1）11 TB 可用 5.0 TB；`/tmp` 可写 | 默认数据根改用 **`/vol1/adep`**，不使用 `/volume1/adep`；可用空间低于 500 GB 建议值但满足 Phase 1 测试；CIFS 网络盘不作为 Docker/BT 默认数据根 |
+| NAS Docker / compose / buildx 版本 | Docker 28.5.2（client/server），buildx v0.29.1（BuildKit v0.25.2，`linux/amd64`），compose 可用；registry mirrors：`docker.fnnas.com`、`registry.hub.docker.com` | 已有基础镜像：`alpine:latest`、`nginx:alpine`、`debian:12`、`python:3.11-slim-bookworm`、`python:3.12-slim`、`oven/bun:1.3.14-alpine` 等 |
+| Cgroup / 存储驱动 | cgroup v2 / overlay2；`/etc/docker/daemon.json` 配置 data-root `/vol1/docker`、live-restore、json-file 日志轮转 | 满足约束 |
+| buildx 本机构建冒烟（成功/耗时） | **成功，0.85 s**（`debian:12` 临时 Dockerfile，`docker buildx build --load -t adep-buildtest:local .`，`docker run` 输出 `ok`；临时目录与镜像已删） | 说明 NAS 本地构建可行且快；基础镜像拉取走现有本地镜像/镜像站 |
+| 基础镜像拉取是否可用/加速 | Docker Hub 镜像站已配置；本地已有 Python 3.11/3.12、Debian 12、nginx、alpine、Bun 镜像 | 新基础镜像拉取速度未单独压测，Phase 1 构建前先验证 |
+| 全局 IPv6 地址与前缀长度 | 路由器 `br-lan`：`2001:db8:6ce9:8200::1/60`（`pppoe-wan` 另有 `2001:db8:6001:55ed:.../64`）；NAS `eth0`：`2001:db8:6ce9:8200:f6c7:82be:dcbe:3dc2/64`；NAS `wlan0`：`::bf0/128`、`2001:db8:f00d:b5b0/64`；`curl -6 ifconfig.co` 返回 `eth0` 地址 | NAS IPv6 出站正常；默认路由经 `eth0` |
+| 前缀 30–60 分钟是否变化 | 未做数小时等待观测；但已证实**动态性**：路由器 `forward_wan` 原有 `kf_all` 规则指向旧地址/旧前缀 `2001:db8:6c08:9d00::ebf`，而当前前缀为 `2001:db8:6ce9:8200::/60`；`eth0` 地址观测时 `valid_lft≈2962 s`、`preferred_lft≈262 s`（DHCPv6 会续租） | **必须按动态地址设计**：路由器按 NAS MAC / 动态 nft set 放行，Agent 周期上报最新 IPv6；不能写死单条 IPv6 地址防火墙规则 |
+| 外部 IPv6 访问 NAS 18080 | **通过（加路由器临时规则后）**：加规则前 TCPLab 返回 `status=closed`（elapsed 266 ms）；加临时 nft `forward_wan` 规则后 18080 返回 `status=open`（elapsed 1286 ms） | 外部验证经 TCPLab 的 IPv6 探测（从阿里云调用 API）；测后已删除规则并停止监听 |
+| Docker `[::]` 发布 18080 | **IPv6 侧通过，但为 IPv6-only**：`docker run -p '[::]:18081:80' nginx:alpine` 本地 IPv6 访问 200、外部 TCPLab 18081 `status=open`（304 ms）；本地 IPv4 `192.168.1.234:18081` 拒绝连接；`ss` 仅显示 `*:18081` | 需要局域网 IPv4 时须同时发布 `0.0.0.0` 与 `[::]`（双绑定）；公网直连走 IPv6 |
+| 6881 TCP/UDP 测试（有客户端时） | 未做（无现成 BT 客户端）；Phase 1 用 Service 6881 实测 TCP/UDP 入站与出站做种 | 需路由器动态放行 6881；UDP 仅直连，不做中转 |
+| 临时隧道吞吐（可选） | 未做独立 frp/SSH 隧道吞吐压测；但已实测阿里云出方向 ~3.6 Mbps 与家宽上行 ~28.7 Mbps，可直接推算「NAS → 阿里云 → 客户端」上限约 3.6 Mbps，不作为大文件路径 | Phase 1 不依赖临时隧道 |
+| GitHub raw / 上游可用性 | **不可用/极慢**：NAS 上 `raw.githubusercontent.com` 10 s 仅 212,793 B（~21 KB/s）后超时；jsDelivr 返回 403；`raw.gitmirror.com`、`ghfast.top` 连接失败；`ghproxy.net` 10 s 仅 32 KB（~3.3 KB/s） | Phase 1 必须支持 `local_file` 上游或自建/代理镜像；首个 `zh_hans` 目录先用本地上传/自建镜像导入 |
+| 域名解析 / HTTPS 可用性 | `adepdoc.jajabjbj.top`、`adep.jajabjbj.top`、`adep.top` 均解析 `203.0.113.10`；`adep.jajabjbj.top`/`adep.top` 证书 CN=`adep.top`，`notAfter=2026-12-25`；`adepdoc.jajabjbj.top` 使用 `*.jajabjbj.top` 证书，**已于 2026-12-17 10:46 UTC 过期**并 301 跳转到 `doc.adep.top` | 新增 `box` 子域前必须修复 1Panel/OpenResty 自动续期；不要依赖过期通配符证书 |
+| 80/443/16881 端口放行检查 | 从 Mac 访问 `203.0.113.10`：80、443 可连，**16881、18080 超时（安全组未放行）**；服务器内无 `aliyun` CLI 凭据且元数据超时，无法从 SSH 修改安全组 | 16881/tcp 需在阿里云控制台安全组手动放行后才能验收 BT TCP 中转；80/443 由 1Panel OpenResty 占用 |
+| 结论（Go/调整/No-Go）与参数建议 | **调整后 Go**：允许进入 Phase 1，但按下方约束修改设计/参数后实施 | 建议：`ipv6_direct=true`（有条件）；Hub 大文件代理默认关闭；`ADEP_BT_RELAY_MAX_KBPS=1024`；`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`；数据根 `/vol1/adep`；复用现有 adep-app + OpenResty |
 
-## 九、Phase 0 交付物与后续
+### 关键补充事实与风险
 
-1. 将上表实测结果回填到本文件（或另建 `docs/phase0-results.md` 并在此引用）。
-2. 根据结果更新 `06-deployment.md` 与 `09-adep-platform-extension-design.md` 中的中转限速/预算默认值、`ipv6_direct` 默认开关、是否需要升级阿里云或独立 relay。
-3. 若结论为 Go / 调整后 Go，再按 `07-roadmap.md` Phase 1（1a 平台最小闭环、1b Service MVP、1c 十条验收）开始编码。
-4. 若某项 No-Go，记录阻塞项与用户决策后再继续，不带假设进入开发。
+1. **Hub 内存是首要瓶颈**：available 仅约 596 MiB，现有生产 `adep-app` 已占约 347 MiB；阿里云 80/443 已由 1Panel OpenResty 占用，不能再起一个新 Caddy。Phase 1 Hub 必须复用 `/opt/adep` 现有部署与 OpenResty vhost，不新增独立数据库/边缘容器，扩展后的 RSS 增量需控制在约 100 MiB 内；若不足，先清理无用 Docker 镜像（可回收 ~7.5 GB）/停掉空闲 `adep-pool` 容器，或升级阿里云内存。
+2. **阿里云出方向 ~3.6 Mbps 决定数据面不能走云**：3.6 Mbps ≈ 0.45 MB/s，10 GB 文件经阿里云需约 6.2 小时，HTTP 分享与 BT 中转都不可作为主路径。主路径改为「NAS IPv6 直连 + 出站做种」；阿里云只负责控制面、管理 API、目录元数据与小文件；HTTP 分享默认返回 IPv6 直连 URL，Hub 文件代理默认关闭（`share.hub_proxy_enabled=false`），仅在明确开关下对极小文件/测试启用并限速。目录整包约 21.8 MB，首次经 Hub 拉取约 48 秒、命中 304 后流量很小，可保留 Hub 域名作客户端兼容地址，也支持 IPv6 直连备用地址。
+3. **IPv6 可用但地址是动态的**：外部 TCP 入站已验证通过，但路由器原静态 IPv6 规则已过期失效，NAS 地址/前缀会变化。Phase 1 必须实现：（a）路由器侧动态放行（按 NAS MAC/DUID 维护 nft set，只放行固定 BT 6881 TCP/UDP 与 Service HTTP 公开端口，默认拒绝其他入站）；（b）Agent 周期采集并上报当前全局 IPv6（仅使用默认路由所在接口地址）；（c）Hub 展示与分享链接自动跟随最新地址（或提示地址更新）。若动态更新未就绪，将 `ipv6_direct` 置为 `false`，退回「出站做种 + 低限速 TCP 中转」，不阻塞 Phase 1 其他功能。
+4. **Docker 发布细节**：`-p '[::]:port:containerPort'` 在这台 Docker 上是 IPv6-only；若需 LAN IPv4 访问，同时发布 `0.0.0.0` 与 `[::]` 两个 host binding（Phase 1 实测确认无端口冲突），或让 Service 自己监听双栈。公网 HTTP 分享保持只走 IPv6，避免管理 API 暴露。
+5. **上游目录源**：当前在 NAS 上所有测试过的 GitHub raw 及免费镜像均不可用或极慢；Phase 1 必须把 `local_file` 上游作为一等路径，并支持自建/代理镜像（例如把 `ZH_Hans_catalog.json` 上传到 NAS 本地或自建 Gitea/对象存储提供 URL）。默认官方地址保留为可选但不应作为唯一来源；验收时明确使用可用上游。
+6. **存储**：`/vol1` 可用 395 GB，低于 Phase 0 建议的 500 GB；Phase 1 可运行（几部游戏/测试足够），但长期做种需扩容或规划把冷数据归档到 `/vol02` CIFS（网络 SMB 不适合 libtorrent 活跃任务与 Docker data-root，不建议作为默认数据卷）。`bt.min_free_space_gb=50` 继续保留。
+7. **安全组与证书**：16881/tcp 尚未放行（需控制台手工加规则并限制来源/评估风控）；`*.jajabjbj.top` 通配证书已过期、`adep.top` 证书 2026-12-25 到期，Phase 1 部署 `box` 子域前必须先修复自动续期。
+8. **临时测试清理**：路由器临时 nft 规则（handle 3465）已删除，`forward_wan` 无 `phase0` 残留；NAS Python 监听（PID 2817683/2817682）已停止，容器 `adep-v6test` 已删除，`/tmp` 测试文件已清理；阿里云 `/tmp` 测试文件已清理。
+
+### 进入 Phase 1 前必须完成/确认的动作（阻塞项与前提）
+
+| 项 | 动作 | 状态 |
+| --- | --- | --- |
+| 阿里云安全组 | 在控制台放行 `16881/tcp`（BT TCP 中转）；确认 22 限制来源；记录带宽峰值/计费方式与月流量单价 | 待用户/控制台操作 |
+| 阿里云内存 | 复用 `/opt/adep` 现有 `adep-app` 与 1Panel OpenResty；评估扩展后 RSS；必要时清理无用 Docker 镜像（约 7.5 GB 可回收）或停空闲 `adep-pool` 容器；不足则升配 | 待落地前检查 |
+| 证书 | 修复 1Panel/OpenResty 自动续期（`*.jajabjbj.top` 已过期，`adep.top` 2026-12-25 到期），再新增 `box` 子域 | 待运维操作 |
+| 路由器 IPv6 动态放行 | 用路由器脚本/热插拔按 NAS MAC/DUID 更新 nft set（只放行 6881 TCP/UDP 与 HTTP 直连端口）；重启与地址变化后自动恢复 | Phase 1 1a 前/中实现 |
+| Agent IPv6 上报 | 周期采集默认路由接口的全局 IPv6 并上报 Hub；地址变化更新分享/目录展示 | Phase 1 1a 实现 |
+| 上游目录 | 准备可用 `local_file` 或自建镜像源作为 `zh_hans` 主源；验证至少一个源可同步 | Phase 1 1b 前准备 |
+| 数据盘 | 使用 `/vol1/adep`；监控剩余空间（395 GB 起），长期扩容另议 | 已确认路径 |
+
+> 结论：**调整后 Go**。Phase 1 按以上约束执行：复用现有阿里云 adep/OpenResty；IPv6 直连为默认主路径但依赖动态地址/防火墙与 Agent 上报；不在阿里云代理大文件；BT TCP 中转默认 `max_kbps=1024`、`monthly_budget_gb=100`（安全组放行后启用）；上游先走本地/自建源。若地址动态更新或证书修复无法完成，则先关闭 `ipv6_direct` 或暂缓分享域名，但可继续 Phase 1 控制面/Service 本地联调。
+
+## 九、Phase 0 交付物与后续（已回填）
+
+1. 实测结果已回填到本文件 §八（2026-12-18），结论为「调整后 Go」。
+2. 已据实测同步更新 `01`–`07`、`09`、`10` 与 `README.md`：`/vol1/adep` 数据根、amd64 构建、复用现有 `/opt/adep` + 1Panel OpenResty（不新增 Caddy）、`ipv6_direct=true`（有条件）、Hub 大文件代理默认关闭、BT TCP 中转 `1024 kbps / 100 GB`、本地/自建上游为主、证书与安全组前置项。
+3. 下一步：完成 §八 动作表的前置项（控制台放行 16881、修复证书续期、路由器动态 IPv6 放行脚本 + Agent 上报、准备可用上游源、Hub 内存/磁盘检查）后，按 `07-roadmap.md` Phase 1（1a 平台最小闭环、1b Service MVP、1c 十条验收）开始编码；**当前仍不落地业务代码**。
+4. 临时测试资源（路由器 nft 规则、NAS 监听/容器、阿里云 `/tmp` 文件）已清理；若后续某项（如动态 IPv6 或证书）无法完成，按对应降级开关记录并请用户决策，不带假设进入开发。

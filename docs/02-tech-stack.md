@@ -7,7 +7,7 @@
 - 控制面：直接基于 adep 平台源码（Bun + TypeScript + Elysia + Drizzle + SQLite/PG，控制台 Nuxt/Vue 3 + Naive UI），新增节点/服务/卷/隧道/构建等域。
 - 工作节点：新增 `packages/agent`（TypeScript + Bun 编译为单文件二进制并打成 Docker 镜像），容器内挂载宿主机 Docker 通道与专属数据目录。
 - 数据面：TorrentSeedBox 仍是 **Python 3.11 + libtorrent 2.1 + FastAPI + SQLite(WAL)** 的常驻容器，挂载节点本地大磁盘 Volume；前端为 Vue 3 + TypeScript + Vite + Naive UI，构建产物由 Service 自身托管。
-- 公网入口：Hub 边缘（Caddy/OpenResty）+ 反向隧道；IPv6 直连作为增强；BT TCP 固定端口中转兜底。
+- 公网入口：复用阿里云现有 1Panel OpenResty（不再新起 Caddy）+ 反向隧道；IPv6 直连为主数据路径（Phase 0 已通过，地址动态）；BT TCP 固定端口中转低限速兜底；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）。
 
 做种能力完全取决于 BT 引擎质量。`libtorrent`（qBittorrent / Deluge 同款内核）在 DHT、µTP、ut_metadata、大文件做种与快速恢复上最成熟；adep 的云函数沙箱（10–60s、128MB、无入站网络、无文件系统）与 50MB 对象存储不适合数据面，必须由常驻 Service 承担。
 
@@ -22,7 +22,7 @@
 | 数据库 | Drizzle ORM + SQLite（单机默认）/ PostgreSQL（可选） | Hub 只存节点、Service、Volume、BuildJob、端口与事件等元数据；不存游戏数据 |
 | 控制台 | Nuxt 4 / Vue 3 + Naive UI | 沿用 adep 控制台；新增「工作节点」「服务」「存储卷」「构建」面板 |
 | 登录鉴权 | adep 现有 OIDC/账号体系 + 管理员白名单 | TorrentSeedBox 复用平台登录，不自建管理员密码 |
-| 边缘/网关 | Caddy 或 OpenResty（`deploy/edge`）+ Hub gateway 扩展 | `https://box.<域名>` 子域转发、TLS、透传 Range/304/WS；不做响应缓冲 |
+| 边缘/网关 | **现有 1Panel OpenResty**（复用 80/443，不新增 Caddy）+ Hub gateway 扩展 | `adep.<域名>`/`box.<域名>` 转发、TLS、透传 Range/304/WS；不做响应缓冲；大文件分享默认直连 IPv6（Hub 代理 `share.hub_proxy_enabled=false`） |
 | 隧道汇聚 | `server/domains/tunnel` 或独立进程 `adep-hub-relay` | Phase 1 可同机进程，独立部署留作 Phase 2/3 |
 | 镜像/制品 | 无内置 registry（Phase 1） | Agent 本地构建并 `--load`；跨节点镜像同步/外部 registry 后置 |
 | CLI | 扩展现有 `packages/cli` | `adep nodes ...`、`adep services ...`、`adep agent join` |
@@ -34,8 +34,8 @@
 | 语言/交付 | TypeScript + Bun，`bun build --compile` 或直接 Bun 镜像 | 打成 Linux Docker 镜像运行在 NAS；协议类型与 Hub 共享 `@adep/types` |
 | 容器运行时 | 宿主机 Docker Engine（经 `docker.sock` / socket-proxy） | 只操作带 `adep.*` 标签的容器/卷/网络；兼容 Podman 作为后续 |
 | 镜像构建 | 容器内置 docker CLI + buildx 插件，经宿主机 Docker sock 调用 BuildKit | `docker buildx build --load`；缓存与宿主 BuildKit/独立 buildkitd 卷结合；不依赖外部 registry |
-| 网络 | 出站 WSS 到 Hub 443；管理容器接入专属 bridge 网络 `adep-net` | 与 Service 容器同网络按容器名互访，默认不向宿主机/LAN 暴露端口；IPv6 直连端口由 Docker 显式发布 |
-| Volume | 宿主机 `/volume1/adep/volumes/<name>` 目录卷（可配） | 配额/快照（ZFS/btrfs/project quota）放 Phase 2，Phase 1 用目录 + 用量统计 + 删除保护 |
+| 网络 | 出站 WSS 到 Hub 443；管理容器接入专属 bridge 网络 `adep-net` | 与 Service 容器同网络按容器名互访，默认不向宿主机/LAN 暴露端口；IPv6 直连端口由 Docker 显式发布（实测 `-p [::]` 为 IPv6-only；需 LAN IPv4 时加 `0.0.0.0` 双绑定）；路由侧动态放行 NAS IPv6 |
+| Volume | 宿主机 `/vol1/adep/volumes/<name>` 目录卷（可配；实测 `/vol1` 可用约 395 GB，`/vol02` CIFS 5 TB 不作默认） | 配额/快照（btrfs 快照）放 Phase 2，Phase 1 用目录 + 用量统计 + 删除保护 |
 | 安全收敛 | 建议 `docker-socket-proxy` 限制 API 端点；Agent 容器非 privileged、无 host network/PID；数据目录白名单 | 挂 docker.sock 仍具较高权限（已接受的自用风险），文档明确边界 |
 | 可观测 | 容器日志环形缓冲 + 批量上报；CPU/内存/磁盘采样；心跳 | Hub 只存短期日志与指标聚合 |
 
@@ -56,10 +56,10 @@
 
 ### 4. 运行与交付
 
-- Hub：Docker Compose 部署在阿里云（Hub 进程 + Caddy 边缘 + relay）；域名 A 记录指向阿里云（可选 AAAA），安全组放行 80/443 与固定 BT TCP 中转端口。
-- Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/volume1/adep` 挂到 Agent；一次性加入令牌注册。
-- Service 镜像：由 Agent 在 NAS 上 buildx 构建；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动。
-- 开发环境：Mac mini 可用于写代码、跑单测、Phase 0 测试与本地构建；不作为生产数据面。
+- Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；relay 同进程）；安全组 80/443 已通，`16881/tcp` 需控制台放行；available 内存 ~596 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`，证书续期先修复。
+- Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/vol1/adep` 挂到 Agent；一次性加入令牌注册；NAS 为 amd64、Debian 12、Docker 28.5.2 / buildx 0.29.1；宿主机需配合路由器动态 IPv6 放行（Phase 1 提供脚本）。
+- Service 镜像：由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动；基础镜像本地已有 `python:3.11-slim-bookworm` 等。
+- 开发环境：Mac mini 可用于写代码、跑单测与本地构建；Phase 0 已完成（2026-12-18，结论「调整后 Go」）；不作为生产数据面。
 
 ## 候选方案对比（数据面 BT 引擎）
 
@@ -74,8 +74,8 @@
 
 1. **单进程守护 BT session**：libtorrent session 不做多进程共享；所有任务操作经服务层串行化到一个引擎封装。Uvicorn 单 worker。
 2. **引擎回调不做重活**：alert 处理只更新内存快照和标记脏数据，SQLite 写入与 fastresume 导出由后台任务批量完成。
-3. **HTTP 分享流式传输**：不把大文件读入内存，使用文件流 + Range 响应；限速在响应流层实现。经 Hub 隧道同样零缓冲转发。
+3. **HTTP 分享流式传输**：不把大文件读入内存，使用文件流 + Range 响应；限速在响应流层实现。**默认直连 Service IPv6（宿主 18080）**，不经 Hub；仅在显式开启 Hub 代理（默认关闭）时经隧道零缓冲转发，且受阿里云出方向 ~3.6 Mbps 限制。
 4. **目录数据可重建**：目录表本质是缓存，可从远端 JSON 重新同步；任务表与分享表是用户数据，需要备份。
 5. **目录发布走静态快照**：整包与 diff 由后台在聚合结果变化时原子生成并落盘，公开请求直接读快照文件比对 ETag，不在请求路径上查库合并、不 gzip。
 6. **双库职责分离**：Hub DB 只存平台资源与状态，不镜像游戏/任务数据；TorrentSeedBox 的 SQLite 是业务唯一真源，浏览器经 Hub 网关直接调 Service API。
-7. **平台最小闭环优先**：Phase 1 只实现单节点、单 Service、目录卷、HTTP 隧道、固定 BT TCP 中转、Agent buildx；多节点调度、UDP、计费、Bridge、K8s 后置。
+7. **平台最小闭环优先**：Phase 1 只实现单节点、单 Service、目录卷、HTTP 网关（管理/元数据/目录）、固定 BT TCP 中转（1024 kbps / 100 GB）、Agent buildx 与 IPv6 直连；多节点调度、UDP、计费、Bridge、K8s 后置。

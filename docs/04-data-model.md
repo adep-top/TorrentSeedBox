@@ -17,7 +17,7 @@
 | project_id | TEXT | 所属项目 |
 | name | TEXT | 显示名，如 `nas-01` |
 | token_hash | TEXT | 加入/节点令牌哈希（仅创建时显示明文一次） |
-| labels_json | TEXT | 标签，如 `disk=large`、`arch=arm64`、`builder=true`、`ipv6=true` |
+| labels_json | TEXT | 标签，如 `disk=large`、`arch=amd64`、`builder=true`、`ipv6=true` |
 | arch / os / docker_version | TEXT | 主机信息 |
 | cpu_cores / memory_mb | INTEGER | 资源快照 |
 | disk_total_gb / disk_free_gb | REAL | 数据盘容量与剩余 |
@@ -65,7 +65,7 @@
 | node_id | TEXT | 执行构建的 Agent 节点 |
 | status | TEXT | `queued / sending_context / building / succeeded / failed / cancelled` |
 | dockerfile | TEXT | Dockerfile 相对路径 |
-| platforms_json | TEXT | 如 `["linux/arm64"]` |
+| platforms_json | TEXT | 如 `["linux/amd64"]`（当前 NAS 为 amd64；多架构 Phase 2） |
 | image_ref / image_digest | TEXT NULL | 成功后的本地镜像 tag 与 digest |
 | log_tail | TEXT | 最近 N KB 日志（完整日志在 Agent 本地） |
 | error | TEXT | 失败原因 |
@@ -75,8 +75,8 @@
 ### 配置与密钥（不在 DB 明文保存）
 
 - Hub 为每个 Service 生成 `gateway_secret`（HMAC 密钥），通过 `reconcile` 经隧道下发给 Agent 并以容器环境变量/文件注入；Hub DB 可存加密引用或版本号，不写日志、不入库明文。
-- Agent 节点密钥保存在节点本地 `/volume1/adep/agent/`；Hub 只存公钥/令牌哈希。
-- 阿里云域名证书由 Caddy 管理；环境变量与配置文件引用原则不变。
+- Agent 节点密钥保存在节点本地 `/vol1/adep/agent/`；Hub 只存公钥/令牌哈希。
+- 阿里云域名证书与边缘配置由现有 1Panel OpenResty 管理；环境变量与配置文件引用原则不变。
 
 ## 二、TorrentSeedBox Service SQLite 表
 
@@ -192,7 +192,7 @@
 | catalog.default_lang | `zh_hans` | `lang=auto` 源与默认发布语言 |
 | publish.enabled | `true` | 是否对外发布目录源 |
 | publish.public_base_url | `https://box.<域名>` | 展示给客户端的完整地址前缀（可另配 IPv6 直连前缀） |
-| publish.public_ipv6_base_url | `http://[2001:db8:...]:8080` | 可选，IPv6 直连展示地址 |
+| publish.public_ipv6_base_url | `http://[2001:db8:...]:18080` | 可选，IPv6 直连展示地址（Agent 周期上报更新；宿主 18080→容器 8080；实际地址动态） |
 | publish.languages | `["zh_hans"]` | 发布语言目录（v1 仅 `zh_hans`） |
 | publish.access_token_enabled | `false` | 是否启用 `/c/{token}/lang/...` 令牌前缀 |
 | publish.access_token | 随机串 | 令牌值（可由环境变量 `TSB_PUBLISH_TOKEN` 指定） |
@@ -236,12 +236,12 @@
 ## 节点本地 Agent 状态（文件，不在 DB）
 
 ```text
-/volume1/adep/agent/
+/vol1/adep/agent/
   node.json           # 节点 ID、Hub 地址、证书/密钥引用
   desired-state.json  # 最近一次 Hub 下发的期望状态与 revision
   current-state.json  # 容器/卷当前状态（重启对账）
   logs/               # 容器日志环形缓冲（按容器名）
   build-cache/        # 可选构建缓存（或交给宿主 BuildKit 管理）
-/volume1/adep/volumes/<name>/   # Service Volume 数据
-/volume1/adep/trash/<name>-<ts>/ # 延迟删除回收目录（默认保留 N 天）
+/vol1/adep/volumes/<name>/   # Service Volume 数据
+/vol1/adep/trash/<name>-<ts>/ # 延迟删除回收目录（默认保留 N 天）
 ```

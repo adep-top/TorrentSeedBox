@@ -6,9 +6,9 @@
 
 - 支持**配置多个上游目录源**聚合成一份本地目录，并可**对外发布与 TorrentShopNX 客户端兼容的目录源地址**（含 `catalog_diff.json`）。
 - 采用 **阿里云 Hub（adep 控制面扩展）+ 家里 NAS 上的 adep-agent 工作节点 + TorrentSeedBox Service** 架构：游戏数据只落在 NAS 大磁盘，阿里云只做轻量控制面、网关与固定 BT TCP 中转；不再需要用户手工维护本机 Seeder。
-- 管理统一走 Hub 登录；优先 IPv6 直连（Phase 0 实测通过后启用）；BT TCP 中转兜底（限速 + 月流量预算 + 可关闭）。
+- 管理统一走 Hub 登录；默认 IPv6 直连为主数据路径（Phase 0 已通过，需路由器动态 IPv6 放行 + Agent 上报地址）；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）；BT TCP 中转兜底（默认 1024 kbps / 100 GB 月预算，安全组 16881 放行后启用，可关闭）。
 
-> 当前状态：**规划与验证阶段（仅文档，未落地业务代码）**。文档已完成一轮质疑式审查与三轮澄清并统一为 v2；下一步先执行 **Phase 0 实测验证**（见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)），通过后再进入 Phase 1 编码。
+> 当前状态：**Phase 0 已完成（2026-12-18，结论：调整后 Go），仍只做文档与准备，未落地业务代码**。实测结果与约束见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)；下一步完成安全组放行 16881、证书续期、动态 IPv6 放行脚本、本地/自建上游等前置项后进入 Phase 1 单节点最简闭环。
 
 ## 文档目录
 
@@ -24,20 +24,20 @@
 | [08-adep-feasibility.md](docs/08-adep-feasibility.md) | 历史记录：adep 平台硬约束与源码证据（混合 Seeder 结论已被 09 取代） |
 | [09-adep-platform-extension-design.md](docs/09-adep-platform-extension-design.md) | adep 平台扩展设计：Agent 容器、Service/Volume、隧道、入口与鉴权、Agent 端 buildx、代码落点、分期、风险 |
 | [10-review-and-decisions.md](docs/10-review-and-decisions.md) | 主动审查发现、三轮澄清问答、最终决策、需修改文档清单 |
-| [11-phase0-validation.md](docs/11-phase0-validation.md) | Phase 0 实测清单：阿里云带宽、家宽上行、IPv6 入站、NAS Docker/buildx、Hub 基线、判定门槛与记录模板 |
+| [11-phase0-validation.md](docs/11-phase0-validation.md) | Phase 0 实测结果与判定：阿里云带宽/内存/磁盘、家宽上行、IPv6 入站与动态地址、NAS Docker/buildx、Hub 基线、上游/证书/安全组、调整后 Go 与前置动作 |
 
 ## 当前默认基线（摘要）
 
 | 项目 | 决策 |
 | --- | --- |
 | 定位 | 先自用私有化（单管理员，阿里云 + 家里 NAS），预留平台化模块边界 |
-| 部署 | 阿里云 Hub（中国大陆、备案域名、80/443 TLS）+ 家里 NAS adep-agent（Docker 容器） |
-| 数据面 | TorrentSeedBox Service 容器只跑在 NAS；数据在 `/volume1/adep` 的 Volume；阿里云不存游戏数据 |
-| 鉴权 | 统一走 Hub 登录；网关剥离伪造头并注入 HMAC 签名头；Service 只校验签名，不做独立管理员密码 |
-| BT | IPv6 直连优先（Phase 0 通过后）；阿里云固定 `16881/tcp` 中转兜底（限速/月预算/可关）；UDP 中转 Phase 2 |
-| 构建 | Agent 本地 buildx 构建 Service 镜像；不依赖 registry；仅本机架构 |
-| 目录源 | 默认仅 `zh_hans`；发布 `/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json`，客户端直接填自定义目录源 |
-| 节奏 | Phase 0 实测 → 回填参数 → Phase 1 编码；当前不写代码 |
+| 部署 | 阿里云复用现有 `/opt/adep`（`adep-app` + 1Panel OpenResty，80/443；不新增 Caddy）+ 家里 NAS adep-agent（Docker 容器，`/vol1/adep`，amd64） |
+| 数据路径 | 游戏数据与 Service 容器只跑在 NAS；数据在 `/vol1/adep`（实测可用 ~395 GB）；阿里云不存游戏数据、不代理大文件；HTTP 分享默认 `http://[IPv6]:18080/s/...` 直连 |
+| 鉴权 | 统一走 Hub 登录；网关剥离伪造头并注入 HMAC 签名头；Service 只校验签名，不做独立管理员密码；Hub 文件代理默认关闭 |
+| BT | IPv6 直连优先（`ipv6_direct=true`，有条件；地址动态、需路由器动态放行）；阿里云固定 `16881/tcp` 中转兜底（1024 kbps / 100 GB，安全组放行后启用，可关）；UDP 中转 Phase 2 |
+| 构建 | Agent 本地 buildx 构建 Service 镜像（NAS 实测 0.85 s，linux/amd64）；Hub 不构建 Service 镜像 |
+| 目录源 | 默认仅 `zh_hans`；**Phase 1 主源用 `local_file` 或自建/代理镜像**（GitHub raw 在 NAS 实测不可用/极慢）；发布 `/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json`，客户端直接填自定义目录源 |
+| 节奏 | Phase 0 已完成 → 前置项（安全组 16881、证书续期、动态 IPv6 放行、可用上游）→ Phase 1 编码；当前不写业务代码 |
 
 ## 与 TorrentShopNX 的关系
 
