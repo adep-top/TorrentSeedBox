@@ -333,7 +333,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 4. Agent 端 buildx 构建：上下文传输、`--load`、缓存、超时/取消、镜像回传。
 5. 隧道汇聚 + HTTP 网关：`box.<域名>` 路由（经现有 1Panel OpenResty）、Range/304/HEAD/WS、统一 Hub 登录与签名头注入、Service 端校验；**大文件分享代理默认关闭**；清债 D1（共享密钥注入 + 签名链路）与 D1b（公开分享页 `/assets/*` 与 `X-Adep-Direct-Base` 注入）必须先闭环；`direct_url` 由 Hub 动态生成。
 6. IPv6 地址上报（已实现）与直连端口发布（HTTP 18080、BT 6881 TCP/UDP）；路由器动态 IPv6 放行脚本（已安装 `tsb_nas6` + `TSB-NAS-*` 规则，按 NAS MAC 维护 nft set，只放行固定端口；Phase 1 做长期验证与清理旧 `kf_all`）。**BT TCP 中转不在 Phase 1**（实验项、默认关闭，16881 从默认 compose 移除）。
-7. CLI/配置：Agent 加入与诊断、`adep services deploy/logs`、配置段与 Compose 示例（复用 `/opt/adep` 与 OpenResty，不新增 Caddy）。
+7. CLI/配置：Agent 加入与诊断、`adep services deploy/logs`（**2026-12-19 已完成最小面**：adep `86ac8548` 提供 `adep services list/status/deploy/logs`，`--image` 克隆声明并部署、`--wait` 轮询状态；证据见 12「D11 最小 CLI」；控制台面板后置 Phase 2）、配置段与 Compose 示例（复用 `/opt/adep` 与 OpenResty，不新增 Caddy）。
 8. TorrentSeedBox Service：见 `07-roadmap.md` 1b（双线并行：业务线 S1–S6 + 最小 Web M1–M3；多上游、目录发布、libtorrent 下载/自动做种/fastresume、数据管理、IPv6 直连分享、Vue 3 SPA、签名校验；上游优先 `local_file`/自建镜像）。
 9. 端到端验收：见 `07-roadmap.md` 1c 的 10 条（含阿里云磁盘不增长、IPv6 直连 206、目录源 304、鉴权拒绝伪造头、公开分享页匿名可加载资源等；不再含 16881 中转验收）。
 

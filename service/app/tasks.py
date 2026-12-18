@@ -73,6 +73,70 @@ class TaskService:
 
             seed_settings(conn, self.settings)
 
+    def _seed_limit(self, conn: sqlite3.Connection) -> int:
+        raw = read_setting(conn, "bt.max_active_seeds")
+        try:
+            value = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            value = 0
+        return max(0, value)
+
+    def _rebalance_seeds(self, conn: sqlite3.Connection) -> dict[str, int]:
+        """按 bt.max_active_seeds 收紧/释放做种槽位：超出时按加入顺序保留较早任务，
+        暂停较新的做种任务（auto_paused=1）；有空余槽位（或上限为 0 不限）时按加入顺序
+        依次恢复 auto_paused 任务。"""
+        limit = self._seed_limit(conn)
+        paused = 0
+        resumed = 0
+        if limit > 0:
+            rows = conn.execute(
+                "SELECT id, btih FROM tasks WHERE state = 'seeding' "
+                "ORDER BY added_at ASC, id ASC"
+            ).fetchall()
+            for item in rows[limit:]:
+                try:
+                    self.engine.pause(str(item["btih"]))
+                except Exception:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET state = 'paused', auto_paused = 1, updated_at = ? WHERE id = ?",
+                    (_now(), int(item["id"])),
+                )
+                paused += 1
+        active_row = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE state = 'seeding'"
+        ).fetchone()
+        active = int(active_row["c"] or 0)
+        slots = 10**9 if limit <= 0 else max(0, limit - active)
+        if slots > 0:
+            query = (
+                "SELECT id, btih FROM tasks WHERE state = 'paused' AND auto_paused = 1 "
+                "ORDER BY added_at ASC, id ASC"
+            )
+            params: tuple[Any, ...] = ()
+            if limit > 0:
+                query += " LIMIT ?"
+                params = (slots,)
+            for item in conn.execute(query, params).fetchall():
+                try:
+                    self.engine.resume(str(item["btih"]))
+                except Exception:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET state = 'seeding', auto_paused = 0, updated_at = ? WHERE id = ?",
+                    (_now(), int(item["id"])),
+                )
+                resumed += 1
+        return {"paused": paused, "resumed": resumed, "active_seeds": active + resumed}
+
+    def rebalance_seeds(self) -> dict[str, int]:
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            return self._rebalance_seeds(conn)
+        finally:
+            conn.close()
+
     def save_dir(self, row: Any) -> Path:
         try:
             raw = row["save_path"]
@@ -141,6 +205,7 @@ class TaskService:
             "save_path": row["save_path"],
             "wanted": bool(row["wanted"]),
             "seeding": bool(row["seeding"]),
+            "auto_paused": bool(row["auto_paused"]),
             "download_limit": int(row["download_limit"] or 0),
             "upload_limit": int(row["upload_limit"] or 0),
             "error": (
@@ -195,6 +260,8 @@ class TaskService:
                 self.engine.save_fastresume(str(row["btih"]))
             except Exception:
                 pass
+        if snapshot.state == "seeding" and row["auto_paused"]:
+            updates["auto_paused"] = 0
         if row["started_at"] is None and snapshot.state not in ("queued",):
             updates["started_at"] = now
         if updates:
@@ -205,6 +272,21 @@ class TaskService:
             if refreshed is not None:
                 row = refreshed
         return snapshot
+
+    def _sync_and_rebalance(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> tuple[sqlite3.Row, TorrentSnapshot | None]:
+        snapshot = self._sync_row(conn, row)
+        self._rebalance_seeds(conn)
+        fresh = self._find(conn, int(row["id"]))
+        if (
+            snapshot is not None
+            and snapshot.state != fresh["state"]
+            and snapshot.state in ("seeding", "paused")
+            and fresh["state"] in ("seeding", "paused")
+        ):
+            snapshot.state = str(fresh["state"])
+        return fresh, snapshot
 
     # —— 生命周期 ——
 
@@ -261,9 +343,8 @@ class TaskService:
 
             existing = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
             if existing is not None:
-                snapshot = self._sync_row(conn, existing)
-                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (existing["id"],)).fetchone()
-                return self._view(conn, row, snapshot), True
+                fresh, snapshot = self._sync_and_rebalance(conn, existing)
+                return self._view(conn, fresh, snapshot), True
 
             min_free_gb = read_setting(conn, "bt.min_free_space_gb")
             try:
@@ -326,10 +407,20 @@ class TaskService:
         conn = self._connect()
         try:
             rows = conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
-            views: list[dict[str, Any]] = []
+            synced: list[tuple[sqlite3.Row, TorrentSnapshot | None]] = []
             for row in rows:
-                snapshot = self._sync_row(conn, row)
-                fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+                synced.append((row, self._sync_row(conn, row)))
+            self._rebalance_seeds(conn)
+            views: list[dict[str, Any]] = []
+            for old_row, snapshot in synced:
+                fresh = self._find(conn, int(old_row["id"]))
+                if (
+                    snapshot is not None
+                    and snapshot.state != fresh["state"]
+                    and snapshot.state in ("seeding", "paused")
+                    and fresh["state"] in ("seeding", "paused")
+                ):
+                    snapshot.state = str(fresh["state"])
                 views.append(self._view(conn, fresh, snapshot))
             return views
         finally:
@@ -339,8 +430,7 @@ class TaskService:
         conn = self._connect()
         try:
             row = self._find(conn, task_id)
-            snapshot = self._sync_row(conn, row)
-            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
             return self._view(conn, fresh, snapshot, include_files=True)
         finally:
             conn.close()
@@ -355,11 +445,11 @@ class TaskService:
                 raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
             now = _now()
             conn.execute(
-                "UPDATE tasks SET state = 'paused', updated_at = ? WHERE id = ?", (now, task_id)
+                "UPDATE tasks SET state = 'paused', auto_paused = 0, updated_at = ? WHERE id = ?",
+                (now, task_id),
             )
             row = self._find(conn, task_id)
-            snapshot = self._sync_row(conn, row)
-            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
             return self._view(conn, fresh, snapshot)
         finally:
             conn.close()
@@ -368,17 +458,35 @@ class TaskService:
         conn = self._connect()
         try:
             row = self._find(conn, task_id)
+            snapshot = self.engine.status(str(row["btih"]))
+            will_seed = (
+                (snapshot is not None and float(snapshot.progress) >= 1.0)
+                or row["completed_at"] is not None
+            )
+            if will_seed:
+                limit = self._seed_limit(conn)
+                if limit > 0:
+                    active_row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM tasks WHERE id != ? AND state = 'seeding'",
+                        (task_id,),
+                    ).fetchone()
+                    if int(active_row["c"] or 0) >= limit:
+                        raise ApiError(
+                            409,
+                            "TSB_MAX_ACTIVE_SEEDS",
+                            f"活跃做种任务已达上限（{limit}），请先暂停其它做种任务或调高 bt.max_active_seeds",
+                        )
             try:
                 self.engine.resume(str(row["btih"]))
             except EngineError as cause:
                 raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
             conn.execute(
-                "UPDATE tasks SET state = 'downloading', updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET state = 'downloading', auto_paused = 0, updated_at = ? "
+                "WHERE id = ?",
                 (_now(), task_id),
             )
             row = self._find(conn, task_id)
-            snapshot = self._sync_row(conn, row)
-            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
             return self._view(conn, fresh, snapshot)
         finally:
             conn.close()
@@ -396,8 +504,7 @@ class TaskService:
                 (_now(), task_id),
             )
             row = self._find(conn, task_id)
-            snapshot = self._sync_row(conn, row)
-            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
             return self._view(conn, fresh, snapshot)
         finally:
             conn.close()
@@ -436,8 +543,7 @@ class TaskService:
                     )
                 except EngineError:
                     pass
-            snapshot = self._sync_row(conn, fresh)
-            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, fresh)
             return self._view(conn, fresh, snapshot)
         finally:
             conn.close()
@@ -462,6 +568,7 @@ class TaskService:
                 (self.settings.state_dir / f"{btih}.fastresume").unlink(missing_ok=True)
             except OSError:
                 pass
+            self._rebalance_seeds(conn)
             return {"deleted": True, "id": task_id, "data_deleted": bool(delete_data)}
         finally:
             conn.close()
@@ -487,6 +594,7 @@ class TaskService:
                     )
                     continue
                 self._sync_row(conn, row)
+            self._rebalance_seeds(conn)
         finally:
             conn.close()
 

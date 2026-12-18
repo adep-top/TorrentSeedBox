@@ -37,9 +37,12 @@ SETTING_DEFAULTS: dict[str, Any] = {
 
 
 class SettingsService:
-    def __init__(self, settings: Settings, engine: TorrentEngine) -> None:
+    def __init__(
+        self, settings: Settings, engine: TorrentEngine, *, tasks: Any | None = None
+    ) -> None:
         self.settings = settings
         self.engine = engine
+        self.tasks = tasks
         self._lock = threading.RLock()
 
     def _connect(self):  # type: ignore[no-untyped-def]
@@ -130,4 +133,8 @@ class SettingsService:
                         raise ApiError(
                             503, "TSB_ENGINE_ERROR", f"应用全局限速失败：{cause}"
                         ) from cause
+            if "bt.max_active_seeds" in updates and self.tasks is not None:
+                rebalancer = getattr(self.tasks, "rebalance_seeds", None)
+                if callable(rebalancer):
+                    rebalancer()
         return {"settings": new_values}

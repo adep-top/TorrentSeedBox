@@ -62,6 +62,9 @@
           <n-tag :type="taskStateType(task.state)" size="small" :bordered="false">
             {{ TASK_STATE_LABELS[task.state] || task.state }}
           </n-tag>
+          <n-tag v-if="task.auto_paused" type="warning" size="small" :bordered="false">
+            等待做种槽位
+          </n-tag>
           <n-tag v-if="task.active_share_count > 0" type="info" size="small" :bordered="false">
             分享 {{ task.active_share_count }}
           </n-tag>

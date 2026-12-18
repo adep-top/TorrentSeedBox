@@ -156,6 +156,7 @@
 | save_path | TEXT | 相对数据根目录路径（默认 `data/<btih>/`，实际数据目录 `<data-root>/data/<btih>/`） |
 | state | TEXT | `queued / fetching_metadata / downloading / seeding / paused / checking / error` |
 | wanted / seeding | INTEGER | 1 下载+做种 / 0 仅做种；是否允许做种 |
+| auto_paused | INTEGER | 迁移 004 新增：因 `bt.max_active_seeds` 做种槽位已满被自动暂停时为 1（等待槽位，可在释放后自动恢复）；用户手工暂停为 0 |
 | download_limit / upload_limit | INTEGER | 单任务限速字节/秒，0 跟随全局 |
 | total_size / downloaded_bytes / uploaded_bytes | INTEGER | 进度与流量 |
 | ratio | REAL | 分享率 |
@@ -190,7 +191,7 @@
 | bt.listen_port | `6881` | BT 监听端口（TCP/UDP） |
 | bt.dht / pex / lsd / upnp | `true` | 网络发现开关（容器内 UPnP 一般关闭，端口由平台声明） |
 | bt.global_download_limit / global_upload_limit | `0` | 字节/秒，0 不限 |
-| bt.max_active_downloads / max_active_seeds | `3` / `0` | 并发任务数，做种不限 |
+| bt.max_active_downloads / max_active_seeds | `3` / `0` | 活跃下载任务并发上限 / 活跃做种任务并发上限（0 不限）；做种上限超出时按加入顺序保留较早任务，较新任务引擎暂停并标记 `auto_paused=1` 排队，槽位释放或上限调整时自动恢复；手工恢复被 409 `TSB_MAX_ACTIVE_SEEDS` 拒绝 |
 | bt.seed_after_download | `true` | 下载完成自动做种 |
 | bt.min_free_space_gb | `50` | 磁盘保护阈值；低于暂停新任务并提示，不自动删数据 |
 | catalog.sync_interval_hours | `12` | 自动同步间隔（各源可覆盖） |

@@ -137,6 +137,76 @@ def test_settings_disk_threshold_active_limit_and_share_defaults(
     assert settings.db_path.is_file()
 
 
+def test_max_active_seeds_limit_enforced_and_rebalanced(
+    client: TestClient, engine: FakeTorrentEngine
+) -> None:
+    created: dict[str, int] = {}
+    for number in (101, 102, 103):
+        title = f"Seed {number}"
+        response = _post(client, "/api/tasks", {"magnet": _magnet(number), "title": title})
+        assert response.status_code == 201
+        created[title] = response.json()["task"]["id"]
+        engine.complete(_btih(number))
+
+    # 上限 2：3 个任务完成进入做种，按加入顺序保留 Seed 101/102，较新的 Seed 103 自动暂停等待槽位
+    assert _put(client, "/api/settings", {"bt.max_active_seeds": 2}).status_code == 200
+    items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert items["Seed 101"]["state"] == "seeding"
+    assert items["Seed 102"]["state"] == "seeding"
+    assert items["Seed 103"]["state"] == "paused"
+    assert items["Seed 103"]["auto_paused"] is True
+    assert items["Seed 101"]["auto_paused"] is False
+    assert engine.status(_btih(103)).state == "paused"
+    assert engine.status(_btih(101)).state == "seeding"
+
+    # 删除一个做种任务释放槽位 → 等待队列中的 Seed 103 自动恢复做种
+    delete_path = f"/api/tasks/{created['Seed 101']}"
+    deleted = client.delete(delete_path, headers=sign_headers(method="DELETE", path=delete_path))
+    assert deleted.status_code == 200
+    items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert "Seed 101" not in items
+    assert items["Seed 102"]["state"] == "seeding"
+    assert items["Seed 103"]["state"] == "seeding"
+    assert items["Seed 103"]["auto_paused"] is False
+    assert engine.status(_btih(103)).state == "seeding"
+
+    # 调低上限到 1：较新的 Seed 103 被自动暂停；手工恢复被 409 TSB_MAX_ACTIVE_SEEDS 拒绝
+    assert _put(client, "/api/settings", {"bt.max_active_seeds": 1}).status_code == 200
+    items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert items["Seed 102"]["state"] == "seeding"
+    assert items["Seed 103"]["state"] == "paused"
+    assert items["Seed 103"]["auto_paused"] is True
+
+    resume_103 = f"/api/tasks/{created['Seed 103']}/resume"
+    blocked = client.post(resume_103, headers=sign_headers(method="POST", path=resume_103))
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "TSB_MAX_ACTIVE_SEEDS"
+    assert engine.status(_btih(103)).state == "paused"
+
+    # 上限 1 时暂停正在做种的 Seed 102 → 释放槽位自动恢复 Seed 103
+    pause_102 = f"/api/tasks/{created['Seed 102']}/pause"
+    paused = client.post(pause_102, headers=sign_headers(method="POST", path=pause_102))
+    assert paused.status_code == 200
+    assert paused.json()["task"]["state"] == "paused"
+    assert paused.json()["task"]["auto_paused"] is False
+    items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert items["Seed 102"]["state"] == "paused"
+    assert items["Seed 102"]["auto_paused"] is False
+    assert items["Seed 103"]["state"] == "seeding"
+    assert items["Seed 103"]["auto_paused"] is False
+    assert engine.status(_btih(103)).state == "seeding"
+
+    # 调高到 2 并恢复 Seed 102（不超限）；再设为 0 不限，所有等待任务恢复
+    assert _put(client, "/api/settings", {"bt.max_active_seeds": 2}).status_code == 200
+    resumed = client.post(pause_102.replace("/pause", "/resume"), headers=sign_headers(method="POST", path=pause_102.replace("/pause", "/resume")))
+    assert resumed.status_code == 200
+    assert resumed.json()["task"]["state"] == "seeding"
+    items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert items["Seed 102"]["state"] == "seeding"
+    assert items["Seed 103"]["state"] == "seeding"
+    assert _put(client, "/api/settings", {"bt.max_active_seeds": 0}).status_code == 200
+
+
 def test_websocket_snapshot_requires_signature_and_streams(client: TestClient) -> None:
     created = _post(client, "/api/tasks", {"magnet": _magnet(11), "title": "WS Task"})
     assert created.status_code == 201

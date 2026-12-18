@@ -141,7 +141,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         share_service = ShareService(resolved, task_service)
         catalog_service = CatalogService(resolved)
         publish_service = PublishService(resolved)
-        settings_service = SettingsService(resolved, active_engine)
+        settings_service = SettingsService(resolved, active_engine, tasks=task_service)
         app.state.engine = active_engine
         app.state.tasks = task_service
         app.state.shares = share_service

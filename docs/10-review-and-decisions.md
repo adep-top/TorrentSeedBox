@@ -221,4 +221,11 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | fastresume 落盘与元数据持久化 | `write_resume_data(handle)` 在 2.1 不合法 → 改异步 `save_resume_data(save_info_dict)` + `pop_alerts` 匹配 `save_resume_data_alert`（按 v1 info hash 校验）→ `write_resume_data_buf(params)` 原子写 `state/<btih>.fastresume`；用 `save_info_dict` 确保 resume 含 `info` 字典；首次/再次进入 `seeding` 保存 + `close()` 保存 | 真机 fastresume 7,057 B/48 键含 `info`；重启 Hub Service 后无 peer 1.33s 由 `fetching_metadata` 恢复为 `seeding`、文件列表与 2,097,292 B 数据完整；单测覆盖成功/失败告警 |
 | D12 真实小种子测试方法 | 无公网 peer 环境下，**仅测试期间**在 TSB 容器内临时运行最小 HTTP tracker(16969) 与独立 libtorrent seeder(16882)，构造 `D12 Real Sample`（2 文件 2,097,292 B，32 KiB piece）经磁力 tracker 发现完成真实下载→做种；验证后删除容器内脚本/数据/状态并清理任务，不留生产残留 | 0.18s 完成并 `seeding`；tracker 日志 started/completed；seeder 上传 ≈2.1 MB；分享匿名页/直连 Range 206/完整 2 MiB SHA-256 `c1b153e6…` 一致；`download_count=3 traffic_bytes=2,097,356`；见 12「S4 真实种子端到端」 |
 | D13 调度周期验证方法 | 不等待 12h 墙钟：源设 `sync_interval_hours=1` 后于容器 SQLite 回拨 `last_synced_at` 模拟到期，验证真实 60s 调度 tick 自动同步与自动发布无内容变化时不重写（ETag/published_at 稳定）；随后恢复源间隔 null | 观察 12.9s 自动同步：`last_synced_at` 前进、`last_status=ok`、`count=7387`、源 ETag 与发布 ETag 均未变；见 12「D13 定时同步调度」 |
-| 剩余边界 | 公网 IPv6 外部客户端直连（Mac 无公网 IPv6 源、Hub 无 IPv6 出网；仅 NAS `[::1]:18080` 与 Hub 路径验证）与真实 TorrentShopNX 客户端拉取仍待外部环境/人工完成；`max_active_seeds` 强制与导入已有数据做种未实现 | 13 D12/D13/D10 维持 `in_progress`；不阻塞其余交付 |
+| 剩余边界 | 公网 IPv6 外部客户端直连（Mac 无公网 IPv6 源、Hub 无 IPv6 出网；仅 NAS `[::1]:18080` 与 Hub 路径验证）与真实 TorrentShopNX 客户端拉取仍待外部环境/人工完成；导入已有数据做种未实现（`max_active_seeds` 强制已在 §十四 r13 完成） | 13 D12/D13/D10 维持 `in_progress`；不阻塞其余交付 |
+
+## 十四、2026-12-19 S4 做种并发上限与 D11 最小 CLI（r13）
+
+| 事项 | 决策 / 实现 | 证据 |
+| --- | --- | --- |
+| S4 `bt.max_active_seeds` 强制 | `tasks` 迁移 `004_seed_queue` 增加 `auto_paused`；`TaskService` 按加入顺序保留较早做种任务，超出上限自动暂停较新任务并标记 `auto_paused=1`，暂停/删除/恢复/上限调整与启动恢复时按槽位自动恢复排队任务；手工恢复已完成任务且槽位满返回 409 `TSB_MAX_ACTIVE_SEEDS`；`SettingsService` 修改该项立即热重排；任务视图返回 `auto_paused`，前端显示「等待做种槽位」 | 单测 **73 passed**；生产 `r13`（`sha256:e1fe78b7…`，rev33 / desiredRevision34）真机双种子实测：上限 1 时较新任务自动暂停、手工恢复 409、调高到 2 自动恢复、调低到 1 再次暂停、删除活跃任务自动接替；`max_active_seeds` 恢复 0、任务/分享与 NAS data/state 清空；见 12「S4 做种并发上限」 |
+| D11 最小 CLI | adep 本地提交 `86ac8548`（未 push）：`adep services list/status/deploy/logs`；`deploy --image` 克隆最新 Release 其余配置声明新镜像并部署，`--wait` 轮询 `running`（失败/超时非零退出），`logs` 支持 `--tail`/`--after-seq`；控制台面板后置 Phase 2（07 Phase 2 第 9 项） | 单测 23 passed + typecheck/oxlint/validate:docs/validate:arch 通过；真机生产只读与 `deploy --wait` 11.4s、`--image --wait` 1.04s 达 `running`；见 12「D11 最小 CLI」 |
