@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Iterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -25,6 +27,7 @@ from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
 from .errors import ApiError
 from .publish import PublishService
+from .settings import SettingsService
 from .shares import ShareService
 from .tasks import TaskService
 from .web.share import render_landing_page, render_share_page, safe_direct_base_for_page
@@ -125,11 +128,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         share_service = ShareService(resolved, task_service)
         catalog_service = CatalogService(resolved)
         publish_service = PublishService(resolved)
+        settings_service = SettingsService(resolved, active_engine)
         app.state.engine = active_engine
         app.state.tasks = task_service
         app.state.shares = share_service
         app.state.catalog = catalog_service
         app.state.publish = publish_service
+        app.state.settings_service = settings_service
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         if engine is None:
@@ -455,6 +460,19 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             service, lang=lang, file_name=file_name, token=token, token_route=True, request=request
         )
 
+    # —— 可热生效设置（S6 / S4 增强） ——
+
+    @app.get("/api/settings")
+    def api_get_settings(request: Request) -> dict[str, Any]:
+        service: SettingsService = request.app.state.settings_service
+        return {"settings": service.get_settings()}
+
+    @app.put("/api/settings")
+    async def api_put_settings(request: Request) -> dict[str, Any]:
+        service: SettingsService = request.app.state.settings_service
+        payload = await _json_body(request)
+        return service.update_settings(payload)
+
     # —— 系统统计（最小） ——
 
     @app.get("/api/system/stats")
@@ -464,9 +482,79 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     # —— 页面与公开分享 ——
 
+    def _index_html() -> str | None:
+        index_path = resolved.frontend_dir / "index.html"
+        if not index_path.is_file():
+            return None
+        try:
+            return index_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+
     @app.get("/", response_class=HTMLResponse)
     def landing_page() -> HTMLResponse:
+        index = _index_html()
+        if index is not None:
+            return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
         return HTMLResponse(render_landing_page(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/{asset_path:path}")
+    def static_asset(asset_path: str) -> Response:
+        assets_dir = (resolved.frontend_dir / "assets").resolve(strict=False)
+        candidate = (assets_dir / asset_path).resolve(strict=False)
+        if candidate != assets_dir and assets_dir not in candidate.parents:
+            raise ApiError(404, "TSB_NOT_FOUND", "静态资源不存在")
+        if not candidate.is_file():
+            raise ApiError(404, "TSB_NOT_FOUND", "静态资源不存在")
+        suffix = candidate.suffix.lower()
+        media_type = {
+            ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".woff2": "font/woff2",
+            ".woff": "font/woff",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".ico": "image/x-icon",
+            ".map": "application/json; charset=utf-8",
+        }.get(suffix) or (mimetypes.guess_type(candidate.name)[0] or "application/octet-stream")
+        return Response(
+            content=candidate.read_bytes(),
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    def _spa_index() -> HTMLResponse:
+        index = _index_html()
+        if index is None:
+            raise ApiError(404, "TSB_NOT_FOUND", "前端页面尚未构建")
+        return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/games", response_class=HTMLResponse)
+    def spa_games() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/tasks", response_class=HTMLResponse)
+    def spa_tasks() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/shares", response_class=HTMLResponse)
+    def spa_shares() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/sources", response_class=HTMLResponse)
+    def spa_sources() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/publish", response_class=HTMLResponse)
+    def spa_publish() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def spa_settings() -> HTMLResponse:
+        return _spa_index()
 
     @app.get("/s/{token}", response_class=HTMLResponse)
     def share_page(token: str, request: Request) -> HTMLResponse:
@@ -496,9 +584,11 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             return Response(
                 content=b"", status_code=plan.status, headers=plan.headers, media_type=None
             )
+        download_limit = share_service.global_download_limit()
 
         def stream() -> Iterator[bytes]:
             sent = 0
+            started_at = time.monotonic()
             try:
                 with plan.path.open("rb") as handle:
                     handle.seek(plan.start)
@@ -509,6 +599,11 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                             break
                         sent += len(chunk)
                         remaining -= len(chunk)
+                        if download_limit > 0:
+                            expected = sent / download_limit
+                            elapsed = time.monotonic() - started_at
+                            if expected > elapsed:
+                                time.sleep(expected - elapsed)
                         yield chunk
             finally:
                 share_service.record_traffic(plan.share_id, sent)
@@ -524,5 +619,105 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.head("/s/{token}/{raw_path:path}")
     def head_download_file(token: str, raw_path: str, request: Request) -> Response:
         return _download(token, raw_path, request, head_only=True)
+
+    # —— WebSocket 实时快照（S6）：每 1 秒推送任务/系统/目录摘要 ——
+
+    def _ws_snapshot() -> dict[str, Any]:
+        task_service: TaskService = app.state.tasks
+        try:
+            tasks = task_service.list_tasks()
+        except Exception:
+            tasks = []
+        try:
+            system = task_service.system_stats()
+        except Exception:
+            system = {}
+        sources: list[dict[str, Any]] = []
+        catalog_meta: dict[str, Any] | None = None
+        conn = connect(resolved.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT id, name, last_status, last_synced_at, last_count, last_error "
+                "FROM catalog_sources ORDER BY priority ASC, id ASC"
+            ).fetchall()
+            sources = [dict(row) for row in rows]
+            meta = conn.execute(
+                "SELECT catalog_version, built_at, item_count FROM catalog_meta WHERE id = 1"
+            ).fetchone()
+            if meta is not None:
+                catalog_meta = dict(meta)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return {
+            "type": "snapshot",
+            "ts": int(time.time()),
+            "system": system,
+            "tasks": tasks,
+            "catalog": {"meta": catalog_meta, "sources": sources},
+        }
+
+    @app.websocket("/api/ws")
+    async def api_ws(websocket: WebSocket) -> None:
+        raw_path = websocket.scope.get("raw_path")
+        if isinstance(raw_path, (bytes, bytearray)) and raw_path:
+            path_value = bytes(raw_path).decode("latin-1")
+        else:
+            path_value = str(websocket.scope.get("path") or "/")
+        raw_query = websocket.scope.get("query_string") or b""
+        target = (
+            f"{path_value}?{bytes(raw_query).decode('latin-1')}"
+            if isinstance(raw_query, (bytes, bytearray)) and raw_query
+            else path_value
+        )
+        try:
+            verify_gateway_request(
+                method="GET",
+                path_with_query=target,
+                headers=websocket.headers,
+                secret=resolved.gateway_secret,
+                max_skew_sec=resolved.gateway_max_skew_sec,
+            )
+        except ApiError:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+
+        async def sender() -> None:
+            try:
+                while True:
+                    snapshot = await asyncio.to_thread(_ws_snapshot)
+                    await websocket.send_json(snapshot)
+                    await asyncio.sleep(1.0)
+            except (WebSocketDisconnect, RuntimeError):
+                return
+
+        async def receiver() -> None:
+            try:
+                while True:
+                    await websocket.receive_text()
+            except Exception:
+                return
+
+        send_task = asyncio.create_task(sender())
+        recv_task = asyncio.create_task(receiver())
+        try:
+            done, pending = await asyncio.wait(
+                {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except BaseException:
+                    pass
+        except BaseException:
+            pass
+        finally:
+            for task in (send_task, recv_task):
+                if not task.done():
+                    task.cancel()
 
     return app

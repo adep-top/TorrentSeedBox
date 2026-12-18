@@ -14,3 +14,8 @@ state
 .DS_Store
 **/._*
 **/__pycache__
+web/node_modules
+web/dist
+web/.vite
+web/bun.lock
+web/package-lock.json

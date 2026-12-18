@@ -1,6 +1,6 @@
 # TorrentSeedBox Service
 
-当前进度：**S1 骨架与网关签名、M1 最小切片（S4 最小 + S5 最小 + 最小页面）、M2（S2 目录上游与聚合 + S3 目录发布）均已实现并真机联调（2026-12-19，生产镜像 `r6`）**。已实现 FastAPI、配置加载、SQLite 初始化/迁移（001+002）、Hub 网关签名校验、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 短签名、独立分享页、libtorrent 任务引擎（magnet/状态机/暂停/恢复/重校验/删除/fastresume/重启恢复）、分享（令牌/过期/限次/撤销/Range/HEAD/If-Range/流量统计）、`/` 最小管理页、多上游目录同步/聚合/FTS 搜索（`app/catalog.py`）与 TorrentShopNX 兼容目录发布/ETag/304/墓碑/令牌前缀（`app/publish.py`）。生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r6`，NAS `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json`。待验证：真实小种子互传做种与公网 IPv6 直连下载（D12/D10）、真实 TorrentShopNX 客户端与 12h 周期同步（D13）；S6 完整 SPA 与 S4/S5 增强见 `../docs/07-roadmap.md`。
+当前进度：**S1 骨架与网关签名、M1 最小切片、M2（S2 目录聚合 + S3 目录发布）、S6 完整 Vue 3 SPA（目录/任务/分享/上游源/目录发布/设置 + WebSocket 1s 实时 + `/api/settings` 热应用）均已实现并真机联调（2026-12-19，生产镜像 `r8`）**。已实现 FastAPI、配置、SQLite 迁移（001+002）、网关签名校验、`/api/me`、`/healthz`、libtorrent 任务引擎、分享、目录同步/聚合/发布、可热生效设置、`/api/ws`、SPA 静态托管与存储；生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r8`，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布目录。待验证：真实小种子互传做种与公网 IPv6 直连下载（D12/D10）、真实 TorrentShopNX 客户端与 12h 周期同步（D13）、真实 Hub OAuth 浏览器登录闭环与分享密码/限速实测（D14）；见 `../docs/07-roadmap.md` 与 `../docs/13-verification-debt.md`。
 
 当前进度：**S1 骨架与网关签名真机联调验收（2026-12-19）；M1 最小切片（S4 最小 + S5 最小 + 最小页面）代码与真机冒烟完成（2026-12-19，镜像 r4）**。已实现 FastAPI、配置加载、SQLite 初始化/迁移、Hub 网关签名校验、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 短签名、独立分享页、libtorrent 任务引擎（magnet/状态机/暂停/恢复/重校验/删除/fastresume/重启恢复）、分享（令牌/过期/限次/撤销/Range/HEAD/If-Range/流量统计）与 `/` 最小管理页。生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（最新镜像 `adep/torrentseedbox:r4`，NAS `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）。待验证：真实小种子互传做种与公网 IPv6 直连下载；S2/S3/S6 与 S4/S5 增强见 `../docs/07-roadmap.md`。
 
@@ -10,12 +10,14 @@
 - `app/auth.py`：Hub 网关签名（`/api/*`，HMAC-SHA256 + 时间窗）与直连基地址短签名（`X-Adep-Direct-*`，失败静默忽略）。
 - `app/db.py` + `app/migrations/001_init.sql`、`002_catalog.sql`：SQLite（WAL）初始化与迁移；业务表见 `../docs/04-data-model.md`（002 新增 games.lang/raw_json、catalog_meta.content_hash、published_catalogs(lang) 唯一索引、published_topics）。
 - `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表、fastresume、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
+- `app/settings.py`：`/api/settings` 可热生效设置（全局下载/上传限速、磁盘阈值、做种开关、活跃下载上限、同步间隔、分享默认有效期/全局限速）校验读写与引擎全局限速热应用。
+- `web/`：Vue 3 + Vite + Naive UI 前端源码（六页面 + WebSocket 实时 + 移动端适配；`bunfig.toml` npmmirror；本地 `bun install && bun run build` 产出 `dist/`，Dockerfile 两阶段自动构建到 `/app/static`）。
 - `app/catalog.py`：目录上游源 CRUD/校验（`json_url`/`local_file`、镜像、条件请求、headers 掩码）、抓取/解析/坏条与重复计数、同源/跨源去重合并与稳定 `exported_topic_id`、事务重建 `games`+FTS5、搜索/筛选/分页/详情；`sync_due_sources` 供后台调度。
 - `app/publish.py`：按语言流式导出整包与 diff（临时文件原子替换、强 ETag/304/HEAD/IMS、墓碑增删、内容未变不改 ETag）、发布配置/预览/令牌轮换、公开 `/catalog` 与 `/c/{token}` 服务（语言/文件名白名单拒绝穿越）。
 - `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 预留、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、`system_stats`）。
 - `app/shares.py`：分享链接（创建/撤销/过期/限次）、文件列表（引擎元数据/目录扫描回退）、路径安全校验、Range/206/416/HEAD/If-Range、下载次数与流量统计、动态 `direct_url`（`X-Adep-Direct-Base` 短签名）。
 - `app/web/share.py`：`/` 最小管理页（内联 JS/CSS，磁力输入、2s 轮询进度、暂停/恢复/重校验/删除、创建/撤销分享；不依赖 SPA `/assets/*`）与 `/s/{token}` 独立分享页（进度、文件列表与直连/相对下载链接）。
-- `app/main.py`：FastAPI 应用工厂 `create_app(settings, engine=None)` 与 `app = create_app()`（uvicorn 入口）；生命周期初始化数据库、构造引擎/目录/发布服务、恢复任务、启动后台定时同步调度（真实进程，60s tick，启动即检查到期源），退出时保存 fastresume；安装访问日志令牌脱敏过滤器（`/c/{token}`、`/s/{token}` → `<redacted>`）。
+- `app/main.py`：FastAPI 应用工厂 `create_app(settings, engine=None)` 与 `app = create_app()`（uvicorn 入口）；生命周期初始化数据库、构造引擎/目录/发布/设置服务、恢复任务、启动后台定时同步调度（真实进程，60s tick，启动即检查到期源），退出时保存 fastresume；`/api/settings`、`/api/ws`（网关签名鉴权，1s snapshot）、`/assets/*` 静态托管（长缓存 immutable）与 SPA 路由；分享下载按全局限速节流；安装访问日志令牌脱敏过滤器（`/c/{token}`、`/s/{token}` → `<redacted>`）。
 
 ## 配置（环境变量）
 
@@ -36,7 +38,7 @@ max_skew_sec = 60
 public_base_url = "https://box.adep.top"
 ```
 
-## 接口（S1 + M1 + S2 + S3）
+## 接口（S1 + M1 + S2 + S3 + S6）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
@@ -67,7 +69,10 @@ public_base_url = "https://box.adep.top"
 | POST | `/api/publish/access-token/rotate` | Hub 网关签名 | 轮换目录访问令牌（旧令牌立即失效） |
 | GET/HEAD | `/catalog/{lang}/{FileName}_catalog.json`、`/catalog/{lang}/catalog_diff.json` | 公开 | 已发布目录整包/增量；支持 `If-None-Match`→304、`If-Modified-Since`、ETag、Last-Modified、Cache-Control no-cache；不 gzip；非法语言/文件名/未发布 404；开启令牌后 `/catalog` 404 |
 | GET/HEAD | `/c/{token}/{lang}/{FileName}_catalog.json`、`/c/{token}/{lang}/catalog_diff.json` | 公开（令牌） | 令牌前缀目录地址；令牌错误/缺失/旧令牌 404 |
-| GET | `/` | 公开 HTML（写操作经 Hub 登录） | 最小管理页（M1）：磁力添加、进度轮询、任务操作、创建/撤销分享 |
+| GET/PUT | `/api/settings` | Hub 网关签名 | 可热生效设置读写（`bt.global_download_limit/upload_limit`、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`）；返回 `{"settings":{...}}`；全局限速立即应用到 libtorrent，未知键/越界 400 |
+| WS | `/api/ws` | Hub 网关签名头 | 每 1 秒推送 `{type:"snapshot",ts,system,tasks,catalog:{meta,sources}}`；未授权关闭 1008 |
+| GET | `/assets/{path}` | 公开 | SPA 构建产物（JS/CSS 等），`Cache-Control: public, max-age=31536000, immutable`；路径穿越拒绝；未命中 404；仅 GET |
+| GET | `/`、`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` | 公开 HTML（登录由 Hub 网关负责） | S6 Vue 3 SPA `index.html`；无构建产物时 `/` 回退 M1 最小管理页；公开分享页 `/s/{token}` 保持独立 HTML |
 
 - `/api/*` 全部经 Hub 网关签名校验：`METHOD\nPATH\nX-Adep-User-Id\nX-Adep-Ts` 的 HMAC-SHA256 与 `X-Adep-Signature` 一致，且 `X-Adep-Ts` 在 ±`gateway_max_skew_sec` 内；签名路径为 origin-form `pathname + search`；缺失/伪造/过期返回 `401 {"error":{"code":"...","message":"..."}}`。
 - 直连基地址短签名使用同一密钥：`HMAC-SHA256(secret, "direct-base\n" + base + "\n" + ts)`；失败或缺失时静默忽略，页面用相对链接。直连 18080（无网关头）不会信任客户端伪造头。
@@ -77,7 +82,7 @@ public_base_url = "https://box.adep.top"
 
 ```bash
 cd service
-python -m pytest   # 2026-12-19：62 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源）
+python -m pytest   # 2026-12-19：66 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源；WebSocket/设置/SPA 后端测试见 test_settings_ws_spa.py）
 # 或：uv venv && uv pip install -e '.[dev]' && .venv/bin/pytest
 ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
   uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --workers 1
@@ -89,7 +94,7 @@ ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
 
 ## 构建
 
-构建上下文为 `service/`，由 Hub `POST /api/v1/projects/:projectId/builds`（`imageRef=adep/torrentseedbox:rN`）经 Agent 构建流构建；D9 结论：基础镜像 `python:3.11-slim-bookworm`、pip 固定清华源（已在 Dockerfile 设置）；前端 builder（`oven/bun:1.3.14-alpine`）在 S6 接入。
+构建上下文为 `service/`（含 `app/` 与 `web/`，打包时排除 `web/node_modules`、`web/dist`、`bun.lock`），由 Hub `POST /api/v1/projects/:projectId/builds`（`imageRef=adep/torrentseedbox:rN`）经 Agent 构建流构建；D9 结论：Python 阶段基础镜像 `python:3.11-slim-bookworm`、pip 固定清华源；Dockerfile 两阶段：`oven/bun:1.3.14-alpine AS web-builder` 用 npmmirror（`web/bunfig.toml`）安装依赖并 `bun run build`，产物拷贝到 `/app/static`。本地前端开发：`cd web && bun install && bun run build`（或 `bun run dev` 代理到本机 8080）。当前生产镜像 `r8`（`sha256:52ee4d4ad4b24db2b61fe1ba95ac013ac58779fe84b3caf9f5f6994257f1515d`）。
 
 - **构建权限注意（2026-12-19 实测）**：Agent classic builder 下构建上下文目录可能以 0700 进入镜像，Dockerfile 必须在 `COPY` 后对非 root 用户目录显式 `chmod -R a+rX`（已对 `/app/app` 处理；否则 uid 10001 运行时报 `PermissionError`）。
 - **部署声明**：`ports` 同时声明 `http`（8080、protocol `http`、`exposure=hub_http`，供 `box.adep.top` 网关）与 `direct`（8080、protocol `http`、`exposure=ipv6_direct`、`publicPort=18080`，供 IPv6 直连）；`volumes` 挂载 `/var/lib/torrentseedbox`；`secretRefs: ["ADEP_GATEWAY_SECRET"]`；`healthcheck: {httpGet: "/healthz", intervalSec: 5}`。

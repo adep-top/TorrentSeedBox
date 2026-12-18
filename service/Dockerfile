@@ -1,5 +1,13 @@
-# TorrentSeedBox Service（Phase 1 S1 骨架；部署在 adep Agent 托管的 NAS Volume）
-# 基础镜像/依赖源按 D9 实测：python:3.11-slim-bookworm + 清华 pip 源（默认 PyPI files.pythonhosted.org 在 NAS 超时）。
+# TorrentSeedBox Service（Phase 1 S1–S3 + S6 前端；部署在 adep Agent 托管的 NAS Volume）
+# 基础镜像/依赖源按 D9 实测：python:3.11-slim-bookworm + 清华 pip 源（默认 PyPI files.pythonhosted.org 在 NAS 超时）；
+# 前端 builder 复用 NAS 本地已有的 oven/bun:1.3.14-alpine，npm 走 npmmirror（web/bunfig.toml）。
+FROM oven/bun:1.3.14-alpine AS web-builder
+WORKDIR /web
+COPY web/package.json web/bunfig.toml ./
+RUN bun install
+COPY web/ ./
+RUN bun run build
+
 FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -21,8 +29,9 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-# Agent 构建上下文解包/转发可能保留 0700，显式保证非 root 运行用户（uid 10001）可读源码。
-RUN chmod -R a+rX /app/app
+COPY --from=web-builder /web/dist ./static
+# Agent 构建上下文解包/转发可能保留 0700，显式保证非 root 运行用户（uid 10001）可读源码与前端产物。
+RUN chmod -R a+rX /app/app /app/static
 
 USER 10001:10001
 EXPOSE 8080

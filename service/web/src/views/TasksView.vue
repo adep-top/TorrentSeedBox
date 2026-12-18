@@ -1,0 +1,372 @@
+<template>
+  <div>
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">任务</h1>
+        <p class="page-sub">下载 / 做种任务实时状态（WebSocket 每秒刷新，断线自动回退轮询）</p>
+      </div>
+      <div class="toolbar">
+        <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
+      </div>
+    </div>
+
+    <div class="stat-grid">
+      <div class="stat-card">
+        <div class="stat-value">{{ fmtRate(system.dl_rate) }}</div>
+        <div class="stat-label">下载速率</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ fmtRate(system.ul_rate) }}</div>
+        <div class="stat-label">上传速率</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ fmtBytes(system.free_space) }}</div>
+        <div class="stat-label">数据卷剩余空间</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ system.engine_ready ? '就绪' : '不可用' }}</div>
+        <div class="stat-label">引擎 · 监听端口 {{ system.listen_port || '—' }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ tasks.length }}</div>
+        <div class="stat-label">任务总数 · 做种 {{ system.task_counts && system.task_counts.seeding ? system.task_counts.seeding : 0 }}</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">添加磁力任务</h2>
+      <div class="form-grid">
+        <div class="form-row full">
+          <span class="form-label">磁力链接（magnet:?xt=urn:btih:...）</span>
+          <n-input v-model:value="magnet" type="textarea" :rows="2" placeholder="粘贴磁力链接" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">标题（可选）</span>
+          <n-input v-model:value="title" placeholder="留空则元数据就绪后使用种子名" />
+        </div>
+        <div class="form-row" style="justify-content: flex-end">
+          <span class="form-label">&nbsp;</span>
+          <n-button type="primary" :loading="adding" @click="addMagnet">添加任务</n-button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="tasks.length === 0 && !loading" class="empty">
+      暂无任务，可在「游戏目录」选择游戏或上方粘贴磁力创建。
+    </div>
+
+    <div v-for="task in tasks" :key="task.id" class="task-card">
+      <div class="task-head">
+        <div class="task-title">{{ task.title || task.btih }}</div>
+        <div class="tag-row">
+          <n-tag :type="taskStateType(task.state)" size="small" :bordered="false">
+            {{ TASK_STATE_LABELS[task.state] || task.state }}
+          </n-tag>
+          <n-tag v-if="task.active_share_count > 0" type="info" size="small" :bordered="false">
+            分享 {{ task.active_share_count }}
+          </n-tag>
+          <n-tag v-if="!task.seeding" size="small" :bordered="false">仅下载</n-tag>
+        </div>
+      </div>
+      <div class="task-progress">
+        <n-progress
+          type="line"
+          :percentage="Math.round((task.progress || 0) * 1000) / 10"
+          :height="8"
+          :show-indicator="false"
+          :status="task.state === 'seeding' ? 'success' : task.state === 'error' ? 'error' : undefined"
+        />
+      </div>
+      <div class="meta-row">
+        <span>{{ fmtPct(task.progress) }} · {{ fmtBytes(task.downloaded_bytes) }} / {{ fmtBytes(task.total_size) }}</span>
+        <span>↓ {{ fmtRate(task.dl_rate) }}</span>
+        <span>↑ {{ fmtRate(task.ul_rate) }}</span>
+        <span>分享率 {{ Number(task.ratio || 0).toFixed(2) }}</span>
+        <span>Peers {{ task.num_peers }} / Seeds {{ task.num_seeds }}</span>
+        <span v-if="task.download_limit || task.upload_limit">
+          限速 {{ task.download_limit ? fmtRate(task.download_limit) : '不限' }} / {{ task.upload_limit ? fmtRate(task.upload_limit) : '不限' }}
+        </span>
+        <span>添加于 {{ fmtTime(task.added_at) }}</span>
+      </div>
+      <div v-if="task.error" class="error-text" style="margin-top: 6px">{{ task.error }}</div>
+      <div class="actions-row">
+        <n-button v-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
+        <n-button v-else size="small" secondary @click="action(task, 'pause')">暂停</n-button>
+        <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
+        <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
+        <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
+        <n-button size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
+        <span class="muted mono">{{ task.btih }}</span>
+      </div>
+    </div>
+
+    <n-modal v-model:show="limitShow" preset="card" title="任务限速与做种" style="width: 480px; max-width: 94vw">
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">下载限速（KiB/s，0 = 跟随全局）</span>
+          <n-input-number v-model:value="limitForm.downloadKiB" :min="0" :show-button="false" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">上传限速（KiB/s，0 = 跟随全局）</span>
+          <n-input-number v-model:value="limitForm.uploadKiB" :min="0" :show-button="false" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">允许做种</span>
+          <n-switch v-model:value="limitForm.seeding" />
+        </div>
+      </div>
+      <div class="actions-row" style="margin-top: 16px">
+        <n-button type="primary" :loading="savingLimits" @click="saveLimits">保存</n-button>
+        <n-button @click="limitShow = false">取消</n-button>
+      </div>
+    </n-modal>
+
+    <n-modal v-model:show="shareShow" preset="card" title="创建分享" style="width: 600px; max-width: 94vw">
+      <template v-if="!shareResult">
+        <p class="muted" style="margin-top: 0">任务：{{ shareTarget && shareTarget.title }}</p>
+        <div class="form-grid">
+          <div class="form-row">
+            <span class="form-label">有效天数（0 = 永久；留空使用系统默认）</span>
+            <n-input-number v-model:value="shareForm.expires" :min="0" :max="3650" :show-button="false" />
+          </div>
+          <div class="form-row">
+            <span class="form-label">最大下载次数（留空不限）</span>
+            <n-input-number v-model:value="shareForm.maxDownloads" :min="1" :show-button="false" placeholder="不限" clearable />
+          </div>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button type="primary" :loading="sharing" @click="createShare">创建分享</n-button>
+          <n-button @click="shareShow = false">取消</n-button>
+        </div>
+      </template>
+      <template v-else>
+        <n-tag type="success" size="small" :bordered="false">分享已创建</n-tag>
+        <div class="form-label" style="margin-top: 12px">稳定分享页</div>
+        <div class="url-row">
+          <a :href="shareResult.page_url" target="_blank" rel="noopener">{{ shareResult.page_url }}</a>
+          <n-button size="small" @click="copy(shareResult.page_url)">复制</n-button>
+        </div>
+        <div class="form-label" style="margin-top: 10px">IPv6 直连地址（当前请求可用时）</div>
+        <div class="url-row">
+          <template v-if="shareResult.direct_url">
+            <a :href="shareResult.direct_url" target="_blank" rel="noopener">{{ shareResult.direct_url }}</a>
+            <n-button size="small" @click="copy(shareResult.direct_url)">复制</n-button>
+          </template>
+          <span v-else class="muted">无有效直连基地址（Hub 网关会按节点最新 IPv6 动态给出）</span>
+        </div>
+        <div class="meta-row" style="margin-top: 10px">
+          <span>令牌：<code>{{ shareResult.token }}</code></span>
+          <span>状态：{{ shareResult.status }}</span>
+          <span>{{ shareResult.expires_at ? `到期 ${fmtTime(shareResult.expires_at)}` : '永久有效' }}</span>
+          <span>{{ shareResult.max_downloads ? `限 ${shareResult.max_downloads} 次` : '不限次数' }}</span>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button type="primary" @click="shareShow = false">完成</n-button>
+          <n-button secondary @click="shareResult = null">再创建一个</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <n-modal v-model:show="deleteShow" preset="card" title="删除任务" style="width: 460px; max-width: 94vw">
+      <p style="margin-top: 0">确认删除任务「{{ deleteTarget && deleteTarget.title }}」？相关分享链接会同时失效。</p>
+      <n-checkbox v-model:checked="deleteData">同时删除已下载的数据文件（不可恢复）</n-checkbox>
+      <div class="actions-row" style="margin-top: 16px">
+        <n-button type="error" :loading="deleting" @click="confirmDelete">确认删除</n-button>
+        <n-button @click="deleteShow = false">取消</n-button>
+      </div>
+    </n-modal>
+  </div>
+</template>
+
+<script setup>
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  TASK_STATE_LABELS,
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  copyText,
+  fmtBytes,
+  fmtPct,
+  fmtRate,
+  fmtTime,
+  taskStateType,
+} from '../api'
+import { message } from '../ui'
+import { live } from '../ws'
+
+const tasks = ref([])
+const system = ref({})
+const loading = ref(false)
+const adding = ref(false)
+const magnet = ref('')
+const title = ref('')
+
+const limitShow = ref(false)
+const limitTarget = ref(null)
+const savingLimits = ref(false)
+const limitForm = reactive({ downloadKiB: 0, uploadKiB: 0, seeding: true })
+
+const shareShow = ref(false)
+const shareTarget = ref(null)
+const sharing = ref(false)
+const shareResult = ref(null)
+const shareForm = reactive({ expires: 0, maxDownloads: null })
+
+const deleteShow = ref(false)
+const deleteTarget = ref(null)
+const deleteData = ref(false)
+const deleting = ref(false)
+
+let pollTimer = null
+
+async function load(silent = false) {
+  if (!silent) loading.value = true
+  try {
+    const [list, stats] = await Promise.all([apiGet('/api/tasks'), apiGet('/api/system/stats')])
+    tasks.value = list.items || []
+    system.value = stats || {}
+  } catch (cause) {
+    if (!silent && cause.status !== 401) message.error(cause.message || '加载任务失败')
+  } finally {
+    if (!silent) loading.value = false
+  }
+}
+
+async function addMagnet() {
+  if (!magnet.value.trim()) {
+    message.warning('请填写磁力链接')
+    return
+  }
+  adding.value = true
+  try {
+    const body = { magnet: magnet.value.trim() }
+    if (title.value.trim()) body.title = title.value.trim()
+    const result = await apiPost('/api/tasks', body)
+    const task = result.task
+    message.success(result.duplicate ? `任务已存在（#${task.id}）` : `任务已创建（#${task.id}）`)
+    magnet.value = ''
+    title.value = ''
+    await load()
+  } catch (cause) {
+    message.error(cause.message || '添加任务失败')
+  } finally {
+    adding.value = false
+  }
+}
+
+async function action(task, name) {
+  try {
+    await apiPost(`/api/tasks/${task.id}/${name}`, {})
+    message.success('已提交操作')
+    await load(true)
+  } catch (cause) {
+    message.error(cause.message || '操作失败')
+  }
+}
+
+function openLimits(task) {
+  limitTarget.value = task
+  limitForm.downloadKiB = Math.round((task.download_limit || 0) / 1024)
+  limitForm.uploadKiB = Math.round((task.upload_limit || 0) / 1024)
+  limitForm.seeding = Boolean(task.seeding)
+  limitShow.value = true
+}
+
+async function saveLimits() {
+  if (!limitTarget.value) return
+  savingLimits.value = true
+  try {
+    const body = {
+      download_limit: Math.max(0, Math.round(Number(limitForm.downloadKiB || 0) * 1024)),
+      upload_limit: Math.max(0, Math.round(Number(limitForm.uploadKiB || 0) * 1024)),
+      seeding: Boolean(limitForm.seeding),
+    }
+    await apiPatch(`/api/tasks/${limitTarget.value.id}`, body)
+    message.success('已保存')
+    limitShow.value = false
+    await load(true)
+  } catch (cause) {
+    message.error(cause.message || '保存失败')
+  } finally {
+    savingLimits.value = false
+  }
+}
+
+function openShare(task) {
+  shareTarget.value = task
+  shareForm.expires = 0
+  shareForm.maxDownloads = null
+  shareResult.value = null
+  shareShow.value = true
+}
+
+async function createShare() {
+  if (!shareTarget.value) return
+  sharing.value = true
+  try {
+    const body = {}
+    if (shareForm.expires !== null && shareForm.expires !== undefined) {
+      body.expires_in_days = Number(shareForm.expires)
+    }
+    if (shareForm.maxDownloads !== null && shareForm.maxDownloads !== undefined && Number(shareForm.maxDownloads) > 0) {
+      body.max_downloads = Number(shareForm.maxDownloads)
+    }
+    shareResult.value = await apiPost(`/api/tasks/${shareTarget.value.id}/share`, body)
+    message.success('分享已创建')
+    await load(true)
+  } catch (cause) {
+    message.error(cause.message || '创建分享失败')
+  } finally {
+    sharing.value = false
+  }
+}
+
+function openDelete(task) {
+  deleteTarget.value = task
+  deleteData.value = false
+  deleteShow.value = true
+}
+
+async function confirmDelete() {
+  if (!deleteTarget.value) return
+  deleting.value = true
+  try {
+    await apiDelete(`/api/tasks/${deleteTarget.value.id}?delete_data=${deleteData.value ? 'true' : 'false'}`)
+    message.success('任务已删除')
+    deleteShow.value = false
+    await load(true)
+  } catch (cause) {
+    message.error(cause.message || '删除失败')
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function copy(text) {
+  const ok = await copyText(text)
+  if (ok) message.success('已复制')
+  else message.warning('复制失败，请手动复制')
+}
+
+watch(
+  () => live.snapshot,
+  (snapshot) => {
+    if (!snapshot) return
+    tasks.value = Array.isArray(snapshot.tasks) ? snapshot.tasks : []
+    if (snapshot.system) system.value = snapshot.system
+  }
+)
+
+onMounted(() => {
+  load()
+  pollTimer = setInterval(() => {
+    if (!live.connected) load(true)
+  }, 4000)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer) clearInterval(pollTimer)
+})
+</script>

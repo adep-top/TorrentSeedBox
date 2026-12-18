@@ -1,0 +1,5 @@
+node_modules
+dist
+.vite
+bun.lock
+package-lock.json

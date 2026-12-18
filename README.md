@@ -10,7 +10,7 @@
 
 > 当前状态（2026-12-19 审查 v3）：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 双线并行进行中**。
 > - **平台线 1a**：单元 A–R 已实现（Hub `nodes`/`services`/`builds`/`volumes`/HTTP 网关、`@adep/agent` 隧道/Docker 适配/对账/构建/日志/卷等），详细证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)；**带 P0 验证债**（共享密钥注入+签名、公开分享页资源、healthcheck+生命周期、真实 NAS 冒烟、NAS 构建依赖源实测），见 [docs/13-verification-debt.md](docs/13-verification-debt.md)。单元 S（BT TCP 16881 中转）降级为实验项，移出 Phase 1 验收。
-> - **业务线 1b**：**S1 骨架与网关签名真机联调验收、M1 最小切片（S4 最小 + S5 最小 + 最小页面）真机冒烟、M2（S2 目录上游与聚合 + S3 目录发布）真机联调均已完成（2026-12-19）**。生产镜像 `adep/torrentseedbox:r6`（Hub 项目 `torrentseedbox` / Service `torrentseedbox`，Volume `/vol1/adep/volumes/torrentseedbox-data`，`https://box.adep.top` 网关 + 宿主 18080 直连）；已配置真实 `Gitea zh_hans` 上游源（同步 7,387 条）并自动发布 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json` 与 `catalog_diff.json`（整包 19.5 MB，公网 46.14s，ETag/304、SHA-256 校验一致；令牌前缀与路径穿越防护已验证；访问日志令牌脱敏）。单测 **62 passed**。**剩余**：M1 真实小种子互传做种与公网 IPv6 直连下载实测（D12/D10）、真实 TorrentShopNX 客户端拉取与 12h 周期同步实测（D13）、S4/S5 增强、M3 的 S6 完整 Vue 3 SPA 与 1c 十条全过；源码落本仓 `service/`，证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)。
+> - **业务线 1b**：**S1 真机联调、M1 最小切片、M2（S2 目录聚合 + S3 目录发布）、S6 完整 Vue 3 SPA（目录/任务/分享/上游源/目录发布/设置 + WebSocket 1s 实时 + 设置热应用）均已落地并真机验证（2026-12-19）**。生产镜像 `adep/torrentseedbox:r8`（Hub 项目 `torrentseedbox` / Service `torrentseedbox`，Volume `/vol1/adep/volumes/torrentseedbox-data`，`https://box.adep.top` 网关 + 宿主 18080 直连）；已配置真实 `Gitea zh_hans` 上游源（7,387 条）并发布 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json`（19.5 MB，公网 46.14s，ETag/304 校验一致）；SPA `/assets/*` 匿名长缓存，`wss://box.adep.top/api/ws` 1s 快照（修复并部署 adep 网关 box WS 分流缺陷 `336916a9`）；单测 **66 passed**，Playwright 真机页面交互/移动端 390px 通过、console error 0。**剩余**：真实小种子互传做种与公网 IPv6 直连下载实测（D12/D10）、真实 TorrentShopNX 客户端与 12h 周期同步（D13）、真实 Hub OAuth 浏览器登录闭环与 S5 增强（分享密码/限速实测，D14）、1c 其余验收；源码落本仓 `service/`（前端 `service/web/`），证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)。
 > - **关键口径**：Phase 1 BT 只承诺出站做种 + IPv6 直连（6881 TCP/UDP、18080 HTTP）；**IPv4-only 用户无 HTTP 分享兜底、无 BT 入站兜底**；分享 `page_url` 稳定为 `https://box.adep.top/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入签名头（明文 HTTP 风险已接受，旧直连链接随地址变化失效）。
 > - 实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)；四轮审查决策见 [docs/10-review-and-decisions.md](docs/10-review-and-decisions.md) §九。
 
@@ -29,7 +29,7 @@
 | [09-adep-platform-extension-design.md](docs/09-adep-platform-extension-design.md) | adep 平台扩展设计：Agent 容器、Service/Volume、隧道、入口与鉴权、Agent 端 buildx、代码落点、分期、风险 |
 | [10-review-and-decisions.md](docs/10-review-and-decisions.md) | 主动审查发现、三轮澄清问答、最终决策、文档修改清单；§九 为 2026-12-19 四轮审查决策 |
 | [11-phase0-validation.md](docs/11-phase0-validation.md) | Phase 0 实测结果与判定：阿里云带宽/内存/磁盘、家宽上行、IPv6 入站与动态地址、NAS Docker/buildx、Hub 基线、上游/证书/安全组、调整后 Go 与前置动作 |
-| [12-implementation-progress.md](docs/12-implementation-progress.md) | 1a 单元 A–R 与 1b S1/M1/M2 详细实现与真机验证证据 |
+| [12-implementation-progress.md](docs/12-implementation-progress.md) | 1a 单元 A–R 与 1b S1/M1/M2/S6 详细实现与真机验证证据 |
 | [13-verification-debt.md](docs/13-verification-debt.md) | 验证债与清债清单（P0 联调前 / P1 1c 前 / 豁免） |
 
 ## 当前默认基线（摘要）

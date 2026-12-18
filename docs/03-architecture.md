@@ -68,7 +68,7 @@
 | ipv6 reporter | 采集默认路由接口的全局 IPv6 地址与端口发布能力，周期/变化时上报 Hub（DDNS 自动化 Phase 2） |
 | autonomy | 持久化期望状态与当前状态；Hub 断连时维持容器；重连按 revision 对账 |
 
-### TorrentSeedBox Service（业务模块；2026-12-19 已落地 S1 + M1 最小切片 + S2/S3 目录聚合与发布，其余 S6 与增强按 07）
+### TorrentSeedBox Service（业务模块；2026-12-19 已落地 S1 + M1 + S2/S3 + S6（SPA/设置/WS），其余增强按 07）
 
 | 模块（实际文件） | 职责 |
 | --- | --- |
@@ -78,9 +78,11 @@
 | `app/shares.py` | 分享链接（创建/撤销/过期/限次）、文件列表与路径安全、Range/206/416/HEAD/If-Range、下载次数/流量统计、动态 `direct_url` |
 | `app/engine.py` | libtorrent 2.x 会话适配（magnet、状态/文件、fastresume、限速）与测试 `FakeTorrentEngine` / 未安装 `UnavailableEngine` 兜底 |
 | `app/web/share.py` | `/` 最小管理页（内联 JS/CSS，无 SPA 依赖）与 `/s/{token}` 独立分享页 |
+| `app/settings.py` | 可热生效设置校验读写与全局限速热应用（`/api/settings`）；磁盘阈值/并发上限由任务创建应用 |
+| `service/web/` | Vue 3 + Vite + Naive UI SPA（`/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`、WebSocket 实时状态、移动端适配）；Dockerfile 两阶段 `oven/bun:1.3.14-alpine` 构建到 `/app/static` |
 | `app/catalog.py` | 多上游目录源 CRUD/校验、`json_url` 主备镜像抓取与条件请求、`local_file` 根内读取、解析规范化（btih/size/title_clean/坏条计数）、同源/跨源去重合并与冲突前缀、原子重建 `games`+FTS5、搜索/筛选/分页/详情 |
 | `app/publish.py` | 按语言流式发布整包与 diff（原子替换、ETag/304/HEAD/IMS、墓碑）、`/c/{token}` 访问令牌、发布配置与预览、公开目录文件服务与路径/文件名白名单 |
-| 计划中（S6 及 S4/S5 增强） | 完整 Vue 3 SPA（`web/`）、目录浏览 `/games`、上游/发布管理页面、分享密码/限速、磁盘阈值暂停新任务、导入已有数据 |
+| 计划中（S4/S5 增强） | 分享密码、分享限速真实大文件调优、导入已有数据、真实种子互传验收（D12）等 |
 
 ## 核心流程
 

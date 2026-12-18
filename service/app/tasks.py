@@ -259,6 +259,36 @@ class TaskService:
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (existing["id"],)).fetchone()
                 return self._view(conn, row, snapshot), True
 
+            min_free_gb = read_setting(conn, "bt.min_free_space_gb")
+            try:
+                min_free_gb = int(min_free_gb) if min_free_gb is not None else 50
+            except (TypeError, ValueError):
+                min_free_gb = 50
+            if min_free_gb > 0:
+                usage = shutil.disk_usage(self.settings.data_root)
+                if usage.free < min_free_gb * 1024**3:
+                    raise ApiError(
+                        507,
+                        "TSB_LOW_DISK_SPACE",
+                        f"数据卷剩余空间低于阈值（需 {min_free_gb} GB），已暂停新任务",
+                    )
+            max_active = read_setting(conn, "bt.max_active_downloads")
+            try:
+                max_active = int(max_active) if max_active is not None else 3
+            except (TypeError, ValueError):
+                max_active = 3
+            if max_active > 0:
+                active_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks WHERE state IN "
+                    "('queued', 'fetching_metadata', 'downloading', 'checking')"
+                ).fetchone()
+                if int(active_row["c"] or 0) >= max_active:
+                    raise ApiError(
+                        409,
+                        "TSB_MAX_ACTIVE_DOWNLOADS",
+                        f"活跃下载任务已达上限（{max_active}），请先暂停或等待完成",
+                    )
+
             now = _now()
             seeding = 1 if read_setting(conn, "bt.seed_after_download") else 0
             conn.execute(

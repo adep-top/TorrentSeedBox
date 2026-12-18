@@ -1,0 +1,124 @@
+export async function api(path, options = {}) {
+  const opts = { credentials: 'same-origin', ...options, headers: { ...(options.headers || {}) } }
+  if (opts.body !== undefined && opts.body !== null && !(opts.body instanceof FormData) && typeof opts.body !== 'string') {
+    opts.headers['Content-Type'] = 'application/json'
+    opts.body = JSON.stringify(opts.body)
+  }
+  let response
+  try {
+    response = await fetch(path, opts)
+  } catch (cause) {
+    throw new Error(`网络请求失败：${cause.message || cause}`)
+  }
+  let data = null
+  const contentType = response.headers.get('content-type') || ''
+  if (contentType.includes('application/json')) {
+    try {
+      data = await response.json()
+    } catch (cause) {
+      data = null
+    }
+  }
+  if (!response.ok) {
+    if (response.status === 401) {
+      window.dispatchEvent(new CustomEvent('tsb-auth-required'))
+    }
+    const envelope = data && data.error ? data.error : null
+    const text = envelope && envelope.message ? envelope.message : `HTTP ${response.status}`
+    const code = envelope && envelope.code ? `（${envelope.code}）` : ''
+    const error = new Error(text + code)
+    error.status = response.status
+    error.code = envelope ? envelope.code : null
+    throw error
+  }
+  return data
+}
+
+export const apiGet = (path) => api(path)
+export const apiPost = (path, body) => api(path, { method: 'POST', body: body === undefined ? {} : body })
+export const apiPut = (path, body) => api(path, { method: 'PUT', body: body === undefined ? {} : body })
+export const apiPatch = (path, body) => api(path, { method: 'PATCH', body: body === undefined ? {} : body })
+export const apiDelete = (path) => api(path, { method: 'DELETE' })
+
+export function fmtBytes(value) {
+  let amount = Number(value || 0)
+  if (!Number.isFinite(amount) || amount < 0) amount = 0
+  if (amount < 1024) return `${Math.round(amount)} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let index = -1
+  do {
+    amount /= 1024
+    index += 1
+  } while (amount >= 1024 && index < units.length - 1)
+  return `${amount >= 100 ? amount.toFixed(0) : amount.toFixed(1)} ${units[index]}`
+}
+
+export function fmtRate(value) {
+  return `${fmtBytes(value)}/s`
+}
+
+export function fmtPct(value) {
+  const percent = Math.max(0, Math.min(1, Number(value || 0))) * 100
+  return `${percent.toFixed(1)}%`
+}
+
+export function fmtTime(ts) {
+  if (!ts) return '—'
+  const date = new Date(Number(ts) * 1000)
+  if (Number.isNaN(date.getTime())) return '—'
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+export function fmtDuration(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds || 0)))
+  const h = Math.floor(value / 3600)
+  const m = Math.floor((value % 3600) / 60)
+  const s = value % 60
+  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m`
+  if (m > 0) return `${m}m${String(s).padStart(2, '0')}s`
+  return `${s}s`
+}
+
+export async function copyText(text, okMessage = '已复制') {
+  const value = String(text ?? '')
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch (cause) {
+    // fall through to textarea fallback
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch (cause) {
+    return false
+  }
+}
+
+export const TASK_STATE_LABELS = {
+  queued: '排队中',
+  fetching_metadata: '获取元数据',
+  downloading: '下载中',
+  seeding: '做种中',
+  paused: '已暂停',
+  checking: '校验中',
+  error: '错误',
+}
+
+export function taskStateType(state) {
+  if (state === 'seeding') return 'success'
+  if (state === 'error') return 'error'
+  if (state === 'downloading' || state === 'fetching_metadata') return 'info'
+  if (state === 'paused') return 'warning'
+  return 'default'
+}

@@ -1,0 +1,133 @@
+"""可热生效设置服务（S6 / S4 增强）：校验、读写 settings 表并应用到引擎。"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any, Mapping
+
+from .config import Settings
+from .db import connect, read_setting, write_settings
+from .engine import EngineError, TorrentEngine
+from .errors import ApiError
+
+# key -> (kind, min, max)
+EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
+    "bt.global_download_limit": ("int", 0, 10**12),
+    "bt.global_upload_limit": ("int", 0, 10**12),
+    "bt.min_free_space_gb": ("int", 0, 10**6),
+    "bt.seed_after_download": ("bool", None, None),
+    "bt.max_active_downloads": ("int", 0, 1000),
+    "bt.max_active_seeds": ("int", 0, 10000),
+    "catalog.sync_interval_hours": ("int", 1, 720),
+    "share.default_expire_days": ("int", 0, 3650),
+    "share.global_download_limit": ("int", 0, 10**12),
+}
+
+SETTING_DEFAULTS: dict[str, Any] = {
+    "bt.global_download_limit": 0,
+    "bt.global_upload_limit": 0,
+    "bt.min_free_space_gb": 50,
+    "bt.seed_after_download": True,
+    "bt.max_active_downloads": 3,
+    "bt.max_active_seeds": 0,
+    "catalog.sync_interval_hours": 12,
+    "share.default_expire_days": 0,
+    "share.global_download_limit": 0,
+}
+
+
+class SettingsService:
+    def __init__(self, settings: Settings, engine: TorrentEngine) -> None:
+        self.settings = settings
+        self.engine = engine
+        self._lock = threading.RLock()
+
+    def _connect(self):  # type: ignore[no-untyped-def]
+        return connect(self.settings.db_path)
+
+    def _read(self, conn) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+        values: dict[str, Any] = {}
+        for key in EDITABLE_SETTINGS:
+            raw = read_setting(conn, key)
+            if raw is None:
+                raw = SETTING_DEFAULTS[key]
+            kind = EDITABLE_SETTINGS[key][0]
+            if kind == "bool":
+                values[key] = bool(raw)
+            else:
+                try:
+                    values[key] = int(raw)
+                except (TypeError, ValueError):
+                    values[key] = int(SETTING_DEFAULTS[key])
+        return values
+
+    def get_settings(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            return self._read(conn)
+        finally:
+            conn.close()
+
+    def update_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为 JSON 对象")
+        raw = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else payload
+        if not isinstance(raw, Mapping):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "设置须为 JSON 对象")
+        unknown = sorted(str(key) for key in raw if key not in EDITABLE_SETTINGS)
+        if unknown:
+            raise ApiError(
+                400, "TSB_INVALID_REQUEST", f"不可修改或未知的设置项：{', '.join(unknown)}"
+            )
+        updates: dict[str, Any] = {}
+        for key, value in raw.items():
+            kind, minimum, maximum = EDITABLE_SETTINGS[key]
+            if kind == "bool":
+                if not isinstance(value, bool):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为布尔值")
+                updates[key] = value
+            else:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为整数")
+                if minimum is not None and value < minimum:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 不能小于 {minimum}")
+                if maximum is not None and value > maximum:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 不能大于 {maximum}")
+                updates[key] = int(value)
+        if not updates:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "没有可更新的设置项")
+        with self._lock:
+            conn = self._connect()
+            try:
+                old = self._read(conn)
+                write_settings(conn, updates)
+                new_values = self._read(conn)
+            finally:
+                conn.close()
+            if (
+                "bt.global_download_limit" in updates
+                or "bt.global_upload_limit" in updates
+            ):
+                applier = getattr(self.engine, "set_global_limits", None)
+                if callable(applier):
+                    try:
+                        applier(
+                            int(new_values["bt.global_download_limit"]),
+                            int(new_values["bt.global_upload_limit"]),
+                        )
+                    except EngineError as cause:
+                        conn = self._connect()
+                        try:
+                            write_settings(
+                                conn,
+                                {
+                                    "bt.global_download_limit": old["bt.global_download_limit"],
+                                    "bt.global_upload_limit": old["bt.global_upload_limit"],
+                                },
+                            )
+                        finally:
+                            conn.close()
+                        raise ApiError(
+                            503, "TSB_ENGINE_ERROR", f"应用全局限速失败：{cause}"
+                        ) from cause
+        return {"settings": new_values}

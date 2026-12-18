@@ -193,3 +193,13 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | `p1-d3-smoke` 测试项目与残留 | **删除** `p1-d3-smoke` 项目及其离线节点（`adep projects delete p1-d3-smoke --yes`，`projects info` 返回 `PROJECT_NOT_FOUND`）；清理 NAS 旧 Agent 状态备份 `/opt/adep/agent/state.smoke-bak-20261219-050602.json` | 仅 D3 冒烟测试数据，生产 Service 已归属 `torrentseedbox` 项目 |
 | M1 最小页面单游戏输入 | S2 目录聚合落地前，最小页面 `/` 采用**磁力链接直接输入**（`POST /api/tasks` 已预留 `game_id` 路径，S2 落地后页面切到目录选择）；M1 不含分享密码/限速/多上游/完整 SPA | 保证 M1 单游戏端到端闭环不依赖目录源；分享密码接口当前明确返回 400 `TSB_SHARE_PASSWORD_UNSUPPORTED` |
 | 外部 IPv6 直连复测 | 本机 Mac 无公网 IPv6 源地址（仅 Tailscale ULA/link-local）、Hub 无 IPv6 出网，路由器 SSH 需密码；不在本次尝试改路由器防火墙，登记 **D10/D12** 待在具备公网 IPv6 源的环境补测 | NAS 本机访问自身全局 IPv6 与 `[::1]:18080` 均 200；服务端仅证明到监听/直连基地址生成，未从公网 IPv6 客户端完成 `curl -r` |
+
+## 十一、2026-12-19 S6 落地与平台网关 WS 修复
+
+| 事项 | 决策 / 实现 | 证据 |
+| --- | --- | --- |
+| S6 前端技术栈与交付形态 | Vue 3 + Vite + Naive UI（乐色暗色主题、响应式），源码 `service/web/`，六页面（目录/任务/分享/上游源/目录发布/设置）+ WebSocket 实时；构建产物由 Service `/assets/*` 托管（长缓存 immutable），SPA 路由由 Service 返回 index；保留 `/s/{token}` 独立分享页 | 单测 66 passed；Playwright 全页面交互/移动端 390px/console error 0；见 12 S6 |
+| 设置与实时后端 | 新增 `/api/settings`（可热生效设置校验读写，全局限速经 libtorrent `apply_settings(dict)` 热应用；磁盘阈值 507、活跃下载上限 409、分享默认有效期/全局下载限速）；新增 `/api/ws`（网关签名鉴权，1s snapshot：system/tasks/catalog） | 真机 WS 3 帧间隔 0.03/1.0/1.0s；设置热更新 `/api/system/stats` 回显；单测 `test_settings_ws_spa.py` |
+| 平台缺陷：box 网关 WS 404 | 定位：box 网关对 WS 升级放行返回 `undefined` 后，项目子域 `createGatewayRequestHandler` 把 `box` 当作项目 slug 返回 `APP_NOT_FOUND`；修复 adep `server/domains/gateway/handle.ts`：`isBoxHost` 命中时 `return null`（跳过项目子域分流），补 routing 单测；commit `336916a9` 推送 Gitea main，由 CI 构建部署生产 Hub | routing 7 passed + lint 0；Hub `/api/v1/health` commit=`336916a9…`；真机 `wss://box.adep.top/api/ws` accepted |
+| 容器 WebSocket 库缺失 | Hub 放行后 Agent 上游 1011；Service 日志 `No supported WebSocket library detected` → `requirements.txt`/`pyproject.toml` 加 `websockets==17.4`，重建 `r8` 部署 | 容器日志 WebSocket accepted；真机 3 帧快照；`r8` running |
+| 发布令牌 UI 掩码 | 发布页避免明文展示访问令牌，显示前 4 后 4 掩码 + 复制按钮；访问日志脱敏继续生效 | Playwright 检查 `••••••••`；容器日志 `NO_TOKEN_LEAK` |

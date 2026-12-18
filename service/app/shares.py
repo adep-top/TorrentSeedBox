@@ -19,7 +19,7 @@ from typing import Any, Mapping
 
 from .auth import verify_direct_base
 from .config import Settings
-from .db import connect
+from .db import connect, read_setting
 from .errors import ApiError
 from .tasks import TaskService
 
@@ -118,6 +118,18 @@ class ShareService:
         max_downloads = payload.get("max_downloads")
         password = payload.get("password")
         expires_at: int | None = None
+        if expires_in_days is None:
+            conn = self._connect()
+            try:
+                default_days = read_setting(conn, "share.default_expire_days")
+            finally:
+                conn.close()
+            try:
+                default_days_int = int(default_days) if default_days is not None else 0
+            except (TypeError, ValueError):
+                default_days_int = 0
+            if 0 < default_days_int <= _MAX_SHARE_DAYS:
+                expires_in_days = default_days_int
         if expires_in_days is not None:
             if (
                 isinstance(expires_in_days, bool)
@@ -426,6 +438,17 @@ class ShareService:
             conn.execute("UPDATE share_links SET last_access_at = ? WHERE id = ?", (_now(), share_id))
         finally:
             conn.close()
+
+    def global_download_limit(self) -> int:
+        conn = self._connect()
+        try:
+            value = read_setting(conn, "share.global_download_limit")
+        finally:
+            conn.close()
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def refresh_task_share_flag(self, task_id: int) -> None:
         conn = self._connect()

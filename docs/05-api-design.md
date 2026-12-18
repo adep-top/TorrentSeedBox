@@ -140,7 +140,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布已实现：`/api/me`、`/healthz`、`/`（独立 HTML 最小管理页）、`/api/tasks*`、`/api/shares*`、`/api/system/stats`、`/api/catalog/*`（源 CRUD/test/sync、游戏搜索/详情）、`/api/publish*`（状态/配置/重建/预览/令牌轮换）、公开 `/s/{token}` 与 `/s/{token}/{path}`、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。设置/WS/导入、S4/S5 增强与 S6 完整 SPA 尚未实现；M1 最小页面仍用磁力输入（`POST /api/tasks` 已预留 `game_id`）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket 已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}` 与 `/s/{token}/{path}`、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：分享密码与限速真实大文件调优、任务导入、`max_active_seeds` 强制、设置中的监听端口热改等（见 07/13）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -224,9 +224,9 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/system/stats` | 全局速率、累计上传、任务计数、磁盘剩余、监听端口与连接状态、IP 发布状态 |
-| GET / PUT | `/api/settings` | 读取/更新可热生效设置（限速、并发、做种开关、同步间隔、分享默认项） |
+| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
 | GET | `/healthz` | 存活与引擎就绪（公开，仅返回最小信息） |
-| WS | `/api/ws` | 每 1 秒推送任务快照、系统速率、同步进度；经 Hub 网关 WebSocket 升级与隧道承载 |
+| WS | `/api/ws` | 已实现：须经 Hub 网关签名头鉴权（未授权关闭 1008）；每 1 秒推送 `{type:"snapshot",ts,system,tasks,catalog:{meta,sources}}`；经 Hub 网关 WebSocket 升级与隧道承载 |
 
 WebSocket 消息示例：
 
@@ -245,8 +245,8 @@ WebSocket 消息示例：
 ### 静态资源与前端路由
 
 - `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
-- `/assets/*` 构建产物带长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）。
-- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底。
+- `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET；路径穿越拒绝；HEAD 暂不支持）。
+- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
 
 ## 四、网关与中转流量控制接口

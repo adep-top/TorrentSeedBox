@@ -29,6 +29,7 @@ class Settings:
     gateway_secret: str
     gateway_max_skew_sec: int = DEFAULT_MAX_SKEW_SEC
     public_base_url: str = DEFAULT_PUBLIC_BASE_URL
+    static_dir: Path | None = None
 
     @property
     def config_dir(self) -> Path:
@@ -57,6 +58,13 @@ class Settings:
     @property
     def state_dir(self) -> Path:
         return self.data_root / "state"
+
+    @property
+    def frontend_dir(self) -> Path:
+        """前端构建产物目录（默认 `/app/static`；本地/测试可用 `TSB_STATIC_DIR` 或传入 `static_dir`）。"""
+        if self.static_dir is not None:
+            return Path(self.static_dir)
+        return Path(__file__).resolve().parent.parent / "static"
 
     def ensure_directories(self) -> None:
         for directory in (
@@ -147,9 +155,15 @@ def load_settings(
         public_source = "TSB_PUBLIC_BASE_URL"
     public_base_url = _parse_public_base_url(public_raw, public_source)
 
+    static_raw = (source_env.get("TSB_STATIC_DIR") or "").strip()
+    static_dir: Path | None = None
+    if static_raw:
+        static_dir = Path(static_raw).expanduser().resolve(strict=False)
+
     return Settings(
         data_root=resolved_root,
         gateway_secret=secret,
         gateway_max_skew_sec=max_skew,
         public_base_url=public_base_url,
+        static_dir=static_dir,
     )

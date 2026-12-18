@@ -72,6 +72,7 @@ class TorrentEngine(Protocol):
     def recheck(self, btih: str) -> None: ...
     def remove(self, btih: str) -> None: ...
     def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None: ...
+    def set_global_limits(self, download_limit: int, upload_limit: int) -> None: ...
     def save_fastresume(self, btih: str) -> bool: ...
     def close(self) -> None: ...
 
@@ -362,6 +363,17 @@ class LibtorrentEngine:
             if handle is not None:
                 self._apply_limits(handle, download_limit, upload_limit)
 
+    def set_global_limits(self, download_limit: int, upload_limit: int) -> None:
+        with self._lock:
+            values = {
+                "download_rate_limit": max(0, int(download_limit)),
+                "upload_rate_limit": max(0, int(upload_limit)),
+            }
+            try:
+                self._session.apply_settings(values)
+            except Exception as cause:
+                raise EngineError(f"应用全局限速失败：{cause}") from cause
+
     def save_fastresume(self, btih: str) -> bool:
         with self._lock:
             handle = self._handles.get(btih)
@@ -423,6 +435,9 @@ class UnavailableEngine:
     def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None:
         return None
 
+    def set_global_limits(self, download_limit: int, upload_limit: int) -> None:
+        return None
+
     def save_fastresume(self, btih: str) -> bool:
         return False
 
@@ -441,6 +456,8 @@ class FakeTorrentEngine:
         self._snapshots: dict[str, TorrentSnapshot] = {}
         self.added: list[str] = []
         self.removed: list[str] = []
+        self.global_download_limit = 0
+        self.global_upload_limit = 0
 
     def add(
         self,
@@ -525,6 +542,10 @@ class FakeTorrentEngine:
 
     def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None:
         return None
+
+    def set_global_limits(self, download_limit: int, upload_limit: int) -> None:
+        self.global_download_limit = int(download_limit)
+        self.global_upload_limit = int(upload_limit)
 
     def save_fastresume(self, btih: str) -> bool:
         return False
