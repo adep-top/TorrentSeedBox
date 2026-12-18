@@ -8,7 +8,7 @@
 | 数据面 | 家里 NAS 上 Docker Compose 运行 `adep-agent`（容器）+ 可选的 `docker-socket-proxy`；Agent 托管 TorrentSeedBox Service 容器（x86_64/amd64） |
 | 数据根 | NAS 宿主机 `/vol1/adep/`（可配；当前实测可用约 395 GB），挂载到 Agent 容器 `/adep`；Service Volume 映射到容器 `/var/lib/torrentseedbox` |
 | 公网入口 | `https://adep.top`（控制台，已代理 `127.0.0.1:3000`）与 `https://box.adep.top`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行、**`16881/tcp` 已放行并实测可达**；两张通配证书均已于 2026-12-18 续期成功（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 **2027-03-18** 并外部验证；**服务域名定为 `https://box.adep.top`**（已解析到 Hub，由 `*.adep.top` 覆盖；`box.jajabjbj.top` 现解析到家庭 IPv4，不可用，需删除或改指向 Hub） |
-| BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**，待 Phase 1 实现 Agent 地址上报）；阿里云固定 TCP 中转兜底：`max_kbps=1024`、`monthly_budget_gb=100`（安全组已放行，relay 服务待 Phase 1 实现，一键关闭）；UDP 中转 Phase 2 |
+| BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**；Agent 心跳周期采集默认路由接口全局 IPv6 上报已实现，节点 IPv6 变化记 `ipv6_changed` 事件）；阿里云固定 TCP 中转兜底：`max_kbps=1024`、`monthly_budget_gb=100`（安全组已放行，relay 服务待 Phase 1 实现，一键关闭）；UDP 中转 Phase 2 |
 | 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头 |
 | 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s） |
 | 磁盘保护 | Volume 剩余低于 `50 GB` 暂停新任务并提示，不自动删数据 |
@@ -155,7 +155,7 @@ secrets:
 - **固定端口约定**：Service 容器内 HTTP 仍为 `8080`，IPv6 直连发布到宿主机推荐 `18080/tcp`（可配，避开 NAS 现有 8080 服务）；BT 为 `6881/tcp` 与 `6881/udp`。公网仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`）；`/api/*` 无 Hub 签名仍被 Service 拒绝。
 - **动态 IPv6 防火墙（已落地）**：路由器 `fw4` 的 `forward` 默认 drop；旧 `kf_all` 规则指向历史地址已失效，且家中前缀/地址会变化（LAN 前缀租期约 2.8 天；NAS 地址 DHCPv6 续租）。**2026-12-18 已安装**：named set `tsb_nas6`（`family=ipv6`、`match=dest_ip`、`reload_set=1`）+ 仅 WAN→LAN、`dest='lan'` 的三条 ACCEPT 规则（`18080/tcp`、`6881/tcp`、`6881/udp`），只允许这三个固定端口；`/usr/sbin/tsb-nas6-sync` 从 `ip -6 neigh show dev br-lan`（按 NAS MAC）、`/tmp/hosts/odhcpd`（`NAS-01` 租约）及可选 hints 文件 `/etc/tsb-nas6-hints` 汇总全局地址，变化时才 `flush set` + 重新 `add element`；cron 每分钟 + `/etc/init.d/tsb-nas6`（S99，已 enable）在启动/reload 时执行。已实测：外部 TCPLab `18080/tcp`、`6881/tcp` open，未放行对照 `18081/tcp` closed；`fw4 reload` 保留 set、`firewall restart` 后由脚本重建；测后 NAS 临时监听已清理。未做路由器整机重启和真实前缀切换等待测试；若 NAS 的 SLAAC 地址在邻居缓存老化后变化且无租约，可由运维写入 `/etc/tsb-nas6-hints` 或由 Agent 侧触发同步兜底。
 - **Docker 双栈发布**：`-p '[::]:18080:8080'` 只监听 IPv6；若需家庭局域网 IPv4 访问，Agent 创建容器时同时声明 `0.0.0.0:18080 -> 8080` 与 `[::]:18080 -> 8080` 两个 host binding（或由独立双栈监听），公网只走 IPv6。Phase 1 需实际验证同端口双绑定不冲突。
-- **地址上报**：Agent 周期采集默认路由接口（当前 `eth0`）的全局 IPv6，上报 Hub 并在地址变化时更新展示与分享直连 URL（Phase 1 实现周期上报；路由器动态 set 独立更新）。不要选用随机的私有/ULA/Tailscale 地址。
+- **地址上报**：Agent 周期采集默认路由接口（当前 `eth0`）的全局 IPv6，上报 Hub 并在地址变化时更新展示与分享直连 URL（Phase 1 已实现：Agent 心跳周期采集默认路由接口全局 IPv6 并上报，Hub 节点 `ipv6` 字段随心跳更新且变化时记 `ipv6_changed` 事件；路由器动态 set 独立更新）。不要选用随机的私有/ULA/Tailscale 地址。
 - **公网验证**：从外部 IPv6 网络（或 TCPLab 等外部 IPv6 探测服务）检查 `18080/tcp` 开放，并 `curl -6 "http://[IPv6]:18080/healthz"`；`6881/tcp+udp` 用 Service 启动后实测。若动态防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，只保留出站做种与低限速 TCP 中转。
 
 ### 4. BT TCP 兜底中转
