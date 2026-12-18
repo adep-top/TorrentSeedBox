@@ -20,6 +20,7 @@
 | [06-deployment.md](docs/06-deployment.md) | 部署形态、Docker、网络与安全、客户端配置步骤 |
 | [07-roadmap.md](docs/07-roadmap.md) | 里程碑拆分与验收标准 |
 | [08-adep-feasibility.md](docs/08-adep-feasibility.md) | adep 后端 + Vue 3 前端可行性评估与混合架构方案 |
+| [09-adep-platform-extension-design.md](docs/09-adep-platform-extension-design.md) | 扩展 adep 平台源码：常驻服务、持久卷、L4 端口与流式网关（去掉本机 Seeder） |
 
 ## 与 TorrentShopNX 的关系
 
