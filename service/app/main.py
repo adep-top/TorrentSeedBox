@@ -1,4 +1,4 @@
-"""FastAPI 入口：S1 骨架/网关签名 + M1 最小切片（任务、分享、最小页面、Range 下载）。
+"""FastAPI 入口：S1 骨架/网关签名 + M1 最小切片（任务、分享、最小页面、Range 下载）+ S2/S3 目录聚合与发布。
 
 uvicorn 以工厂方式启动（`app.main:create_app --factory`）：`ADEP_GATEWAY_SECRET` 缺失/为空时在
 `create_app()` 阶段 fail loud（进程退出非 0），不会接受任何请求。导入模块本身无环境依赖，便于单测。
@@ -6,6 +6,8 @@ uvicorn 以工厂方式启动（`app.main:create_app --factory`）：`ADEP_GATEW
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Iterator
@@ -17,16 +19,61 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .auth import verify_direct_base, verify_gateway_request
+from .catalog import CatalogService
 from .config import Settings, load_settings
 from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
 from .errors import ApiError
+from .publish import PublishService
 from .shares import ShareService
 from .tasks import TaskService
 from .web.share import render_landing_page, render_share_page, safe_direct_base_for_page
 
 _SHARE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CHUNK_SIZE = 64 * 1024
+_SCHEDULER_TICK_SEC = 60
+_scheduler_logger = logging.getLogger("tsb.catalog.scheduler")
+_ACCESS_TOKEN_PATH_RE = re.compile(r"(/(?:c|s)/)[^/\s\"'?]+")
+
+
+class _RedactTokenFilter(logging.Filter):
+    """访问日志脱敏：将 /c/{token}/... 与 /s/{token}/... 的令牌段替换为 <redacted>。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        def scrub(value: Any) -> Any:
+            if isinstance(value, str):
+                return _ACCESS_TOKEN_PATH_RE.sub(r"\1<redacted>", value)
+            return value
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(scrub(item) for item in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: scrub(value) for key, value in record.args.items()}
+        elif isinstance(record.msg, str):
+            record.msg = scrub(record.msg)
+        return True
+
+
+def _install_access_log_redactor() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, _RedactTokenFilter) for item in access_logger.filters):
+        access_logger.addFilter(_RedactTokenFilter())
+
+
+async def _catalog_scheduler_loop(
+    catalog_service: CatalogService, publish_service: PublishService
+) -> None:
+    """后台定时同步（启动时一次 + 每 60s 检查到期源），仅真实服务进程启用（单测注入 engine 时跳过）。"""
+    while True:
+        try:
+            _results, aggregate = await asyncio.to_thread(catalog_service.sync_due_sources)
+            if aggregate and aggregate.get("changed"):
+                await asyncio.to_thread(publish_service.maybe_auto_publish)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _scheduler_logger.exception("catalog scheduler tick failed")
+        await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
 def origin_form_target(scope: dict) -> str:
@@ -76,18 +123,34 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         active_engine: TorrentEngine = engine if engine is not None else create_engine(resolved)
         task_service = TaskService(resolved, active_engine)
         share_service = ShareService(resolved, task_service)
+        catalog_service = CatalogService(resolved)
+        publish_service = PublishService(resolved)
         app.state.engine = active_engine
         app.state.tasks = task_service
         app.state.shares = share_service
+        app.state.catalog = catalog_service
+        app.state.publish = publish_service
         task_service.restore_on_startup()
+        scheduler_task: asyncio.Task[None] | None = None
+        if engine is None:
+            scheduler_task = asyncio.create_task(
+                _catalog_scheduler_loop(catalog_service, publish_service)
+            )
         try:
             yield
         finally:
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
             try:
                 active_engine.close()
             except Exception:
                 pass
 
+    _install_access_log_redactor()
     app = FastAPI(title="TorrentSeedBox", version=__version__, lifespan=lifespan)
     app.state.settings = resolved
 
@@ -212,6 +275,185 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
         service: ShareService = request.app.state.shares
         return service.revoke_share(share_id, request.headers)
+
+    # —— 目录上游与聚合 API（S2） ——
+
+    @app.get("/api/catalog/sources")
+    def api_list_sources(request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        return {"items": service.list_sources()}
+
+    @app.post("/api/catalog/sources", status_code=201)
+    async def api_create_source(request: Request) -> JSONResponse:
+        service: CatalogService = request.app.state.catalog
+        payload = await _json_body(request)
+        return JSONResponse(status_code=201, content={"source": service.create_source(payload)})
+
+    @app.put("/api/catalog/sources/{source_id}")
+    async def api_update_source(source_id: int, request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        payload = await _json_body(request)
+        source, aggregate = service.update_source(source_id, payload)
+        publish_summary: dict[str, Any] | None = None
+        if aggregate.get("changed"):
+            publish_service: PublishService = request.app.state.publish
+            publish_summary = publish_service.maybe_auto_publish()
+        return {"source": source, "aggregate": aggregate, "publish": publish_summary}
+
+    @app.delete("/api/catalog/sources/{source_id}")
+    def api_delete_source(source_id: int, request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        aggregate = service.delete_source(source_id)
+        publish_summary: dict[str, Any] | None = None
+        if aggregate.get("changed"):
+            publish_service: PublishService = request.app.state.publish
+            publish_summary = publish_service.maybe_auto_publish()
+        return {
+            "deleted": True,
+            "source_id": source_id,
+            "aggregate": aggregate,
+            "publish": publish_summary,
+        }
+
+    @app.post("/api/catalog/sources/{source_id}/test")
+    def api_test_source(source_id: int, request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        return {"result": service.test_source(source_id)}
+
+    @app.post("/api/catalog/sources/{source_id}/sync")
+    def api_sync_source(source_id: int, request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        result, aggregate = service.sync_source(source_id)
+        publish_summary: dict[str, Any] | None = None
+        if aggregate.get("changed"):
+            publish_service: PublishService = request.app.state.publish
+            publish_summary = publish_service.maybe_auto_publish()
+        return {
+            "ok": bool(result.get("ok")),
+            "result": result,
+            "source": service.get_source(source_id),
+            "aggregate": aggregate,
+            "publish": publish_summary,
+        }
+
+    @app.post("/api/catalog/sync")
+    def api_sync_all(request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        results, aggregate = service.sync_sources(None)
+        publish_summary: dict[str, Any] | None = None
+        if aggregate.get("changed"):
+            publish_service: PublishService = request.app.state.publish
+            publish_summary = publish_service.maybe_auto_publish()
+        return {
+            "ok": all(bool(item.get("ok")) for item in results),
+            "results": results,
+            "aggregate": aggregate,
+            "publish": publish_summary,
+        }
+
+    @app.get("/api/catalog/games")
+    def api_list_games(request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        return service.list_games(dict(request.query_params))
+
+    @app.get("/api/catalog/games/{game_id}")
+    def api_get_game(game_id: int, request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        game = service.get_game(game_id)
+        task = None
+        task_id = game.get("task_id")
+        if task_id is not None:
+            task_service: TaskService = request.app.state.tasks
+            try:
+                task = task_service.get_task(int(task_id))
+            except ApiError:
+                task = None
+        return {"game": game, "task": task}
+
+    # —— 目录发布 API（S3） ——
+
+    def _direct_base(request: Request) -> str | None:
+        return verify_direct_base(
+            headers=request.headers,
+            secret=resolved.gateway_secret,
+            max_skew_sec=resolved.gateway_max_skew_sec,
+        )
+
+    @app.get("/api/publish")
+    def api_publish_status(request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        return service.status(_direct_base(request))
+
+    @app.put("/api/publish/settings")
+    async def api_publish_settings(request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        payload = await _json_body(request)
+        return service.update_settings(payload, _direct_base(request))
+
+    @app.post("/api/publish/rebuild")
+    def api_publish_rebuild(request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        summary = service.rebuild()
+        return {"rebuild": summary, "publish": service.status(_direct_base(request))}
+
+    @app.get("/api/publish/preview/{lang}")
+    def api_publish_preview(lang: str, request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        raw_limit = request.query_params.get("limit")
+        if raw_limit is None or raw_limit == "":
+            limit = 5
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError as cause:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为 1~20 的整数") from cause
+        return service.preview(lang, limit)
+
+    @app.post("/api/publish/access-token/rotate")
+    def api_publish_access_token_rotate(request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        return service.rotate_access_token(_direct_base(request))
+
+    def _public_catalog_response(
+        service: PublishService,
+        *,
+        lang: str,
+        file_name: str,
+        token: str | None,
+        token_route: bool,
+        request: Request,
+    ) -> Response:
+        status_code, headers, body, content_length = service.public_file(
+            lang=lang,
+            file_name=file_name,
+            token=token,
+            token_route=token_route,
+            method=request.method,
+            headers=request.headers,
+        )
+        if status_code == 304:
+            return Response(status_code=304, headers=headers, media_type=None)
+        if request.method.upper() == "HEAD":
+            merged = dict(headers)
+            merged["Content-Length"] = str(content_length or 0)
+            return Response(content=b"", status_code=status_code, headers=merged, media_type=None)
+        return Response(content=body or b"", status_code=status_code, headers=headers, media_type=None)
+
+    @app.api_route("/catalog/{lang}/{file_name}", methods=["GET", "HEAD"])
+    def public_catalog(lang: str, file_name: str, request: Request) -> Response:
+        service: PublishService = request.app.state.publish
+        return _public_catalog_response(
+            service, lang=lang, file_name=file_name, token=None, token_route=False, request=request
+        )
+
+    @app.api_route("/c/{token}/{lang}/{file_name}", methods=["GET", "HEAD"])
+    def public_catalog_token(
+        token: str, lang: str, file_name: str, request: Request
+    ) -> Response:
+        service: PublishService = request.app.state.publish
+        return _public_catalog_response(
+            service, lang=lang, file_name=file_name, token=token, token_route=True, request=request
+        )
 
     # —— 系统统计（最小） ——
 

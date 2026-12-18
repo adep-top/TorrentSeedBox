@@ -63,15 +63,15 @@
 | 单元 | 内容 | 验收要点 | 状态 |
 | --- | --- | --- | --- |
 | **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | done（2026-12-19 单测 33 passed；NAS 项目 `torrentseedbox`/Service `torrentseedbox`（镜像 r4）真机部署；`box.adep.top` 登录 200、未登录 401、直连 18080 401/伪造签名 401、分享页浏览器未登录完整渲染且输出 IPv6 直连链接；证据见 12） |
-| **S2** 目录上游与聚合 | 上游源 CRUD（`json_url`/`local_file`、镜像列表、语言、优先级、启停）、单源测试/同步、条件请求、单源失败隔离、去重合并、FTS 搜索/筛选/分页 | Gitea `zh_hans` 主源同步 7,387 条；多源（含故意错误源）互不影响；搜索/分页/详情正确；坏条目计数 | pending |
-| **S3** 目录发布 | 按语言导出 `ZH_Hans_catalog.json` + `catalog_diff.json`、ETag/304/HEAD、墓碑、令牌前缀 `/c/{token}/...`、原子替换 | TorrentShopNX 兼容；`If-None-Match` 304/200；撤销/令牌错误 404；路径穿越拒绝 | pending |
+| **S2** 目录上游与聚合 | 上游源 CRUD（`json_url`/`local_file`、镜像列表、语言、优先级、启停）、单源测试/同步、条件请求、单源失败隔离、去重合并、FTS 搜索/筛选/分页 | Gitea `zh_hans` 主源同步 7,387 条；多源（含故意错误源）互不影响；搜索/分页/详情正确；坏条目计数 | done（2026-12-19 单测 62 passed；真实 Gitea `zh_hans` 同步 7,387 条，bad/duplicate/invalid_magnet 均 0；本地/HTTP 条件 304、镜像故障转移、多源去重补空、topic 冲突稳定前缀、故意错误源隔离、禁用/删除、搜索分页详情实测；真机经 `box.adep.top` 同步 1.61s、多源失败隔离、跨重启持久化；证据见 12 M2） |
+| **S3** 目录发布 | 按语言导出 `ZH_Hans_catalog.json` + `catalog_diff.json`、ETag/304/HEAD、墓碑、令牌前缀 `/c/{token}/...`、原子替换 | TorrentShopNX 兼容；`If-None-Match` 304/200；撤销/令牌错误 404；路径穿越拒绝 | done（2026-12-19 流式导出整包 19,518,624 B + diff，强 ETag/304/HEAD/IMS、内容未变不改 ETag、墓碑增删、令牌轮换旧令牌立即失效、路径穿越/非法名 404、访问日志令牌脱敏；真机经 `box.adep.top` GET 整包 46.14s 且 SHA-256 与 ETag 一致、304；真实客户端/周期同步见 13 D13） |
 | **S4** 引擎与任务 | libtorrent session、magnet 添加、状态机、自动做种、暂停/恢复/重校验/删除（可选删数据）、全局/任务限速、fastresume 持久化与重启恢复、磁盘阈值暂停新任务 | 小种子互传下载→自动做种；重启 Service/Agent 后任务与做种恢复；低于 50 GB 暂停新任务 | in_progress（2026-12-19 M1 最小已落地：`libtorrent==2.1.3` 引擎、magnet 创建/去重、`game_id` 预留、状态机、暂停/恢复/重校验/删除（可选删数据）、单任务限速、fastresume 导出/恢复、重启恢复、`/api/system/stats`；真机 r3/r4 验证引擎就绪、任务生命周期、重启恢复；**待做/待验**：真实小种子互传下载→做种、磁盘阈值暂停新任务、全局限速热应用、导入已有数据） |
 | **S5** 分享 | 令牌创建/撤销/过期/限次/可选密码、文件列表、Range/206/416/HEAD/If-Range、流量统计与限速、`direct_url` 由 Hub 注入 base 生成、直连路径相对链接 | Hub 分享页稳定可打开并给出当前 `direct_url`；IPv6 直连 `curl -r` 206；撤销 404/410；路径穿越拒绝；旧直连链接随 IPv6 变化失效 | in_progress（2026-12-19 M1 最小已落地：令牌创建/撤销/过期/限次、文件列表（引擎元数据/目录扫描回退）、单文件 Range/206/416/HEAD/If-Range、`Content-Disposition`、下载次数/流量统计、直连 base 输出与相对链接回退、路径穿越/符号链接拒绝；**待做/待验**：密码分享、分享限速/令牌桶、Hub 直连公网 `curl -r` 实测） |
 | **S6** 前端 SPA | Vue 3 + Vite + Naive UI：目录浏览 `/games`、任务、分享、上游源、目录发布、设置；WebSocket 实时刷新；构建产物由 Service 托管 | 经 Hub 登录使用全功能；`/assets/*` 公开白名单生效；WS 快照 1s 刷新；移动端可用 | pending（M1 最小页面为 `/` 独立 HTML 内联 JS，不依赖 SPA；S6 完整 SPA 待做） |
 
 **业务线里程碑**：
 - **M1（代码完成，待真实种子端到端验收）**：S1 已完成联调；S4 最小（libtorrent 引擎/任务生命周期/fastresume/重启恢复）+ S5 最小（令牌/文件列表/Range/直连链接）+ 最小页面（`/` 独立 HTML：磁力输入、进度轮询、暂停/恢复/重校验/删除、创建/撤销分享；S2 未实现前不提供目录选择）+ 独立分享页扩展已落地并部署 `r4`；单测 52 passed、真实容器冒烟通过。**待验**：真实小种子互传下载→自动做种、经公网 IPv6 直连 `curl -r` 206 与下载流量统计（见 13 D12/D10）；**不包含**多上游/聚合/发布/完整 SPA/分享密码与限速。
-- **M2**：S2 + S3（目录同步/聚合/发布，TorrentShopNX 目录源兼容）。
+- **M2（done，2026-12-19）**：S2 + S3 已落地并部署 `r6`；真机配置 `Gitea zh_hans` 源同步 7,387 条并发布 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json`（19.5 MB，公网 46.14s，ETag/304 与 SHA-256 校验一致）；单测 62 passed；**剩余**真实 TorrentShopNX 客户端拉取与 12h 周期同步实测登记 D13。
 - **M3**：S6 完整 SPA + S5 增强 + 1c 十条全过。
 
 ### 1c. 端到端验收（全部通过才算 Phase 1 完成）
@@ -82,7 +82,7 @@
 4. 浏览器经 `https://box.adep.top` 登录 Hub 后可使用 TorrentSeedBox；未登录访问 `/api/*` 返回 401/redirect；伪造 `X-Adep-*` 头无效；**Service 校验 Hub 签名与时间窗（D1）**；**`X-Adep-Direct-Base` 短签名可验**；公开 `/s/*` 未登录可完整打开（D1b）；Hub 文件代理默认关闭。
 5. 添加两个以上上游（至少一个可用 Gitea 镜像或 `local_file`，其中一个故意错误地址）互不影响完成聚合；中文目录同步成功；搜索并开始下载小体量种子；重启 Agent/Service 后任务与做种自动恢复。
 6. 分享：`page_url` 稳定为 `https://box.adep.top/s/{token}`；经 Hub 分享页拿到当前 `direct_url`（Hub 注入 base）；用 `curl -r` 经 IPv6 直连验证 206；带 `If-None-Match` 验证目录整包与 diff 304/200；撤销/过期分享返回 404/410；路径穿越请求被拒绝；**IPv6 变化后旧直连链接失效、分享页给出新地址（D10）**。
-7. 经 TorrentShopNX 客户端填 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json` 能拉取目录并触发增量更新（首次 ~48 s，第二次 304）。
+7. 经 TorrentShopNX 客户端填 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json` 能拉取目录并触发增量更新（首次 ~48 s，第二次 304）。（2026-12-19 HTTP 级已验证：公网整包 46.14s、`If-None-Match` 304、diff 结构与客户端源码对齐；真实客户端拉取登记 D13）
 8. BT 连通：外部经 `[NAS IPv6]:6881` TCP/UDP 直连可用（路由器动态放行已安装，TCP 外部探测已通过，UDP 待 Service 实测）；**出站做种可用**；**不包含 16881 中转验收**（实验项默认关闭）；IPv6 条件未就绪时 `ipv6_direct` 可关闭且其余验收通过；IPv4-only 用户限制已在文档明示。
 9. 断开 Hub（或停 Hub 容器）时 NAS 做种继续；恢复 Hub 后节点重连并对账；停掉 Agent 容器再启动，托管容器与做种恢复；NAS IPv6 地址变化后 Agent 上报、`ipv6_changed` 事件与分享直连地址刷新（动态防火墙脚本更新，不写死地址）。
 10. 安全抽查：Service 容器非 privileged、无 host network；Agent 容器未挂宿主机业务目录；secret/令牌未出现在日志与仓库；路由器只放行固定端口，默认拒绝其他入站；共享密钥不写日志/不入库明文。
@@ -114,4 +114,4 @@
 - 本轮审查与决策见 [10-review-and-decisions.md](10-review-and-decisions.md) §九。
 - Phase 0 实测见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）。
 - 1a 详细进度见 [12-implementation-progress.md](12-implementation-progress.md)；验证债与清债清单见 [13-verification-debt.md](13-verification-debt.md)。
-- 当前状态（2026-12-19）：Phase 0 已完成；1a 单元 A–R 已实现，D1/D1b/D2/D9 已清（D3 真机全链路通过，剩 Agent 容器内 buildx 引擎选型）、D4/D6/D10/D11 为 P1；1b S1 骨架与网关签名已落地（`service/`，单测 + NAS 容器实测），剩余 `box.adep.top` 网关联调，S2–S6 待建（M1 先行）；单元 S 中转降级实验项。
+- 当前状态（2026-12-19）：Phase 0 已完成；1a 单元 A–R 已实现，P0 债 D1/D1b/D2/D3/D9 已清，D4/D6/D10/D11 为 P1；1b S1 + M1（代码与真机冒烟）+ M2（S2/S3 真机联调）已完成（生产镜像 `r6`，已配置真实 Gitea 源并发布目录），剩余 S4/S5 增强、S6 完整 SPA、D12 真实种子端到端、D13 客户端/周期同步实测与 1c 其余验收；单元 S 中转降级实验项。

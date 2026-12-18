@@ -68,17 +68,19 @@
 | ipv6 reporter | 采集默认路由接口的全局 IPv6 地址与端口发布能力，周期/变化时上报 Hub（DDNS 自动化 Phase 2） |
 | autonomy | 持久化期望状态与当前状态；Hub 断连时维持容器；重连按 revision 对账 |
 
-### TorrentSeedBox Service（业务模块；2026-12-19 已落地 S1 + M1 最小切片，其余按 07 S2–S6）
+### TorrentSeedBox Service（业务模块；2026-12-19 已落地 S1 + M1 最小切片 + S2/S3 目录聚合与发布，其余 S6 与增强按 07）
 
 | 模块（实际文件） | 职责 |
 | --- | --- |
 | `app/main.py` / `app/config.py` / `app/auth.py` / `app/errors.py` | FastAPI 入口与生命周期、配置加载（`ADEP_GATEWAY_SECRET` fail loud）、网关签名与直连短签名校验、统一错误信封 |
-| `app/db.py` + `app/migrations/001_init.sql` | SQLite（WAL）初始化/迁移/默认设置；业务表含 catalog_sources/games/games_fts/tasks/share_links/published/settings |
+| `app/db.py` + `app/migrations/001_init.sql`、`002_catalog.sql` | SQLite（WAL）初始化/迁移/默认设置；业务表含 catalog_sources/games/games_fts/tasks/share_links/published/settings 及 002 的 games.lang/raw_json、catalog_meta.content_hash、published_topics |
 | `app/tasks.py` | 任务编排：magnet/`game_id` 创建与去重、状态同步、暂停/恢复/重校验/限速、删除（可删数据）、重启恢复、系统统计 |
 | `app/shares.py` | 分享链接（创建/撤销/过期/限次）、文件列表与路径安全、Range/206/416/HEAD/If-Range、下载次数/流量统计、动态 `direct_url` |
 | `app/engine.py` | libtorrent 2.x 会话适配（magnet、状态/文件、fastresume、限速）与测试 `FakeTorrentEngine` / 未安装 `UnavailableEngine` 兜底 |
 | `app/web/share.py` | `/` 最小管理页（内联 JS/CSS，无 SPA 依赖）与 `/s/{token}` 独立分享页 |
-| 计划中（S2/S3/S6 及 S4/S5 增强） | 多上游目录源聚合、目录发布与 `/catalog/*`、完整 Vue 3 SPA（`web/`）、目录浏览 `/games`、分享密码/限速、磁盘阈值暂停新任务、导入已有数据 |
+| `app/catalog.py` | 多上游目录源 CRUD/校验、`json_url` 主备镜像抓取与条件请求、`local_file` 根内读取、解析规范化（btih/size/title_clean/坏条计数）、同源/跨源去重合并与冲突前缀、原子重建 `games`+FTS5、搜索/筛选/分页/详情 |
+| `app/publish.py` | 按语言流式发布整包与 diff（原子替换、ETag/304/HEAD/IMS、墓碑）、`/c/{token}` 访问令牌、发布配置与预览、公开目录文件服务与路径/文件名白名单 |
+| 计划中（S6 及 S4/S5 增强） | 完整 Vue 3 SPA（`web/`）、目录浏览 `/games`、上游/发布管理页面、分享密码/限速、磁盘阈值暂停新任务、导入已有数据 |
 
 ## 核心流程
 
@@ -134,7 +136,7 @@
 - 文件名映射：`zh_hans → ZH_Hans_catalog.json`，`en → EN_catalog.json`，`ru → RU_catalog.json`，`es/fr/de/it → ES/FR/DE/IT_catalog.json`，`pt_br → PT_BR_catalog.json`；其他自定义语言 `{LANG}_catalog.json` 走 `CUSTOM` 槽位（回退 `ru`）。
 - 整包为 JSON 数组，字段与客户端 `Game::from_json` 对齐，原样透传上游值，不新增字段。
 - `topic_id` 唯一性：不同 infohash 撞号时后加入者用稳定前缀 `src{source_id}-{topic_id}` 并持久化映射。
-- diff 结构：`{"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`；`added_or_updated` 输出当前全量，墓碑记录历史已发布但当前不存在的 `topic_id`。
+- diff 结构：`{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`；`added_or_updated` 输出当前全量，墓碑记录历史已发布但当前不存在的 `topic_id`；diff 不含时间戳，内容未变时字节与 ETag 保持稳定。
 - ETag/304：整包与 diff 各自用发布字节 SHA-256 生成强 ETag，支持 `If-None-Match`→304、`HEAD`、`Last-Modified`、`Cache-Control: no-cache`；不 gzip。
 - 发布时机：聚合成功且导出内容哈希变化时自动原子替换（先写临时目录再 rename）；管理端可手动重建。
 - 访问控制：默认公开；可开启令牌前缀 `/c/{token}/{lang}/...`（默认关闭，公网暴露时开启并轮换）；`public_base_url` 默认 `https://box.<域名>`，也可展示 IPv6 直连 URL。

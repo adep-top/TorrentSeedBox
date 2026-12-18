@@ -124,11 +124,13 @@
 | screenshots_json | TEXT | 截图数组 |
 | description | TEXT | 简介 |
 | titles_json | TEXT | `titles` 字段原样保存 |
+| lang | TEXT | 主记录语言（源 `lang`；`auto` 取 `catalog.default_lang`），发布按语言过滤 |
+| raw_json | TEXT | 上游条目原文 JSON（发布原样透传，仅把 `topic_id` 替换为 `exported_topic_id`） |
 | first_seen_at / updated_at | INTEGER | 入库与更新时间 |
 
 - `games_fts`：FTS5 虚拟表，索引 `title_clean`、`genre`、`developer`、`description`。
 - 全量同步用临时表替换，避免查询半成品；同一 `btih` 跨源去重（高优先级主记录 + 低优先级补空）。
-- `catalog_meta`：单行表，记录 `catalog_version`、`built_at`、条目数与各源贡献计数。
+- `catalog_meta`：单行表，记录 `catalog_version`、`built_at`、条目数、各源贡献计数与 `content_hash`（聚合内容 SHA-256，变化才自增 `catalog_version`）。
 
 ### published_catalogs / catalog_tombstones
 
@@ -136,6 +138,9 @@
 | --- | --- | --- |
 | published_catalogs | id、lang、file_name、catalog_version、item_count、sha256、etag、diff_sha256、diff_etag、published_at、access_token、enabled、public_path | 每语言一行当前生效记录；保留最近 N 份快照用于回滚 |
 | catalog_tombstones | topic_id、deleted_at | 曾发布、当前不存在的 topic_id，用于 diff 的 `deleted_topic_ids`；重新出现则删除墓碑 |
+| published_topics | lang、topic_id | （迁移 002 内部表）每语言最近一次成功发布的 `exported_topic_id` 集合，用于计算墓碑删除；不作为对外接口 |
+
+- `published_catalogs` 以 `(lang)` 唯一索引保存每语言当前生效记录；`catalog_diff.json` 结构为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`（不含时间戳，内容不变时文件字节与 ETag 稳定）。
 
 - 发布文件落在 `exports/{lang}/` 静态文件，公开请求直接读文件，不查库。
 

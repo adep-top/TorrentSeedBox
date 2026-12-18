@@ -140,7 +140,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片已实现 `/api/me`、`/healthz`、`/`（独立 HTML 最小管理页）、`/api/tasks*`、`/api/shares*`、`/api/system/stats`、公开 `/s/{token}` 与 `/s/{token}/{path}`（GET/HEAD/Range）；目录/发布/设置/WS/导入等属 S2/S3/S6 与 S4/S5 增强，尚未实现。M1 最小页面在 S2 前用磁力链接输入（`POST /api/tasks` 已预留 `game_id`）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布已实现：`/api/me`、`/healthz`、`/`（独立 HTML 最小管理页）、`/api/tasks*`、`/api/shares*`、`/api/system/stats`、`/api/catalog/*`（源 CRUD/test/sync、游戏搜索/详情）、`/api/publish*`（状态/配置/重建/预览/令牌轮换）、公开 `/s/{token}` 与 `/s/{token}/{path}`、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。设置/WS/导入、S4/S5 增强与 S6 完整 SPA 尚未实现；M1 最小页面仍用磁力输入（`POST /api/tasks` 已预留 `game_id`）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -158,11 +158,11 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | --- | --- | --- |
 | GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance/size_desc/size_asc/updated`）、`page`、`page_size`（默认 24，最大 100） |
 | GET | `/api/catalog/games/{id}` | 游戏详情（截图、简介、磁力、关联任务状态） |
-| POST | `/api/catalog/sync` | 立即同步：`{}` 全部启用源；`{source_id}` 指定源；返回各源结果 |
+| POST | `/api/catalog/sync` | 立即同步全部启用源（单源用 `/api/catalog/sources/{id}/sync`），返回 `{ok, results, aggregate, publish}`；单源同步返回 `{ok, result, source, aggregate, publish}`；`aggregate.changed` 且 `publish.auto_publish` 时自动重建发布文件 |
 | GET | `/api/catalog/sources` | 上游源列表：配置、启用、优先级、上次同步、状态、条目数、错误、是否 304 |
 | POST | `/api/catalog/sources` | 新增上游源：`{name, type, url, mirrors?, lang, priority?, enabled?, sync_interval_hours?, headers?}` |
-| PUT | `/api/catalog/sources/{id}` | 修改上游源 |
-| DELETE | `/api/catalog/sources/{id}` | 删除上游源（下次聚合适用） |
+| PUT | `/api/catalog/sources/{id}` | 修改上游源（部分字段；修改后立即重聚合，`aggregate.changed` 时自动发布；敏感请求头返回值掩码为 `***`，回传 `***` 保留旧值） |
+| DELETE | `/api/catalog/sources/{id}` | 删除上游源并立即重聚合/自动发布（缓存文件清理；已发布墓碑在下一次重建生成） |
 | POST | `/api/catalog/sources/{id}/test` | 只抓取解析不入库，返回状态码、条目数、耗时、样例 |
 | POST | `/api/catalog/sources/{id}/sync` | 单独同步某个源 |
 
@@ -186,7 +186,10 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 增量地址；`deleted_topic_ids` + `added_or_updated`（含所有已发布语言 key，当前全量）；同样 ETag/304 |
 | GET / HEAD | `/c/{token}/{lang}/...` | 开启令牌前缀后的地址；令牌错误/缺失返回 404 |
 
-- 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON。
+- 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON；文件名仅允许该语言 `{FileName}_catalog.json` 与 `catalog_diff.json`，语言/文件名严格白名单拒绝路径穿越。
+- diff 为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`（不含时间戳，内容不变时字节/ETag 稳定；`added_or_updated` 同时含所有已发布语言的 key 全量）。
+- 开启 `access_token_enabled` 后 `/catalog/...` 返回 404，仅 `/c/{token}/...` 可访问（关闭时 `/catalog` 公开；令牌错误/缺失/旧令牌返回 404，轮换立即生效）；`publish.enabled=false` 时所有公开目录 404。
+- 访问日志对 `/c/{token}`、`/s/{token}` 的令牌段脱敏为 `<redacted>`。
 - 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`（首次整包约 21.8 MB 约 48 s，之后 ETag/304 流量小）；IPv6 直连目录地址由 Hub 用 `X-Adep-Direct-Base` 拼出（如 `http://[IPv6]:18080/catalog/...`，不占阿里云带宽），Service 不持久化该地址。
 
 ### 任务

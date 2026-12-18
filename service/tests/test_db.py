@@ -24,7 +24,7 @@ def table_names(path: Path) -> set[str]:
 def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     applied = initialize_database(settings)
-    assert applied == ["001_init"]
+    assert applied == ["001_init", "002_catalog"]
     for directory in (
         settings.config_dir,
         settings.cache_dir,
@@ -40,7 +40,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         versions = [row["version"] for row in conn.execute("SELECT version FROM schema_migrations")]
-        assert versions == ["001_init"]
+        assert versions == ["001_init", "002_catalog"]
         names = table_names(settings.db_path)
         assert {
             "settings",
@@ -53,7 +53,12 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "tasks",
             "share_links",
             "schema_migrations",
+            "published_topics",
         } <= names
+        game_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()
+        }
+        assert {"lang", "raw_json"} <= game_columns
         assert read_setting(conn, "auth.gateway_max_skew_sec") == 60
         assert read_setting(conn, "publish.public_base_url") == "https://box.adep.top"
         assert read_setting(conn, "bt.listen_port") == 6881
