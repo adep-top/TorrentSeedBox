@@ -1,97 +1,186 @@
-# 05 接口设计
+# 05 接口设计（v2）
 
-## 约定
+分三层接口：
 
-- 前缀：管理接口 `/api`，公开分享 `/s`，对外目录源 `/catalog`（令牌模式 `/c/{token}`），健康检查 `/healthz`。
-- 管理接口使用登录后的 HttpOnly Session Cookie；写操作校验 CSRF 令牌（`X-CSRF-Token` 或同源头）。未登录返回 401。
-- `/catalog/*`、`/c/{token}/*`、`/s/*`、`/healthz` 为公开只读接口，不要求登录与 CSRF。
-- 请求 / 响应均为 JSON（下载流除外）；时间戳为 Unix 秒；速率单位字节/秒。
-- 错误统一格式：`{"error": {"code": "task_not_found", "message": "..."}}`。
+1. **Hub 管理 API**：节点、Service、构建、Volume、端口/路由等平台操作（adep 现有鉴权：登录/OIDC + 管理员白名单）。
+2. **Agent 隧道协议**：Agent 主动出站 WSS，内部用多路复用流承载控制 RPC、HTTP、BT TCP、构建、日志。
+3. **TorrentSeedBox Service API**：业务 REST / WebSocket / 公开分享 / 目录源接口，经 Hub 网关访问；管理 API 校验 Hub 网关签名头。
 
-## 认证
+## 一、Hub 管理 API
+
+约定：遵循 adep 现有 API 前缀与错误格式（`{ "error": { "code": "...", "message": "..." } }`）；所有接口要求平台登录会话；管理员白名单之外返回 403。
+
+### 节点
+
+| 方法 | 路径（示例，落地按 adep 现有项目路由规范） | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/projects/:projectId/nodes` | 节点列表：状态、标签、资源、IPv6 地址、最近心跳 |
+| POST | `/api/v1/projects/:projectId/nodes/join-tokens` | 创建一次性加入令牌（明文仅返回一次，有效期可配如 30 分钟） |
+| GET | `/api/v1/projects/:projectId/nodes/:nodeId` | 节点详情与端口探测结果 |
+| PATCH | `/api/v1/projects/:projectId/nodes/:nodeId` | 改显示名/标签；Phase 2 支持 cordon/drain |
+| DELETE | `/api/v1/projects/:projectId/nodes/:nodeId` | 移除节点（要求无托管 Service 或先删除） |
+| POST | `/api/v1/projects/:projectId/nodes/:nodeId/rotate-key` | 轮换节点密钥 |
+
+Agent 加入命令示例（在 NAS 上执行，令牌经环境变量/文件传入，不写进 shell 历史）：
+
+```text
+docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file /run/secrets/join_token
+```
+
+### Service 与发布
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/auth/login` | `{username, password}` → 设置会话 Cookie，返回 CSRF 令牌 |
-| POST | `/api/auth/logout` | 注销 |
-| GET | `/api/auth/me` | 当前登录状态与用户名 |
+| GET / PUT | `/api/v1/projects/:projectId/services/:name` | 读取/声明 Service（端口、卷、placement、资源、健康检查、重启策略） |
+| GET | `/api/v1/projects/:projectId/services/:name/status` | 实例状态、当前 release、健康状态、隧道状态 |
+| POST | `/api/v1/projects/:projectId/services/:name/build` | 创建 `build_jobs`：`{dockerfile, context_ref, platforms?, timeout_sec?}`；返回 job id |
+| GET | `/api/v1/projects/:projectId/services/:name/builds/:jobId` | 构建状态与日志尾部 |
+| POST | `/api/v1/projects/:projectId/services/:name/builds/:jobId/cancel` | 取消构建 |
+| POST | `/api/v1/projects/:projectId/services/:name/deploy` | 发布指定 release（或构建成功后自动发布）：下发 reconcile |
+| POST | `/api/v1/projects/:projectId/services/:name/stop` / `restart` | 停止/重启容器（保留 Volume） |
+| POST | `/api/v1/projects/:projectId/services/:name/rollback` | 回滚到上一 release |
+| GET | `/api/v1/projects/:projectId/services/:name/releases` | release 列表 |
+| GET | `/api/v1/projects/:projectId/services/:name/logs?tail=200` | 经隧道拉取日志尾部 |
+| PATCH | `/api/v1/projects/:projectId/services/:name/ports/:name` | 开关 IPv6 直连/BT TCP 中转、设置展示端口 |
 
-## 目录
+### Volume 与端口
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance / size_desc / size_asc / updated`）、`page`、`page_size`（默认 24，最大 100）。返回条目与总数、可选筛选值 |
-| GET | `/api/catalog/games/{id}` | 游戏详情（含截图、简介、磁力、当前关联任务状态） |
-| POST | `/api/catalog/sync` | 立即同步：`{}` 同步所有启用的源；`{source_id}` 只同步指定源。返回各源结果（新增 / 更新 / 删除 / 错误） |
-| GET | `/api/catalog/sources` | 列出全部上游源：配置、启用状态、优先级、上次同步时间、状态、条目数、最近错误、是否命中缓存（304） |
+| GET / POST | `/api/v1/projects/:projectId/volumes` | 列表 / 创建 `{name, nodeId, sizeLimitGb?}`（Phase 1 目录卷） |
+| GET | `/api/v1/projects/:projectId/volumes/:volumeId` | 用量、状态、挂载关系 |
+| POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | Phase 2（Phase 1 仅记录上限） |
+| DELETE | `/api/v1/projects/:projectId/volumes/:volumeId` | 删除（需二次确认；Agent 移入回收目录） |
+| GET | `/api/v1/projects/:projectId/services/:name/ports` | 端口与公网入口：`hub_http` / `ipv6_direct` / `bt_tcp_relay` 及探测状态 |
+| GET | `/api/v1/projects/:projectId/relay/stats` | BT TCP 中转当前速率、本月流量、预算状态（Phase 1 可简化为 Hub 配置统计） |
+
+### 网关路由（Hub 边缘）
+
+- `https://adep.<域名>` → adep 控制台。
+- `https://box.<域名>` → TorrentSeedBox Service（子域与 Service 绑定；Phase 1 单 Service 可写死/配置映射）。
+- 网关中间件顺序：剥离客户端 `X-Adep-*` 头 → 判断路由是否需要登录（`/api/*`、`/`、静态资源需要；`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录）→ 校验会话/OIDC → 生成 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → 打开隧道 `http` 流转发。
+- 流式要求：请求/响应体不缓冲落盘；透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified`；不自动 gzip 目录 JSON；支持 WebSocket Upgrade；长连接/流式超时独立于普通 API。
+
+### 签名头规范（Hub → Service）
+
+```text
+X-Adep-User-Id: <用户ID>
+X-Adep-Email: <邮箱或用户名>
+X-Adep-Service: <project>/<service>
+X-Adep-Ts: <Unix 秒>
+X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + X-Adep-User-Id + "\n" + X-Adep-Ts))
+```
+
+- Service 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不校验。
+- `gateway_secret` 由 Hub 生成并经隧道下发给 Agent，注入容器 secret/env；不写日志、不入库明文、不进前端。
+
+## 二、Agent 隧道协议（WSS）
+
+端点：`wss://adep.<域名>/api/v1/agent/tunnel`，Agent 主动出站 443，使用节点令牌/密钥在握手阶段鉴权。单连接多路复用多个逻辑流（二进制帧：`OPEN/DATA/END/RST/WINDOW`），每流独立流控，避免大流阻塞控制心跳。
+
+| 流类型 | 方向 | Phase 1 | 用途 |
+| --- | --- | --- | --- |
+| `control` | 双向 | ✅ | hello/心跳、reconcile 下发、状态/事件上报（JSON 帧，带 revision） |
+| `http` | Hub → Agent | ✅ | 一个 HTTP 请求/响应或 WebSocket 升级，流式转发 |
+| `tcp` | Hub → Agent | ✅ | 固定 BT TCP 中转端口到 Service 6881 |
+| `build` | 双向 | ✅ | 构建上下文 tar、构建参数；日志与结果回流 |
+| `logs` / `rpc` | 双向 | ✅ | 日志尾部拉取、状态查询、重启/探活等临时操作 |
+| `metrics` | Agent → Hub | ✅ | CPU/内存/磁盘/IPv6/容器状态采样（低频） |
+| `udp` | 双向 | 后置 Phase 2 | BT UDP 中转数据报（长度前缀封装，后续评估 QUIC） |
+
+控制帧示例（概念）：
+
+```json
+{"type":"hello","nodeId":"nas-01","agentVersion":"0.1.0","labels":["arch=arm64","disk=large","builder=true"],"ipv6":["2001:db8:..."]}
+{"type":"reconcile","revision":7,"services":[{"name":"torrentseedbox","image":"adep/torrentseedbox:r7","ports":[{"name":"http","containerPort":8080,"ipv6Direct":true},{"name":"bt","containerPort":6881,"ipv6Direct":true}],"volumes":[{"name":"torrentseedbox","mountPath":"/var/lib/torrentseedbox"}],"envRefs":["ADEP_GATEWAY_SECRET"]}]}
+{"type":"state","revision":7,"instances":[{"name":"torrentseedbox","status":"running","containerId":"...","health":"healthy"}]}
+```
+
+- 安全：隧道只允许访问调度到该节点的 Service 端口与卷；Hub 校验流目标在允许列表内，不提供任意端口转发/内网穿透；节点令牌作用域仅本节点。
+- 断连：Agent 指数退避重连；本地保留 desired/current 状态，重连先上报再对账。
+
+## 三、TorrentSeedBox Service API
+
+约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
+
+### 身份
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout` |
+
+- 浏览器登录/登出由 Hub 负责；Service 不设置独立会话 Cookie，不做密码校验。
+
+### 目录
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance/size_desc/size_asc/updated`）、`page`、`page_size`（默认 24，最大 100） |
+| GET | `/api/catalog/games/{id}` | 游戏详情（截图、简介、磁力、关联任务状态） |
+| POST | `/api/catalog/sync` | 立即同步：`{}` 全部启用源；`{source_id}` 指定源；返回各源结果 |
+| GET | `/api/catalog/sources` | 上游源列表：配置、启用、优先级、上次同步、状态、条目数、错误、是否 304 |
 | POST | `/api/catalog/sources` | 新增上游源：`{name, type, url, mirrors?, lang, priority?, enabled?, sync_interval_hours?, headers?}` |
-| PUT | `/api/catalog/sources/{id}` | 修改上游源（含启停、调优先级、换地址/镜像、改语言标签） |
-| DELETE | `/api/catalog/sources/{id}` | 删除上游源（其贡献的条目在下次聚合时移除） |
-| POST | `/api/catalog/sources/{id}/test` | 只抓取并解析不入库，返回状态码、条目数、耗时与样例条目，用于添加前验证 |
+| PUT | `/api/catalog/sources/{id}` | 修改上游源 |
+| DELETE | `/api/catalog/sources/{id}` | 删除上游源（下次聚合适用） |
+| POST | `/api/catalog/sources/{id}/test` | 只抓取解析不入库，返回状态码、条目数、耗时、样例 |
 | POST | `/api/catalog/sources/{id}/sync` | 单独同步某个源 |
 
-## 目录发布（对外提供 TorrentShopNX 目录源）
+### 目录发布
 
-管理接口：
+管理接口（需签名头）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/publish` | 发布状态与配置：`enabled`、`public_base_url`、`languages`、令牌开关、每个语言的 `client_url`（完整可复制地址）、条目数、`published_at`、`etag`、`catalog_version` |
-| PUT | `/api/publish/settings` | 修改发布配置：`enabled`、`public_base_url`、`languages`、`access_token_enabled`、`auto_publish`；开启令牌时可轮换令牌 |
-| POST | `/api/publish/rebuild` | 立即按当前聚合结果重新生成发布文件（内容未变则不改 ETag） |
-| GET | `/api/publish/preview/{lang}` | 返回发布文件前若干条的摘要与字段检查结果（验证客户端兼容性），不返回整包 |
+| GET | `/api/publish` | 发布状态与配置：`enabled`、`public_base_url`、`public_ipv6_base_url`、`languages`、令牌开关、各语言 `client_url`、条目数、`published_at`、`etag`、`catalog_version` |
+| PUT | `/api/publish/settings` | 修改发布配置（`enabled`、`public_base_url`、`languages`、`access_token_enabled`、`auto_publish`） |
+| POST | `/api/publish/rebuild` | 立即按当前聚合结果重建发布文件（内容未变不改 ETag） |
+| GET | `/api/publish/preview/{lang}` | 返回发布文件前若干条摘要与字段检查结果 |
 | POST | `/api/publish/access-token/rotate` | 轮换访问令牌，旧令牌立即失效 |
 
-公开接口（免登录，只读静态快照，与 TorrentShopNX 客户端兼容）：
+公开接口（免登录，只读静态快照，兼容 TorrentShopNX）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET / HEAD | `/catalog/{lang}/{FileName}_catalog.json` | 目录整包，如 `/catalog/zh_hans/ZH_Hans_catalog.json`。支持 `If-None-Match` → 304；返回 `ETag`、`Last-Modified`、`Cache-Control: no-cache`、`Content-Type: application/json; charset=utf-8` |
-| GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 客户端自动派生的增量地址。结构与客户端 `applyCatalogDiff` 对齐：`deleted_topic_ids` + `added_or_updated`（含所有已发布语言 key，当前全量）；同样支持 ETag / 304 |
-| GET / HEAD | `/c/{token}/{lang}/{FileName}_catalog.json` | 开启令牌前缀后的整包地址（同目录下 `catalog_diff.json` 同理由 `/c/{token}/{lang}/catalog_diff.json` 提供） |
+| GET / HEAD | `/catalog/{lang}/{FileName}_catalog.json` | 目录整包，如 `/catalog/zh_hans/ZH_Hans_catalog.json`；支持 `If-None-Match`→304；返回 `ETag`、`Last-Modified`、`Cache-Control: no-cache`、`Content-Type: application/json; charset=utf-8` |
+| GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 增量地址；`deleted_topic_ids` + `added_or_updated`（含所有已发布语言 key，当前全量）；同样 ETag/304 |
+| GET / HEAD | `/c/{token}/{lang}/...` | 开启令牌前缀后的地址；令牌错误/缺失返回 404 |
 
-- 令牌前缀关闭时 `/catalog/{lang}/...` 直接可用；开启后无令牌或令牌错误返回 404（不暴露存在性）。
-- 请求的 `lang` 或文件名不存在返回 404 JSON。
-- 目录源接口不返回管理端敏感头；响应不做 gzip 压缩（避免客户端 HTTP 实现兼容问题），由反代按需处理。
+- 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON。
+- 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`；IPv6 直连：`http://[IPv6]:8080/catalog/...`（若启用）。
 
-## 任务
+### 任务
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/tasks` | 任务列表：实时快照（状态、进度、下载/上传速率、已上传、分享率、peers、seeds、大小、保存路径、分享链接摘要） |
-| POST | `/api/tasks` | `{game_id}` 或 `{magnet, title?}` 创建任务；已存在同 infohash 返回已有任务并标记 `duplicate: true` |
-| GET | `/api/tasks/{id}` | 单个任务详情（含文件列表、trackers、peers 摘要） |
-| POST | `/api/tasks/{id}/pause` | 暂停 |
-| POST | `/api/tasks/{id}/resume` | 恢复 |
-| POST | `/api/tasks/{id}/recheck` | 重新校验数据 |
+| GET | `/api/tasks` | 任务列表实时快照（状态、进度、速率、已上传、分享率、peers、seeds、大小、保存路径、分享摘要） |
+| POST | `/api/tasks` | `{game_id}` 或 `{magnet, title?}` 创建；重复 infohash 返回已有任务并标记 `duplicate: true` |
+| GET | `/api/tasks/{id}` | 详情（文件列表、trackers、peers 摘要） |
+| POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验 |
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
-| DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务，`delete_data=true` 同时删数据目录，连带撤销分享链接 |
-| POST | `/api/tasks/import` | 导入已完成数据：`{path, magnet?}`。有 magnet 直接按 infohash 关联；无 magnet 时扫描目录内 `.torrent` 或按种子名匹配任务；默认校验后做种 |
+| DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |
+| POST | `/api/tasks/import` | 导入已完成数据：`{path, magnet?}`；默认校验后做种（Phase 1 后段/Phase 2） |
 
-## 分享
+### 分享
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回令牌与完整 URL |
-| GET | `/api/shares` | 全部分享链接及下载次数、流量、状态 |
+| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回令牌与完整 URL（优先 Hub 域名，可附 IPv6 直连） |
+| GET | `/api/shares` | 全部分享及下载次数、流量、状态 |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
-| — | **公开** `GET /s/{token}` | 分享页 / 元数据：任务标题、文件列表与大小、状态；如需密码先返回验证入口 |
-| — | **公开** `POST /s/{token}/verify` | 密码校验，成功后种 Cookie |
-| — | **公开** `GET /s/{token}/{path}` | 下载文件：支持 `HEAD`、`Range`（206 / 416）、`If-Range`；流式输出，不落内存；限速生效；记录流量 |
+| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；有密码先返回验证入口 |
+| — | 公开 `POST /s/{token}/verify` | 密码校验，成功后种 Cookie（仅分享路径作用域） |
+| — | 公开 `GET /s/{token}/{path}` | 下载：`HEAD`、`Range`（206/416）、`If-Range`；流式、限速、记录流量 |
 
-分享下载的响应头：
-- `Accept-Ranges: bytes`
-- `Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`
-- `Content-Length` / `Content-Range`
+响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
 
-## 系统与事件
+### 系统与事件
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/system/stats` | 全局下载/上传速率、累计上传量、任务计数、磁盘剩余与数据目录占用、监听端口与连接状态 |
-| GET / PUT | `/api/settings` | 读取 / 更新可热生效的设置（限速、并发、做种开关、目录同步间隔、分享默认项） |
-| GET | `/healthz` | 存活与引擎就绪状态（不需要登录，仅返回最小信息） |
-| WS | `/api/ws` | 服务端每 1 秒推送：任务快照列表、系统速率、目录同步进度与完成通知 |
+| GET | `/api/system/stats` | 全局速率、累计上传、任务计数、磁盘剩余、监听端口与连接状态、IP 发布状态 |
+| GET / PUT | `/api/settings` | 读取/更新可热生效设置（限速、并发、做种开关、同步间隔、分享默认项） |
+| GET | `/healthz` | 存活与引擎就绪（公开，仅返回最小信息） |
+| WS | `/api/ws` | 每 1 秒推送任务快照、系统速率、同步进度；经 Hub 网关 WebSocket 升级与隧道承载 |
 
 WebSocket 消息示例：
 
@@ -107,9 +196,15 @@ WebSocket 消息示例：
 }
 ```
 
-## 静态资源与前端路由
+### 静态资源与前端路由
 
-- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。
-- `/assets/*` 返回构建产物，带长缓存头。
-- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免被 SPA 兜底。
-- 前端目录浏览页使用 `/games`，把 `/catalog/*` 完整让给对外目录源接口，避免路由冲突。
+- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。
+- `/assets/*` 构建产物带长缓存头。
+- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底。
+- 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
+
+## 四、网关与中转流量控制接口
+
+- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`、`bt_relay.public_port=16881`、`bt_relay.max_kbps`、`bt_relay.monthly_budget_gb`、`bt_relay.port`（指向目标 Service 端口）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。
+- 分享流限速：Hub 侧按 Service/令牌桶限速；IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` 自行控制。
+- 所有中转流量计入 Hub 统计（日/月字节数），供 Phase 0 校准限速与预算。

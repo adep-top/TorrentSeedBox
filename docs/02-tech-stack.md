@@ -1,56 +1,81 @@
-# 02 技术栈选型
+# 02 技术栈选型（v2）
 
 ## 结论
 
-采用 **Python 3.11 + libtorrent 2.1 + FastAPI + SQLite + Vue 3 SPA** 的单进程模块化单体架构，Docker 为主要部署形态。
+采用 **「adep Hub 控制面（阿里云）+ adep-agent 工作节点（家里 NAS，Docker 容器）+ TorrentSeedBox Service（容器化 Python 数据面）+ Vue 3 SPA」** 的分层方案。
 
-核心判断依据：做种能力完全取决于 BT 引擎质量，`libtorrent`（qBittorrent / Deluge 同款内核）在 DHT、µTP、ut_metadata、大文件做种与快速恢复上最成熟；Python 只承担控制面与 Web，性能瓶颈不在这里。
+- 控制面：直接基于 adep 平台源码（Bun + TypeScript + Elysia + Drizzle + SQLite/PG，控制台 Nuxt/Vue 3 + Naive UI），新增节点/服务/卷/隧道/构建等域。
+- 工作节点：新增 `packages/agent`（TypeScript + Bun 编译为单文件二进制并打成 Docker 镜像），容器内挂载宿主机 Docker 通道与专属数据目录。
+- 数据面：TorrentSeedBox 仍是 **Python 3.11 + libtorrent 2.1 + FastAPI + SQLite(WAL)** 的常驻容器，挂载节点本地大磁盘 Volume；前端为 Vue 3 + TypeScript + Vite + Naive UI，构建产物由 Service 自身托管。
+- 公网入口：Hub 边缘（Caddy/OpenResty）+ 反向隧道；IPv6 直连作为增强；BT TCP 固定端口中转兜底。
 
-## 候选方案对比
+做种能力完全取决于 BT 引擎质量。`libtorrent`（qBittorrent / Deluge 同款内核）在 DHT、µTP、ut_metadata、大文件做种与快速恢复上最成熟；adep 的云函数沙箱（10–60s、128MB、无入站网络、无文件系统）与 50MB 对象存储不适合数据面，必须由常驻 Service 承担。
+
+## 分层技术栈
+
+### 1. 阿里云 Hub（基于 adep 源码扩展）
+
+| 组件 | 选型 | 说明 |
+| --- | --- | --- |
+| 运行时 | Bun + TypeScript | 沿用 adep 现有后端宿主；`adep serve` 可本地跑 |
+| API 框架 | Elysia | 沿用 adep 现有 HTTP/WS 栈 |
+| 数据库 | Drizzle ORM + SQLite（单机默认）/ PostgreSQL（可选） | Hub 只存节点、Service、Volume、BuildJob、端口与事件等元数据；不存游戏数据 |
+| 控制台 | Nuxt 4 / Vue 3 + Naive UI | 沿用 adep 控制台；新增「工作节点」「服务」「存储卷」「构建」面板 |
+| 登录鉴权 | adep 现有 OIDC/账号体系 + 管理员白名单 | TorrentSeedBox 复用平台登录，不自建管理员密码 |
+| 边缘/网关 | Caddy 或 OpenResty（`deploy/edge`）+ Hub gateway 扩展 | `https://box.<域名>` 子域转发、TLS、透传 Range/304/WS；不做响应缓冲 |
+| 隧道汇聚 | `server/domains/tunnel` 或独立进程 `adep-hub-relay` | Phase 1 可同机进程，独立部署留作 Phase 2/3 |
+| 镜像/制品 | 无内置 registry（Phase 1） | Agent 本地构建并 `--load`；跨节点镜像同步/外部 registry 后置 |
+| CLI | 扩展现有 `packages/cli` | `adep nodes ...`、`adep services ...`、`adep agent join` |
+
+### 2. adep-agent（NAS 工作节点）
+
+| 组件 | 选型 | 说明 |
+| --- | --- | --- |
+| 语言/交付 | TypeScript + Bun，`bun build --compile` 或直接 Bun 镜像 | 打成 Linux Docker 镜像运行在 NAS；协议类型与 Hub 共享 `@adep/types` |
+| 容器运行时 | 宿主机 Docker Engine（经 `docker.sock` / socket-proxy） | 只操作带 `adep.*` 标签的容器/卷/网络；兼容 Podman 作为后续 |
+| 镜像构建 | 容器内置 docker CLI + buildx 插件，经宿主机 Docker sock 调用 BuildKit | `docker buildx build --load`；缓存与宿主 BuildKit/独立 buildkitd 卷结合；不依赖外部 registry |
+| 网络 | 出站 WSS 到 Hub 443；管理容器接入专属 bridge 网络 `adep-net` | 与 Service 容器同网络按容器名互访，默认不向宿主机/LAN 暴露端口；IPv6 直连端口由 Docker 显式发布 |
+| Volume | 宿主机 `/volume1/adep/volumes/<name>` 目录卷（可配） | 配额/快照（ZFS/btrfs/project quota）放 Phase 2，Phase 1 用目录 + 用量统计 + 删除保护 |
+| 安全收敛 | 建议 `docker-socket-proxy` 限制 API 端点；Agent 容器非 privileged、无 host network/PID；数据目录白名单 | 挂 docker.sock 仍具较高权限（已接受的自用风险），文档明确边界 |
+| 可观测 | 容器日志环形缓冲 + 批量上报；CPU/内存/磁盘采样；心跳 | Hub 只存短期日志与指标聚合 |
+
+### 3. TorrentSeedBox Service（数据面容器）
+
+| 组件 | 选型 | 说明 |
+| --- | --- | --- |
+| 运行时 | Python 3.11 | libtorrent/pydantic 生态 wheel 齐全；本机已验证 3.11 可装 |
+| 包管理 | uv | `pyproject.toml` + `uv.lock` |
+| BT 引擎 | python-libtorrent 2.1.x | 进程内 `lt.session`；alert 轮询驱动状态机；支持 `seed_mode` 与 fastresume |
+| Web 框架 | FastAPI + Uvicorn（单 worker） | REST + WebSocket；Pydantic v2 校验 |
+| 数据访问 | SQLAlchemy 2 + SQLite（WAL） | 单文件、零运维；`games` 表加 FTS5 搜索；数据落在 Service Volume |
+| 定时与后台 | asyncio 后台任务 | 目录定时同步、fastresume 落盘、状态快照 |
+| 鉴权 | 校验 Hub 网关签名头（HMAC + 时间窗），不维护独立管理员密码 | 公开路由白名单放行；管理 API 拒绝无签名/伪造请求 |
+| 配置 | 配置文件 + `TSB_*` 环境变量 | 敏感值只走环境变量/挂载 secret/配置文件引用，不入仓库 |
+| 前端 | Vue 3 + TypeScript + Vite + Pinia + Naive UI | 构建产物由 Service 托管；路由 `/games` 等，`/catalog/*` 留给目录源 |
+| 测试/质量 | pytest、pytest-asyncio、ruff、mypy | 单元测试 + 小种子互传集成测试 |
+
+### 4. 运行与交付
+
+- Hub：Docker Compose 部署在阿里云（Hub 进程 + Caddy 边缘 + relay）；域名 A 记录指向阿里云（可选 AAAA），安全组放行 80/443 与固定 BT TCP 中转端口。
+- Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/volume1/adep` 挂到 Agent；一次性加入令牌注册。
+- Service 镜像：由 Agent 在 NAS 上 buildx 构建；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动。
+- 开发环境：Mac mini 可用于写代码、跑单测、Phase 0 测试与本地构建；不作为生产数据面。
+
+## 候选方案对比（数据面 BT 引擎）
 
 | 方案 | BT 引擎 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- | --- |
-| **A. Python + libtorrent** | libtorrent 2.1（C++ 内核，Python 绑定） | 做种 / 磁力 / DHT 行为最完整；PyPI 有 macOS arm64 与 manylinux x86_64/aarch64 wheel（本机实测 2.1.3 可直接安装）；开发效率高 | 镜像体积略大；多进程共享 session 不便（用单进程规避） | **采用** |
-| B. Go + anacrolix/torrent | 纯 Go | 单二进制、内存占用小 | 做种策略与元数据获取成熟度弱于 libtorrent；需要 Go 代码量更多；range / 丰富状态需自己补 | 备选 |
-| C. Node + WebTorrent | webtorrent | 前后端同语言 | 10 GB+ 大文件与长时间做种稳定性一般，内存与文件存储需额外处理 | 不选 |
+| **A. Python + libtorrent** | libtorrent 2.1（C++ 内核，Python 绑定） | 做种 / 磁力 / DHT 行为最完整；PyPI 有 macOS arm64 与 manylinux x86_64/aarch64 wheel；开发效率高 | 镜像体积略大；多进程共享 session 不便（单进程规避） | **采用** |
+| B. Go + anacrolix/torrent | 纯 Go | 单二进制、内存占用小 | 做种策略与元数据获取成熟度弱于 libtorrent；代码量更多 | 备选 |
+| C. Node + WebTorrent | webtorrent | 前后端同语言 | 10 GB+ 大文件与长时间做种稳定性一般 | 不选 |
 | D. 封装 TorrServer | TorrServer | 现成流媒体服务 | 做种与任务管理控制弱，不满足数据管理与分享链接要求 | 不选 |
-
-## 技术栈明细
-
-### 后端
-
-| 组件 | 选型 | 说明 |
-| --- | --- | --- |
-| 运行时 | Python 3.11 | 3.11 的 libtorrent / pydantic 生态 wheel 最齐；避免用到 3.14 带来的轮子缺失风险 |
-| 包管理 | uv | 生成 `pyproject.toml` + `uv.lock`，安装快、可复现 |
-| BT 引擎 | python-libtorrent 2.1.x | 进程内 `lt.session`；alert 轮询驱动状态机；支持 `seed_mode` 与 fastresume |
-| Web 框架 | FastAPI + Uvicorn | 同步控制面接口简单，WebSocket 原生支持；Pydantic v2 校验 |
-| 数据访问 | SQLAlchemy 2 + SQLite（WAL） | 单文件、零运维；目录表加 FTS5 做搜索；任务与分享状态持久化 |
-| 定时与后台 | asyncio 后台任务（内置，不额外引入调度器） | 目录定时同步、fastresume 落盘、状态快照 |
-| 配置 | `config.toml` + `TSB_*` 环境变量覆盖 | 敏感项（登录密码哈希、代理凭据）不写入仓库；遵循环境变量/`~/.config` 引用原则 |
-| 密码哈希 | argon2-cffi | 管理端账号 |
-| 测试 / 质量 | pytest、pytest-asyncio、ruff、mypy | 单元测试 + 本地小种子互传的集成测试 |
-
-### 前端
-
-| 组件 | 选型 | 说明 |
-| --- | --- | --- |
-| 框架 | Vue 3 + TypeScript + Vite | 生态成熟、上手成本低 |
-| 状态 | Pinia | 任务与目录状态 |
-| 组件库 | Naive UI | 表格、虚拟列表、上传/进度组件齐全，主题定制方便 |
-| 实时更新 | WebSocket（1 s 节流快照） | REST 负责操作，WS 推送任务进度与系统速率 |
-| 交付形态 | 静态构建产物由 FastAPI 托管 | 单端口部署，无需单独前端服务 |
-
-### 运行与部署
-
-- Docker Compose（多阶段构建：Node 构建前端 → Python 运行时镜像），挂载 `/config`、`/data`、`/catalog`。
-- 同时支持本机 `uv run` 直接启动（macOS 开发/个人使用）。
-- 端口：Web `8080`；BT 监听 `6881`（TCP + UDP，可配置）。
 
 ## 关键设计约束
 
-1. **单进程守护 BT session**：libtorrent session 不做多进程共享；所有任务操作经服务层串行化到一个引擎封装。Web 与引擎同进程，控制面 IO 都很轻，不存在扩展瓶颈。
+1. **单进程守护 BT session**：libtorrent session 不做多进程共享；所有任务操作经服务层串行化到一个引擎封装。Uvicorn 单 worker。
 2. **引擎回调不做重活**：alert 处理只更新内存快照和标记脏数据，SQLite 写入与 fastresume 导出由后台任务批量完成。
-3. **HTTP 分享流式传输**：不把大文件读入内存，使用文件流 + Range 响应；限速在响应流层实现。
-4. **目录数据可重建**：目录表本质是缓存，任何时候可以从远端 JSON 重新同步；任务表与分享表是用户数据，需要备份。
-5. **目录发布走静态快照**：对外发布的整包与 diff 由后台在聚合结果变化时原子生成并落盘，公开请求直接读快照文件并比对 ETag，不在请求路径上查库或合并。
+3. **HTTP 分享流式传输**：不把大文件读入内存，使用文件流 + Range 响应；限速在响应流层实现。经 Hub 隧道同样零缓冲转发。
+4. **目录数据可重建**：目录表本质是缓存，可从远端 JSON 重新同步；任务表与分享表是用户数据，需要备份。
+5. **目录发布走静态快照**：整包与 diff 由后台在聚合结果变化时原子生成并落盘，公开请求直接读快照文件比对 ETag，不在请求路径上查库合并、不 gzip。
+6. **双库职责分离**：Hub DB 只存平台资源与状态，不镜像游戏/任务数据；TorrentSeedBox 的 SQLite 是业务唯一真源，浏览器经 Hub 网关直接调 Service API。
+7. **平台最小闭环优先**：Phase 1 只实现单节点、单 Service、目录卷、HTTP 隧道、固定 BT TCP 中转、Agent buildx；多节点调度、UDP、计费、Bridge、K8s 后置。
