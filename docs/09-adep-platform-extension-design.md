@@ -149,6 +149,7 @@ Agent 主动连接 `wss://<hub>/api/v1/agent/tunnel`（443 出站，穿透家用
 | `tcp` | Hub → Agent | L4 公网 TCP 端口转发到容器端口 |
 | `udp` | 双向数据报 | L4 公网 UDP（µTP/DHT）数据报，按源地址会话封装 |
 | `rpc` | 双向 | 控制台发起的临时操作：拉日志、探测端口、重启、查看容器状态 |
+| `build` | Hub → Agent / 日志回流 | 下发构建上下文与参数、回传构建日志与结果（镜像引用/digest） |
 
 - **多路复用实现**：基于 WebSocket 二进制帧 + 自定义流帧（`OPEN / DATA / END / RST / WINDOW`）或 yamux 风格库；每流独立流控窗口，避免大文件下载阻塞控制心跳。
 - **吞吐**：HTTP/TCP 流零拷贝或分块转发（16–64KB 块），不落盘；大文件 Range 下载全程流式通过隧道，不进入 Hub 内存缓冲。
@@ -179,6 +180,40 @@ Hub 上的入口层（复用 `deploy/edge` 的 Caddy/OpenResty 或独立 `adep-h
 - 云函数可通过 `ctx.cloud.service.invoke(serviceName, ...)` 经隧道调用服务内网端口（可选；TorrentSeedBox 全逻辑在服务内时不需要）。
 - OIDC：浏览器访问 Service 公网路由时携带平台 access token，Hub 网关校验后透传签名身份头 `X-Adep-User`，Service 自行做权限；`/s/*`、`/catalog/*` 设为公开路由。
 
+### 4.7 镜像构建（放在 adep-agent 上，Hub 不构建 Service 镜像）
+
+**结论**：Service 的 Docker 镜像构建默认由 **adep-agent 在节点本地执行**（构建节点称为 builder），Hub 只编排构建任务、保存镜像 digest/元数据与构建日志摘要。现有 `server/domains/functions/runtime/image-builder.ts` 的 Hub 端 `docker build` 仅保留给函数使用，不用于 Service（阿里云内存/磁盘有限，不适合拉构建上下文、跑 BuildKit 与存层缓存）。
+
+**构建节点要求**：
+- 能力标签：`builder=true`（默认所有安装了 Docker 的 Agent 都带，可按需关闭）；NAS 内核支持 cgroup v2、overlayfs 即可。
+- 工具：Docker Engine + `docker buildx`（BuildKit）；推荐 rootless BuildKit 或独立 `buildkitd` 容器，避免 Dockerfile 构建期获得宿主 Docker 特权。
+- 磁盘：单独 `build-cache` 卷（如 `/var/lib/adep/buildkit`）持久化层缓存，避免重复构建；定期清理策略由 Hub 下发。
+
+**构建流程**：
+1. `adep publish` / 控制台发起构建：Hub 创建 `build_jobs` 记录（项目、service、release、git 引用或源码快照、dockerfile 路径、目标平台 `linux/amd64` / `linux/arm64`、环境变量/secret 引用）。
+2. 调度器选一个 `builder=true` 且在线的节点（可指定节点或标签；优先选择 Service 目标节点以减少镜像搬运）。
+3. Hub 通过隧道 `build` 流下发任务与构建上下文（源码 tar 分块传输，或由节点直接按授权 git 拉取）；Agent 在隔离的临时目录解包。
+4. Agent 执行 `docker buildx build`（默认 `--load` 载入本地 Docker；多架构时 `--platform` 列表构建）。构建日志经隧道实时流式回 Hub 并落日志。
+5. 成功：Agent 返回镜像本地 tag（如 `adep/<slug>-<service>:<releaseId>`）、镜像 ID/digest、大小、耗时；Hub 写 `service_releases.image_ref` / `image_digest`。失败：返回最后 N KB 日志与错误原因，release 不写入。
+6. 随后 `reconcile` 直接用本机镜像启动容器（无需再 `docker pull`）；若 Service 被调度到其他节点，见下「跨节点镜像」。
+
+**构建特性**：
+- **超时与重试**：构建属于长任务，不能挂在 HTTP 请求上；`build_jobs` 状态机 `queued → sending_context → building → succeeded|failed|cancelled`，默认超时 15–30 分钟可配，支持取消与重试；构建期间 Agent 上报心跳与阶段（解析 Dockerfile、拉基础镜像、执行各 step）。
+- **多架构**：NAS 多为 arm64、部分节点 x86；构建时声明 `platforms: ['linux/amd64','linux/arm64']`，Agent 有 `buildx`+QEMU 时可交叉构建，否则只构建本机架构并在 Hub 提示目标节点不匹配。
+- **构建缓存**：Agent 本地 BuildKit 缓存持久化在 `build-cache` 卷；支持 `--cache-from/--cache-to`（可选接 registry cache）；Hub 记录缓存命中概览。
+- **安全**：构建不可信 Dockerfile 约等于在节点上执行任意代码——构建使用独立临时工作目录、隔离 buildkit 实例、默认禁止 `--privileged`/宿主网络，构建期允许出网拉依赖但需经节点出站白名单（可选），构建镜像基础层来源可配镜像加速；节点令牌不暴露给构建上下文。
+- **Secret**：`docker build --secret` 或构建环境变量由 Hub 下发一次性 secret 引用（不写入日志、不落 release 快照）。
+
+**跨节点镜像**（Service 需要在非构建节点运行时）三种方式，按需选择：
+1. **同节点构建（默认）**：有 Volume 的有状态 Service（如 TorrentSeedBox）固定在其数据节点，直接让该节点当 builder，镜像不搬。
+2. **节点间镜像同步**：Hub 下发 `image.export/import` 任务，从构建节点 `docker save` 经隧道流式传给目标节点 `docker load`（不经过 Hub 磁盘，流量经阿里云中转，大镜像不划算，仅适合内网或小镜像）。
+3. **镜像仓库**：配置项目级 registry（Hub 轻量 registry 仅存元数据不可行时，用外部/自建 registry 或仅让 Agent 推送到配置的仓库），构建完成后 push、目标节点 pull；Hub 只保存镜像引用与 digest。
+
+**配置与 API**：
+- 配置：`services.build.enabled`、默认超时、`build-cache` 路径、是否允许构建期出网、允许的基础镜像/registry 列表。
+- API：`POST /api/v1/projects/:id/services/:name/build`（可 `release` 一起）、`GET .../builds/:id`、`POST .../builds/:id/cancel`；CLI `adep services build`。
+- 数据表：`build_jobs`（id、项目、service、release 草稿、builder_node_id、状态、日志尾部、错误、开始/结束时间、镜像引用与 digest、平台列表）。
+
 ## 5. TorrentSeedBox 在 Hub + Agent 上的映射
 
 | 能力 | 承载位置 |
@@ -202,7 +237,7 @@ Hub 上的入口层（复用 `deploy/edge` 的 Caddy/OpenResty 或独立 `adep-h
 
 | 变更 | 位置 | 说明 |
 | --- | --- | --- |
-| 新包 `packages/agent` | 隧道客户端/多路复用、容器运行时（Docker API）、Volume 驱动、日志指标采集、本地代理、CLI（`join/status/logs/leave`） | `bun build --compile` 发布多平台二进制；Docker 镜像入口；协议类型来自 `packages/types` |
+| 新包 `packages/agent` | 隧道客户端/多路复用、容器运行时（Docker API）、**镜像构建（buildx/BuildKit + 构建上下文接收 + 构建缓存）**、Volume 驱动、日志指标采集、本地代理、CLI（`join/status/logs/leave`） | `bun build --compile` 发布多平台二进制；Docker 镜像入口；协议类型来自 `packages/types` |
 | 新域 `nodes` | `server/domains/nodes/*` + `server/db/schema/node*.ts` | 节点令牌/注册/心跳/标签/资源/在线状态/`cordon/drain` |
 | 新域 `services` | `server/domains/services/*` + `server/db/schema/service*.ts` | Service/Release/Instance/Ports/Events、调度器、reconcile 下发 |
 | 新域 `volumes` | `server/domains/volumes/*` + schema | 卷绑定节点、配额、快照、用量 |
@@ -219,6 +254,8 @@ Hub 上的入口层（复用 `deploy/edge` 的 Caddy/OpenResty 或独立 `adep-h
 ## 7. 分期落地
 
 ### Phase 1：Hub + 单 Agent 最小闭环
+
+0. Agent 端镜像构建：`adep-agent` 内置 `docker buildx` 构建任务与构建上下文传输、`build_jobs` 状态与日志流；默认在目标数据节点本地构建 `--load`，无需 Hub 构建镜像。
 
 1. `packages/agent`：注册、出站 WSS 隧道、心跳、Docker 容器生命周期、日志尾部、本地目录 Volume。
 2. `nodes` 域：节点令牌、在线状态、资源上报、控制台列表。
