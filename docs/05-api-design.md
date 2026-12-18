@@ -10,16 +10,20 @@
 
 约定：遵循 adep 现有 API 前缀与错误格式（`{ "error": { "code": "...", "message": "..." } }`）；所有接口要求平台登录会话；管理员白名单之外返回 403。
 
+> **实现状态口径（2026-12-19 审查）**：`✅ 已实现` 指 1a（A–R）代码已落地（真实环境验证债见 `docs/13-verification-debt.md`）；`❌ 计划` 指设计已定但代码未实现，不得当作可用接口。表内路径以实际路由为准（`/api` 前缀 + 表内路径）。
+
 ### 节点
 
-| 方法 | 路径（示例，落地按 adep 现有项目路由规范） | 说明 |
-| --- | --- | --- |
-| GET | `/api/v1/projects/:projectId/nodes` | 节点列表：状态、标签、资源、IPv6 地址、最近心跳 |
-| POST | `/api/v1/projects/:projectId/nodes/join-tokens` | 创建一次性加入令牌（明文仅返回一次，有效期可配如 30 分钟） |
-| GET | `/api/v1/projects/:projectId/nodes/:nodeId` | 节点详情与端口探测结果 |
-| PATCH | `/api/v1/projects/:projectId/nodes/:nodeId` | 改显示名/标签；Phase 2 支持 cordon/drain |
-| DELETE | `/api/v1/projects/:projectId/nodes/:nodeId` | 移除节点（要求无托管 Service 或先删除） |
-| POST | `/api/v1/projects/:projectId/nodes/:nodeId/rotate-key` | 轮换节点密钥 |
+| 方法 | 路径（示例，落地按 adep 现有项目路由规范） | 状态 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/projects/:projectId/nodes` | ✅ | 节点列表：状态、标签、资源、IPv6 地址、最近心跳 |
+| POST | `/api/v1/projects/:projectId/nodes/join-tokens` | ✅ | 创建一次性加入令牌（明文仅返回一次，有效期可配如 30 分钟） |
+| GET | `/api/v1/projects/:projectId/nodes/:nodeId` | ❌ 计划 | 节点详情与端口探测结果 |
+| PATCH | `/api/v1/projects/:projectId/nodes/:nodeId` | ❌ 计划 | 改显示名/标签；Phase 2 支持 cordon/drain |
+| DELETE | `/api/v1/projects/:projectId/nodes/:nodeId` | ❌ 计划 | 移除节点（要求无托管 Service 或先删除） |
+| POST | `/api/v1/projects/:projectId/nodes/:nodeId/rotate-key` | ❌ 计划 | 轮换节点密钥 |
+
+- Agent 侧已实现：`POST /api/v1/agent/register`（一次性加入令牌换长期节点密钥，明文只返回一次）、`POST /api/v1/agent/heartbeat`（心跳 + 资源/IPv6 周期上报）；隧道端点见第二节。
 
 Agent 加入命令示例（在 NAS 上执行，令牌经环境变量/文件传入，不写进 shell 历史）：
 
@@ -29,37 +33,49 @@ docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file
 
 ### Service 与发布
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET / PUT | `/api/v1/projects/:projectId/services/:name` | 读取/声明 Service（端口、卷、placement、资源、健康检查、重启策略） |
-| GET | `/api/v1/projects/:projectId/services/:name/status` | 实例状态、当前 release、健康状态、隧道状态 |
-| POST | `/api/v1/projects/:projectId/services/:name/build` | 创建 `build_jobs`：`{dockerfile, context_ref, platforms?, timeout_sec?}`；返回 job id |
-| GET | `/api/v1/projects/:projectId/services/:name/builds/:jobId` | 构建状态与日志尾部 |
-| POST | `/api/v1/projects/:projectId/services/:name/builds/:jobId/cancel` | 取消构建 |
-| POST | `/api/v1/projects/:projectId/services/:name/deploy` | 发布指定 release（或构建成功后自动发布）：下发 reconcile |
-| POST | `/api/v1/projects/:projectId/services/:name/stop` / `restart` | 停止/重启容器（保留 Volume） |
-| POST | `/api/v1/projects/:projectId/services/:name/rollback` | 回滚到上一 release |
-| GET | `/api/v1/projects/:projectId/services/:name/releases` | release 列表 |
-| GET | `/api/v1/projects/:projectId/services/:name/logs?tail=200` | 经隧道拉取日志尾部 |
-| PATCH | `/api/v1/projects/:projectId/services/:name/ports/:name` | 开关 IPv6 直连/BT TCP 中转、设置展示端口 |
+| 方法 | 路径 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/projects/:projectId/services` | ✅ | Service 列表 |
+| GET / PUT | `/api/v1/projects/:projectId/services/:name` | ✅ | 读取/声明 Service（端口、卷、placement、资源、健康检查、重启策略、`secretRefs`） |
+| GET | `/api/v1/projects/:projectId/services/:name/instances` | ✅ | 实例状态（对账状态、容器、镜像、观测时间） |
+| POST | `/api/v1/projects/:projectId/services/:name/deploy` | ✅ | 发布指定 release：下发 reconcile |
+| POST | `/api/v1/projects/:projectId/services/:name/rollback` | ✅ | 回滚到上一 release |
+| GET | `/api/v1/projects/:projectId/services/:name/releases` | ✅ | release 列表 |
+| GET | `/api/v1/projects/:projectId/services/:name/logs?tail=200` | ✅ | 经隧道 `logs` 流拉取日志尾部 |
+| GET | `/api/v1/projects/:projectId/services/:name/ports` | ✅ | 端口与公网入口（见下） |
+| POST | `/api/v1/projects/:projectId/services/:name/stop` / `restart` | ❌ 计划（清债 D2） | 停止/重启容器（保留 Volume） |
+| PATCH | `/api/v1/projects/:projectId/services/:name/ports/:name` | ❌ 计划 | 开关 IPv6 直连、设置展示端口 |
+| GET | `/api/v1/projects/:projectId/services/:name/status` | ❌ 计划 | 聚合实例/健康/隧道状态（当前用 `/instances` + 列表） |
+
+构建接口实际挂在项目级（不按 Service 分组；与 Service 的关联由 `image_ref`/调用方维护）：
+
+| 方法 | 路径 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/v1/projects/:projectId/builds` | ✅ | 创建 `build_jobs`（镜像引用、dockerfile、平台、target、noCache、buildArgs、labels；源码归档 tar 落 Hub 数据目录） |
+| GET | `/api/v1/projects/:projectId/builds` | ✅ | 构建列表 |
+| GET | `/api/v1/projects/:projectId/builds/:buildId` | ✅ | 构建状态 |
+| POST | `/api/v1/projects/:projectId/builds/:buildId/cancel` | ✅ | 取消构建 |
+| GET | `/api/v1/projects/:projectId/builds/:buildId/logs` | ✅ | 构建日志（`build_logs` 增量拉取） |
+
+> 原设计中的 `POST .../services/:name/build`、`.../builds/:jobId`、`deploy` 成功后自动发布、`platforms[]`、`timeout_sec` 未按原样实现：以实际 `/builds` 路由与 `build_jobs` 字段为准，`image_ref` 由调用方在创建构建时指定；"构建成功自动部署"需由 CLI/脚本串起（见 D11）。
 
 ### Volume 与端口
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/api/v1/projects/:projectId/volumes?service=&status=` | 项目卷列表（用量、状态；可筛选 service/status） |
-| GET | `/api/v1/projects/:projectId/volumes/:volumeId` | 卷详情（用量、状态、节点） |
-| GET | `/api/v1/projects/:projectId/services/:name/volumes` | 指定 Service 的卷列表 |
-| DELETE | `/api/v1/projects/:projectId/services/:name/volumes/:volumeName` | 删除到回收目录（需 owner/admin；经隧道 `volumes` 流调用 Agent 移入回收目录，状态置 `trash`） |
-| POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | Phase 2（Phase 1 卷随 Service 声明与部署自动创建，仅记录用量） |
-| GET | `/api/v1/projects/:projectId/services/:name/ports` | 端口与公网入口（已登录项目成员）：`{service, serviceId, status, currentRevision, nodeId, ipv6, items:[{name, containerPort, protocol, exposure, publicPort, hostPort, enabled, directUrls}]}`；启用 `ipv6_direct` 的端口 `hostPort=publicPort ?? containerPort`、`directUrls` 为节点上报全局 IPv6 的 `${scheme}://[v6]:hostPort`；未部署 409 `SERVICES_NOT_DEPLOYED`；仅做地址发现，大文件不经 Hub 代理 |
-| GET | `/api/v1/projects/:projectId/relay/stats` | BT TCP 中转当前速率、本月流量、预算状态（Phase 1 可简化为 Hub 配置统计） |
+| 方法 | 路径 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/projects/:projectId/volumes?service=&status=` | ✅ | 项目卷列表（用量、状态；可筛选 service/status） |
+| GET | `/api/v1/projects/:projectId/volumes/:volumeId` | ✅ | 卷详情（用量、状态、节点） |
+| GET | `/api/v1/projects/:projectId/services/:name/volumes` | ✅ | 指定 Service 的卷列表 |
+| DELETE | `/api/v1/projects/:projectId/services/:name/volumes/:volumeName` | ✅ | 删除到回收目录（需 owner/admin；经隧道 `volumes` 流调用 Agent 移入回收目录，状态置 `trash`） |
+| POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | ❌ Phase 2 | Phase 1 卷随 Service 声明与部署自动创建，仅记录用量 |
+| GET | `/api/v1/projects/:projectId/services/:name/ports` | ✅ | 端口与公网入口（已登录项目成员）：`{service, serviceId, status, currentRevision, nodeId, ipv6, items:[{name, containerPort, protocol, exposure, publicPort, hostPort, enabled, directUrls}]}`；启用 `ipv6_direct` 的端口 `hostPort=publicPort ?? containerPort`、`directUrls` 为节点上报全局 IPv6 的 `${scheme}://[v6]:hostPort`；未部署 409 `SERVICES_NOT_DEPLOYED`；仅做地址发现，大文件不经 Hub 代理 |
+| GET | `/api/v1/projects/:projectId/relay/stats` | ❌ 实验项（未实现） | BT TCP 中转统计；中转为默认关闭的实验项（16881），不属 Phase 1 验收 |
 
 ### 网关路由（Hub 边缘）
 
 - `https://adep.<域名>` → adep 控制台。
 - `https://box.<域名>` → TorrentSeedBox Service（精确匹配 `box.<PLATFORM_DOMAIN|APP_DOMAIN>`；Phase 1a 由 `BOX_GATEWAY_SERVICE=<projectRef>/<serviceName>` 绑定单个 Service，缺省返回 404 `BOX_GATEWAY_NOT_CONFIGURED`，配置非法 503 `BOX_GATEWAY_MISCONFIGURED`，`BOX_GATEWAY_SECRET` 缺失 503 `BOX_GATEWAY_SECRET_MISSING`）。
-- 网关中间件顺序：剥离客户端 `X-Adep-*` 头、逐跳头与 `Host` → 判断路由是否需要登录（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录，且只剥离不注入任何 `X-Adep-*` 签名头；其余需要 Hub 登录会话）→ 未登录：`/api/*`、WS 升级、非 GET/HEAD、非 HTML 请求返回 401 `BOX_UNAUTHORIZED` 信封，浏览器 HTML GET/HEAD 302 到 `<AUTH_URL>/login?callbackURL=<编码后的 box 绝对地址>`（`x-forwarded-proto` 或 URL 协议 + `Host`）→ 已登录注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → 打开隧道 `http` 流转发。
+- 网关中间件顺序：剥离客户端 `X-Adep-*` 头、逐跳头与 `Host` → 判断路由是否需要登录（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录，且只剥离不注入任何身份签名头；**`/assets/*` 供匿名分享页加载 SPA 静态资源，必须放行且不返回 401/登录跳转**（清债 D1b）；其余需要 Hub 登录会话）→ 未登录：`/api/*`、WS 升级、非 GET/HEAD、非 HTML 请求返回 401 `BOX_UNAUTHORIZED` 信封，浏览器 HTML GET/HEAD 302 到 `<AUTH_URL>/login?callbackURL=<编码后的 box 绝对地址>`（`x-forwarded-proto` 或 URL 协议 + `Host`）→ 已登录注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → **所有 box 请求（含公开路由）注入 `X-Adep-Direct-Base`（按节点最新 IPv6 动态生成 `http://[IPv6]:18080`）、`X-Adep-Direct-Ts`、`X-Adep-Direct-Signature`；无可用 IPv6 时不下发该头** → 打开隧道 `http` 流转发。
 - 目标解析：`projectRef`（项目 ID 或 slug）→ Service 当前部署 Release → 首个启用且 `protocol=http`、`exposure=hub_http` 的端口（缺失 503 `BOX_SERVICE_PORT_NOT_FOUND`）→ 节点优先 running 实例所在在线节点，否则项目在线节点按 nodeId 排序首个（无则 503 `BOX_GATEWAY_NO_NODE`）→ 经隧道 `http` 流（meta `{service, port}`）发往 Agent，Agent 固定连接 `adep-<service>:<port>`（`adep-net` 内，不接受任意主机/端口）。
 - `http` 流协议（`@adep/types/agent-http`）：请求 = 单行 JSON `AgentHttpRequestHead {type:'http_request', method, path, headers, upgrade?}` + `\n` + 原始请求体字节；响应 = 单行 JSON `AgentHttpResponseHead {type:'http_response', status, statusText?, headers}` 或 `AgentHttpErrorHead {type:'http_error', code, message}` + `\n` + 原始响应体字节（先头行后流式字节，不落盘不整包缓存）。WS 升级：请求头 `upgrade: true`，上游 101 后同一流内用 `[1B type: 0 文本/1 二进制/2 关闭][4B 大端长度][payload]` 帧双向转发（关闭帧 payload = 2B 大端关闭码 + UTF-8 原因）。
 - 流式要求：请求/响应体不缓冲落盘；透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified` 与多值 `Set-Cookie`；不自动 gzip 目录 JSON；HEAD/1xx/204/304 不返回响应体；支持 WebSocket Upgrade；响应头等待超时（`BOX_GATEWAY_HEAD_TIMEOUT_MS` 默认 30000，超时 504 `BOX_UPSTREAM_TIMEOUT`）与流空闲超时（`BOX_GATEWAY_STREAM_IDLE_TIMEOUT_MS` 默认 300000，`<=0` 禁用；超时关流并终止响应流）独立于普通 API；错误信封统一 `{"error":{"code","message","traceId"}}`（上游不可达/拒绝升级 502 `BOX_UPSTREAM_UNREACHABLE`/`BOX_UPSTREAM_ERROR`，上游提前关闭/头行非法 502 `BOX_UPSTREAM_CLOSED`/`BOX_UPSTREAM_BAD_RESPONSE`）。
@@ -75,23 +91,37 @@ X-Adep-Ts: <Unix 秒>
 X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + X-Adep-User-Id + "\n" + X-Adep-Ts))
 ```
 
-- Service 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入 `X-Adep-*`、不校验签名。
+- Service 对 `/api/*` 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入身份 `X-Adep-*` 头、不校验身份签名。
 - 签名口径：`METHOD` 为大写 HTTP 方法；`PATH` 为 origin-form 请求目标 `pathname + search`（含 query）；`X-Adep-Service` 为 `<项目 slug>/<service>`；`X-Adep-Ts` 为 Unix 秒（十进制字符串）。
-- Phase 1a 共享密钥由部署配置提供：Hub `BOX_GATEWAY_SECRET` 与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 必须同值（Service 声明用 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 引用，不写进 `env`）；不写日志、不入库明文、不进前端。
+- Phase 1a 共享密钥由部署配置提供：Hub `BOX_GATEWAY_SECRET` 与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 必须同值（Service 声明用 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 引用，不写进 `env`；Agent 仅在 `secretRefs` 含该名时注入，缺失 fail loud）；不写日志、不入库明文、不进前端；Phase 1a 不做按 Service 生成/轮换（Phase 2）。
+
+**直连基地址短签名（公开路由也注入，2026-12-19 新增，清债 D1/D1b）**：
+
+```text
+X-Adep-Direct-Base: http://[<节点最新全局IPv6>]:18080
+X-Adep-Direct-Ts: <Unix 秒>
+X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Adep-Direct-Base + "\n" + X-Adep-Direct-Ts))
+```
+
+- 目的：`direct_url` 与分享页内下载链接由 Hub 按节点最新 IPv6 动态生成；Service 不持久化 IPv6，也不信任客户端伪造的基地址头（直连 18080 的请求没有该头，页面一律用相对链接）。
+- Service 校验 `X-Adep-Direct-Ts` 时间窗（±60s，可配 `auth.gateway_max_skew_sec`）与 HMAC；失败或缺失时忽略该头，页面回退为 Hub 相对链接，不报错。
+- 网关对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 同样注入该组头（公开路由只读、不注入身份头）；`direct_url` 由 Hub 在分享 API 响应/页面渲染时动态拼出，不落库。
 
 ## 二、Agent 隧道协议（WSS）
 
 端点：`wss://adep.<域名>/api/v1/agent/tunnel`，Agent 主动出站 443，使用节点令牌/密钥在握手阶段鉴权。单连接多路复用多个逻辑流（二进制帧：`OPEN/DATA/END/RST/WINDOW`），每流独立流控，避免大流阻塞控制心跳。
 
-| 流类型 | 方向 | Phase 1 | 用途 |
+| 流类型 | 方向 | 状态 | 用途 |
 | --- | --- | --- | --- |
 | `control` | 双向 | ✅ | hello/心跳、reconcile 下发、状态/事件上报（JSON 帧，带 revision） |
 | `http` | Hub → Agent | ✅ | 一个 HTTP 请求/响应或 WebSocket 升级，流式转发 |
-| `tcp` | Hub → Agent | ✅ | 固定 BT TCP 中转端口到 Service 6881 |
 | `build` | 双向 | ✅ | 构建上下文 tar、构建参数；日志与结果回流 |
-| `logs` / `rpc` | 双向 | ✅ | 日志尾部拉取、状态查询、重启/探活等临时操作 |
-| `metrics` | Agent → Hub | ✅ | CPU/内存/磁盘/IPv6/容器状态采样（低频） |
-| `udp` | 双向 | 后置 Phase 2 | BT UDP 中转数据报（长度前缀封装，后续评估 QUIC） |
+| `logs` | Hub → Agent | ✅ | 日志尾部拉取 |
+| `volumes` | Hub → Agent | ✅ | 卷用量统计、删除移入回收目录 |
+| `tcp` | Hub → Agent | ❌ 实验项（未实现） | BT TCP 中转端口到 Service 6881；仅保留默认关闭的实验开关 |
+| `rpc` | 双向 | ❌ 计划（清债 D2） | 重启/探活/停止等临时操作 |
+| `metrics` | Agent → Hub | ❌ 计划 | CPU/内存/磁盘/IPv6/容器状态采样（IPv6 当前随心跳上报） |
+| `udp` | 双向 | ❌ Phase 2 | BT UDP 中转数据报（长度前缀封装，后续评估 QUIC） |
 
 控制帧示例（概念）：
 
@@ -136,7 +166,7 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/publish` | 发布状态与配置：`enabled`、`public_base_url`、`public_ipv6_base_url`、`languages`、令牌开关、各语言 `client_url`、条目数、`published_at`、`etag`、`catalog_version` |
+| GET | `/api/publish` | 发布状态与配置：`enabled`、`public_base_url`、`languages`、令牌开关、各语言 `client_url`、条目数、`published_at`、`etag`、`catalog_version`（`public_ipv6_base_url` 已废弃，`direct_url` 由 Hub 按节点最新 IPv6 动态生成） |
 | PUT | `/api/publish/settings` | 修改发布配置（`enabled`、`public_base_url`、`languages`、`access_token_enabled`、`auto_publish`） |
 | POST | `/api/publish/rebuild` | 立即按当前聚合结果重建发布文件（内容未变不改 ETag） |
 | GET | `/api/publish/preview/{lang}` | 返回发布文件前若干条摘要与字段检查结果 |
@@ -151,7 +181,7 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 | GET / HEAD | `/c/{token}/{lang}/...` | 开启令牌前缀后的地址；令牌错误/缺失返回 404 |
 
 - 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON。
-- 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`（首次整包约 21.8 MB 约 48 s，之后 ETag/304 流量小）；IPv6 直连：`http://[IPv6]:18080/catalog/...`（若启用，不占阿里云带宽）。
+- 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`（首次整包约 21.8 MB 约 48 s，之后 ETag/304 流量小）；IPv6 直连目录地址由 Hub 用 `X-Adep-Direct-Base` 拼出（如 `http://[IPv6]:18080/catalog/...`，不占阿里云带宽），Service 不持久化该地址。
 
 ### 任务
 
@@ -169,14 +199,16 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回 `page_url`（`https://box.<域名>/s/{token}`）、`direct_urls`（IPv6 直连 `http://[IPv6]:18080/s/{token}`，默认主下载路径）与令牌；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
-| GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量） |
+| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
+| GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
-| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态、`direct_url`（IPv6 直连）；有密码先返回验证入口 |
+| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内直连下载链接取网关注入的 `X-Adep-Direct-Base`（校验短签名），无有效注入时用 Hub 相对链接；直连 18080 访问时用相对链接；有密码先返回验证入口 |
 | — | 公开 `POST /s/{token}/verify` | 密码校验，成功后种 Cookie（仅分享路径作用域） |
 | — | 公开 `GET /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；流式、限速、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
 
 响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
+
+- 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）；`/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。
 
 ### 系统与事件
 
@@ -203,13 +235,13 @@ WebSocket 消息示例：
 
 ### 静态资源与前端路由
 
-- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。
-- `/assets/*` 构建产物带长缓存头。
+- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
+- `/assets/*` 构建产物带长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）。
 - `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
 
 ## 四、网关与中转流量控制接口
 
-- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（安全组 16881 已放行并实测可达，relay 服务 Phase 1 启动后启用）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）；超预算自动拒绝新连接并记录事件，控制台可一键关闭。依据 Phase 0 实测阿里云出方向 ~3.6 Mbps，保守取 1024 kbps / 100 GB。
-- 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。
+- Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（**实验项，默认 `false`**；16881 已从默认 compose/1a/1c 移除，仅保留默认关闭的实验开关，不属 Phase 1 验收）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）。2026-12-19 审查结论：该中转缺少对等发现机制且固定单端口，无法作为 IPv4-only 用户的入站兜底；IPv4-only 用户接受仅出站做种。
+- 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。IPv4-only 用户无 HTTP 分享兜底。
 - 分享直连限速：IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` / 单令牌限速自行控制；Hub 仅统计上报的流量。

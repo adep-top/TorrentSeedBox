@@ -7,7 +7,7 @@
 - 控制面：直接基于 adep 平台源码（Bun + TypeScript + Elysia + Drizzle + SQLite/PG，控制台 Nuxt/Vue 3 + Naive UI），新增节点/服务/卷/隧道/构建等域。
 - 工作节点：新增 `packages/agent`（TypeScript + Bun 编译为单文件二进制并打成 Docker 镜像），容器内挂载宿主机 Docker 通道与专属数据目录。
 - 数据面：TorrentSeedBox 仍是 **Python 3.11 + libtorrent 2.1 + FastAPI + SQLite(WAL)** 的常驻容器，挂载节点本地大磁盘 Volume；前端为 Vue 3 + TypeScript + Vite + Naive UI，构建产物由 Service 自身托管。
-- 公网入口：复用阿里云现有 1Panel OpenResty（不再新起 Caddy）+ 反向隧道；IPv6 直连为主数据路径（Phase 0 已通过，地址动态）；BT TCP 固定端口中转低限速兜底；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）。
+- 公网入口：复用阿里云现有 1Panel OpenResty（不再新起 Caddy）+ 反向隧道；IPv6 直连为主数据路径（Phase 0 已通过，地址动态）；**BT TCP 固定端口中转降级为实验项（默认关闭，Phase 1 不验收）**；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）。
 
 做种能力完全取决于 BT 引擎质量。`libtorrent`（qBittorrent / Deluge 同款内核）在 DHT、µTP、ut_metadata、大文件做种与快速恢复上最成熟；adep 的云函数沙箱（10–60s、128MB、无入站网络、无文件系统）与 50MB 对象存储不适合数据面，必须由常驻 Service 承担。
 
@@ -49,16 +49,16 @@
 | Web 框架 | FastAPI + Uvicorn（单 worker） | REST + WebSocket；Pydantic v2 校验 |
 | 数据访问 | SQLAlchemy 2 + SQLite（WAL） | 单文件、零运维；`games` 表加 FTS5 搜索；数据落在 Service Volume |
 | 定时与后台 | asyncio 后台任务 | 目录定时同步、fastresume 落盘、状态快照 |
-| 鉴权 | 校验 Hub 网关签名头（HMAC + 时间窗），不维护独立管理员密码 | 公开路由白名单放行；管理 API 拒绝无签名/伪造请求 |
+| 鉴权 | 校验 Hub 网关签名头（HMAC + 时间窗），不维护独立管理员密码；**Phase 1a 共享密钥**（Hub `BOX_GATEWAY_SECRET` = Agent `ADEP_GATEWAY_SECRET`，Agent 按 `secretRefs` 注入） | 公开路由白名单放行；管理 API 拒绝无签名/伪造请求；公开 `/s/*` 校验 `X-Adep-Direct-Base` 短签名 |
 | 配置 | 配置文件 + `TSB_*` 环境变量 | 敏感值只走环境变量/挂载 secret/配置文件引用，不入仓库 |
 | 前端 | Vue 3 + TypeScript + Vite + Pinia + Naive UI | 构建产物由 Service 托管；路由 `/games` 等，`/catalog/*` 留给目录源 |
 | 测试/质量 | pytest、pytest-asyncio、ruff、mypy | 单元测试 + 小种子互传集成测试 |
 
 ### 4. 运行与交付
 
-- Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；relay 同进程）；安全组 80/443 已通、`16881/tcp` 已放行并用临时监听实测可达（relay 服务 Phase 1 启动）；available 内存 ~656 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`；两张证书（`*.jajabjbj.top`、`adep.top`/`*.adep.top`）均已续期至 2027-03-18 并外部验证；服务域名定为 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖）。上游 `zh_hans` 主源使用自建 Gitea 镜像，仍支持 `local_file`/多上游。
-- Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/vol1/adep` 挂到 Agent；一次性加入令牌注册；NAS 为 amd64、Debian 12、Docker 28.5.2 / buildx 0.29.1；宿主机需配合路由器动态 IPv6 放行（Phase 1 提供脚本）。
-- Service 镜像：由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动；基础镜像本地已有 `python:3.11-slim-bookworm` 等。
+- Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；Phase 1 不启用 relay 监听）；安全组 80/443 已通、`16881/tcp` 已放行并实测可达（**实验项默认关闭，Phase 1 不监听**）；available 内存 ~656 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`；两张证书（`*.jajabjbj.top`、`adep.top`/`*.adep.top`）均已续期至 2027-03-18 并外部验证；服务域名定为 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖）。上游 `zh_hans` 主源使用自建 Gitea 镜像，仍支持 `local_file`/多上游。
+- Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/vol1/adep` 挂到 Agent；一次性加入令牌注册；NAS 为 amd64、Debian 12、Docker 28.5.2 / buildx 0.29.1；宿主机需配合路由器动态 IPv6 放行（Phase 1 提供脚本）。**镜像需重建含 1a 单元 R（http 流）**。
+- Service 源码与镜像：源码落本仓 `service/`（FastAPI + libtorrent + Vue 3）；构建上下文由 adep CLI/脚本打包 tar 调 Hub `POST /api/v1/projects/:projectId/builds`；由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动；基础镜像本地已有 `python:3.11-slim-bookworm` 等。**NAS 的 apt/pip/npm 镜像与 `python-libtorrent` 可用性先实测（D9）**，失败则切「Mac/CI 预构建基础镜像 `docker load` 到 NAS」兜底。
 - 开发环境：Mac mini 可用于写代码、跑单测与本地构建；Phase 0 已完成（2026-12-18，结论「调整后 Go」）；不作为生产数据面。
 
 ## 候选方案对比（数据面 BT 引擎）
@@ -78,4 +78,4 @@
 4. **目录数据可重建**：目录表本质是缓存，可从远端 JSON 重新同步；任务表与分享表是用户数据，需要备份。
 5. **目录发布走静态快照**：整包与 diff 由后台在聚合结果变化时原子生成并落盘，公开请求直接读快照文件比对 ETag，不在请求路径上查库合并、不 gzip。
 6. **双库职责分离**：Hub DB 只存平台资源与状态，不镜像游戏/任务数据；TorrentSeedBox 的 SQLite 是业务唯一真源，浏览器经 Hub 网关直接调 Service API。
-7. **平台最小闭环优先**：Phase 1 只实现单节点、单 Service、目录卷、HTTP 网关（管理/元数据/目录）、固定 BT TCP 中转（1024 kbps / 100 GB）、Agent buildx 与 IPv6 直连；多节点调度、UDP、计费、Bridge、K8s 后置。
+7. **Phase 1 最小闭环优先**：Phase 1 双线并行——平台线只清 P0 验证债（D1/D1b/D2/D3/D9），业务线 S1–S6 完整拆分但先交付 M1 最小 Web 单游戏端到端切片；只实现单节点、单 Service、目录卷、HTTP 网关（管理/元数据/目录）、Agent buildx 与 IPv6 直连；**BT TCP 中转（16881）降级为实验项（默认关闭、不进 1c）**；多节点调度、UDP、计费、Bridge、K8s 后置。

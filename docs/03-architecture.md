@@ -4,7 +4,7 @@
 
 系统分三层：
 
-1. **Hub（阿里云）**：adep 控制面（登录、节点/服务/卷/构建元数据、调度器 Phase 1 单节点）、HTTP 网关（管理/元数据/目录；大文件默认不代理）、固定 BT TCP 中转入口、隧道汇聚。只存元数据与短期日志，不存游戏数据；复用现有 `adep-app` 与 1Panel OpenResty（不新增 Caddy）。
+1. **Hub（阿里云）**：adep 控制面（登录、节点/服务/卷/构建元数据、调度器 Phase 1 单节点）、HTTP 网关（管理/元数据/目录；大文件默认不代理）、隧道汇聚；BT TCP 中转（16881）降级为实验项（默认关闭）。只存元数据与短期日志，不存游戏数据；复用现有 `adep-app` 与 1Panel OpenResty（不新增 Caddy）。
 2. **adep-agent（家里 NAS，Docker 容器）**：主动出站 WSS 连接 Hub；管理本机 Docker 容器与本地目录卷；执行 Agent 端镜像构建；提供本地代理与状态上报；Hub 断连时继续维持容器运行。
 3. **TorrentSeedBox Service（NAS 上的容器）**：Python 3.11 + libtorrent 常驻服务；前端 Vue 3 SPA 打包在同一镜像；业务 SQLite、种子数据、目录缓存与导出快照都落在节点 Volume。
 
@@ -19,8 +19,8 @@
 │  BuildJob · 调度器（Phase1 单节点）      │           │
 │  ┌────────────────┐  ┌──────────────┐  │           │
 │  │ HTTP 网关+鉴权  │  │ BT TCP 中转   │  │           │
-│  │ box.<域名> 443  │  │ 固定 16881/tcp│  │           │
-│  │ 大文件默认不代理 │  │ 1Mbps/100GB  │  │           │
+│  │ box.<域名> 443  │  │ 16881 实验项  │  │           │
+│  │ 大文件默认不代理 │  │ 默认关闭      │  │           │
 │  └───────┬────────┘  └──────┬───────┘  │           │
 │          └── 反向隧道汇聚 ───┘           │           │
 └──────────────────┬─────────────────────┘           │
@@ -38,7 +38,7 @@
 └────────────────────────────────────────┘
 ```
 
-管理请求始终经 Hub 网关（`https://box.<域名>`）完成鉴权并注入签名头；公开只读路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 直接放行。IPv6 直连只面向公开路由与 BT 端口（宿主 HTTP `18080`、BT `6881 tcp/udp`），`/api/*` 无 Hub 签名时由 Service 拒绝。**大文件分享不走 Hub 代理**（阿里云出方向实测 ~3.6 Mbps），默认返回 IPv6 直连 URL。
+管理请求始终经 Hub 网关（`https://box.<域名>`）完成鉴权并注入签名头；公开只读路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录（不注入身份头，但注入 `X-Adep-Direct-Base` + 短签名头）。IPv6 直连只面向公开路由与 BT 端口（宿主 HTTP `18080`、BT `6881 tcp/udp`），`/api/*` 无 Hub 签名时由 Service 拒绝。**大文件分享不走 Hub 代理**（阿里云出方向实测 ~3.6 Mbps）：稳定分享页 URL 走 `https://box.<域名>/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入；直连 18080 使用相对链接；接受明文 HTTP 与旧直连链接随地址变化失效。
 
 ## 模块划分
 
@@ -50,8 +50,8 @@
 | `server/domains/services/` | Service/Release/Instance/Ports/Events、单节点部署与 reconcile（Phase 1 单节点；多节点调度 Phase 2） |
 | `server/domains/volumes/` | Volume 创建/绑定节点/用量/删除保护（配额/快照 Phase 2） |
 | `server/domains/builds/`（或并入 services） | `build_jobs` 状态机、构建上下文下发、日志流、取消/重试 |
-| `server/domains/tunnel/` 或 `adep-hub-relay` | 接受 Agent WSS、多路复用流表、HTTP/TCP 流转发、流控、限速与流量统计 |
-| `server/domains/gateway/` + `deploy/edge` | 服务子域路由、Hub 登录校验、签名头注入、流式透传、WebSocket 升级；复用现有 1Panel OpenResty，不新增 Caddy；**大文件分享代理默认关闭** |
+| `server/domains/tunnel/` 或 `adep-hub-relay` | 接受 Agent WSS、多路复用流表、HTTP/TCP 流转发、流控、限速与流量统计（Phase 1 同进程；`tcp` 流为实验项） |
+| `server/domains/gateway/` + `deploy/edge` | 服务子域路由、Hub 登录校验、签名头注入、**`X-Adep-Direct-Base` + 短签名头注入**、流式透传、WebSocket 升级；复用现有 1Panel OpenResty，不新增 Caddy；**大文件分享代理默认关闭** |
 | `packages/agent` | Agent 容器内全部能力（隧道/容器/构建/卷/代理/采集/CLI） |
 | `packages/types` | 隧道帧、reconcile、构建任务、节点/服务协议类型（契约测试） |
 | `packages/cli` | `adep nodes ...`、`adep services ...`、Agent 加入与诊断命令 |
@@ -98,26 +98,26 @@
 ### 2. 管理访问与统一鉴权
 
 1. 浏览器访问 `https://adep.<域名>`（Hub 控制台）登录；访问 `https://box.<域名>`（TorrentSeedBox）时由 Hub 网关检查登录会话/OIDC。
-2. 网关剥离客户端自带的 `X-Adep-*` 头，校验登录后注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature`（HMAC-SHA256，密钥为 Service 的 gateway secret，由 Agent 通过环境变量/secret 注入容器）。
-3. 网关打开隧道 `http` 流 → Agent 本地代理 → `http://<service-container>:8080`；全程流式转发，不落 Hub 磁盘。此路径用于管理 API、分享页/元数据、目录 JSON；**不默认代理大文件字节**。
-4. Service 对 `/api/*` 校验签名与时间窗（±60 秒），不通过返回 401；对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 跳过校验；SPA 静态资源可公开读取但无敏感数据。
-5. 直接通过 IPv6 访问 `http://[IPv6]:18080` 时只能使用公开路由；管理 API 因无签名被拒，管理操作统一走 Hub。
+2. 网关剥离客户端自带的 `X-Adep-*` 头，校验登录后注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature`（HMAC-SHA256）。**Phase 1a 密钥方案**：Hub 与 Agent 共享同一个 `BOX_GATEWAY_SECRET`（Hub 环境变量/secret 文件 `BOX_GATEWAY_SECRET` = Agent 环境变量/secret 文件 `ADEP_GATEWAY_SECRET`，缺失即 fail loud）；Agent 仅在 Service 的 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时注入容器环境变量（明文 env 校验放行该白名单名），不在平台侧生成/轮换，Phase 2 再引入按 Service 生成与轮换。
+3. 网关打开隧道 `http` 流 → Agent 本地代理 → `http://<service-container>:8080`；全程流式转发，不落 Hub 磁盘。此路径用于管理 API、分享页/元数据、目录 JSON；**不默认代理大文件字节**。对所有 box 请求（含公开路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`）网关额外注入 `X-Adep-Direct-Base`（按节点最新 IPv6 动态拼出 `http://[IPv6]:18080`）与对应的短签名头 `X-Adep-Direct-Signature`/`X-Adep-Direct-Ts`；公开路由不注入身份头。
+4. Service 对 `/api/*` 校验签名与时间窗（±60 秒），不通过返回 401；对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 跳过身份校验（仅校验直连基地址短签名，失败则回退为 Hub 相对链接）；**SPA 静态资源 `/assets/*` 必须对匿名分享页访问者放行**（不返回登录跳转或 401），公开路由只读且无敏感数据。
+5. 直接通过 IPv6 访问 `http://[IPv6]:18080` 时只能使用公开路由；管理 API 因无签名被拒，管理操作统一走 Hub。直连 18080 不依赖 `X-Adep-Direct-Base`，页面链接一律用相对路径；接受明文 HTTP，IPv6 变化后旧直连链接失效（以 Hub 生成的 `direct_url` 为准）。
 
 ### 3. 公网 HTTP 分享与目录源（大文件直连优先）
 
-1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；页面给出 IPv6 直连下载地址与分享元数据。
-2. **默认文件下载走 IPv6 直连**：`GET http://[IPv6]:18080/s/{token}/{path}` 支持 `HEAD`、`Range`（206/416）、`If-Range`，响应头透传 `Accept-Ranges`、`Content-Length`、`Content-Range`、`Content-Disposition`；Service 按令牌/全局限速并统计流量，不经过阿里云。
+1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；页面由 Hub 注入的 `X-Adep-Direct-Base` 生成 IPv6 直连下载地址（`direct_url` 也由 Hub 按节点最新 IPv6 动态生成，Service 不持久化它）；`page_url` 是稳定的 `https://box.<域名>/s/{token}`。
+2. **默认文件下载走 IPv6 直连**：`GET http://[IPv6]:18080/s/{token}/{path}` 支持 `HEAD`、`Range`（206/416）、`If-Range`，响应头透传 `Accept-Ranges`、`Content-Length`、`Content-Range`、`Content-Disposition`；Service 按令牌/全局限速并统计流量，不经过阿里云。经 Hub 打开的分享页内下载链接为直连绝对地址；经直连 18080 打开的页面使用相对链接（避免写死已失效的 IPv6）。
 3. 目录源兼容经 Hub：`GET https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 与 `/catalog/zh_hans/catalog_diff.json`，透传 `ETag`、`Last-Modified`、`If-None-Match` → 304，不 gzip（首次整包 ~21.8 MB 约 48 s，304 后流量可忽略）；也可提供 IPv6 直连目录地址。
 4. **Hub 大文件代理默认关闭**（`share.hub_proxy_enabled=false`）：Phase 0 实测阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），经云代理大文件不可用且产生流量成本；仅显式开启时供小文件/测试并独立限速。管理仍走 Hub。
 5. 带宽控制：Service 对 IPv6 直连分享按令牌/全局限速；BT TCP 中转独立限速（1024 kbps）与月预算（100 GB，见流程 4）；IP 直连流量不经过 Hub，不计入阿里云。
 
-### 4. BT 连通：IPv6 直连优先 + 固定 TCP 中转兜底
+### 4. BT 连通：IPv6 直连为主，IPv4 兜底降级为实验项
 
 1. **出站做种**：libtorrent 默认主动连接 tracker/DHT/peer 并上传，不依赖入站端口，是基础能力。
-2. **IPv6 直连（Phase 0 已通过，默认启用，有条件）**：外部经路由器临时放行后验证 NAS 18080/18081 可达，NAS IPv6 出站正常；Docker 发布 `6881/tcp`、`6881/udp`（以及 HTTP `18080/tcp`）到 `[::]`。**地址是动态的**（LAN 前缀约 2.8 天租期、NAS DHCPv6 续租，旧静态规则已失效）：路由器按 NAS MAC/DUID 维护动态 nft set，只放行固定端口；Agent 周期采集并上报最新默认路由接口 IPv6，Hub 自动更新展示与直连链接（Phase 1 实现周期上报，完整 DDNS Phase 2）。
-3. **IPv4 兜底 TCP 中转**：Hub/relay 监听固定端口（默认 `16881/tcp`，可配）→ 查 Service 映射 → 打开隧道 `tcp` 流 → Agent → Service `6881/tcp`；受 `max_kbps=1024` 与 `monthly_budget_gb=100` 约束，超限拒绝新连接并告警，可一键关闭。**阿里云安全组 `16881/tcp` 已放行并用临时监听实测可达**（测后清理），Phase 1 启动 relay 后做端到端验收；服务未起时端口无监听。该端口只作 IPv4/直连失败兜底，不能承载大流量。
+2. **IPv6 直连（Phase 0 已通过，默认启用，有条件）**：外部经路由器临时放行后验证 NAS 18080/18081 可达，NAS IPv6 出站正常；Docker 发布 `6881/tcp`、`6881/udp`（以及 HTTP `18080/tcp`）到 `[::]`。**地址是动态的**（LAN 前缀约 2.8 天租期、NAS DHCPv6 续租，旧静态规则已失效）：路由器按 NAS MAC/DUID 维护动态 nft set，只放行固定端口；Agent 周期采集并上报最新默认路由接口 IPv6，Hub 自动更新展示与直连链接（Phase 1 已实现周期上报，完整 DDNS Phase 2）。
+3. **IPv4 兜底 TCP 中转（实验项，默认关闭）**：Hub/relay 监听固定端口（默认 `16881/tcp`，可配）→ 查 Service 映射 → 打开隧道 `tcp` 流 → Agent → Service `6881/tcp`；受 `max_kbps=1024` 与 `monthly_budget_gb=100` 约束。**2026-12-19 审查结论**：该中转只能服务单个固定端口，标准 tracker/DHT 只会通告 Service 的 6881 且看到的是家庭出口 IP，没有对等发现机制，无法作为 IPv4-only 用户的入站兜底；因此**从默认 compose/1a/1c 中移除**，仅保留默认关闭的实验开关；IPv4-only 用户接受「仅出站做种」限制，不提供 HTTP 分享兜底或 BT 入站兜底。
 4. **UDP（µTP/DHT）**：Phase 1 不做中转，依赖 IPv6 直连与出站；Phase 2 评估 WSS 数据报封装或 QUIC。
-5. 端口对客户端展示：`<阿里云 IP>:16881`（TCP 中转，安全组已放行、relay 服务 Phase 1 启动）与 `[NAS IPv6]:6881`（直连优先）；Hub 标记可用性由 Agent 上报与端口探测决定。若动态 IPv6 防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，退回出站做种 + 低限速中转。
+5. 端口对客户端展示：`[NAS IPv6]:6881`（直连为主）；`16881` 仅在显式开启实验开关时展示，且不作为 Phase 1 验收项。若动态 IPv6 防火墙/上报未就绪，将 `ipv6_direct` 设为 `false`，退回出站做种（IPv4-only 用户同样仅出站做种）。
 
 ### 5. 多上游目录同步与聚合
 
@@ -220,11 +220,11 @@ Hub 数据：
 
 | 风险 | 对策 |
 | --- | --- |
-| 阿里云中转带宽不足 | Phase 0 实测出方向 ~3.6 Mbps（~0.45 MB/s）；大文件默认 IPv6 直连；Hub 大文件代理默认关闭；BT TCP 中转 `1024 kbps` + 月预算 `100 GB`（安全组放行后启用、可关闭）；目录源 MB 级且 304；必要时拆独立大带宽 relay（Phase 2/3） |
+| 阿里云中转带宽不足 | Phase 0 实测出方向 ~3.6 Mbps（~0.45 MB/s）；大文件默认 IPv6 直连；Hub 大文件代理默认关闭；BT TCP 中转为默认关闭的实验项（1024 kbps + 月预算 100 GB）；目录源 MB 级且 304；必要时拆独立大带宽 relay（Phase 2/3） |
 | 阿里云内存/磁盘紧张 | available 内存约 656 MiB、现有 adep-app RSS ~302 MiB、根盘可用 9.2 GB；复用现有 adep-app + 1Panel OpenResty，不新增 Caddy/独立 DB；日志/数据留 NAS；不随业务增长；上线前清理镜像/空闲 pool 容器或升配 |
 | 阿里云出带宽 3 Mbps 硬上限 | 控制台已确认「按固定带宽」3 Mbps（不限流量、无按 GB 计费）——**不会产生流量超额费，但带宽是硬上限**；实测 3.6 Mbps 属短时波动 | 中转默认 1 Mbps + 月预算 100 GB 仍保留（防单点占满）；大文件不上云；出方向占满会拖慢控制面，需监控 |
-| 大陆阿里云合规/风控 | 80/443 用已备案域名；BT 中转使用非 80/443 固定端口并可关闭；限速限额；遵守法律与版权要求；流量异常可及时关闭中转切换 IPv6/出站 |
-| IPv6 地址动态变化/防火墙难配 | 外部入站已验证可用，但前缀/地址会变化（旧静态规则已失效）；路由器按 NAS MAC/DUID 维护动态 nft set 只放行固定端口；Agent 周期上报 IPv6；不通过/未就绪则关闭 `ipv6_direct` 走中转兜底；DDNS 自动化后置 |
+| 大陆阿里云合规/风控 | 80/443 用已备案域名；BT 中转降级为默认关闭的实验项、启用时用非 80/443 固定端口并可关闭；限速限额；遵守法律与版权要求；流量异常可及时关闭 |
+| IPv6 地址动态变化/防火墙难配 | 外部入站已验证可用，但前缀/地址会变化（旧静态规则已失效）；路由器按 NAS MAC/DUID 维护动态 nft set 只放行固定端口；Agent 周期上报 IPv6；不通过/未就绪则关闭 `ipv6_direct` 退回仅出站做种（IPv4-only 用户接受此限制，无 BT 入站兜底）；直连链接以 Hub 动态生成的 `direct_url` 为准，旧链接失效可接受；DDNS 自动化后置 |
 | Agent 挂 docker.sock 权限过大 | 自用已接受；使用 docker-socket-proxy 收敛 API；只操作 adep 标签资源；专属数据目录白名单；非 privileged/host network；平台化时改 rootless/Kata/gVisor |
 | Agent 容器内构建依赖宿主 BuildKit | Phase 0 实测 NAS 为 amd64、buildx 0.85 s 构建成功；Phase 1 构建本机架构；失败保留应急预构建镜像；Phase 2 支持独立 buildkitd/registry |
 | Hub 不可达/节点离线 | Agent 本地自治继续做种；重连按 revision 对账；页面标注 unreachable；管理操作排队或提示 |
@@ -234,7 +234,7 @@ Hub 数据：
 | 导出 `topic_id` 冲突 | 稳定来源前缀并持久化 |
 | 冷门种子无元数据/无 peer | 展示状态与 peer 数；支持手动 tracker；可取消 |
 | 磁盘写满 | 50GB 阈值暂停新任务并提示；不自动删数据 |
-| 公网暴露管理端/分享 | 管理仅经 Hub 登录 + 签名头；公开路由只读；分享令牌随机可撤销；路径穿越防护；目录源令牌前缀可选 |
-| 大文件下载占满上行 | 分享按令牌/全局限速；BT 上传限速；IPv6 直连分流；流量统计；家宽实测上行 ≥28.7 Mbps（到 Cloudflare），分享默认经 IPv6 直连 |
+| 公网暴露管理端/分享 | 管理仅经 Hub 登录 + 签名头；公开路由只读（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 及匿名访问 SPA 所需的 `/assets/*`）；分享令牌随机可撤销；路径穿越防护；目录源令牌前缀可选；直连 18080 仅公开路由、明文 HTTP 风险已接受 |
+| 大文件下载占满上行 | 分享按令牌/全局限速；BT 上传限速；IPv6 直连分流；流量统计；家宽实测上行 ≥28.7 Mbps（到 Cloudflare），分享默认经 IPv6 直连；IPv4-only 用户不做 HTTP 分享兜底 |
 | 证书与公开入口 | 原 `*.jajabjbj.top` 已过期、`adep.top` 2026-12-25 到期；已修复 1Panel `website_ssls` id=4 SAN 冗余，`*.jajabjbj.top`（18:02）与 `adep.top`/`*.adep.top`（18:34）均续期成功，有效期至 2027-03-18，已外部验证；服务域名取 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖，ssl id=3），`box.jajabjbj.top` 当前解析到家庭 IPv4（不可用）应删除或改指向 Hub；80/443 继续由现有 OpenResty 提供 |
-| 跨域/子域 Cookie 与网关签名 | `box.<域名>` 子域隔离；网关剥离外部 `X-Adep-*` 再签名；Service 时间窗校验；secret 不入日志/仓库 |
+| 跨域/子域 Cookie 与网关签名 | `box.<域名>` 子域隔离；网关剥离外部 `X-Adep-*` 再签名；Service 时间窗校验；Phase 1a 共享密钥 `BOX_GATEWAY_SECRET`/`ADEP_GATEWAY_SECRET`（env 或 secret 文件，缺失 fail loud），secret 不入日志/仓库；直连基地址短签名头防伪造 `X-Adep-Direct-Base`；Phase 2 再按 Service 生成与轮换 |

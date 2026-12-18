@@ -5,26 +5,32 @@
 加载 TorrentShopNX 的游戏目录（magnet 链接），在 Web 界面选择游戏下载；下载中与下载完成后自动做种，为其他磁力 / 种子下载加速；管理已下载数据，并为完成的游戏生成可分享的 HTTP 下载链接。
 
 - 支持**配置多个上游目录源**聚合成一份本地目录，并可**对外发布与 TorrentShopNX 客户端兼容的目录源地址**（含 `catalog_diff.json`）。
-- 采用 **阿里云 Hub（adep 控制面扩展）+ 家里 NAS 上的 adep-agent 工作节点 + TorrentSeedBox Service** 架构：游戏数据只落在 NAS 大磁盘，阿里云只做轻量控制面、网关与固定 BT TCP 中转；不再需要用户手工维护本机 Seeder。
-- 管理统一走 Hub 登录；默认 IPv6 直连为主数据路径（Phase 0 已通过，需路由器动态 IPv6 放行 + Agent 上报地址）；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）；BT TCP 中转兜底（默认 1024 kbps / 100 GB 月预算，安全组 16881 已放行并实测可达，relay 服务 Phase 1 实现，可关闭）；上游目录使用已就绪的 Gitea `zh_hans` 镜像（仍支持多上游/本地文件）。
+- 采用 **阿里云 Hub（adep 控制面扩展）+ 家里 NAS 上的 adep-agent 工作节点 + TorrentSeedBox Service** 架构：游戏数据只落在 NAS 大磁盘，阿里云只做轻量控制面、网关与可选实验性 BT TCP 中转；不再需要用户手工维护本机 Seeder。
+- 管理统一走 Hub 登录；默认 IPv6 直连为主数据路径（Phase 0 已通过，需路由器动态 IPv6 放行 + Agent 上报地址）；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）；BT TCP 中转（16881）**降级为实验项，默认关闭**（见下）；上游目录使用已就绪的 Gitea `zh_hans` 镜像（仍支持多上游/本地文件）。
 
-> 当前状态：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 前置项已基本就绪**——阿里云安全组 `16881/tcp` 已放行并实测连通；路由器动态 IPv6 放行（`tsb_nas6` 集合 + `TSB-NAS-*` 规则）已安装并实测 `18080/tcp`、`6881/tcp` 外部可达；自建 Gitea 上游目录镜像已发布，NAS 拉取整包约 0.23 s；`*.jajabjbj.top`（18:02）与 `adep.top`/`*.adep.top`（18:34）两张证书均已在 2026-12-18 续期成功并外部验证，有效期均至 **2027-03-18**；`box.adep.top` 已解析到 Hub，作为 Phase 1 服务域名。仍只做文档与准备，未落地业务代码。实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)。
+> 当前状态（2026-12-19 审查 v3）：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 双线并行进行中**。
+> - **平台线 1a**：单元 A–R 已实现（Hub `nodes`/`services`/`builds`/`volumes`/HTTP 网关、`@adep/agent` 隧道/Docker 适配/对账/构建/日志/卷等），详细证据见 [docs/12-implementation-progress.md](docs/12-implementation-progress.md)；**带 P0 验证债**（共享密钥注入+签名、公开分享页资源、healthcheck+生命周期、真实 NAS 冒烟、NAS 构建依赖源实测），见 [docs/13-verification-debt.md](docs/13-verification-debt.md)。单元 S（BT TCP 16881 中转）降级为实验项，移出 Phase 1 验收。
+> - **业务线 1b**：尚未开始；已拆为 S1–S6 完整单元，先交付 **M1 最小 Web 单游戏端到端切片**（独立分享页，不依赖完整 SPA），源码落本仓 `service/`。
+> - **关键口径**：Phase 1 BT 只承诺出站做种 + IPv6 直连（6881 TCP/UDP、18080 HTTP）；**IPv4-only 用户无 HTTP 分享兜底、无 BT 入站兜底**；分享 `page_url` 稳定为 `https://box.adep.top/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入签名头（明文 HTTP 风险已接受，旧直连链接随地址变化失效）。
+> - 实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)；四轮审查决策见 [docs/10-review-and-decisions.md](docs/10-review-and-decisions.md) §九。
 
 ## 文档目录
 
 | 文档 | 内容 |
 | --- | --- |
-| [01-requirements.md](docs/01-requirements.md) | 目标、定位边界、场景、功能清单、非目标、约束与已确认决策基线（v2） |
+| [01-requirements.md](docs/01-requirements.md) | 目标、定位边界、场景、功能清单、非目标、约束与已确认决策基线（v3） |
 | [02-tech-stack.md](docs/02-tech-stack.md) | 分层技术选型：adep Hub / Agent（Docker 容器 + buildx）/ Service（Python + libtorrent + Vue 3） |
-| [03-architecture.md](docs/03-architecture.md) | Hub + Agent + Service 总体架构、核心流程、鉴权、IPv6 直连、BT TCP 中转、目录发布、状态机、存储布局 |
-| [04-data-model.md](docs/04-data-model.md) | Hub 数据表、TorrentSeedBox SQLite 表、配置项、发布字段映射、节点本地状态 |
-| [05-api-design.md](docs/05-api-design.md) | Hub 管理 API、Agent 隧道协议、Service API、网关签名头、目录/分享/中转接口 |
-| [06-deployment.md](docs/06-deployment.md) | 阿里云 Hub 与 NAS Agent 部署、Compose 示意、IPv6/中转配置、安全设计、备份运维 |
-| [07-roadmap.md](docs/07-roadmap.md) | Phase 0 验证门、Phase 1 单节点最小闭环与十条端到端验收、Phase 2/3 |
+| [03-architecture.md](docs/03-architecture.md) | Hub + Agent + Service 总体架构、核心流程、鉴权、IPv6 直连、目录发布、状态机、存储布局 |
+| [04-data-model.md](docs/04-data-model.md) | Hub 数据表（按实际迁移对齐）、TorrentSeedBox SQLite 表、配置项、发布字段映射、节点本地状态 |
+| [05-api-design.md](docs/05-api-design.md) | Hub 管理 API（已实现/计划分列）、Agent 隧道协议、Service API、网关签名头、目录/分享接口 |
+| [06-deployment.md](docs/06-deployment.md) | 阿里云 Hub 与 NAS Agent 部署、Compose、IPv6/实验中转配置、安全设计、备份运维 |
+| [07-roadmap.md](docs/07-roadmap.md) | **v3**：Phase 0 → Phase 1 双线（1a 清债 + 1b S1–S6 / M1）→ 1c 十条验收 → Phase 2/3 |
 | [08-adep-feasibility.md](docs/08-adep-feasibility.md) | 历史记录：adep 平台硬约束与源码证据（混合 Seeder 结论已被 09 取代） |
 | [09-adep-platform-extension-design.md](docs/09-adep-platform-extension-design.md) | adep 平台扩展设计：Agent 容器、Service/Volume、隧道、入口与鉴权、Agent 端 buildx、代码落点、分期、风险 |
-| [10-review-and-decisions.md](docs/10-review-and-decisions.md) | 主动审查发现、三轮澄清问答、最终决策、需修改文档清单 |
+| [10-review-and-decisions.md](docs/10-review-and-decisions.md) | 主动审查发现、三轮澄清问答、最终决策、文档修改清单；§九 为 2026-12-19 四轮审查决策 |
 | [11-phase0-validation.md](docs/11-phase0-validation.md) | Phase 0 实测结果与判定：阿里云带宽/内存/磁盘、家宽上行、IPv6 入站与动态地址、NAS Docker/buildx、Hub 基线、上游/证书/安全组、调整后 Go 与前置动作 |
+| [12-implementation-progress.md](docs/12-implementation-progress.md) | 1a 单元 A–R 详细实现与验证证据（自 07 迁入） |
+| [13-verification-debt.md](docs/13-verification-debt.md) | 验证债与清债清单（P0 联调前 / P1 1c 前 / 豁免） |
 
 ## 当前默认基线（摘要）
 
@@ -32,12 +38,13 @@
 | --- | --- |
 | 定位 | 先自用私有化（单管理员，阿里云 + 家里 NAS），预留平台化模块边界 |
 | 部署 | 阿里云复用现有 `/opt/adep`（`adep-app` + 1Panel OpenResty，80/443；不新增 Caddy）+ 家里 NAS adep-agent（Docker 容器，`/vol1/adep`，amd64） |
-| 数据路径 | 游戏数据与 Service 容器只跑在 NAS；数据在 `/vol1/adep`（实测可用 ~395 GB）；阿里云不存游戏数据、不代理大文件；HTTP 分享默认 `http://[IPv6]:18080/s/...` 直连 |
-| 鉴权 | 统一走 Hub 登录；网关剥离伪造头并注入 HMAC 签名头；Service 只校验签名，不做独立管理员密码；Hub 文件代理默认关闭 |
-| BT | IPv6 直连优先（`ipv6_direct=true`，有条件；路由器动态放行已安装、待 Agent 上报地址）；阿里云固定 `16881/tcp` 中转兜底（1024 kbps / 100 GB，安全组已放行并实测端口可达，relay 服务待 Phase 1 实现，可关）；UDP 中转 Phase 2 |
-| 构建 | Agent 本地 buildx 构建 Service 镜像（NAS 实测 0.85 s，linux/amd64）；Hub 不构建 Service 镜像 |
-| 目录源 | 默认仅 `zh_hans`；**Gitea 自建镜像已就绪**：`https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`（同目录 `catalog_diff.json`；NAS 实测整包 0.23 s，与上游 git blob 一致）。仍支持多上游与 `local_file`；发布 `/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json`，客户端直接填自定义目录源 |
-| 节奏 | Phase 0 已完成 → 前置项已基本就绪（16881 已验证、动态 IPv6 放行已安装、Gitea 上游已发布、两张通配证书均已续期至 2027-03-18，`box.adep.top` 已解析到 Hub）→ Phase 1 编码；当前不写业务代码 |
+| 数据路径 | 游戏数据与 Service 容器只跑在 NAS；数据在 `/vol1/adep`（实测可用 ~395 GB）；阿里云不存游戏数据、不代理大文件 |
+| 鉴权 | 统一走 Hub 登录；网关剥离伪造头并注入签名头；Service 校验 HMAC + 时间窗；Phase 1a 用共享密钥（Hub `BOX_GATEWAY_SECRET` = Agent `ADEP_GATEWAY_SECRET`，Agent 按 `secretRefs` 注入）；Hub 注入 `X-Adep-Direct-Base` + 短签名头（含公开 `/s/*`）；Service 不做独立管理员密码 |
+| 分享 | 稳定 `page_url` = `https://box.adep.top/s/{token}`；`direct_url` 由 Hub 按节点最新 IPv6 动态生成（`http://[IPv6]:18080/s/...`），旧直连链接随地址变化失效；接受明文 HTTP；`share.hub_proxy_enabled=false` 默认关闭 |
+| BT | IPv6 直连优先（`ipv6_direct=true`，有条件；路由器动态放行已安装）；**阿里云 16881 TCP 中转降级为实验项（默认关闭、移出 Phase 1 验收）**；UDP 中转 Phase 2；IPv4-only 用户无入站兜底 |
+| 构建 | Agent 本地 buildx 构建 Service 镜像（NAS 实测 0.85 s，linux/amd64）；源码落本仓 `service/`，上下文由 adep CLI/脚本打包 tar 调 Hub build API；NAS 依赖源先实测（D9），失败切预构建基础镜像 |
+| 目录源 | 默认仅 `zh_hans`；**Gitea 自建镜像已就绪**：`https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`（同目录 `catalog_diff.json`；NAS 实测整包 0.23 s）；仍支持多上游与 `local_file`；发布 `/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json` |
+| 节奏 | Phase 0 已完成 → Phase 1 双线并行（1a 清 P0 债 D1/D1b/D2/D3/D9 + 1b M1 最小 Web 单游戏切片 → M2 目录/发布 → M3 SPA/1c） |
 
 ## 与 TorrentShopNX 的关系
 

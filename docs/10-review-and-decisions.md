@@ -75,7 +75,7 @@
 | `docs/03-architecture.md` | 重写总体架构图与模块；新增构建流程、统一鉴权、流式网关、IPv6 直连、BT TCP 中转、节点自治；保留并更新多上游聚合、目录发布、任务状态机、分享流程；更新存储布局与风险表 |
 | `docs/04-data-model.md` | 拆分为 Hub 数据表（nodes/services/releases/instances/ports/events/volumes/build_jobs）与 Service SQLite 表；移除 Service 管理员账号设置；新增发布地址与网关签名配置；更新节点本地状态布局 |
 | `docs/05-api-design.md` | 重写为三层接口：Hub 管理 API、Agent 隧道协议（流类型/控制帧）、Service API；新增网关签名头规范、Hub 路由与公开路径；移除 `/api/auth/login`；新增中转流量控制说明 |
-| `docs/06-deployment.md` | 重写部署基线：阿里云 Hub Compose + Caddy + 16881 端口、NAS Agent Compose + socket-proxy、IPv6 配置、中转限速/预算、上游镜像源、统一登录与 Service 签名、安全设计、备份；旧 Mac mini 单机方案标为作废 |
+| `docs/06-deployment.md` | 重写部署基线：阿里云 Hub Compose + Caddy + 16881 端口、NAS Agent Compose + socket-proxy、IPv6 配置、中转限速/预算、上游镜像源、统一登录与 Service 签名、安全设计、备份；旧 Mac mini 单机方案标为作废（**后续更正：Caddy 已移除，复用 1Panel OpenResty；16881 于 2026-12-19 降级为默认关闭的实验项，见 §九**） |
 | `docs/07-roadmap.md` | 重写为 Phase 0 → Phase 1（1a 平台 / 1b Service / 1c 十条端到端验收）→ Phase 2 → Phase 3；明确砍掉项与验收标准 |
 | `docs/08-adep-feasibility.md` | 标记为历史记录：保留 adep 平台硬约束与源码证据，说明混合 Seeder 方案已被 09 取代；处置旧待确认问题 |
 | `docs/09-adep-platform-extension-design.md` | 全面重写：自用优先与范围、Agent 容器权限边界、Hub 轻量组件、Service/Volume/调度、隧道协议、入口与鉴权、Agent 端 buildx、TorrentSeedBox 映射、代码落点、分期、风险；补充 Phase 0 前置、IPv6 直连、固定 BT TCP 中转、合规与 docker.sock 残余风险 |
@@ -124,3 +124,62 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | 5 | Hub 资源检查（已完成 2026-12-18 19:30） | available 656 MiB、根盘可用 9.2 GB、`adep-app` RSS 302 MiB、17 容器（8 个空闲 `adep-pool` 合计约 100 MiB）、旧 `adep` 构建镜像约 7.5 GB 可回收（多为回滚 tag，暂保留）；结论：按「RSS 增量 ≤100 MiB、不新增容器」约束可在现机扩展 | 06/07/11 更新为实测值；阿里云带宽/计费已于 2026-12-18 控制台确认（3 Mbps 按固定带宽、无按流量计费，见 11 §十.6）；仍待：路由器旧 `kf_all` 规则清理 |
 
 **结论**：前置项 5 项全部落地——`16881` 已放行实测、Gitea 上游已就绪、路由器动态 IPv6 放行已安装并外部验证、两张证书均续期至 2027-03-18、Hub 资源检查完成（available 656 MiB / 根盘 9.2 GB / 旧镜像 7.5 GB 可回收）；`box.adep.top` 已解析。文档同步回填；**仍不落地业务代码**，下一步经用户确认后按 `07-roadmap.md` Phase 1 开始编码。
+
+> 说明：本节"仍不落地业务代码"描述的是 2026-12-18 晚的状态。2026-12-19 复查时 1a 平台已实现 A–R 共 18 个单元（见 `12-implementation-progress.md`），业务线 1b 仍为 0 代码；"16881 已放行实测、relay 服务 Phase 1 验收"已被 §九 的决定取代。
+
+## 九、2026-12-19 审查与决策（v3：双线并行 + 清债 + 降级 BT 中转）
+
+在 1a 平台 A–R 单元实现后对全部文档与计划做了四轮追问式审查，发现并处理以下问题：
+
+### 1. 审查发现
+
+| # | 问题 | 证据 | 处理 |
+| --- | --- | --- | --- |
+| 1 | 优先级失衡：1a 平台 18 单元已实现，1b Service 0 代码；README/HANDOFF 仍写"未落地业务代码" | `12-implementation-progress.md` 状态表；TSB 仓无 `service/` 代码 | 状态改为双线并行：平台线清债 + 业务线 1b 同步推进；文档区分"实现"与"真实环境验证" |
+| 2 | 1a 的 `[x]` 带着未验证债：nitro build 沙箱失败、Agent 镜像自 H 后未重建、真实 NAS/Docker 未测、PG 未测、e2e 用假执行器/daemon | 单元证据与 `13-verification-debt.md` | 新增 `13-verification-debt.md` 逐项登记；P0 债在 1b 联调前清零，P1 在 1c 前清零 |
+| 3 | 网关密钥注入缺口：Service 层 `SENSITIVE_ENV_RE` 拒绝 secret 类 env；Agent reconciler 头注释写明 `secretRefs` 仅结构校验、未注入，`healthcheck` 仅透传 | `server/domains/services/service.ts`、`packages/agent/src/reconcile/reconciler.ts` | 升为清债 D1/D2；Phase 1a 改用共享密钥，Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时注入；healthcheck + 容器生命周期（stop/restart/delete）补实现 |
+| 4 | 公开分享页静态资源被拦：`isBoxPublicPath` 仅放行 `/healthz`、`/s/*`、`/catalog/*`、`/c/{token}/*`，SPA `/assets/*` 对匿名分享页访问者会被登录拦截 | `server/domains/gateway/box.ts` | 清债 D1b：`/assets/*` 匿名只读放行；网关对公开路由也注入 `X-Adep-Direct-Base` + 短签名 |
+| 5 | BT 16881 中转无对等发现机制：标准 tracker/DHT 只通告 Service 的 6881 且看到的是家庭出口 IP，公网 peer 不会连阿里云 16881；固定单端口也隐含只能一个 Service | 协议事实 + 16881 仅临时监听验证 | **降级为实验项、默认关闭**，从默认 compose/1a/1c 移除；IPv4-only 用户接受仅出站做种（无 HTTP 分享兜底、无 BT 入站兜底） |
+| 6 | IPv6 直连 URL 不一致：`direct_url` 由谁生成（Service 按 01/03/05 vs Hub 按 09/01）矛盾；Service 无法获知最新 IPv6（04 写 Agent 周期更新 Service 设置，但无该通道） | 04/05/09 互相矛盾；Agent 无写 Service 设置的流 | 定案：Hub 按节点最新 IPv6 动态生成 `direct_url`，并对所有 box 请求注入 `X-Adep-Direct-Base` + 短签名；`page_url` 稳定为 `https://box.adep.top/s/{token}`；直连 18080 用相对链接；接受明文 HTTP 与旧链接失效 |
+| 7 | 文档与实现漂移：04 的 `service_instances.status`、`service_ports` 主键、`build_jobs` 字段/状态与 `build_logs` 表、Agent 状态文件、05 列出的未实现接口与流类型、07/10/11 的过期状态描述 | adep 实际 schema 与 routes | 04/05/06/09/10/11 按实际实现改写并显式标注"已实现/计划/实验项"；07 拆为 12（进度）+13（验证债）+07（路线图） |
+
+### 2. 四轮澄清问答
+
+| 轮次 | 主题 | 用户决定 |
+| --- | --- | --- |
+| 第 1 轮 | 节奏、切片、BT 中转 | **双线并行**（平台线清债 + 业务线 1b）；切片选 **"完整拆分 + 最小 Web M1"**（修正了"端到端单游戏切片"与"完整 1b 顺序"的冲突：业务按 S1–S6 完整拆分，但 Web 只先做最小 M1–M3）；BT 中转 **降级为实验项、默认关闭**，IPv4-only 用户接受限制 |
+| 第 2 轮 | 分享直连、网关密钥、清债范围 | 分享：`page_url` 稳定、`direct_url` 由 Hub 动态生成、注入 `X-Adep-Direct-Base` + 短签名、直连 18080 用相对链接、接受明文 HTTP 与旧链接失效；密钥：Phase 1a 共享 secret（Hub `BOX_GATEWAY_SECRET` = Agent `ADEP_GATEWAY_SECRET`，env 或 secret 文件，缺失 fail loud），Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时注入，Phase 2 再做按 Service 生成/轮换；清债：P0（D1/D1b/D2/D3/D9）在 1b 联调前清零，P1（构建与全量门禁 D4、D6/D10/D11）在 1c 前清零，PG 契约按 ADR-0038 豁免 |
+| 第 3 轮 | NAS 构建依赖、源码落点 | NAS 构建依赖先实测 apt/pip/npm 镜像与 libtorrent 再定 Dockerfile，失败回退预构建基础镜像（D9）；TorrentSeedBox 源码落独立 TSB 仓 `service/`，构建上下文由 adep CLI/脚本打包 tar 提交 Hub 构建 API；adep 仓只放平台扩展 |
+| 第 4 轮 | 文档落点与拆分 | 直接改 TSB 仓文档；拆分超长 `07-roadmap.md`，新增 `12-implementation-progress.md`（1a 逐单元证据 + 状态表）与 `13-verification-debt.md`（验证债台账）；不改业务代码前先完成文档一致化 |
+
+### 3. 最终决策（2026-12-19）
+
+| 维度 | 决策 |
+| --- | --- |
+| 节奏 | 双线并行：平台线清债 + 业务线 1b（S1–S6）同时推进 |
+| 1b 切片 | 完整拆分（S1–S6）+ 最小 Web（M1–M3） |
+| BT 中转 | 降级为实验项、默认关闭；从默认 compose/1a/1c 移除；仅保留默认关闭的实验开关；IPv4-only 用户接受仅出站做种 |
+| HTTP 分享 | 分享页稳定走 `https://box.adep.top/s/{token}`；`direct_url` 由 Hub 按节点最新 IPv6 动态生成；所有 box 请求注入 `X-Adep-Direct-Base` + 短签名（公开路由不注入身份头）；直连 18080 用相对链接；接受明文 HTTP 与旧直连链接失效 |
+| 网关密钥 | Phase 1a 共享密钥 `BOX_GATEWAY_SECRET` = `ADEP_GATEWAY_SECRET`（env 或 secret 文件，缺失 fail loud）；Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时注入；Phase 2 再按 Service 生成/轮换 |
+| 清债范围 | P0：D1（密钥注入+签名链路）、D1b（公开分享页资源/`/assets/*`）、D2（healthcheck + stop/restart/delete）、D3（真实 NAS 冒烟 + Agent 镜像重建）、D9（NAS 构建依赖实测）——1b 联调前清零；P1：D4（nitro build/全量 test/覆盖率）、D6、D10、D11——1c 前清零；D5（PG 契约）按 ADR-0038 豁免 |
+| 源码落点 | 独立 TSB 仓 `service/`；构建上下文由 adep CLI/脚本打包 tar 到 Hub build API；adep 仓只放平台扩展 |
+| 文档落点 | 直接改 TSB 仓；新增 `12-implementation-progress.md` 与 `13-verification-debt.md` |
+
+### 4. 本轮文档修改清单
+
+| 文档 | 修改内容 |
+| --- | --- |
+| `README.md` | 状态升 v3；文档索引加入 12/13；基线表更新鉴权/分享/BT/构建/源码目录/节奏 |
+| `HANDOFF.md` | 更新状态行；新增 §二点五 审查决策（v3）；重写 §五 下一步（平台线 D1/D1b/D2/D3/D9 → P1；业务线 S1–S6/M1–M3）；§六 补充风险与约束 |
+| `docs/01-requirements.md` | 更新背景/场景/P0 鉴权/直连注入/BT 连通/HTTP 分享/P2/非目标/约束；新增"2026-12-19 审查新增决策（v3）" |
+| `docs/02-tech-stack.md` | 更新公网入口/鉴权/运行与交付（Hub/Agent/Service 源码与镜像）/设计约束 |
+| `docs/03-architecture.md` | 更新总体形态与图、网关注入流程（共享密钥、`X-Adep-Direct-Base`、`/assets/*`）、分享流程、BT 流程（中转降级实验项）、风险表 |
+| `docs/04-data-model.md` | 按实际 schema 对齐 `services`/`service_releases`/`service_instances`/`service_ports`/`build_jobs`/`build_logs`；密钥改为 Phase 1a 共享方案；移除 `publish.public_ipv6_base_url`；对齐 Agent 状态文件 |
+| `docs/05-api-design.md` | Hub API 分列已实现/计划/实验项（构建接口改为项目级实际路径）；网关公开路由加入 `/assets/*` 与直连基地址注入；新增直连基地址短签名规范；隧道流类型标注状态；分享与发布接口按动态 `direct_url` 改写；中转配置标实验项 |
+| `docs/06-deployment.md` | 基线表与 compose 更新（移除 16881 默认监听、加入 `BOX_GATEWAY_SECRET`/`ADEP_GATEWAY_SECRET` secret、公开路由 `/assets/*`、IPv4-only 限制、镜像重建、D9 构建依赖）；IPv6/BT 章节与网络表、安全设计同步 |
+| `docs/07-roadmap.md` | 重写为 v3：Phase 0、Phase 1 双线（1a A–S 表含实现/验证/债列 + P0/P1 清债；1b S1–S6 + M1–M3；1c 十条重写，移除 16881，加入 D1/D1b/D10 与 IPv4-only 限制）、Phase 2/3 更新（含中转对等发现评估） |
+| `docs/09-adep-platform-extension-design.md` | 同步 BT 中转实验项、共享密钥、公开路由与直连注入、构建流程实际字段/状态/`build_logs`、数据模型、代码落点、Phase 1/2 范围与风险表 |
+| `docs/10-review-and-decisions.md` | 新增本节 §九；修正 §四 中 Caddy 的历史表述 |
+| `docs/11-phase0-validation.md` | 修正 Agent IPv6 上报状态、16881 实验项与"仍不落地业务代码"的时点说明 |
+| `docs/12-implementation-progress.md`（新增） | 1a A–R 逐单元证据迁移与状态表（实现/真实环境验证两列） |
+| `docs/13-verification-debt.md`（新增） | 验证债台账：P0/P1 债务、豁免项、维护规则 |

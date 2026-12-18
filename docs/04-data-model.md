@@ -21,7 +21,7 @@
 | arch / os / docker_version | TEXT | 主机信息 |
 | cpu_cores / memory_mb | INTEGER | 资源快照 |
 | disk_total_gb / disk_free_gb | REAL | 数据盘容量与剩余 |
-| ipv6_addresses_json | TEXT | NAS 全局 IPv6 地址与可用端口（Phase 1 上报供展示） |
+| ipv6_addresses_json | TEXT | NAS 全局 IPv6 地址与可用端口（Agent 周期采集/变化时上报，供 Hub 生成 `direct_url` 与 `X-Adep-Direct-Base`） |
 | status | TEXT | `pending / online / offline / cordoned / draining` |
 | last_heartbeat_at | INTEGER | 最近心跳 |
 | revision | INTEGER | 期望状态版本（对账用） |
@@ -33,11 +33,11 @@
 
 | 表 | 关键字段 | 说明 |
 | --- | --- | --- |
-| services | id、project_id、name、desired_revision、current_release_id、placement_json（node/labels）、status、created_at/updated_at | 一个 Service 的期望声明与当前指针 |
-| service_releases | id、service_id、image_ref、image_digest、command_json、ports_json、volumes_json、resources_json、env_json（仅非敏感引用）、healthcheck_json、restart_policy、created_at | 不可变版本，支持回滚；镜像由 Agent 本地构建时 `image_ref` 为本地 tag |
-| service_instances | id、service_id、release_id、node_id、container_id、container_name、status（`pending/starting/running/unhealthy/stopped/failed/unreachable`）、exit_code、message、started_at/updated_at | Phase 1 单节点每 Service 一条实例；Phase 2 可多实例 |
-| service_ports | id、service_id、name、protocol（`http/tcp/udp`）、container_port、exposure（`hub_http/ipv6_direct/bt_tcp_relay`）、public_port、enabled、probe_status、probe_at | 端口与公网入口映射；BT 直连端口与中转端口均在此登记 |
-| service_events | id、service_id、type（`deploy/build_failed/unhealthy/restart/route_changed...`）、payload_json、created_at | 审计与排障 |
+| services | id、project_id、name、desired_revision、current_release_id、placement_json（node/labels）、status、created_at/updated_at | 一个 Service 的期望声明与当前指针；实际 status：`draft / deploying / running / failed / stopped`（1a 已写入 `draft`/`deploying`，`running/failed/stopped` 由对账回写，属清债 D2） |
+| service_releases | id、service_id、revision、image_ref、image_digest、command_json、ports_json、volumes_json、resources_json、env_json（仅非敏感配置）、secret_refs_json（仅引用名，如 `["ADEP_GATEWAY_SECRET"]`）、healthcheck_json、restart_policy、created_at | 不可变版本（`(service_id, revision)` 唯一），支持回滚；镜像由 Agent 本地构建时 `image_ref` 为本地 tag |
+| service_instances | id、project_id、service_id、node_id、release_id、revision、container_name、container_id、image、docker_state、status、error、hub_revision、observed_at、created_at/updated_at | 由 Agent `current_state` 回报 upsert，`(service_id, node_id)` 唯一；实际 `status`：`running / stopped / created / failed / skipped / unknown`（原文档列出的 pending/starting/unhealthy/unreachable 未采用） |
+| service_ports | id、instance_id、name、position、container_port、protocol（`http/tcp/udp`）、exposure、public_port、enabled | **实际按 `instance_id` + `position` 组织**（每次回报按当前 Release 的 ports 全量替换，先删后插，无唯一索引），不是按 `service_id` 直接关联；`probe_status/probe_at` 未实现（清债 D2/后续） |
+| service_events | id、service_id、type（`declared/deploy_requested/rollback_requested/...`）、payload_json、created_at | 审计与排障 |
 
 ### volumes
 
@@ -53,27 +53,28 @@
 | used_at | TIMESTAMP NULL | 用量采样时间 |
 | created_at / updated_at / deleted_at | TIMESTAMP | 时间戳；移入回收目录时记 `deleted_at` |
 
-### build_jobs
+### build_jobs / build_logs
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | id | TEXT PK | 构建任务 ID |
-| project_id / service_id | TEXT | 归属 |
-| release_id | TEXT NULL | 成功后关联的 release |
-| node_id | TEXT | 执行构建的 Agent 节点 |
-| status | TEXT | `queued / sending_context / building / succeeded / failed / cancelled` |
-| dockerfile | TEXT | Dockerfile 相对路径 |
-| platforms_json | TEXT | 如 `["linux/amd64"]`（当前 NAS 为 amd64；多架构 Phase 2） |
-| image_ref / image_digest | TEXT NULL | 成功后的本地镜像 tag 与 digest |
-| log_tail | TEXT | 最近 N KB 日志（完整日志在 Agent 本地） |
-| error | TEXT | 失败原因 |
-| timeout_sec / started_at / finished_at | INTEGER | 超时与时间 |
-| created_at | INTEGER | 创建时间 |
+| project_id | TEXT | 归属（实际 schema 未含 service_id / release_id 列；与 Service 的关联由调用方/后续单元补，如需要） |
+| node_id | TEXT NULL | 执行构建的 Agent 节点（派发/开始时写入） |
+| image_ref | TEXT | 目标镜像引用（如 `adep/torrentseedbox:r1`） |
+| dockerfile / platform / target | TEXT | 相对构建上下文的 Dockerfile 路径（空 = 默认）；平台（默认 `linux/amd64`）；多阶段 target（可选） |
+| no_cache | BOOLEAN | 禁用构建缓存 |
+| build_args_json / labels_json | TEXT | 非敏感构建参数（敏感键名在服务层拒绝）/ 镜像标签 |
+| status | TEXT | 实际：`queued / running / succeeded / failed / cancelled` |
+| image_id / error | TEXT NULL | 成功后的镜像 ID（`sha256:...`）/ 失败或取消原因（脱敏摘要） |
+| source_size_bytes | INTEGER | 源码归档字节数 |
+| started_at / finished_at / created_at | INTEGER | 时间；源码归档本体落 Hub 数据目录 `<DATA_DIR>/builds/<buildId>.tar`，不入库、不入日志 |
+
+- `build_logs`：只追加构建日志，`build_id`、`seq`（每 build 从 1 递增，`(build_id, seq)` 唯一）、`stream`（`stdout/stderr/system`）、`line`。原文档的 `log_tail` / `timeout_sec` / `platforms_json` / `release_id` 字段未采用。
 
 ### 配置与密钥（不在 DB 明文保存）
 
-- Hub 为每个 Service 生成 `gateway_secret`（HMAC 密钥），通过 `reconcile` 经隧道下发给 Agent 并以容器环境变量/文件注入；Hub DB 可存加密引用或版本号，不写日志、不入库明文。
-- Agent 节点密钥保存在节点本地 `/vol1/adep/agent/`；Hub 只存公钥/令牌哈希。
+- **Phase 1a 共享密钥方案（2026-12-19 审查决定）**：Hub 环境变量/secret 文件 `BOX_GATEWAY_SECRET` 与 Agent 环境变量/secret 文件 `ADEP_GATEWAY_SECRET` 配置为同一个值，缺失即 fail loud；Agent 仅在 Service 的 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时把该值注入容器环境变量（`SENSITIVE_ENV_RE` 对该白名单名放行）。**不在 Hub 为每个 Service 生成/轮换 `gateway_secret`**（Phase 2 再引入）；secret 值不写库、不写日志、不入仓库。
+- Agent 节点密钥保存在节点本地（默认 `~/.config/adep-agent/state.json`，容器内对应挂载目录）；Hub 只存 `sha256` 摘要（`nodes.token_hash`）。
 - 阿里云域名证书与边缘配置由现有 1Panel OpenResty 管理；环境变量与配置文件引用原则不变。
 
 ## 二、TorrentSeedBox Service SQLite 表
@@ -189,8 +190,8 @@
 | catalog.sync_interval_hours | `12` | 自动同步间隔（各源可覆盖） |
 | catalog.default_lang | `zh_hans` | `lang=auto` 源与默认发布语言 |
 | publish.enabled | `true` | 是否对外发布目录源 |
-| publish.public_base_url | `https://box.<域名>` | 展示给客户端的完整地址前缀（可另配 IPv6 直连前缀） |
-| publish.public_ipv6_base_url | `http://[2001:db8:...]:18080` | 可选，IPv6 直连展示地址（Agent 周期上报更新；宿主 18080→容器 8080；实际地址动态） |
+| publish.public_base_url | `https://box.<域名>` | 展示给客户端的完整地址前缀（稳定分享页/目录源入口） |
+| publish.public_ipv6_base_url | （已移除，不持久化） | 2026-12-19 审查决定：`direct_url` 由 Hub 按节点最新 IPv6 **动态生成**（`X-Adep-Direct-Base` 注入页面），Service 不存 IPv6 地址；原字段废弃 |
 | publish.languages | `["zh_hans"]` | 发布语言目录（v1 仅 `zh_hans`） |
 | publish.access_token_enabled | `false` | 是否启用 `/c/{token}/lang/...` 令牌前缀 |
 | publish.access_token | 随机串 | 令牌值（可由环境变量 `TSB_PUBLISH_TOKEN` 指定） |
@@ -199,7 +200,7 @@
 | share.global_download_limit | `0` | 分享总限速（字节/秒） |
 | auth.gateway_max_skew_sec | `60` | Hub 网关签名时间窗校验 |
 
-- Service 的 gateway secret 与 `TSB_*` 敏感项通过 Agent 注入的环境变量/secret 文件提供，不写进 SQLite 明文，不入仓库。管理端不能再直接登录 Service，所有 `/api/*` 请求必须带有效 Hub 网关签名头。
+- Service 的网关共享密钥（`ADEP_GATEWAY_SECRET`）与 `TSB_*` 敏感项通过 Agent 注入的环境变量/secret 文件提供，不写进 SQLite 明文，不入仓库。管理端不能再直接登录 Service，所有 `/api/*` 请求必须带有效 Hub 网关签名头。Phase 1a 的签名密钥即共享密钥，无按 Service 轮换（清债 D1 验收项之一）。
 
 ## 目录字段解析规则（摘要）
 
@@ -234,12 +235,11 @@
 ## 节点本地 Agent 状态（文件，不在 DB）
 
 ```text
-/vol1/adep/agent/
-  node.json           # 节点 ID、Hub 地址、证书/密钥引用
-  desired-state.json  # 最近一次 Hub 下发的期望状态与 revision
-  current-state.json  # 容器/卷当前状态（重启对账）
-  logs/               # 容器日志环形缓冲（按容器名）
-  build-cache/        # 可选构建缓存（或交给宿主 BuildKit 管理）
-/vol1/adep/volumes/<name>/   # Service Volume 数据
-/vol1/adep/trash/<name>-<ts>/ # 延迟删除回收目录（默认保留 N 天）
+~/.config/adep-agent/state.json   # 节点 ID、Hub 地址、节点密钥（容器内挂载持久化目录）
+<state.json 同目录>/current-state.json  # Agent 当前状态快照（重启对账）
+/vol1/adep/build-work/            # Agent 端构建临时工作目录（解包上下文）
+/vol1/adep/volumes/<name>/        # Service Volume 数据
+/vol1/adep/trash/<name>-<ts>/     # 延迟删除回收目录（默认保留 N 天）
 ```
+
+> 原设计中的 `node.json` / `desired-state.json` / `logs/` / `build-cache/` 落点与实际实现（`state.json` + `current-state.json` + `build-work`）不同，以实际为准；期望状态由 Agent 内存/状态文件按 revision 对账。

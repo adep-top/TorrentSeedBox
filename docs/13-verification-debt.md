@@ -1,0 +1,41 @@
+# 13 验证债与清债清单
+
+> 2026-12-19 审查建立。状态口径：`open` / `in_progress` / `done` / `exempt`。
+> 1a 单元 A–R 的详细证据见 [12-implementation-progress.md](12-implementation-progress.md)。
+> 清债结论必须写回本表与 `07-roadmap.md` 状态表；不允许只改 `[x]` 不改证据。
+
+## 一、P0：1b 联调前必须清零（双线并行之平台线）
+
+| ID | 债项 | 现状 / 证据 | 验收标准 | 到期点 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| D1 | 网关共享密钥注入 + 签名链路 | `services/service.ts` 拒绝 `SECRET` 类 env；`agent/reconcile/reconciler.ts` 明确 `secretRefs` 只校验不注入；`05-api-design.md` 旧文要求 `secretRefs: ["ADEP_GATEWAY_SECRET"]` | ① Hub `BOX_GATEWAY_SECRET` 与 Agent `ADEP_GATEWAY_SECRET` 同值可配（env 或 secret 文件），缺失 fail loud；② Agent 仅对声明 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 的 Service 容器注入同名 env；③ Service 校验 Hub 签名（含时间窗），伪造/缺失返回 401；④ 签名口径与 `05-api-design.md` 一致；⑤ 单测 + 真实 NAS 容器注入冒烟 | 1b 联调前（M1） | open |
+| D1b | 公开分享页资源可达 | 网关公开白名单仅 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`；SPA 资源 `/assets/*` 不在白名单 | M1 分享页用独立 HTML（不依赖 SPA assets）；若使用 SPA，则白名单加入 `/assets/*`（及 `/favicon.ico`）并在 06 安全设计注明静态资源无敏感数据；未登录打开 `/s/{token}` 可完整渲染 | M1 | open |
+| D2 | Docker healthcheck + Service 生命周期 | `reconciler.ts` 说明 `healthcheck` 只透传不转 Docker 健康检查；`05-api-design.md` 的 stop/restart/delete 端点未实现；`services` 无删除路径 | ① 声明 `healthcheck` 转为 Docker `HEALTHCHECK` 或 Agent 本地探活，状态回传 `unhealthy` 并记事件；② 实现 Service `stop` / `restart` / `delete` API 与 desired 对账联动（delete 保留 Volume/进回收目录）；③ 单测 + 真实 NAS 冒烟；④ 同步 `01/05/09` 状态 | 1b 联调前（M1） | open |
+| D3 | 真实 NAS 冒烟 | Agent 镜像仍是单元 H 产物（未含单元 R http 流）；真实 Docker/socket-proxy/容器/卷/端口/buildx 未在 NAS 实测；单元 C/D/F/G/I/L/M/N/Q 多为假实现 | 重建 `adep-agent:local`（含 A–R）；在 NAS 上：加入→在线→部署容器→Volume `/vol1/adep/volumes/...`→IPv6 端口发布→日志拉取→buildx 构建→卷删除进回收目录 全链路通过；证据写入 12 与本表 | 1b 联调前（M1） | open |
+| D9 | NAS 构建依赖源实测 | Phase 0 只验证 Docker Hub 镜像站与本地已有 Python 镜像；apt/pip/npm 源与 `python-libtorrent` 安装方式未测 | 在 NAS 实测 apt/pip/npm 国内镜像可达与 libtorrent 可用；据此定 Service Dockerfile 基础镜像；失败则切「预构建基础镜像（Mac/CI 构建后 docker load 到 NAS）」兜底并回写 02/06 | M1 构建前 | open |
+
+## 二、P1：1c 完成前必须清零
+
+| ID | 债项 | 现状 | 验收标准 | 到期点 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| D4 | 构建与全量门禁 | `pnpm run build` 的 nitro 复制静态资源因沙箱文件系统错误未完成；全量 `pnpm run test` 与覆盖率阈值未重跑；`repo.test.ts` 既有 `wechat-app-rewards` 1 例失败 | 在可复现环境跑通 `build` 并说明沙箱差异；全量 test 通过；覆盖率达标；既有失败定性（非本改动）并登记 | 1c 前 | open |
+| D5 | PG 契约 | 无 PG 实例，PG 契约未跑；双方言迁移数量一致 | 按 ADR-0038 PG 线冻结：Phase 1 以 SQLite 为验收数据库；PG 契约标 `exempt` 并在 04 注明，解冻另立单 | 1c 前（记录豁免） | exempt |
+| D6 | 多路复用流控/背压 | 单元 J 明确无 credit 窗口，write 直接发送依赖 WSS 缓冲 | Phase 1 至少验证大流不阻塞控制心跳；若不实现流控，在 09/13 记录为已知限制 | 1c 前 | open |
+| D10 | IPv6 动态地址长期验证 | 路由器 `tsb_nas6` 只做临时/脚本验证，未整机重启/真实前缀切换；NAS `/proc/net/ipv6_route` 未实测 | 一次真实前缀变化或路由器重启后：Agent 上报新地址、`ipv6_changed` 事件、Hub direct base 更新、旧 direct_url 失效且分享页给出新地址 | 1c 前 | open |
+| D11 | 控制台/CLI 最小面 | 控制台无「工作节点/服务/存储卷/构建」页面；CLI 无 `adep services ...` 命令 | Phase 1 至少提供 `adep services deploy/logs` 最小 CLI 或等价脚本；控制台面板可后置但需在 07 标明 | 1c 前（最小 CLI） | open |
+
+## 三、明确豁免 / 后置
+
+| ID | 项 | 结论 | 依据 |
+| --- | --- | --- | --- |
+| E1 | BT TCP 16881 中转 | 实验项，默认关闭；移出 1c 验收；Phase 2 先补 peer 发现机制再评估 | 2026-12-19 决策（见 10 §九） |
+| E2 | per-Service gateway secret 生成与轮换 | Phase 2；Phase 1a 用共享密钥 | 同上 |
+| E3 | 多节点调度、UDP 中转、通用 L4 端口池、计费、Service Bridge、gVisor/Kata | Phase 2/3 | 01/09 既有边界 |
+| E4 | 导入已有数据做种、分享密码/限次/并发增强 | Phase 1 后段/Phase 2（按 01 功能清单） | 01 |
+
+## 四、维护规则
+
+1. 每个 1a/1b 单元完成时，同时更新：`07-roadmap.md` 状态表、`12-implementation-progress.md` 证据、本表对应债项。
+2. 标 `done` 必须附可复现命令或真机证据摘要（不能只写「已测试」）。
+3. 新增未验证项立即在本表登记，禁止只在路线图 `[x]` 里写「未验证」。
+4. `1c` 验收前逐项核对 P1 表；`exempt` 必须写明 ADR 或决策依据。
