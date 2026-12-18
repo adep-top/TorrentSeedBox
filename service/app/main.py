@@ -7,16 +7,24 @@ uvicorn 以工厂方式启动（`app.main:create_app --factory`）：`ADEP_GATEW
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import mimetypes
 import re
 import time
+from urllib.parse import parse_qs
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Iterator
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
@@ -28,9 +36,14 @@ from .engine import TorrentEngine, create_engine
 from .errors import ApiError
 from .publish import PublishService
 from .settings import SettingsService
-from .shares import ShareService
+from .shares import ShareService, share_cookie_name
 from .tasks import TaskService
-from .web.share import render_landing_page, render_share_page, safe_direct_base_for_page
+from .web.share import (
+    render_landing_page,
+    render_share_page,
+    render_share_password_form,
+    safe_direct_base_for_page,
+)
 
 _SHARE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CHUNK_SIZE = 64 * 1024
@@ -498,8 +511,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
         return HTMLResponse(render_landing_page(), headers={"Cache-Control": "no-store"})
 
-    @app.get("/assets/{asset_path:path}")
-    def static_asset(asset_path: str) -> Response:
+    def _static_asset(asset_path: str, *, head_only: bool) -> Response:
         assets_dir = (resolved.frontend_dir / "assets").resolve(strict=False)
         candidate = (assets_dir / asset_path).resolve(strict=False)
         if candidate != assets_dir and assets_dir not in candidate.parents:
@@ -520,11 +532,19 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             ".ico": "image/x-icon",
             ".map": "application/json; charset=utf-8",
         }.get(suffix) or (mimetypes.guess_type(candidate.name)[0] or "application/octet-stream")
-        return Response(
-            content=candidate.read_bytes(),
-            media_type=media_type,
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
-        )
+        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        if head_only:
+            headers["Content-Length"] = str(candidate.stat().st_size)
+            return Response(content=b"", media_type=media_type, headers=headers)
+        return Response(content=candidate.read_bytes(), media_type=media_type, headers=headers)
+
+    @app.get("/assets/{asset_path:path}")
+    def static_asset(asset_path: str) -> Response:
+        return _static_asset(asset_path, head_only=False)
+
+    @app.head("/assets/{asset_path:path}")
+    def head_static_asset(asset_path: str) -> Response:
+        return _static_asset(asset_path, head_only=True)
 
     def _spa_index() -> HTMLResponse:
         index = _index_html()
@@ -563,6 +583,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         share_service: ShareService = request.app.state.shares
         task_service: TaskService = request.app.state.tasks
         share_row, task_row = share_service.resolve_share(token)
+        if not share_service.share_password_verified(share_row, request.cookies):
+            html = render_share_password_form(token)
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         task_view = task_service.get_task(int(task_row["id"]))
         files = share_service.list_task_files(task_row)
         direct_base = verify_direct_base(
@@ -575,16 +598,78 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         html = render_share_page(token, safe_direct_base_for_page(direct_base), context)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
+    @app.post("/s/{token}/verify")
+    async def share_verify(token: str, request: Request) -> Response:
+        if not _SHARE_TOKEN_PATTERN.fullmatch(token):
+            raise ApiError(404, "TSB_SHARE_NOT_FOUND", "分享不存在")
+        share_service: ShareService = request.app.state.shares
+        share_row, _task_row = share_service.resolve_share(token)
+        content_type = (request.headers.get("content-type") or "").lower()
+        raw_body = await request.body()
+        wants_json = "application/json" in content_type
+        password: Any = None
+        if wants_json:
+            try:
+                payload = json.loads(raw_body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, ValueError) as cause:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为合法 JSON") from cause
+            if not isinstance(payload, dict):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为 JSON 对象")
+            password = payload.get("password")
+        else:
+            form = parse_qs(raw_body.decode("utf-8", "replace"), keep_blank_values=True)
+            values = form.get("password")
+            password = values[0] if values else ""
+        if not share_row.get("password_hash"):
+            if wants_json:
+                return JSONResponse({"verified": True, "password_required": False})
+            return RedirectResponse(url=f"/s/{token}", status_code=303)
+        if not share_service.verify_share_password(share_row, password):
+            if wants_json:
+                raise ApiError(401, "TSB_SHARE_PASSWORD_INVALID", "访问密码不正确")
+            html = render_share_password_form(token, error=True)
+            return HTMLResponse(
+                html, status_code=401, headers={"Cache-Control": "no-store"}
+            )
+        cookie_name = share_cookie_name(token)
+        cookie_value = share_service.share_cookie_value(
+            token, str(share_row["password_hash"])
+        )
+        forwarded = (
+            (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        )
+        secure_cookie = request.url.scheme == "https" or forwarded == "https"
+        if wants_json:
+            response: Response = JSONResponse(
+                {"verified": True, "password_required": True}
+            )
+        else:
+            response = RedirectResponse(url=f"/s/{token}", status_code=303)
+        response.set_cookie(
+            cookie_name,
+            cookie_value,
+            max_age=7 * 86400,
+            path=f"/s/{token}",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
     def _download(token: str, raw_path: str, request: Request, *, head_only: bool):  # type: ignore[no-untyped-def]
         share_service: ShareService = request.app.state.shares
         plan = share_service.build_download_plan(
-            token, raw_path, request.headers, count_download=not head_only
+            token,
+            raw_path,
+            request.headers,
+            cookies=request.cookies,
+            count_download=not head_only,
         )
         if head_only:
             return Response(
                 content=b"", status_code=plan.status, headers=plan.headers, media_type=None
             )
-        download_limit = share_service.global_download_limit()
+        download_limit = plan.download_limit
 
         def stream() -> Iterator[bytes]:
             sent = 0

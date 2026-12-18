@@ -132,6 +132,27 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 设置 API：`GET /api/settings` 默认值正确；`PUT` 全局上传限速 65536 → `/api/system/stats.global_upload_limit=65536`（真实容器 libtorrent 2.1.3.0 `apply_settings(dict)` 可用），随后恢复 0；未知键 400；磁盘阈值/并发上限/默认有效期/分享限速由单测覆盖。
 - **未验证/剩余（登记 13 D14 与既有 D12/D13）**：真实浏览器经 Hub OAuth 登录跳转闭环未走（Playwright 用 CLI 会话 Authorization 头模拟已登录，网关登录逻辑与 S1 同源）；分享密码仍未实现（400 `TSB_SHARE_PASSWORD_UNSUPPORTED`），分享限速仅实现流控代码+单测未做真实大文件限速实测；真实小种子互传/公网 IPv6（D12/D10）、真实 TorrentShopNX 客户端与 12h 周期（D13）仍待验；`/assets/*` 仅 GET（HEAD 405，不影响浏览器加载）。
 
+### S5 分享增强：访问密码 + 单分享限速 + 静态资源 HEAD（2026-12-19；r9）
+
+- **新增/修改模块**：
+  - `app/migrations/003_share_limits.sql`：`share_links.download_limit INTEGER NOT NULL DEFAULT 0`（单分享限速字节/秒，0 跟随全局）。
+  - `app/shares.py`：`hash_share_password` / `verify_share_password`（PBKDF2-HMAC-SHA256，120,000 迭代，16 字节随机盐，存 `pbkdf2_sha256$iter$salt$hash`，明文不入库）；`share_cookie_name`（`tsb_s_<sha256(token)[:16]>`）与 `share_cookie_value`（`HMAC-SHA256(gateway_secret, "share-auth:v1:{token}:{password_hash}")`，Cookie 与令牌及当前密码 hash 绑定）；`share_password_verified`、`verify_share_password`、`effective_download_limit`（全局与单分享均为 0 不限、仅一个非零用该值、都非零取较小值）；`DownloadPlan.download_limit`；`create_share` 接受 `password`（1~128 字符字符串，空/缺省不设密码）与 `download_limit`（0~1,000,000,000 B/s）校验，视图返回 `password_required`/`download_limit`；`build_download_plan(..., cookies=)` 未验证抛 401 `TSB_SHARE_PASSWORD_REQUIRED`。
+  - `app/web/share.py`：`render_share_password_form`（密码验证入口页：仅令牌与表单 `POST /s/{token}/verify`，不泄露标题/文件列表/下载链接，不依赖 `/assets/*`；错误时展示提示）；`input[type=password]` 样式。
+  - `app/main.py`：`GET /s/{token}` 未验证仅返回验证页；`POST /s/{token}/verify` 接受 form/JSON：错误 401（form 返回带错误提示的 HTML；JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；成功 303 回 `/s/{token}` 并种 Cookie（`HttpOnly; Max-Age=604800; Path=/s/{token}; SameSite=lax`，请求 https 或 `X-Forwarded-Proto: https` 时加 `Secure`；JSON 返回 `{verified:true,password_required:true}`）；无密码分享 verify 直接 303；下载/HEAD 透传 `request.cookies`，流式限速改用 `plan.download_limit`；`/assets/{path}` 增加 HEAD（返回 `Content-Type`、`Content-Length` 与长缓存头，无响应体）。
+  - `web/src/views/TasksView.vue`：创建分享弹窗新增「访问密码（可选）」与「单分享下载限速（KiB/s，0 跟随全局）」；结果展示「已设置访问密码」与限速。`web/src/views/SharesView.vue`：列表展示「密码保护」「限速」标签。
+- **单测**：`cd service && mkdir -p .pytest-tmp && TMPDIR="$PWD/.pytest-tmp" python3 -m pytest` → **68 passed**（原 66 + `test_password_protected_share_verification_and_cookie`、`test_per_share_download_limit_validation_and_effective_limit`；`test_db` 迁移列表含 `003_share_limits`；`test_settings_ws_spa` 增加 `/assets` HEAD 断言；原「密码不支持」用例改为密码/限速非法类型校验）。
+- **构建与部署**：`r9`（`sha256:cfb796b63286363134c7302f13cc1567a75e95e8167934f9553e416108f3922a`）构建成功并部署 `running`（release revision 20 / desiredRevision 21），当前生产镜像 `adep/torrentseedbox:r9`。
+- **真机验证（2026-12-19，经 `https://box.adep.top` 与 NAS 本机直连 `http://[::1]:18080`）**：
+  - `/assets/*` HEAD：匿名 `curl -I https://box.adep.top/assets/index-Bz0z_fvd.js` → `200`、`Content-Length: 740111`、`Content-Type: text/javascript; charset=utf-8`、`Cache-Control: public, max-age=31536000, immutable`；匿名 GET 字节数一致。
+  - 密码分享创建：任务 `S5 Share Smoke`（伪造 btih，NAS 卷 `data/<btih>/speed.bin` 1,048,576 B）→ `POST /api/tasks/5/share {password, download_limit: 262144, max_downloads: 20}` → 200 `password_required=true download_limit=262144 max_downloads=20 status=active`，`page_url`/`direct_url` 正常。
+  - 未验证访问：`GET /s/<token>`（匿名，带/不带直连注入头）→ 200 独立验证页，含 `share-password-form` 与 `action="/s/{token}/verify"`，不含标题、文件名、下载链接与 `/assets/`；`GET /s/<token>/speed.bin` → 401 `TSB_SHARE_PASSWORD_REQUIRED`，`HEAD` → 401；错误密码 form → 401 且页面显示 `share-password-error`、不泄露文件；错误密码 JSON → 401 `TSB_SHARE_PASSWORD_INVALID`。
+  - 正确密码：form `POST /s/<token>/verify` → 303 `Location: /s/<token>`，`Set-Cookie: tsb_s_<id>=<value>; HttpOnly; Max-Age=604800; Path=/s/<token>; SameSite=lax; Secure`（Cookie 值不含口令）；带 Cookie 打开分享页 → 200，出现标题与 `speed.bin` 链接、`data-mode="direct"`、不再显示验证表单；带 Cookie `Range: bytes=0-1023` 经 Hub → 206 1024 B。
+  - 直连 `18080`：无 Cookie 下载 401；form 验证 303；带 Cookie 完整下载 1,048,576 B 用时 **4.044 s**（256 KiB/s 目标 ≈4.0 s）；`HEAD` 200 `content-length: 1048576`；把 `share.global_download_limit` 临时设为 1,048,576 B/s（大于单分享）后再次下载仍为 **4.023 s**（取较小值生效），随后恢复 0。
+  - 列表统计：`GET /api/shares` 返回 `password_required=true download_limit=262144 download_count=3 traffic_bytes=2098176`（2 次完整 1,048,576 + 1 次 1024 B Range，HEAD 不计数）。
+  - 浏览器（Playwright 匿名、系统 Chrome）：打开分享页先见验证表单且无标题；错误密码显示「密码不正确，请重试。」；正确密码后跳转显示 `S5 Share Smoke`、1 个文件链接、`data-mode=direct`，`pageerror=0`。
+  - 日志与清理：容器日志无口令明文、无 `/s/<token>` 原样路径（存在 `/s/<redacted>` 访问日志），令牌段脱敏继续有效；`DELETE /api/tasks/5?delete_data=true` 后分享 404 `TSB_SHARE_NOT_FOUND`、NAS `data/<btih>` 目录已删除；`share.global_download_limit` 恢复 0。
+- **未验证/剩余**：真实浏览器经 Hub OAuth 登录回跳闭环仍缺可交互登录凭据（匿名访问 `https://box.adep.top/` 已实测跳转 `https://adep.top/login?callbackURL=https://box.adep.top/`，登录页（微信/账户密码/邮箱/Passkey）正常渲染、无 page error；需人工提供账号完成一次登录验证）；密码错误尝试未做速率限制（Phase 2 安全加固）；公网 IPv6 客户端直连 `curl -r` 与旧直连链接失效见 D12/D10。
+
 ## 单元记录原文（自 07-roadmap v2 迁入）
 
 ### 1a 实施进度（按可验证单元）

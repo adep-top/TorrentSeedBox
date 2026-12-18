@@ -203,3 +203,12 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | 平台缺陷：box 网关 WS 404 | 定位：box 网关对 WS 升级放行返回 `undefined` 后，项目子域 `createGatewayRequestHandler` 把 `box` 当作项目 slug 返回 `APP_NOT_FOUND`；修复 adep `server/domains/gateway/handle.ts`：`isBoxHost` 命中时 `return null`（跳过项目子域分流），补 routing 单测；commit `336916a9` 推送 Gitea main，由 CI 构建部署生产 Hub | routing 7 passed + lint 0；Hub `/api/v1/health` commit=`336916a9…`；真机 `wss://box.adep.top/api/ws` accepted |
 | 容器 WebSocket 库缺失 | Hub 放行后 Agent 上游 1011；Service 日志 `No supported WebSocket library detected` → `requirements.txt`/`pyproject.toml` 加 `websockets==17.4`，重建 `r8` 部署 | 容器日志 WebSocket accepted；真机 3 帧快照；`r8` running |
 | 发布令牌 UI 掩码 | 发布页避免明文展示访问令牌，显示前 4 后 4 掩码 + 复制按钮；访问日志脱敏继续生效 | Playwright 检查 `••••••••`；容器日志 `NO_TOKEN_LEAK` |
+
+## 十二、2026-12-19 S5 分享增强（访问密码/单分享限速/静态资源 HEAD）与 D14 进展
+
+| 事项 | 决策 / 实现 | 证据 |
+| --- | --- | --- |
+| 分享访问密码方案 | PBKDF2-HMAC-SHA256（120k 迭代、16B 随机盐）存 `share_links.password_hash`，明文不入库/日志；未验证 `GET /s/{token}` 仅返回独立验证页（`render_share_password_form`，不泄露标题/文件/链接，不依赖 `/assets/*`）；`POST /s/{token}/verify` 接受 form 或 JSON，错误 401（HTML 错误提示 / `TSB_SHARE_PASSWORD_INVALID`），成功 303 回分享页并种每分享独立 Cookie `tsb_s_<sha256(token)[:16]>`，值 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`（与令牌及密码 hash 绑定），`HttpOnly; Path=/s/{token}; SameSite=lax; Max-Age=7d`，https/`X-Forwarded-Proto: https` 加 `Secure`；未验证下载/HEAD 401 `TSB_SHARE_PASSWORD_REQUIRED` | 单测 68 passed；真机 r9 经 `box.adep.top` 与直连 `[::1]:18080` 验证 gate→错误 401→正确 303+Cookie→页面/206→完整下载；Playwright 匿名流程通过；日志无口令/令牌；见 12「S5 增强」 |
+| 单分享下载限速 | 迁移 `003_share_limits.sql` 增加 `share_links.download_limit`（字节/秒，0 跟随全局）；有效限速规则：全局与单分享均 0 不限、仅一个非零用该值、均非零取较小值；下载流按 `DownloadPlan.download_limit` 线性节流 | 真机 1 MiB 文件 `download_limit=262144` 直连下载 4.044s；再设全局 1048576 后仍 4.023s（取小生效）；列表 `download_count/traffic_bytes` 统计正确；单测覆盖合成规则与校验 |
+| `/assets/*` HEAD | 复用静态资源解析与 MIME/长缓存头，HEAD 仅返回 `Content-Length` 无响应体；路径穿越/缺失仍 404 | 真机匿名 `HEAD /assets/index-Bz0z_fvd.js` 200 `Content-Length: 740111`；单测断言 HEAD 200 空体与缺失 404 |
+| 真实浏览器 OAuth 登录回跳（D14 剩余） | 匿名访问 `https://box.adep.top/` 已确认 302 到 `https://adep.top/login?callbackURL=https://box.adep.top/`，登录页（微信/账户密码/邮箱/Passkey）渲染正常、无 page error；本地无交互登录凭据（CLI 凭据仅 encodedToken Bearer），真实登录回跳留给人工完成；D14 标 `in_progress` | Playwright 匿名跳转验证；见 12「S5 增强」未验证项与 13 D14 |

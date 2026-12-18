@@ -126,7 +126,11 @@ def test_create_share_validation(
     task = _setup_task(client, settings, engine)
     path = f"/api/tasks/{task['id']}/share"
     for payload, code in (
-        ({"password": "secret"}, "TSB_SHARE_PASSWORD_UNSUPPORTED"),
+        ({"password": 123}, "TSB_INVALID_REQUEST"),
+        ({"password": "x" * 129}, "TSB_INVALID_REQUEST"),
+        ({"download_limit": -1}, "TSB_INVALID_REQUEST"),
+        ({"download_limit": True}, "TSB_INVALID_REQUEST"),
+        ({"download_limit": "fast"}, "TSB_INVALID_REQUEST"),
         ({"expires_in_days": -1}, "TSB_INVALID_REQUEST"),
         ({"expires_in_days": 99999}, "TSB_INVALID_REQUEST"),
         ({"expires_in_days": "x"}, "TSB_INVALID_REQUEST"),
@@ -401,3 +405,168 @@ def test_delete_task_removes_its_shares(
     assert deleted.status_code == 200
     assert client.get(f"/s/{share['token']}").status_code == 404
     assert _share_list(client) == []
+
+
+def test_password_protected_share_verification_and_cookie(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    task = _setup_task(
+        client, settings, engine, files={"folder/secret.bin": b"hello-password"}, title="Locked Game"
+    )
+    share = _create_share(client, task["id"], {"password": "s3cret-pass"}, direct=True)
+    token = share["token"]
+    assert share["password_required"] is True
+    assert share["download_limit"] == 0
+
+    # 明文密码不入库
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT password_hash FROM share_links WHERE token = ?", (token,)
+        ).fetchone()
+    finally:
+        conn.close()
+    stored = str(row["password_hash"])
+    assert stored.startswith("pbkdf2_sha256$")
+    assert "s3cret-pass" not in stored
+
+    # 未验证：页面仅展示验证入口，不泄露标题/文件名/下载链接
+    gate = client.get(f"/s/{token}", headers=direct_headers(BASE))
+    assert gate.status_code == 200
+    assert gate.headers["content-type"].startswith("text/html")
+    assert 'id="share-password-form"' in gate.text
+    assert f'action="/s/{token}/verify"' in gate.text
+    assert "Locked Game" not in gate.text
+    assert "secret.bin" not in gate.text
+    assert "/assets/" not in gate.text
+
+    # 未验证下载/HEAD 均被拒绝
+    file_url = f"/s/{token}/folder/secret.bin"
+    denied = client.get(file_url)
+    assert denied.status_code == 401
+    assert denied.json()["error"]["code"] == "TSB_SHARE_PASSWORD_REQUIRED"
+    denied_head = client.head(file_url)
+    assert denied_head.status_code == 401
+    assert denied_head.content == b""
+    assert _share_list(client)[0]["download_count"] == 0
+
+    # 表单错误密码：401 HTML 带错误提示；JSON 错误密码：401 JSON
+    wrong_form = client.post(f"/s/{token}/verify", data={"password": "nope"})
+    assert wrong_form.status_code == 401
+    assert 'id="share-password-error"' in wrong_form.text
+    assert "secret.bin" not in wrong_form.text
+    wrong_json = client.post(f"/s/{token}/verify", json={"password": "nope"})
+    assert wrong_json.status_code == 401
+    assert wrong_json.json()["error"]["code"] == "TSB_SHARE_PASSWORD_INVALID"
+
+    # 表单正确密码：303 回分享页并种下 Path=/s/{token} HttpOnly Cookie
+    verified = client.post(
+        f"/s/{token}/verify", data={"password": "s3cret-pass"}, follow_redirects=False
+    )
+    assert verified.status_code == 303
+    assert verified.headers["location"] == f"/s/{token}"
+    set_cookie = verified.headers["set-cookie"]
+    assert set_cookie.startswith("tsb_s_")
+    assert "Path=/s/" + token in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=lax" in set_cookie.replace("Lax", "lax")
+    assert "s3cret-pass" not in set_cookie
+
+    # Cookie 生效后：分享页完整渲染，下载成功并计数
+    page = client.get(f"/s/{token}")
+    assert page.status_code == 200
+    assert "Locked Game" in page.text
+    assert f'/s/{token}/folder/secret.bin' in page.text
+    assert 'id="share-password-form"' not in page.text
+    downloaded = client.get(file_url)
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"hello-password"
+    listed = _share_list(client)[0]
+    assert listed["download_count"] == 1
+    assert listed["traffic_bytes"] == len(b"hello-password")
+
+    # JSON 验证路径（另一个无 Cookie 客户端）
+    from app.main import create_app
+    from tests.conftest import TEST_SECRET
+
+    other_settings = Settings(
+        data_root=settings.data_root,
+        gateway_secret=TEST_SECRET,
+        gateway_max_skew_sec=60,
+        public_base_url=settings.public_base_url,
+    )
+    # 复用同一个 app（同一 engine）避免重复初始化；仅用裸 TestClient 清除 Cookie
+    with TestClient(create_app(other_settings, engine=engine)) as fresh:
+        assert fresh.get(file_url).status_code == 401
+        ok_json = fresh.post(f"/s/{token}/verify", json={"password": "s3cret-pass"})
+        assert ok_json.status_code == 200
+        assert ok_json.json() == {"verified": True, "password_required": True}
+        assert fresh.get(file_url).status_code == 200
+        bad_body = fresh.post(
+            f"/s/{token}/verify",
+            content=b"not-json",
+            headers={"content-type": "application/json"},
+        )
+        assert bad_body.status_code == 400
+
+    # 无密码分享的 verify 直接回分享页
+    open_share = _create_share(client, task["id"])
+    plain = client.post(f"/s/{open_share['token']}/verify", data={"password": "x"}, follow_redirects=False)
+    assert plain.status_code == 303
+    assert plain.headers["location"] == f"/s/{open_share['token']}"
+
+
+def test_per_share_download_limit_validation_and_effective_limit(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    task = _setup_task(client, settings, engine, files={"speed.bin": b"0123456789"})
+    share = _create_share(client, task["id"], {"download_limit": 262144})
+    token = share["token"]
+    assert share["download_limit"] == 262144
+    listed = _share_list(client)[0]
+    assert listed["download_limit"] == 262144
+
+    service = ShareService(settings, client.app.state.tasks)
+    plan = service.build_download_plan(token, "speed.bin", {}, count_download=False)
+    assert plan.download_limit == 262144
+
+    # 全局限速非零时取较小值；全局更大时仍用单分享；单分享为 0 跟随全局
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'share.global_download_limit'",
+            ("131072",),
+        )
+    finally:
+        conn.close()
+    plan_both = service.build_download_plan(token, "speed.bin", {}, count_download=False)
+    assert plan_both.download_limit == 131072
+
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'share.global_download_limit'",
+            ("1048576",),
+        )
+    finally:
+        conn.close()
+    plan_share_smaller = service.build_download_plan(token, "speed.bin", {}, count_download=False)
+    assert plan_share_smaller.download_limit == 262144
+
+    follow = _create_share(client, task["id"])
+    plan_follow = service.build_download_plan(follow["token"], "speed.bin", {}, count_download=False)
+    assert plan_follow.download_limit == 1048576
+
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'share.global_download_limit'",
+            ("0",),
+        )
+    finally:
+        conn.close()
+    plan_only_share = service.build_download_plan(token, "speed.bin", {}, count_download=False)
+    assert plan_only_share.download_limit == 262144
+    limited_download = client.get(f"/s/{token}/speed.bin")
+    assert limited_download.status_code == 200
+    assert limited_download.content == b"0123456789"

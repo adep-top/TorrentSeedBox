@@ -222,6 +222,16 @@ def test_spa_static_assets_and_fallback(tmp_path: Path) -> None:
         assert style.status_code == 200
         assert style.headers["content-type"].startswith("text/css")
 
+        # HEAD：只回头部（含 content-length 与长缓存），无响应体
+        head_script = spa_client.head("/assets/app-abc123.js")
+        assert head_script.status_code == 200
+        assert head_script.content == b""
+        assert head_script.headers["content-length"] == str(len('console.log("tsb-spa");'))
+        assert head_script.headers["content-type"].startswith("text/javascript")
+        assert "immutable" in head_script.headers["cache-control"]
+        head_missing = spa_client.head("/assets/nope.js")
+        assert head_missing.status_code == 404
+
         missing = spa_client.get("/assets/nope.js")
         assert missing.status_code == 404
         assert missing.json()["error"]["code"] == "TSB_NOT_FOUND"

@@ -176,7 +176,8 @@
 | created_at / expires_at | INTEGER | 过期时间为空表示永久 |
 | max_downloads / download_count | INTEGER | 最大下载次数（空不限）与计数 |
 | traffic_bytes | INTEGER | 出站流量累计 |
-| password_hash | TEXT NULL | 可选访问密码 |
+| password_hash | TEXT NULL | 可选访问密码（PBKDF2-HMAC-SHA256 加盐哈希 `pbkdf2_sha256$<iter>$<salt>$<hash>`，明文不入库） |
+| download_limit | INTEGER | 单分享下载限速（字节/秒，迁移 003 新增）；0 跟随 `share.global_download_limit`，两者均非零取较小值 |
 | enabled | INTEGER | 撤销置 0 |
 | last_access_at | INTEGER | 最近访问 |
 

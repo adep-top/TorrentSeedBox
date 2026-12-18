@@ -26,7 +26,7 @@ _STYLE = """
   code { background: #1c232b; padding: 1px 5px; border-radius: 4px; font-size: 0.92em; }
   form, .panel { background: #161c23; border: 1px solid #26303b; border-radius: 10px; padding: 16px; margin: 12px 0; }
   label { display: block; font-size: 13px; color: #8fa0b3; margin: 8px 0 4px; }
-  input[type=text], textarea { width: 100%; background: #0e1318; color: #e8edf2; border: 1px solid #2b3642; border-radius: 6px; padding: 8px 10px; font: inherit; }
+  input[type=text], input[type=password], textarea { width: 100%; background: #0e1318; color: #e8edf2; border: 1px solid #2b3642; border-radius: 6px; padding: 8px 10px; font: inherit; }
   textarea { min-height: 78px; resize: vertical; }
   button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; font: inherit; cursor: pointer; }
   button.secondary { background: #2b3642; }
@@ -270,6 +270,29 @@ def _page(title: str, body: str, *, script: str = "") -> str:
 
 def render_landing_page() -> str:
     return _page("TorrentSeedBox", _LANDING_BODY, script=_LANDING_SCRIPT)
+
+
+def render_share_password_form(token: str, *, error: bool = False) -> str:
+    """受密码保护的分享未验证时的入口页（不泄露标题/文件列表/下载链接）。"""
+    safe_token = quote(token, safe=_TOKEN_PATH_SAFE)
+    escaped_token = html.escape(token)
+    action = html.escape(f"/s/{safe_token}/verify", quote=True)
+    parts: list[str] = [
+        "<h1>TorrentSeedBox 分享验证</h1>",
+        f'<p id="share-token">分享令牌：<code>{escaped_token}</code></p>',
+        '<p class="muted">该分享受访问密码保护，请输入密码后查看文件列表与下载链接。</p>',
+    ]
+    if error:
+        parts.append('<p id="share-password-error" class="error">密码不正确，请重试。</p>')
+    parts.append(
+        f'<form id="share-password-form" method="post" action="{action}">'
+        '<label for="share-password-input">访问密码</label>'
+        '<input id="share-password-input" name="password" type="password" '
+        'autocomplete="off" required autofocus>'
+        '<p><button type="submit">验证并查看</button></p>'
+        '</form>'
+    )
+    return _page("TorrentSeedBox 分享验证", "\n".join(parts))
 
 
 def _format_bytes(value: int) -> str:

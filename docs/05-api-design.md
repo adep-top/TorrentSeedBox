@@ -140,7 +140,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket 已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}` 与 `/s/{token}/{path}`、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：分享密码与限速真实大文件调优、任务导入、`max_active_seeds` 强制、设置中的监听端口热改等（见 07/13）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：任务导入、密码尝试速率限制、`max_active_seeds` 强制、设置中的监听端口热改等（见 07/13）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -208,14 +208,17 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
+| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?, download_limit?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`password` 为 1~128 字符可选访问密码（PBKDF2-HMAC-SHA256 加盐存 hash，明文不入库）；`download_limit` 为单分享限速字节/秒（0 跟随 `share.global_download_limit`，两者均非零取较小值）；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
 | GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
-| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内直连下载链接取网关注入的 `X-Adep-Direct-Base`（校验短签名），无有效注入时用 Hub 相对链接；直连 18080 访问时用相对链接；有密码先返回验证入口 |
-| — | 公开 `POST /s/{token}/verify` | 密码校验，成功后种 Cookie（仅分享路径作用域） |
-| — | 公开 `GET /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；流式、限速、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
+| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内直连下载链接取网关注入的 `X-Adep-Direct-Base`（校验短签名），无有效注入时用 Hub 相对链接；直连 18080 访问时用相对链接；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
+| — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
+| — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
 
 响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
+
+- 访问密码：`password`（1~128 字符）以 PBKDF2-HMAC-SHA256（120k 迭代、随机盐）哈希存 `share_links.password_hash`；未验证 `GET /s/{token}` 只返回验证表单，未验证下载/HEAD 返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；Cookie 名 `tsb_s_<sha256(token)[:16]>` 与令牌及当前密码 hash 绑定。
+- 单分享限速：`share_links.download_limit`（字节/秒，0 跟随全局）；下载流按 `share.global_download_limit` 与单分享值中非零较小值节流（仅一个非零用该值，两者皆 0 不限）。
 
 - 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）；`/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。
 
@@ -245,7 +248,7 @@ WebSocket 消息示例：
 ### 静态资源与前端路由
 
 - `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
-- `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET；路径穿越拒绝；HEAD 暂不支持）。
+- `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET/HEAD；HEAD 返回 `Content-Length` 与长缓存头无响应体；路径穿越拒绝）。
 - `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
 

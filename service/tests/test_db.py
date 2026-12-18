@@ -24,7 +24,7 @@ def table_names(path: Path) -> set[str]:
 def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     applied = initialize_database(settings)
-    assert applied == ["001_init", "002_catalog"]
+    assert applied == ["001_init", "002_catalog", "003_share_limits"]
     for directory in (
         settings.config_dir,
         settings.cache_dir,
@@ -40,7 +40,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         versions = [row["version"] for row in conn.execute("SELECT version FROM schema_migrations")]
-        assert versions == ["001_init", "002_catalog"]
+        assert versions == ["001_init", "002_catalog", "003_share_limits"]
         names = table_names(settings.db_path)
         assert {
             "settings",

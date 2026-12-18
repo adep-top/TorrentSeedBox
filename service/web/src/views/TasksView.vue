@@ -133,6 +133,19 @@
             <span class="form-label">最大下载次数（留空不限）</span>
             <n-input-number v-model:value="shareForm.maxDownloads" :min="1" :show-button="false" placeholder="不限" clearable />
           </div>
+          <div class="form-row">
+            <span class="form-label">访问密码（可选，留空不设密码）</span>
+            <n-input
+              v-model:value="shareForm.password"
+              type="password"
+              show-password-on="click"
+              placeholder="留空则无需密码"
+            />
+          </div>
+          <div class="form-row">
+            <span class="form-label">单分享下载限速（KiB/s，0 = 跟随全局）</span>
+            <n-input-number v-model:value="shareForm.downloadKiB" :min="0" :show-button="false" />
+          </div>
         </div>
         <div class="actions-row" style="margin-top: 16px">
           <n-button type="primary" :loading="sharing" @click="createShare">创建分享</n-button>
@@ -159,6 +172,8 @@
           <span>状态：{{ shareResult.status }}</span>
           <span>{{ shareResult.expires_at ? `到期 ${fmtTime(shareResult.expires_at)}` : '永久有效' }}</span>
           <span>{{ shareResult.max_downloads ? `限 ${shareResult.max_downloads} 次` : '不限次数' }}</span>
+          <span v-if="shareResult.password_required">已设置访问密码</span>
+          <span>{{ shareResult.download_limit ? `限速 ${fmtRate(shareResult.download_limit)}` : '限速跟随全局' }}</span>
         </div>
         <div class="actions-row" style="margin-top: 16px">
           <n-button type="primary" @click="shareShow = false">完成</n-button>
@@ -212,7 +227,7 @@ const shareShow = ref(false)
 const shareTarget = ref(null)
 const sharing = ref(false)
 const shareResult = ref(null)
-const shareForm = reactive({ expires: 0, maxDownloads: null })
+const shareForm = reactive({ expires: 0, maxDownloads: null, password: '', downloadKiB: 0 })
 
 const deleteShow = ref(false)
 const deleteTarget = ref(null)
@@ -298,6 +313,8 @@ function openShare(task) {
   shareTarget.value = task
   shareForm.expires = 0
   shareForm.maxDownloads = null
+  shareForm.password = ''
+  shareForm.downloadKiB = 0
   shareResult.value = null
   shareShow.value = true
 }
@@ -312,6 +329,12 @@ async function createShare() {
     }
     if (shareForm.maxDownloads !== null && shareForm.maxDownloads !== undefined && Number(shareForm.maxDownloads) > 0) {
       body.max_downloads = Number(shareForm.maxDownloads)
+    }
+    if (shareForm.password && String(shareForm.password).length > 0) {
+      body.password = String(shareForm.password)
+    }
+    if (shareForm.downloadKiB !== null && shareForm.downloadKiB !== undefined && Number(shareForm.downloadKiB) > 0) {
+      body.download_limit = Math.round(Number(shareForm.downloadKiB) * 1024)
     }
     shareResult.value = await apiPost(`/api/tasks/${shareTarget.value.id}/share`, body)
     message.success('分享已创建')

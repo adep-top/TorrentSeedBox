@@ -3,13 +3,17 @@
 - 分享令牌为 128 bit+ URL 安全随机串；页面地址稳定为 `<TSB_PUBLIC_BASE_URL>/s/{token}`；
 - `direct_url` 由请求携带的 `X-Adep-Direct-Base` 短签名头动态拼出（无效/缺失为空，
   页面下载链接回退相对 `/s/{token}/...`）；
-- 撤销/过期/耗尽分别返回 404/410；M1 不含密码保护（S5 增强）。
+- 撤销/过期/耗尽分别返回 404/410；
+- 可选访问密码（PBKDF2-SHA256 存 hash；验证成功后种仅分享路径作用域的 HttpOnly Cookie，
+  Cookie 值由网关共享密钥 + 令牌 + 密码 hash HMAC 派生）；单分享限速（字节/秒，0 跟随全局，
+  与全局同时开启时取较小值）。
 """
 
 from __future__ import annotations
 
 import email.utils
 import hashlib
+import hmac
 import re
 import secrets
 import time
@@ -26,6 +30,9 @@ from .tasks import TaskService
 _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_SHARE_DAYS = 3650
 _MAX_SHARE_DOWNLOADS = 1_000_000_000
+_MAX_SHARE_LIMIT_BPS = 1_000_000_000
+_MAX_SHARE_PASSWORD_LEN = 128
+_PASSWORD_ITERATIONS = 120_000
 _RANGE_PATTERN = re.compile(r"^(?P<start>\d*)-(?P<end>\d*)$")
 
 
@@ -39,10 +46,43 @@ class DownloadPlan:
     length: int
     share_id: int
     token: str
+    download_limit: int = 0
 
 
 def _now() -> int:
     return int(time.time())
+
+
+def hash_share_password(password: str) -> str:
+    """PBKDF2-HMAC-SHA256 加盐哈希，格式 `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`。"""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS
+    )
+    return f"pbkdf2_sha256${_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_share_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, iterations_raw, salt_hex, digest_hex = encoded.split("$")
+        if algorithm != "pbkdf2_sha256":
+            return False
+        iterations = int(iterations_raw)
+        if iterations <= 0 or iterations > 5_000_000:
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (ValueError, TypeError):
+        return False
+    candidate = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    )
+    return hmac.compare_digest(candidate, expected)
+
+
+def share_cookie_name(token: str) -> str:
+    """每分享独立 Cookie 名（不泄露令牌明文；与 Path=/s/{token} 配合）。"""
+    return "tsb_s_" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
 def _quote_path(path: str) -> str:
@@ -98,6 +138,7 @@ class ShareService:
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
             "max_downloads": row["max_downloads"],
+            "download_limit": int(row["download_limit"] or 0),
             "download_count": int(row["download_count"] or 0),
             "traffic_bytes": int(row["traffic_bytes"] or 0),
             "password_required": bool(row["password_hash"]),
@@ -152,9 +193,28 @@ class ShareService:
                 raise ApiError(
                     400, "TSB_INVALID_REQUEST", f"max_downloads 须为 1~{_MAX_SHARE_DOWNLOADS} 的整数"
                 )
+        password_hash: str | None = None
         if password not in (None, ""):
+            if not isinstance(password, str) or len(password) > _MAX_SHARE_PASSWORD_LEN:
+                raise ApiError(
+                    400,
+                    "TSB_INVALID_REQUEST",
+                    f"password 须为 1~{_MAX_SHARE_PASSWORD_LEN} 字符的字符串",
+                )
+            password_hash = hash_share_password(password)
+        download_limit = payload.get("download_limit")
+        if download_limit is None:
+            download_limit = 0
+        if (
+            isinstance(download_limit, bool)
+            or not isinstance(download_limit, int)
+            or download_limit < 0
+            or download_limit > _MAX_SHARE_LIMIT_BPS
+        ):
             raise ApiError(
-                400, "TSB_SHARE_PASSWORD_UNSUPPORTED", "M1 最小切片暂不支持密码分享（S5 增强）"
+                400,
+                "TSB_INVALID_REQUEST",
+                f"download_limit 须为 0~{_MAX_SHARE_LIMIT_BPS} 的整数（字节/秒，0 跟随全局）",
             )
         conn = self._connect()
         try:
@@ -173,9 +233,10 @@ class ShareService:
                 raise ApiError(500, "TSB_SHARE_TOKEN_ERROR", "生成分享令牌失败")
             now = _now()
             cursor = conn.execute(
-                "INSERT INTO share_links (task_id, token, created_at, expires_at, max_downloads) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (task_id, token, now, expires_at, max_downloads),
+                "INSERT INTO share_links "
+                "(task_id, token, created_at, expires_at, max_downloads, password_hash, download_limit) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (task_id, token, now, expires_at, max_downloads, password_hash, download_limit),
             )
             share_id = int(cursor.lastrowid)
             conn.execute("UPDATE tasks SET share_enabled = 1, updated_at = ? WHERE id = ?", (now, task_id))
@@ -234,6 +295,45 @@ class ShareService:
             conn.close()
 
     # —— 公开访问 ——
+
+    def share_cookie_value(self, token: str, password_hash: str) -> str:
+        message = f"share-auth:v1:{token}:{password_hash}".encode("utf-8")
+        return hmac.new(
+            self.settings.gateway_secret.encode("utf-8"), message, hashlib.sha256
+        ).hexdigest()
+
+    def share_password_verified(
+        self, share: Mapping[str, Any], cookies: Mapping[str, str] | None
+    ) -> bool:
+        """无密码分享恒通过；有密码时校验请求 Cookie 是否与当前令牌+密码 hash 匹配。"""
+        password_hash = share.get("password_hash")
+        if not password_hash:
+            return True
+        token = str(share["token"])
+        supplied = (cookies or {}).get(share_cookie_name(token))
+        if not supplied:
+            return False
+        expected = self.share_cookie_value(token, str(password_hash))
+        return hmac.compare_digest(str(supplied), expected)
+
+    def verify_share_password(self, share: Mapping[str, Any], password: Any) -> bool:
+        stored = share.get("password_hash")
+        if not stored:
+            return True
+        if not isinstance(password, str) or password == "":
+            return False
+        return verify_share_password(password, str(stored))
+
+    def effective_download_limit(self, share: Mapping[str, Any]) -> int:
+        """下载流限速：全局与单分享均为 0 时不限；仅一个非零用该值；都非零取较小值。"""
+        global_limit = self.global_download_limit()
+        try:
+            share_limit = max(0, int(share.get("download_limit") or 0))
+        except (TypeError, ValueError):
+            share_limit = 0
+        if global_limit > 0 and share_limit > 0:
+            return min(global_limit, share_limit)
+        return max(global_limit, share_limit)
 
     def resolve_share(self, token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         if not _TOKEN_PATTERN.fullmatch(token):
@@ -312,8 +412,15 @@ class ShareService:
         headers: Mapping[str, str],
         *,
         count_download: bool,
+        cookies: Mapping[str, str] | None = None,
     ) -> DownloadPlan:
         share, task = self.resolve_share(token)
+        if not self.share_password_verified(share, cookies):
+            raise ApiError(
+                401,
+                "TSB_SHARE_PASSWORD_REQUIRED",
+                "该分享需要访问密码，请先打开分享页输入密码",
+            )
         file_path = self.resolve_download_path(task, raw_path)
         stat = file_path.stat()
         size = stat.st_size
@@ -363,6 +470,7 @@ class ShareService:
             length=length,
             share_id=int(share["id"]),
             token=token,
+            download_limit=self.effective_download_limit(share),
         )
 
     def _header(self, headers: Mapping[str, str], name: str) -> str | None:
