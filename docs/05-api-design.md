@@ -52,15 +52,18 @@ docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file
 | GET | `/api/v1/projects/:projectId/services/:name/volumes` | 指定 Service 的卷列表 |
 | DELETE | `/api/v1/projects/:projectId/services/:name/volumes/:volumeName` | 删除到回收目录（需 owner/admin；经隧道 `volumes` 流调用 Agent 移入回收目录，状态置 `trash`） |
 | POST | `/api/v1/projects/:projectId/volumes/:volumeId/resize` | Phase 2（Phase 1 卷随 Service 声明与部署自动创建，仅记录用量） |
-| GET | `/api/v1/projects/:projectId/services/:name/ports` | 端口与公网入口：`hub_http` / `ipv6_direct` / `bt_tcp_relay` 及探测状态 |
+| GET | `/api/v1/projects/:projectId/services/:name/ports` | 端口与公网入口（已登录项目成员）：`{service, serviceId, status, currentRevision, nodeId, ipv6, items:[{name, containerPort, protocol, exposure, publicPort, hostPort, enabled, directUrls}]}`；启用 `ipv6_direct` 的端口 `hostPort=publicPort ?? containerPort`、`directUrls` 为节点上报全局 IPv6 的 `${scheme}://[v6]:hostPort`；未部署 409 `SERVICES_NOT_DEPLOYED`；仅做地址发现，大文件不经 Hub 代理 |
 | GET | `/api/v1/projects/:projectId/relay/stats` | BT TCP 中转当前速率、本月流量、预算状态（Phase 1 可简化为 Hub 配置统计） |
 
 ### 网关路由（Hub 边缘）
 
 - `https://adep.<域名>` → adep 控制台。
-- `https://box.<域名>` → TorrentSeedBox Service（子域与 Service 绑定；Phase 1 单 Service 可写死/配置映射）。
-- 网关中间件顺序：剥离客户端 `X-Adep-*` 头 → 判断路由是否需要登录（`/api/*`、`/`、静态资源需要；`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录）→ 校验会话/OIDC → 生成 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → 打开隧道 `http` 流转发。
-- 流式要求：请求/响应体不缓冲落盘；透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified`；不自动 gzip 目录 JSON；支持 WebSocket Upgrade；长连接/流式超时独立于普通 API。
+- `https://box.<域名>` → TorrentSeedBox Service（精确匹配 `box.<PLATFORM_DOMAIN|APP_DOMAIN>`；Phase 1a 由 `BOX_GATEWAY_SERVICE=<projectRef>/<serviceName>` 绑定单个 Service，缺省返回 404 `BOX_GATEWAY_NOT_CONFIGURED`，配置非法 503 `BOX_GATEWAY_MISCONFIGURED`，`BOX_GATEWAY_SECRET` 缺失 503 `BOX_GATEWAY_SECRET_MISSING`）。
+- 网关中间件顺序：剥离客户端 `X-Adep-*` 头、逐跳头与 `Host` → 判断路由是否需要登录（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录，且只剥离不注入任何 `X-Adep-*` 签名头；其余需要 Hub 登录会话）→ 未登录：`/api/*`、WS 升级、非 GET/HEAD、非 HTML 请求返回 401 `BOX_UNAUTHORIZED` 信封，浏览器 HTML GET/HEAD 302 到 `<AUTH_URL>/login?callbackURL=<编码后的 box 绝对地址>`（`x-forwarded-proto` 或 URL 协议 + `Host`）→ 已登录注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → 打开隧道 `http` 流转发。
+- 目标解析：`projectRef`（项目 ID 或 slug）→ Service 当前部署 Release → 首个启用且 `protocol=http`、`exposure=hub_http` 的端口（缺失 503 `BOX_SERVICE_PORT_NOT_FOUND`）→ 节点优先 running 实例所在在线节点，否则项目在线节点按 nodeId 排序首个（无则 503 `BOX_GATEWAY_NO_NODE`）→ 经隧道 `http` 流（meta `{service, port}`）发往 Agent，Agent 固定连接 `adep-<service>:<port>`（`adep-net` 内，不接受任意主机/端口）。
+- `http` 流协议（`@adep/types/agent-http`）：请求 = 单行 JSON `AgentHttpRequestHead {type:'http_request', method, path, headers, upgrade?}` + `\n` + 原始请求体字节；响应 = 单行 JSON `AgentHttpResponseHead {type:'http_response', status, statusText?, headers}` 或 `AgentHttpErrorHead {type:'http_error', code, message}` + `\n` + 原始响应体字节（先头行后流式字节，不落盘不整包缓存）。WS 升级：请求头 `upgrade: true`，上游 101 后同一流内用 `[1B type: 0 文本/1 二进制/2 关闭][4B 大端长度][payload]` 帧双向转发（关闭帧 payload = 2B 大端关闭码 + UTF-8 原因）。
+- 流式要求：请求/响应体不缓冲落盘；透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified` 与多值 `Set-Cookie`；不自动 gzip 目录 JSON；HEAD/1xx/204/304 不返回响应体；支持 WebSocket Upgrade；响应头等待超时（`BOX_GATEWAY_HEAD_TIMEOUT_MS` 默认 30000，超时 504 `BOX_UPSTREAM_TIMEOUT`）与流空闲超时（`BOX_GATEWAY_STREAM_IDLE_TIMEOUT_MS` 默认 300000，`<=0` 禁用；超时关流并终止响应流）独立于普通 API；错误信封统一 `{"error":{"code","message","traceId"}}`（上游不可达/拒绝升级 502 `BOX_UPSTREAM_UNREACHABLE`/`BOX_UPSTREAM_ERROR`，上游提前关闭/头行非法 502 `BOX_UPSTREAM_CLOSED`/`BOX_UPSTREAM_BAD_RESPONSE`）。
+- 配置（`.env.example`）：`BOX_GATEWAY_SERVICE`（`<projectRef>/<serviceName>`，可选）、`BOX_GATEWAY_SECRET`（≥16 字符，配置 SERVICE 时必填；与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 同值）、`BOX_GATEWAY_HEAD_TIMEOUT_MS`（默认 30000）、`BOX_GATEWAY_STREAM_IDLE_TIMEOUT_MS`（默认 300000，`<=0` 禁用空闲超时）。
 
 ### 签名头规范（Hub → Service）
 
@@ -72,8 +75,9 @@ X-Adep-Ts: <Unix 秒>
 X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + X-Adep-User-Id + "\n" + X-Adep-Ts))
 ```
 
-- Service 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不校验。
-- `gateway_secret` 由 Hub 生成并经隧道下发给 Agent，注入容器 secret/env；不写日志、不入库明文、不进前端。
+- Service 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入 `X-Adep-*`、不校验签名。
+- 签名口径：`METHOD` 为大写 HTTP 方法；`PATH` 为 origin-form 请求目标 `pathname + search`（含 query）；`X-Adep-Service` 为 `<项目 slug>/<service>`；`X-Adep-Ts` 为 Unix 秒（十进制字符串）。
+- Phase 1a 共享密钥由部署配置提供：Hub `BOX_GATEWAY_SECRET` 与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 必须同值（Service 声明用 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 引用，不写进 `env`）；不写日志、不入库明文、不进前端。
 
 ## 二、Agent 隧道协议（WSS）
 
