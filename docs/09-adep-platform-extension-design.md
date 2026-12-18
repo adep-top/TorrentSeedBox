@@ -160,6 +160,8 @@ export default {
 - 容器安全：非 root、只读根文件系统（除 Volume 与 tmpfs）、drop caps、no-new-privileges；CPU/内存 cgroup 限额；日志轮转限制。
 - 健康检查由 Agent 本地 HTTP 探活执行（`healthcheck.httpGet`，间隔 `intervalSec ?? 10`，2xx/3xx 健康；不转 Docker `HEALTHCHECK`），失败上报 `unhealthy` 并记 `health_check_failed` 事件、恢复记 `health_recovered`；按策略自动重启未实现，重启由 Hub `restart`（`restartRequested`）触发。
 - 生命周期经 desired 对账联动（清债 D2）：`stop` 下发 `desiredState=stopped`（停容器，保留容器与 Volume）、`restart` 下发 `restartRequested`（一次性重启，未运行则启动）、`delete` 软删并从期望态剔除（Agent 孤儿回收容器，Volume 保留；同名再声明可复活）。
+- **Phase 1 运行约束（清债 D3 实测）**：Hub 必须单进程（`CLUSTER_SIZE=1`）——隧道连接/流表/desired 推送/构建派发为进程内状态，多 worker 下 HTTP 与 WSS 可能落到不同进程导致部署停在 `deploying`、构建停在 `queued`；跨进程路由属 Phase 2。
+- **Agent 容器部署约束（D3 实测）**：Agent 处于 bridge 网络命名空间看不到宿主 IPv6，需只读挂载 `/proc/1/net/{ipv6_route,if_inet6}` 并设 `ADEP_HOST_PROC_NET`；docker-socket-proxy（HAProxy）不能透传 buildx 所需 HTTP/2 `/grpc`，Agent 容器内构建用 classic builder（`ADEP_BUILD_ENGINE=classic`，Docker API `/build`），buildx 仅用于直连 socket 或支持 HTTP/2 的代理。
 - 发布/回滚：构建成功 → 新 release → Agent 重建容器（保留 Volume）→ 健康通过更新当前版本；失败保留旧 release。
 
 ### 4.2 Volume（节点本地持久卷）

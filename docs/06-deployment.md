@@ -86,6 +86,13 @@ box.example.com {
 - 阿里云安全组务必限制 22 来源；`16881/tcp` 仅实验项启用时才监听，默认关闭；保留一键关闭能力与风控评估。
 - **Phase 0 实测阿里云出方向仅约 3.6 Mbps（~0.45 MB/s）**：HTTP 大文件分享默认不走 Hub 代理，对外返回 NAS IPv6 直连 URL；Hub 只承担管理 API、分享页/元数据、目录 JSON（首次整包约 21.8 MB 约 48 s，304 命中后流量可忽略）。Phase 2 可考虑独立大带宽 relay。
 
+### 3. 生产部署约束（清债 D3 实测，2026-12-19）
+
+- **单进程 Hub（必须）**：节点隧道连接、流表、desired 下发与构建派发登记在 Hub 进程内；生产 `/opt/adep/.env` 原 `CLUSTER_SIZE=2` 时 HTTP 请求与 WSS 连接可能落入不同 worker，实测表现为 Service 停在 `deploying`、构建停在 `queued`（`onNodeReady` 碰巧同 worker 才偶发下发）。`/opt/adep/docker-compose.yml` 的 `environment` 必须覆盖 `CLUSTER_SIZE: "1"`（当前已加，`.env` 保持原值亦可）；adep `98281e9b` 起 `CLUSTER_SIZE>1` 且启用节点隧道时启动会打 warn。多 worker 跨进程隧道路由属 Phase 2。
+- **生产变更备份/回滚**：2026-12-19 部署前备份 DB（`/opt/adep/backups/pre-p1-20261219-032738/{adep.db,adep.db-wal,adep.db-shm}`）与旧镜像 tag（`adep:rollback-pre-p1-20261219`）、compose/env 备份（`docker-compose.yml.bak-20261219-pre-cluster1`、`.env.bak-20261219-pre-cluster1`）。回滚：`cd /opt/adep && IMAGE=adep:rollback-pre-p1-20261219 docker compose up -d --wait app`（并将 compose 备份恢复）。
+- **密钥配置（D1/D3）**：Hub `/opt/adep/secrets/box_gateway_secret`（600 root）与 NAS `/opt/adep/secrets/gateway_secret` 同值（本次为 64 hex 字符）；`BOX_GATEWAY_SECRET_FILE=/run/secrets/box_gateway_secret` 与 `BOX_GATEWAY_SERVICE=<projectRef>/<service>` 需在 Hub compose 落地后启用网关路由（本次 D3 未启用 box 网关，Service 侧签名校验在 1b S1）。
+- **CI 构建闸门**：根 Dockerfile deps 层必须包含 `COPY packages/agent/package.json packages/agent/`（adep `bd8ef8e0` 已修），否则 Gitea Actions 在 `deps-manifest-gate` 直接失败（2026-12-19 首轮实测）。
+
 ## 二、NAS 上部署 adep-agent
 
 ### 1. 形态与权限边界
@@ -166,6 +173,14 @@ secrets:
 - Agent 镜像获取：Phase 1 可先在开发机/CI 构建后通过 NAS 本机 `docker load` 导入（镜像 `adep-agent:local`），或放私有 registry/GHCR；镜像本身较小，不占阿里云磁盘。
 - 启动顺序：先在 Hub 控制台生成一次性加入令牌 → 写入 NAS 上的 `/opt/adep/agent_token`（权限 600，不入仓库）→ `docker compose up -d` → Agent 自动加入并上线。加入令牌使用一次即失效；节点长期密钥保存在 `/vol1/adep/agent/`。
 - Agent 日志：`docker logs adep-agent` 可看连接/心跳/构建/容器事件；Hub 控制台也能经隧道拉取。
+
+- **D3 实测补充（NAS `NAS-01`，2026-12-19，必须按此部署）**：
+  - secret 文件属主：compose 非 swarm 的 `secrets.file` 保留源文件属主/权限，容器内 Agent 以 uid/gid `10001` 运行；`/opt/adep/agent_token` 与 `/opt/adep/secrets/gateway_secret` 必须 `chown 10001:10001` 且 `chmod 600`（root:root 600 实测 `EACCES`）；数据根 `/vol1/adep` 需 `chown 10001:10001`、`chmod 700`（挂载到 `/adep`）。
+  - 宿主 IPv6 可见性：Agent 容器默认在 `adep-net` bridge 网络命名空间，`/proc/net/if_inet6` 只有 `lo`，直接采集会得到空 IPv6。compose 必须只读挂载 `/proc/1/net/ipv6_route:/host-proc/net/ipv6_route:ro` 与 `/proc/1/net/if_inet6:/host-proc/net/if_inet6:ro` 并设 `ADEP_HOST_PROC_NET=/host-proc/net`（adep `98281e9b` 的 `host.ts` 读该目录；实测上报 `2001:db8:6ce9:8200:f6c7:82be:dcbe:3dc2`）。
+  - `docker-proxy`：模板补 `INFO: "1"`（`/info` 只读；`tecnativa/docker-socket-proxy` 在 NAS 经 `docker.1ms.run/tecnativa/docker-socket-proxy:latest` 拉取后本地 tag，因 docker.io 直连超时）。**不要依赖 `GRPC=1`**：HAProxy 会剥离 h2c `Upgrade` 头，`POST /grpc` 返回 500 `no upgrade proto in request`。
+  - 构建引擎：`docker buildx build` 的 docker 驱动需要 `/grpc`，socket-proxy 下不可用；模板设 `ADEP_BUILD_ENGINE=classic`（Agent 执行 `DOCKER_BUILDKIT=0 docker build` → Docker API `/build`，实测 Service 镜像构建成功）。buildx 在 NAS 主机直连 socket 仍可用（D9 实测）；若必须容器内 buildx，需换支持 HTTP/2 gRPC 的代理或直挂 docker.sock（安全边界取舍，待决策）。
+  - 构建镜像命令（NAS 本地无 docker.io 直连时）：`docker pull docker.m.daocloud.io/library/node:22-slim && docker tag ... node:22-slim`、`docker pull docker.m.daocloud.io/oven/bun:1.3.14-debian && docker tag ...`，再 `docker buildx build --load --platform linux/amd64 --build-arg CN_MIRROR=1 --build-arg DOCKER_IMAGE_REGISTRY=docker.m.daocloud.io --build-arg NODE_IMAGE=docker.m.daocloud.io/library/node:22-slim -t adep-agent:local <context>`。
+  - Docker 适配器超时：adep `98281e9b` 后 CLI 缺省 15s、`stop/restart` 请求按 `max(超时, t+5s)` 覆盖容器停止等待；旧 2s 超时会让 `stop?t=10` 误报 `Docker API 请求超时`。
 
 ### 3. IPv6 直连配置（Phase 0 实测通过，有条件启用）
 
