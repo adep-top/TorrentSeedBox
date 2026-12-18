@@ -129,13 +129,13 @@
 | bt.global_download_limit / global_upload_limit | `0` | 字节/秒，0 不限 |
 | bt.max_active_downloads / max_active_seeds | `3` / `0` | 并发任务数，做种不限 |
 | bt.seed_after_download | `true` | 下载完成自动做种 |
-| bt.min_free_space_gb | `20` | 磁盘保护阈值 |
+| bt.min_free_space_gb | `50` | 磁盘保护阈值；低于阈值暂停新任务并提示，v1 不自动删数据 |
 | catalog.sync_interval_hours | `12` | 自动同步间隔（各源可单独覆盖） |
-| catalog.default_lang | `zh_hans` | `lang=auto` 源与默认发布使用的语言 |
+| catalog.default_lang | `zh_hans` | `lang=auto` 源与默认发布使用的语言；v1 仅启用中文目录 |
 | publish.enabled | `true` | 是否对外发布目录源 |
-| publish.public_base_url | `http://192.168.1.10:8080` | 展示给客户端的完整地址前缀 |
-| publish.languages | `["zh_hans"]` | 发布哪些语言目录 |
-| publish.access_token_enabled | `false` | 是否启用 `/c/{token}/{lang}/...` 令牌前缀 |
+| publish.public_base_url | `http://<Mac mini 固定 LAN IP>:8080` | 展示给客户端的完整地址前缀 |
+| publish.languages | `["zh_hans"]` | 发布哪些语言目录（v1 仅 `zh_hans`） |
+| publish.access_token_enabled | `false` | 是否启用 `/c/{token}/{lang}/...` 令牌前缀；默认关闭，公网暴露时开启 |
 | publish.access_token | 随机串 | 令牌值（可通过环境变量 `TSB_PUBLISH_TOKEN` 指定） |
 | publish.auto_publish | `true` | 聚合结果变化后自动重新发布 |
 | share.default_expire_days | `0` | 0 为永不过期 |

@@ -1,17 +1,26 @@
 # 06 部署与安全
 
+## 默认部署基线
+
+- 目标环境：本机 Mac mini（macOS arm64），Docker Compose 常驻运行。
+- 运行根目录：`/Volumes/data/TorrentSeedBox/`，下含 `config/`、`data/`、`cache/`、`exports/`。
+- 端口：Web `8080`；BT `6881`（TCP + UDP）。避开本机已有 torrserver 的 `5665`。
+- 访问范围：管理端、分享与目录源默认仅局域网；公网按需通过 Cloudflare Tunnel / frp / 端口映射 + DDNS 暴露。
+- 7×24 在线：Docker `restart: unless-stopped`；macOS 关闭自动睡眠（系统设置或 `caffeinate`）；路由器为 Mac mini 固定 LAN IP（`public_base_url` 填该地址）。
+- 磁盘保护：数据目录所在卷（`/Volumes/data`）剩余低于 `50 GB` 时暂停新任务并在界面提示，不自动删数据。
+
 ## 部署形态
 
 ### A. 本机运行（开发 / macOS 个人使用）
 
 ```text
 uv sync
-uv run torrentseedbox --config ./config/config.toml
+uv run torrentseedbox --config /Volumes/data/TorrentSeedBox/config/config.toml
 ```
 
 - 前端开发时 `vite dev` 单独起，接口代理到后端；生产由后端托管构建产物。
 
-### B. Docker Compose（推荐线上 / NAS / Linux 服务器）
+### B. Docker Compose（默认：本机 Mac mini 常驻）
 
 ```yaml
 services:
@@ -19,34 +28,35 @@ services:
     build: .
     container_name: torrentseedbox
     ports:
-      - "8080:8080"            # Web 管理 + 分享
+      - "8080:8080"            # Web 管理 + 分享 + 目录源
       - "6881:6881/tcp"        # BT TCP
       - "6881:6881/udp"        # BT UDP / µTP / DHT
     environment:
       - TSB_CONFIG=/config/config.toml
       - TSB_ADMIN_PASSWORD_FILE=/run/secrets/admin_password
     volumes:
-      - ./config:/config       # config.toml、app.db、state/
-      - ./data:/data           # 种子数据（大容量盘）
-      - ./cache:/cache         # 上游目录原文缓存
-      - ./exports:/exports     # 对外发布的目录快照（可重建）
+      - /Volumes/data/TorrentSeedBox/config:/config     # config.toml、app.db、state/
+      - /Volumes/data/TorrentSeedBox/data:/data         # 种子数据（大容量盘）
+      - /Volumes/data/TorrentSeedBox/cache:/cache       # 上游目录原文缓存
+      - /Volumes/data/TorrentSeedBox/exports:/exports   # 对外发布的目录快照（可重建）
     restart: unless-stopped
 ```
 
 - 镜像多阶段构建：Node 构建前端 → Python 3.11-slim 安装后端与 libtorrent wheel。
-- 数据盘可用独立卷或宿主机目录挂载；迁移时整体拷贝 `/config` 与 `/data`。
-- 分享带宽较大时可在宿主机前置 Nginx/Caddy 反代并做 TLS。
+- 数据盘可用独立卷或宿主机目录挂载；迁移时整体拷贝 `config/` 与 `data/`。
+- 本机已有 `torrserver` 占用了 `5665`，本工具默认用 `8080`，不冲突；BT 若 `6881` 被占用可在配置中改端口并同步改 compose 端口映射。
+- 后续需要公网分享时再在宿主机前置 Nginx/Caddy 或隧道工具并做 TLS，应用代码无需改动。
 
 ## 网络要求
 
-| 项目 | 要求 |
-| --- | --- |
-| BT 端口 | 6881 TCP/UDP 需要在路由器或防火墙放行（或开启容器 UPnP）才能获得较好连通性 |
-| DHT | 依赖 UDP 6881 可达；不可达时仍可通过 Tracker 工作 |
-| Web 管理端 | 默认监听内网；公网访问必须经 HTTPS 反向代理并保留登录认证 |
-| 分享链接 | 可公网暴露 `/s/*`，管理接口 `/api/*` 建议在反代层限制来源 IP 或额外认证 |
-| 目录源发布 | 供 TorrentShopNX 客户端拉取时需公网或局域网可达 `/catalog/*`（或开启令牌后 `/c/{token}/*`）；仅内网使用可不映射公网 |
-| 上游访问 | 本机需能访问所配置的上游地址（GitHub raw 不通时可配 jsDelivr/GitLab/GitVerse 镜像或本地文件源） |
+| 项目 | 默认（局域网） | 开启公网后（可选） |
+| --- | --- | --- |
+| BT 端口 | 仅局域网连入即可；路由器放行 6881 TCP/UDP 可提升连通性 | 必须放行 6881 TCP/UDP 或启用 UPnP |
+| DHT | 依赖 UDP 6881；不可达仍可通过 Tracker 工作 | 同左，放行后 DHT 更完整 |
+| Web 管理端 `/api` | 仅本机/局域网访问 | 必须经 HTTPS 反向代理，建议反代层限制来源或走内网/Tunnel |
+| 分享链接 `/s/*` | 局域网地址直接可用 | 经隧道或反代暴露，建议开启分享令牌/限流 |
+| 目录源 `/catalog/*` | 填 `http://<LAN IP>:8080/catalog/zh_hans/ZH_Hans_catalog.json` | 经隧道/反代暴露，建议开启令牌前缀 `/c/{token}/...` |
+| 上游访问 | 本机需能访问所配置的上游地址（GitHub raw 不通时可配 jsDelivr/GitLab/GitVerse 镜像或本地文件源） | 同左 |
 
 ## 给 TorrentShopNX 客户端配置目录源
 

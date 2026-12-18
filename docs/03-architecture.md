@@ -142,6 +142,8 @@ queued ──▶ fetching_metadata ──▶ downloading ──▶ seeding
 
 ## 存储布局
 
+本机默认运行根目录为 `/Volumes/data/TorrentSeedBox/`，其下即 `config/`、`data/`、`cache/`、`exports/`（容器内挂载为 `/config`、`/data`、`/cache`、`/exports`）：
+
 ```
 /config/
   config.toml                # 配置文件
