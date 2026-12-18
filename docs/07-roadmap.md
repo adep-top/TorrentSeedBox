@@ -6,7 +6,7 @@
 
 - 结果见 [11-phase0-validation.md](11-phase0-validation.md)：阿里云出方向 ~3.6 Mbps、入方向 ≥10 Mbps；家宽上行 ≥28.7 Mbps、下行 ≥100 Mbps（镜像）；IPv6 外部 TCP 入站验证通过但地址动态；NAS amd64、buildx 0.85 s、`/vol1` 可用 395 GB；Hub available 内存 ~596 MiB；GitHub raw/免费镜像不可用；`*.jajabjbj.top` 证书已过期；16881 安全组未放行。
 - 定值：`ipv6_direct=true`（有条件，需路由器动态 IPv6 放行 + Agent 周期上报）；`ADEP_BT_RELAY_MAX_KBPS=1024`；`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`；Hub 大文件分享代理默认关闭；数据根 `/vol1/adep`；复用现有 adep-app + 1Panel OpenResty。
-- 前置项（详见 [11-phase0-validation.md](11-phase0-validation.md) §十）：安全组 `16881/tcp` 已放行并用临时监听实测可达；路由器动态 IPv6 放行已安装（`tsb_nas6` set + `TSB-NAS-*` 规则，外部 TCPLab 实测 18080/6881 open）；Gitea 上游镜像 `a/switch-game-collection` 已发布（`zh_hans` 整包 21,832,563 B，NAS 下载 0.23 s，git blob 与上游一致）；1Panel `*.jajabjbj.top` 证书于 2026-12-18 18:02 自动续期成功（至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证）；`adep.top` 证书（2026-12-25 到期）续期因 Cloudflare 账号权限未覆盖该域而阻塞，需在 Cloudflare 补授权后验收，不影响 `box.jajabjbj.top`。仍需：Cloudflare 对 `adep.top` 授权、Hub 扩展前内存/磁盘检查、Agent 周期上报实现、真实地址变化/整机重启长期验证；任一 IPv6 条件未就绪时关闭 `ipv6_direct` 不阻塞其余 Phase 1。
+- 前置项（详见 [11-phase0-validation.md](11-phase0-validation.md) §十）：安全组 `16881/tcp` 已放行并用临时监听实测可达；路由器动态 IPv6 放行已安装（`tsb_nas6` set + `TSB-NAS-*` 规则，外部 TCPLab 实测 18080/6881 open）；Gitea 上游镜像 `a/switch-game-collection` 已发布（`zh_hans` 整包 21,832,563 B，NAS 下载 0.23 s，git blob 与上游一致）；两张证书均于 2026-12-18 续期成功并外部验证（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 2027-03-18；`box.adep.top` 已解析到 Hub。Hub 资源检查已完成：available 内存约 656 MiB、根盘可用 9.2 GB、旧镜像约 7.5 GB 可回收、`adep-app` RSS 约 302 MiB。仍需：Agent 周期上报实现、真实地址变化/整机重启长期验证；任一 IPv6 条件未就绪时关闭 `ipv6_direct` 不阻塞其余 Phase 1。
 - 临时测试规则、容器、监听均已清理；**Phase 1 编码尚未开始**。
 
 ## Phase 1：Hub + 单 Agent 最小闭环（自用私有化）
@@ -82,4 +82,4 @@
 
 - 本轮评审与决策见 [10-review-and-decisions.md](10-review-and-decisions.md)。
 - Phase 0 实测结果见 [11-phase0-validation.md](11-phase0-validation.md)（已回填）；Phase 1 参数已按实测更新（中转 1024 kbps / 100 GB、IPv6 有条件启用、大文件不走 Hub、数据根 `/vol1/adep`）。
-- 当前状态：**Phase 0 已完成、前置项已基本落地（16881 安全组、路由器动态 IPv6 放行、Gitea 上游镜像、`*.jajabjbj.top` 证书续期成功；`adep.top` 续期待 Cloudflare 授权）；下一步完成 Hub 内存/磁盘检查后进入 Phase 1 编码；仍不落地业务代码。**
+- 当前状态：**Phase 0 已完成、前置项已基本落地（16881 安全组、路由器动态 IPv6 放行、Gitea 上游镜像、两张证书均续期至 2027-03-18、`box.adep.top` 已解析、Hub 资源检查完成）；下一步进入 Phase 1 编码（Hub 资源检查已完成）；仍不落地业务代码。**

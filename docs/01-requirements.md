@@ -4,7 +4,7 @@
 
 TorrentShopNX 使用公开目录数据库分发游戏磁力链接，客户端直接从公网 swarm 下载。热门老种或冷门资源常因缺少做种者而速度缓慢。本项目做一个常驻的「做种盒子」：把目录里的游戏下载到本地并持续做种，同时把完成的文件通过 HTTP 分享出去，并可对外发布与 TorrentShopNX 客户端兼容的目录源。
 
-部署现实（Phase 0 已于 2026-12-18 实测，详见 `11-phase0-validation.md`）：阿里云服务器 2C/1870 MiB RAM（available ~596 MiB）、根盘可用 ~9.2 GB、公网出方向仅约 3.6 Mbps、无公网 IPv6；家里 NAS 为 x86_64/amd64、32 核/124 GiB RAM、`/vol1` 可用约 395 GB、可跑 Docker/buildx，家宽无公网 IPv4 但有公网 IPv6 且经路由器放行后外部 TCP 入站可达（地址动态变化），家宽上行实测 ≥28.7 Mbps。因此采用 **阿里云 Hub 控制面 + 家里 NAS 上的 adep-agent 工作节点**：阿里云复用现有 adep 与 1Panel OpenResty，只做控制面/元数据与低限速兜底中转，大文件分享与做种走 NAS IPv6 直连；通过对 adep 平台源码扩展，让 TorrentSeedBox 的功能与生命周期由平台管理，用户不再手工维护本机 Seeder。
+部署现实（Phase 0 已于 2026-12-18 实测，详见 `11-phase0-validation.md`）：阿里云服务器 2C/1870 MiB RAM（Phase 1 前实测 available ~656 MiB）、根盘可用 ~9.2 GB、公网出方向仅约 3.6 Mbps、无公网 IPv6；家里 NAS 为 x86_64/amd64、32 核/124 GiB RAM、`/vol1` 可用约 395 GB、可跑 Docker/buildx，家宽无公网 IPv4 但有公网 IPv6 且经路由器放行后外部 TCP 入站可达（地址动态变化），家宽上行实测 ≥28.7 Mbps。因此采用 **阿里云 Hub 控制面 + 家里 NAS 上的 adep-agent 工作节点**：阿里云复用现有 adep 与 1Panel OpenResty，只做控制面/元数据与低限速兜底中转，大文件分享与做种走 NAS IPv6 直连；通过对 adep 平台源码扩展，让 TorrentSeedBox 的功能与生命周期由平台管理，用户不再手工维护本机 Seeder。
 
 ## 目标
 
@@ -45,7 +45,7 @@ TorrentShopNX 使用公开目录数据库分发游戏磁力链接，客户端直
   - 单节点单 Service：发布/构建/启动/停止/重启/删除、健康检查、reconcile、状态与日志尾部。
   - Agent 端镜像构建（docker CLI + buildx，经宿主机 Docker sock）：`build_jobs` 状态、日志回流、构建缓存、超时与取消。
   - Volume：节点本地目录卷，绑定节点；用量统计；删除保护。
-  - Hub HTTP 网关：`box.<域名>` 路由到 Service 8080，用于管理/元数据/目录 JSON 与小文件；透传 Range/HEAD/ETag/304/WebSocket，不落 Hub 磁盘；**复用现有 1Panel OpenResty，不新增 Caddy；大文件分享代理默认关闭**（阿里云出方向实测 ~3.6 Mbps）。
+  - Hub HTTP 网关：`box.adep.top`（已解析到 Hub）路由到 Service 8080，用于管理/元数据/目录 JSON 与小文件；透传 Range/HEAD/ETag/304/WebSocket，不落 Hub 磁盘；**复用现有 1Panel OpenResty，不新增 Caddy；大文件分享代理默认关闭**（阿里云出方向实测 ~3.6 Mbps）。
   - 统一 Hub 登录：管理路由经 Hub 鉴权；网关注入签名身份头，Service 校验签名；公开路由免登录。
   - BT 兜底入口：IPv6 直连端口发布（Phase 0 已通过，默认启用，宿主 `6881 tcp/udp` 与 HTTP `18080/tcp`；Docker `[::]` 为 IPv6-only，需 LAN IPv4 时双绑定）；阿里云固定 BT TCP 中转端口（默认 `16881/tcp`，`max_kbps=1024` + 月预算 `100 GB` + 可开关；安全组已放行并实测端口可达，relay 服务 Phase 1 实现；非通用 L4 端口池）。
   - IPv6 动态管理（Phase 1 新增）：Agent 周期采集并上报默认路由接口全局 IPv6；路由器按 NAS MAC/DUID 维护动态 nft set，只放行固定端口（不写死地址）。
@@ -94,9 +94,9 @@ TorrentShopNX 使用公开目录数据库分发游戏磁力链接，客户端直
   - 客户端通过 URL 里的文件名识别语言与缓存槽位：`ZH_Hans_catalog`、`EN_catalog`、`RU_catalog`、`ES_catalog`、`FR_catalog`、`DE_catalog`、`IT_catalog`、`PT_BR_catalog`；其他文件名走 `CUSTOM` 槽位、语言键回退为 `ru`。
   - diff 文件结构：`{"deleted_topic_ids": [...], "added_or_updated": {"<langKey>": [game...]}}`；客户端按 `topic_id` 做新增/更新/删除。
 - 单游戏体积通常在数 GB 到十几 GB，存储与上传带宽是主要资源约束。
-- 阿里云（Phase 0 实测）：中国大陆、已有备案域名，80/443 可达；2 vCPU / 1870 MiB RAM（available ~596 MiB）、根盘可用 ~9.2 GB、公网出方向约 **3.6 Mbps**（~0.45 MB/s）、入方向 ≥10 Mbps，无公网 IPv6；安全组 `16881/tcp` 已放行并用临时监听实测可达（正式 relay 服务待 Phase 1）；现有 `adep-app`（RSS ~347 MiB）与 1Panel OpenResty 占 80/443，必须复用、不新增 Caddy/独立 DB；只跑控制面与低限速中转，不存游戏数据、不代理大文件。
+- 阿里云（Phase 0 实测）：中国大陆、已有备案域名，80/443 可达；2 vCPU / 1870 MiB RAM（available ~656 MiB）、根盘可用 ~9.2 GB、公网出方向约 **3.6 Mbps**（~0.45 MB/s）、入方向 ≥10 Mbps，无公网 IPv6；安全组 `16881/tcp` 已放行并用临时监听实测可达（正式 relay 服务待 Phase 1）；现有 `adep-app`（RSS ~302 MiB）与 1Panel OpenResty 占 80/443，必须复用、不新增 Caddy/独立 DB；只跑控制面与低限速中转，不存游戏数据、不代理大文件。
 - 家里宽带与 NAS（Phase 0 实测）：无公网 IPv4、无法对外提供 80/443；有公网 IPv6（LAN 前缀 `2001:db8:6ce9:8200::/60`），经路由器放行后外部 TCP 入站可达，但前缀/地址动态变化（旧静态规则已失效）；路由器已用 `tsb_nas6` 动态放行（按 NAS MAC，仅 18080/tcp、6881 tcp/udp；外部 TCPLab 实测 18080/6881 open、对照 18081 closed），Agent 周期上报待 Phase 1。家宽下行 ≥100 Mbps（镜像站）/ 上行 ≥28.7 Mbps（Cloudflare 实测）。NAS `NAS-01` 为 x86_64/amd64、Debian 12、32 核/124 GiB RAM；`/vol1` 可用约 395 GB（80% used），`/vol02` 为 CIFS 5 TB 可作冷归档、不作默认数据卷；Docker 28.5.2 / buildx 0.29.1（0.85 s 冒烟构建成功）；`-p [::]` 为 IPv6-only，需 LAN IPv4 时双绑定。
-- 证书与上游（Phase 0 实测 + 2026-12-18 修复）：`*.jajabjbj.top` 原已过期，已修复 1Panel `website_ssls` id=4 SAN 冗余并于 2026-12-18 18:02 自动续期成功（新证书有效至 2027-03-18，已部署到站点目录，`adepdoc.jajabjbj.top` 外部验证通过）；`adep.top` 2026-12-25 到期，续期被域名 NS 所在 Cloudflare 账号未授权阻塞（1Panel `cf` 账号仅能访问 `jajabjbj.top`），需补权限后再验收，不影响 `box.jajabjbj.top`。备份 `/root/1panel-agent.db.bak-<时间戳>`、`/root/1panel-agent.db.bak-<时间戳>`。NAS 访问 GitHub raw 与免费镜像不可用/极慢；已自建 Gitea 镜像 `a/switch-game-collection`（NAS 整包 0.23 s、git blob 与上游一致）作为 `zh_hans` 主源，仍支持 `local_file`/多上游。
+- 证书与上游（Phase 0 实测 + 2026-12-18 修复）：`*.jajabjbj.top` 原已过期，已修复 1Panel `website_ssls` id=4 SAN 冗余并于 2026-12-18 18:02 自动续期成功（新证书有效至 2027-03-18，已部署到站点目录，`adepdoc.jajabjbj.top` 外部验证通过）；`adep.top`/`*.adep.top` 原 2026-12-25 到期，补授权后于同日 18:34 由 1Panel 重新签发成功（新证书有效至 2027-03-18，`adep.top`、`test.adep.top` 外部验证新序列号）。两张证书现均覆盖到 2027-03-18。备份 `/root/1panel-agent.db.bak-<时间戳>`、`-1808`。NAS 访问 GitHub raw 与免费镜像不可用/极慢；已自建 Gitea 镜像 `a/switch-game-collection`（NAS 整包 0.23 s、git blob 与上游一致）作为 `zh_hans` 主源，仍支持 `local_file`/多上游。
 - Agent 容器需要访问宿主机 Docker，挂载 `docker.sock` 具备接近宿主 root 的权限——已接受该风险（自用场景），但必须按文档收敛（socket proxy、标签限制、专属目录、非特权选项）。
 - 合规提示：BT 数据面若经阿里云中转，可能触发云厂商流量风控/投诉；需限速、限额、默认优先 IPv6 直连与出站做种，并遵守当地法律法规和版权要求；BT 中转端口不使用 80/443，便于与 Web 入口区分与单独关闭。
 
@@ -130,7 +130,7 @@ TorrentShopNX 使用公开目录数据库分发游戏磁力链接，客户端直
 - 家宽上行实测 ≥28.7 Mbps（到 Cloudflare）；下行 ≥100 Mbps（阿里云镜像）。
 - NAS 为 amd64、Docker 28.5.2 / buildx 0.29.1，0.85 s 构建成功；`/vol1` 可用 395 GB、80% used；`/vol02` CIFS 5 TB。
 - NAS 访问 GitHub raw 超时（~21 KB/s）、jsDelivr 403、常见镜像失败/3 KB/s；上游改用已就绪的 Gitea 镜像（并保留本地/多上游）。
-- 阿里云 available 内存 ~596 MiB、根盘可用 ~9.2 GB、现有 adep-app RSS ~347 MiB；`*.jajabjbj.top` 证书过期、`adep.top` 于 2026-12-25 到期。
+- 阿里云 available 内存 ~656 MiB、根盘可用 ~9.2 GB（Docker 旧 `adep` 构建镜像约 7.5 GB 可回收）、现有 `adep-app` RSS ~302 MiB、运行 17 个容器（含 8 个空闲 `adep-pool` 共约 100 MiB）；两张证书均已续期至 2027-03-18。
 
 ## 后续可再确认（不阻塞 Phase 1 骨架）
 

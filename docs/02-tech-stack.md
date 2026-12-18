@@ -56,7 +56,7 @@
 
 ### 4. 运行与交付
 
-- Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；relay 同进程）；安全组 80/443 已通、`16881/tcp` 已放行并用临时监听实测可达（relay 服务 Phase 1 启动）；available 内存 ~596 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`；1Panel `*.jajabjbj.top` 已自动续期成功（至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证）；`adep.top` 证书续期受 Cloudflare 账号权限阻塞（2026-12-25 到期，需补权限）。上游 `zh_hans` 主源使用自建 Gitea 镜像，仍支持 `local_file`/多上游。
+- Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；relay 同进程）；安全组 80/443 已通、`16881/tcp` 已放行并用临时监听实测可达（relay 服务 Phase 1 启动）；available 内存 ~656 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`；两张证书（`*.jajabjbj.top`、`adep.top`/`*.adep.top`）均已续期至 2027-03-18 并外部验证；服务域名定为 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖）。上游 `zh_hans` 主源使用自建 Gitea 镜像，仍支持 `local_file`/多上游。
 - Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/vol1/adep` 挂到 Agent；一次性加入令牌注册；NAS 为 amd64、Debian 12、Docker 28.5.2 / buildx 0.29.1；宿主机需配合路由器动态 IPv6 放行（Phase 1 提供脚本）。
 - Service 镜像：由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动；基础镜像本地已有 `python:3.11-slim-bookworm` 等。
 - 开发环境：Mac mini 可用于写代码、跑单测与本地构建；Phase 0 已完成（2026-12-18，结论「调整后 Go」）；不作为生产数据面。

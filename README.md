@@ -8,7 +8,7 @@
 - 采用 **阿里云 Hub（adep 控制面扩展）+ 家里 NAS 上的 adep-agent 工作节点 + TorrentSeedBox Service** 架构：游戏数据只落在 NAS 大磁盘，阿里云只做轻量控制面、网关与固定 BT TCP 中转；不再需要用户手工维护本机 Seeder。
 - 管理统一走 Hub 登录；默认 IPv6 直连为主数据路径（Phase 0 已通过，需路由器动态 IPv6 放行 + Agent 上报地址）；Hub 不代理大文件（阿里云出方向实测 ~3.6 Mbps）；BT TCP 中转兜底（默认 1024 kbps / 100 GB 月预算，安全组 16881 已放行并实测可达，relay 服务 Phase 1 实现，可关闭）；上游目录使用已就绪的 Gitea `zh_hans` 镜像（仍支持多上游/本地文件）。
 
-> 当前状态：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 前置项已基本就绪**——阿里云安全组 `16881/tcp` 已放行并实测连通；路由器动态 IPv6 放行（`tsb_nas6` 集合 + `TSB-NAS-*` 规则）已安装并实测 `18080/tcp`、`6881/tcp` 外部可达；自建 Gitea 上游目录镜像已发布，NAS 拉取整包约 0.23 s；`*.jajabjbj.top` 通配证书已于 2026-12-18 自动续期成功（至 2027-03-18），`adep.top` 证书续期因 Cloudflare 账号权限待补（2026-12-25 到期，不影响 `box.jajabjbj.top`）。仍只做文档与准备，未落地业务代码。实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)。
+> 当前状态：**Phase 0 已完成（2026-12-18，结论：调整后 Go）；Phase 1 前置项已基本就绪**——阿里云安全组 `16881/tcp` 已放行并实测连通；路由器动态 IPv6 放行（`tsb_nas6` 集合 + `TSB-NAS-*` 规则）已安装并实测 `18080/tcp`、`6881/tcp` 外部可达；自建 Gitea 上游目录镜像已发布，NAS 拉取整包约 0.23 s；`*.jajabjbj.top`（18:02）与 `adep.top`/`*.adep.top`（18:34）两张证书均已在 2026-12-18 续期成功并外部验证，有效期均至 **2027-03-18**；`box.adep.top` 已解析到 Hub，作为 Phase 1 服务域名。仍只做文档与准备，未落地业务代码。实测与前置项记录见 [docs/11-phase0-validation.md](docs/11-phase0-validation.md)。
 
 ## 文档目录
 
@@ -37,7 +37,7 @@
 | BT | IPv6 直连优先（`ipv6_direct=true`，有条件；路由器动态放行已安装、待 Agent 上报地址）；阿里云固定 `16881/tcp` 中转兜底（1024 kbps / 100 GB，安全组已放行并实测端口可达，relay 服务待 Phase 1 实现，可关）；UDP 中转 Phase 2 |
 | 构建 | Agent 本地 buildx 构建 Service 镜像（NAS 实测 0.85 s，linux/amd64）；Hub 不构建 Service 镜像 |
 | 目录源 | 默认仅 `zh_hans`；**Gitea 自建镜像已就绪**：`https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`（同目录 `catalog_diff.json`；NAS 实测整包 0.23 s，与上游 git blob 一致）。仍支持多上游与 `local_file`；发布 `/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json`，客户端直接填自定义目录源 |
-| 节奏 | Phase 0 已完成 → 前置项已基本就绪（16881 已验证、动态 IPv6 放行已安装、Gitea 上游已发布、`*.jajabjbj.top` 证书已续期至 2027-03-18（`adep.top` 权限待补））→ Phase 1 编码；当前不写业务代码 |
+| 节奏 | Phase 0 已完成 → 前置项已基本就绪（16881 已验证、动态 IPv6 放行已安装、Gitea 上游已发布、两张通配证书均已续期至 2027-03-18，`box.adep.top` 已解析到 Hub）→ Phase 1 编码；当前不写业务代码 |
 
 ## 与 TorrentShopNX 的关系
 

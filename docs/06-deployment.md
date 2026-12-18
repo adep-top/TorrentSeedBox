@@ -7,19 +7,19 @@
 | Hub | 阿里云现有 adep 实例（`/opt/adep/docker-compose.yml`，容器 `adep-app`，`127.0.0.1:3000`）上扩展；**复用 1Panel OpenResty 的 80/443**，不另起 Caddy；只存元数据，不存游戏数据 |
 | 数据面 | 家里 NAS 上 Docker Compose 运行 `adep-agent`（容器）+ 可选的 `docker-socket-proxy`；Agent 托管 TorrentSeedBox Service 容器（x86_64/amd64） |
 | 数据根 | NAS 宿主机 `/vol1/adep/`（可配；当前实测可用约 395 GB），挂载到 Agent 容器 `/adep`；Service Volume 映射到容器 `/var/lib/torrentseedbox` |
-| 公网入口 | `https://adep.<域名>`（控制台）与 `https://box.<域名>`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行、**`16881/tcp` 已放行并实测可达**；`*.jajabjbj.top` 已于 2026-12-18 自动续期成功（至 2027-03-18）；`adep.top` 仍待补 Cloudflare 账号权限（2026-12-25 到期，不影响 `box.jajabjbj.top`） |
+| 公网入口 | `https://adep.top`（控制台，已代理 `127.0.0.1:3000`）与 `https://box.adep.top`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行、**`16881/tcp` 已放行并实测可达**；两张通配证书均已于 2026-12-18 续期成功（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 **2027-03-18** 并外部验证；**服务域名定为 `https://box.adep.top`**（已解析到 Hub，由 `*.adep.top` 覆盖；`box.jajabjbj.top` 现解析到家庭 IPv4，不可用，需删除或改指向 Hub） |
 | BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**，待 Phase 1 实现 Agent 地址上报）；阿里云固定 TCP 中转兜底：`max_kbps=1024`、`monthly_budget_gb=100`（安全组已放行，relay 服务待 Phase 1 实现，一键关闭）；UDP 中转 Phase 2 |
 | 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头 |
 | 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s） |
 | 磁盘保护 | Volume 剩余低于 `50 GB` 暂停新任务并提示，不自动删数据 |
 | 开发机 | Mac mini（arm64）仅用于开发、单测与 Phase 0 测试；不再作为生产主节点 |
-| Hub 资源约束 | 阿里云 2 vCPU / 1870 MiB RAM，available 约 596 MiB（现有 `adep-app` RSS ~347 MiB），根盘可用约 9.2 GB；扩展须复用现有进程与 OpenResty，不新增独立 DB/Caddy 容器；详见 `11-phase0-validation.md` |
+| Hub 资源约束 | 阿里云 2 vCPU / 1870 MiB RAM，available 约 656 MiB（现有 `adep-app` RSS ~302 MiB、17 个容器含 8 个空闲 `adep-pool` 约 100 MiB），根盘可用约 9.2 GB；扩展须复用现有进程与 OpenResty，不新增独立 DB/Caddy 容器；详见 `11-phase0-validation.md` |
 
 > 原 v1 的「Mac mini Docker Compose 单机 + 局域网优先」基线已作废，见 `docs/10-review-and-decisions.md`。Phase 0（2026-12-18）结论为「调整后 Go」，实测数据与约束见 `docs/11-phase0-validation.md`。
 
 ## 部署拓扑与前置条件
 
-1. **阿里云**：安全组放行 22（限制来源）、80、443（已实测可连）；**`16881/tcp` 已放行并实测可达**（2026-12-18 用临时监听 + Mac 连接验证，测后已清理；正式 relay 服务 Phase 1 启动后验收）。内存 available 约 596 MiB、根盘可用 9.2 GB（Docker 镜像约 7.5 GB 可回收）；**复用现有 `/opt/adep` 的 adep 部署与 1Panel OpenResty**，不新增 Caddy/独立数据库容器。域名 A 记录指向 `203.0.113.10`；证书由 1Panel 管理：原 `*.jajabjbj.top` 已过期，2026-12-18 修复 `website_ssls` id=4 SAN 冗余后于 18:02 自动续期成功（有效至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证新证书）；`adep.top`（2026-12-25 到期）续期因域名 NS 所在 Cloudflare 账号未授权给 1Panel `cf` 账号而阻塞，需补 token 权限；详见 `11-phase0-validation.md` §十。
+1. **阿里云**：安全组放行 22（限制来源）、80、443（已实测可连）；**`16881/tcp` 已放行并实测可达**（2026-12-18 用临时监听 + Mac 连接验证，测后已清理；正式 relay 服务 Phase 1 启动后验收）。available 内存约 656 MiB、根盘可用 9.2 GB（建议保留近 2–3 个回滚 tag）；**复用现有 `/opt/adep` 的 adep 部署与 1Panel OpenResty**，不新增 Caddy/独立数据库容器。域名 A 记录指向 `203.0.113.10`；证书由 1Panel 管理：原 `*.jajabjbj.top` 已过期，2026-12-18 修复 `website_ssls` id=4 SAN 冗余后于 18:02 自动续期成功（有效至 2027-03-18，`adepdoc.jajabjbj.top` 外部验证新证书）；`adep.top`/`*.adep.top`（原 2026-12-25 到期）在补 Cloudflare 账号授权后于同日 18:34 重新签发成功（至 2027-03-18，`adep.top`、`test.adep.top` 外部验证）；详见 `11-phase0-validation.md` §十。
 2. **NAS**：实测 x86_64（amd64）、Debian 12、32 核、124 GiB RAM；Docker 28.5.2、buildx 0.29.1、cgroup v2、overlay2（data-root `/vol1/docker`）；`/vol1` 可用约 395 GB（80% used），低于长期建议的 500 GB；`/vol02` 为 CIFS 网络盘（可用约 5 TB，不作为默认数据根）。建议剩余空间 ≥ 50 GB 再启动新任务；长期扩容可加本地盘。
 3. **路由/宽带**：OpenWrt 24.10.5，LAN IPv6 前缀 `2001:db8:6ce9:8200::/60`（租期约 2.8 天，会变化）；NAS `eth0` 地址动态续租（实测 preferred_lft 约 4 分钟）；路由器 `forward` 默认 drop，原有 `kf_all` 静态规则指向过期地址。**已安装动态放行**（2026-12-18）：fw4 named set `tsb_nas6` + 规则 `TSB-NAS-HTTP-18080` / `TSB-NAS-BT-TCP-6881` / `TSB-NAS-BT-UDP-6881`（仅 WAN→LAN IPv6），由 `/usr/sbin/tsb-nas6-sync` 维护——从 NDP 邻居表按 NAS 网卡 MAC（`02:00:5e:10:00:01`、`02:00:5e:10:00:02`）、odhcpd 租约主机名 `NAS-01` 及可选 `/etc/tsb-nas6-hints` 收集当前全局地址并更新 set；cron 每分钟执行，`/etc/init.d/tsb-nas6`（S99）在启动时填充。已实测外部 TCPLab：`18080/tcp` open、`6881/tcp` open、对照 `18081/tcp` closed；`firewall reload` 保留 set，`firewall restart` 后脚本可重建；整机重启未做实测。
 4. **出网与上游**：NAS 需能访问 Hub 443（实测 WSS/HTTPS 正常）；GitHub raw 及常见免费镜像实测不可用或极慢（约 3–21 KB/s 或超时/403）。已在自建 Gitea 发布 `zh_hans` 目录镜像 `a/switch-game-collection`（`https://git.a.jajabjbj.top:6602`）：主源 `https://git.a.jajabjbj.top:6602/a/switch-game-collection/raw/branch/main/zh_hans/ZH_Hans_catalog.json`，增量 `.../catalog_diff.json`；NAS 实测整包 21,832,563 B 用时 0.23 s（约 95 MB/s），JSON 为 7,387 条，git blob 与上游一致。仍保留 `local_file` 与多上游能力，镜像当前仅含 `zh_hans`。
@@ -56,9 +56,9 @@ services:
     restart: unless-stopped
 ```
 
-> 不要新增占用 80/443 的 Caddy/nginx 容器：主机 80/443 已由 1Panel OpenResty 占用，且阿里云可用内存仅约 596 MiB。现有 adep 部署已挂载 `/var/run/docker.sock`，扩展 Hub 时保持最小权限与内存预算；若扩展后 OOM，优先清理 Docker 无用镜像或停掉空闲的 `adep-pool` 容器，仍不足再升配。
+> 不要新增占用 80/443 的 Caddy/nginx 容器：主机 80/443 已由 1Panel OpenResty 占用，且阿里云可用内存约 656 MiB。现有 adep 部署已挂载 `/var/run/docker.sock`，扩展 Hub 时保持最小权限与内存预算；若扩展后 OOM，优先清理 Docker 无用镜像或停掉空闲的 `adep-pool` 容器，仍不足再升配。
 
-OpenResty 路由示意（在 1Panel 站点配置中新增/复用 vhost；`*.jajabjbj.top` 证书已续期至 2027-03-18，新增 `box.jajabjbj.top` vhost 时显式引用 ssl id=4 并验证证书链；注意 `adep.jajabjbj.top` 的活动 conf 当前缺失，见 11 §十）：
+OpenResty 路由示意（在 1Panel 站点配置中新增/复用 vhost；`box.adep.top` 使用 `adep.top` 证书（ssl id=3，覆盖 `*.adep.top`）；`adep.jajabjbj.top` 已作为旧域下线，活动 conf 缺失属预期，如需保留旧域须单独加 301）：
 
 ```text
 adep.example.com {

@@ -221,7 +221,7 @@ Hub 数据：
 | 风险 | 对策 |
 | --- | --- |
 | 阿里云中转带宽不足 | Phase 0 实测出方向 ~3.6 Mbps（~0.45 MB/s）；大文件默认 IPv6 直连；Hub 大文件代理默认关闭；BT TCP 中转 `1024 kbps` + 月预算 `100 GB`（安全组放行后启用、可关闭）；目录源 MB 级且 304；必要时拆独立大带宽 relay（Phase 2/3） |
-| 阿里云内存/磁盘紧张 | available 内存约 596 MiB、现有 adep-app RSS ~347 MiB、根盘可用 9.2 GB；复用现有 adep-app + 1Panel OpenResty，不新增 Caddy/独立 DB；日志/数据留 NAS；不随业务增长；上线前清理镜像/空闲 pool 容器或升配 |
+| 阿里云内存/磁盘紧张 | available 内存约 656 MiB、现有 adep-app RSS ~302 MiB、根盘可用 9.2 GB；复用现有 adep-app + 1Panel OpenResty，不新增 Caddy/独立 DB；日志/数据留 NAS；不随业务增长；上线前清理镜像/空闲 pool 容器或升配 |
 | 阿里云计费/峰值未确认 | 元数据/CLI 读不到峰值与计费；控制台确认带宽峰值/流量单价；中转超预算自动关闭；大文件不上云 |
 | 大陆阿里云合规/风控 | 80/443 用已备案域名；BT 中转使用非 80/443 固定端口并可关闭；限速限额；遵守法律与版权要求；流量异常可及时关闭中转切换 IPv6/出站 |
 | IPv6 地址动态变化/防火墙难配 | 外部入站已验证可用，但前缀/地址会变化（旧静态规则已失效）；路由器按 NAS MAC/DUID 维护动态 nft set 只放行固定端口；Agent 周期上报 IPv6；不通过/未就绪则关闭 `ipv6_direct` 走中转兜底；DDNS 自动化后置 |
@@ -236,5 +236,5 @@ Hub 数据：
 | 磁盘写满 | 50GB 阈值暂停新任务并提示；不自动删数据 |
 | 公网暴露管理端/分享 | 管理仅经 Hub 登录 + 签名头；公开路由只读；分享令牌随机可撤销；路径穿越防护；目录源令牌前缀可选 |
 | 大文件下载占满上行 | 分享按令牌/全局限速；BT 上传限速；IPv6 直连分流；流量统计；家宽实测上行 ≥28.7 Mbps（到 Cloudflare），分享默认经 IPv6 直连 |
-| 证书与公开入口 | 原 `*.jajabjbj.top` 已过期、`adep.top` 2026-12-25 到期；已修复 1Panel `website_ssls` id=4 SAN 冗余，`*.jajabjbj.top` 于 2026-12-18 18:02 自动续期成功（有效至 2027-03-18；`adepdoc.jajabjbj.top` 外部验证；备份 `/root/1panel-agent.db.bak-<时间戳>`）；`adep.top` 证书 2026-12-25 到期，因域名 NS 的 Cloudflare 账号未授权给 1Panel `cf` 账号，续期待补权限（不影响 `box.jajabjbj.top`）；部署 `box` 子域时显式引用 `jajabjbj.top` 证书（ssl id=4）并复核证书链；80/443 继续由现有 OpenResty 提供 |
+| 证书与公开入口 | 原 `*.jajabjbj.top` 已过期、`adep.top` 2026-12-25 到期；已修复 1Panel `website_ssls` id=4 SAN 冗余，`*.jajabjbj.top`（18:02）与 `adep.top`/`*.adep.top`（18:34）均续期成功，有效期至 2027-03-18，已外部验证；服务域名取 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖，ssl id=3），`box.jajabjbj.top` 当前解析到家庭 IPv4（不可用）应删除或改指向 Hub；80/443 继续由现有 OpenResty 提供 |
 | 跨域/子域 Cookie 与网关签名 | `box.<域名>` 子域隔离；网关剥离外部 `X-Adep-*` 再签名；Service 时间窗校验；secret 不入日志/仓库 |

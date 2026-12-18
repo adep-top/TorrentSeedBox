@@ -4,7 +4,7 @@
 >
 > 前提与约束（Phase 0 实测更新，2026-12-18，详见 `11-phase0-validation.md`）：
 > - 允许修改/扩展 `~/works/adep` 平台源码。
-> - 阿里云主服务器：Alibaba Cloud Linux 3，2 vCPU / 1870 MiB RAM（available ~596 MiB），根盘可用 ~9.2 GB；现有 `adep-app`（RSS ~347 MiB，`/opt/adep`，`127.0.0.1:3000`）与 1Panel OpenResty（占用 80/443）为生产现状；**实测公网出方向约 3.6 Mbps、入方向 ≥10 Mbps**；安全组 80/443/22 等可达，`16881/tcp` 已放行并实测端口可达（relay 服务待 Phase 1）；无公网 IPv6；`*.jajabjbj.top` 证书已于 2026-12-18 自动续期成功（至 2027-03-18）；`adep.top` 续期待 Cloudflare 账号授权（2026-12-25 到期，不影响 `box.jajabjbj.top`）；内存紧张。
+> - 阿里云主服务器：Alibaba Cloud Linux 3，2 vCPU / 1870 MiB RAM（available ~656 MiB），根盘可用 ~9.2 GB；现有 `adep-app`（RSS ~347 MiB，`/opt/adep`，`127.0.0.1:3000`）与 1Panel OpenResty（占用 80/443）为生产现状；**实测公网出方向约 3.6 Mbps、入方向 ≥10 Mbps**；安全组 80/443/22 等可达，`16881/tcp` 已放行并实测端口可达（relay 服务待 Phase 1）；无公网 IPv6；`*.jajabjbj.top` 证书已于 2026-12-18 自动续期成功（至 2027-03-18）；`adep.top`/`*.adep.top` 亦已于 2026-12-18 18:34 续期成功（至 2027-03-18）；服务域名取 `box.adep.top`（已解析到 Hub）；内存紧张。
 > - 家里 NAS：`NAS-01`，Debian 12，x86_64/amd64，32 核 / 124 GiB RAM；Docker 28.5.2、buildx 可用（0.85 s 冒烟成功）；数据根 `/vol1/adep`（`/vol1` 可用 ~395 GB，80% used；CIFS `/vol02` 5 TB 不作默认）；LAN 有公网 IPv6 `2001:db8:6ce9:8200::/60`，外部 TCP 入站可经路由器放行后访问；但 IPv6 地址/前缀动态变化，Docker `-p [::]` 仅监听 IPv6。
 > - 定位：**先自用私有化**（单管理员），接口与模块按可演进设计；平台化能力后置。
 > - 「去掉本机 Seeder」的边界：**NAS 上仍需常驻 adep-agent（Docker 容器）与由其托管的 TorrentSeedBox 容器**，用户不再手工维护 Seeder；不追求完全零本地常驻组件。
@@ -119,7 +119,7 @@
 **控制面轻量化**：
 - 日志与指标完整数据存节点本地环形缓冲，Hub 只存最近 N 条摘要与指标聚合；按需拉取日志。
 - 目录发布文件与游戏数据只在 NAS Volume，不存 Hub；Hub 数据库只存元数据（SQLite 足够单机自用）。
-- 阿里云出方向带宽是公网分享与大流量的瓶颈，不是 Hub 内存；Phase 0 实测出方向约 3.6 Mbps（0.45 MB/s），入方向 ≥10 Mbps；因此**大文件默认不经云端**，中转仅作 1 Mbps 兜底并设 100 GB 月预算；必要时应拆独立大带宽 relay（Phase 2/3）。阿里云 available 内存仅 ~596 MiB，Hub 扩展必须复用现有 `adep-app` 与 1Panel OpenResty，不新增容器。
+- 阿里云出方向带宽是公网分享与大流量的瓶颈，不是 Hub 内存；Phase 0 实测出方向约 3.6 Mbps（0.45 MB/s），入方向 ≥10 Mbps；因此**大文件默认不经云端**，中转仅作 1 Mbps 兜底并设 100 GB 月预算；必要时应拆独立大带宽 relay（Phase 2/3）。阿里云 available 内存仅 ~656 MiB，Hub 扩展必须复用现有 `adep-app` 与 1Panel OpenResty，不新增容器。
 
 ## 4. 核心原语
 
@@ -284,7 +284,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 流量与配额 | Phase 1 仅记录中转/分享流量与月预算门限；计费配额 Phase 2/3 |
 
 **用户流程**：
-1. 在阿里云现有 `/opt/adep` 升级/部署改造后的 Hub（复用 1Panel OpenResty 的 `adep.<域名>`/`box.<域名>` vhost 与证书）；控制台登录；确认 `16881` 端口（已放行并实测可达）与证书（`*.jajabjbj.top` 已续期至 2027-03-18；`adep.top` 需先补 Cloudflare 账号权限）。
+1. 在阿里云现有 `/opt/adep` 升级/部署改造后的 Hub（复用 1Panel OpenResty 的 `adep.top`/`box.adep.top` vhost 与证书）；控制台登录；确认 `16881` 端口（已放行并实测可达）与证书（两张证书均已续期至 2027-03-18；`box.adep.top` 已解析、由 `*.adep.top` 覆盖）。
 2. 控制台生成 Agent 加入令牌 → 在 NAS（数据根 `/vol1/adep`）上配置 `agent_token` 并 `docker compose up -d` → Agent 上线；路由器配置动态 IPv6 放行（按 NAS MAC/DUID 维护 nft set）。
 3. 控制台创建 Service（或导入 `adep.config.ts`）→ 发起构建 → Agent 本地 buildx 构建并启动 → 自动创建 Volume 与 `box.<域名>` 路由；发布宿主 `18080`（HTTP 公开路由）与 `6881`（BT）。
 4. 浏览器打开 `https://box.<域名>`（Hub 登录后）→ 配置上游目录（优先本地文件/自建镜像）→ 同步 → 选游戏下载/做种/分享/发布目录源。
@@ -315,7 +315,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 ### Phase 0：实测验证门（已完成，2026-12-18，结论：调整后 Go）
 
 - 已完成：阿里云规格/带宽、家宽上行、IPv6 入站与 Docker 发布、NAS Docker/buildx/磁盘/架构、Hub 基线、上游出网、证书/安全组检查；详见 `11-phase0-validation.md`。
-- 关键结论：阿里云出方向 ~3.6 Mbps（大文件不走云）；IPv6 外部可达但地址/前缀动态，需路由器动态放行 + Agent 上报；NAS amd64、buildx 可用（0.85 s）、`/vol1` 可用 395 GB；Hub 内存仅 ~596 MiB 可用，复用现有 adep-app + OpenResty；上游 GitHub raw/常见镜像不可用，需本地/自建源。
+- 关键结论：阿里云出方向 ~3.6 Mbps（大文件不走云）；IPv6 外部可达但地址/前缀动态，需路由器动态放行 + Agent 上报；NAS amd64、buildx 可用（0.85 s）、`/vol1` 可用 395 GB；Hub 内存仅 ~656 MiB 可用，复用现有 adep-app + OpenResty；上游 GitHub raw/常见镜像不可用，需本地/自建源。
 - 参数定值：`ipv6_direct=true`（有条件）；`ADEP_BT_RELAY_MAX_KBPS=1024`；`ADEP_BT_RELAY_MONTHLY_BUDGET_GB=100`；Hub 大文件代理默认关闭；数据根 `/vol1/adep`。
 
 ### Phase 1：单节点最简闭环（自用）
@@ -357,7 +357,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 家宽 IPv6 不确定（若后续不可用） | 路由器/运营商策略变化可能导致直连不可用 | `ipv6_direct` 可一键关闭；不通过则走中转+出站；监控可达性 |
 | Agent 挂 docker.sock 权限大 | 容器内可经 Docker API 影响宿主机，socket-proxy 也不能完全消除 | 自用明确接受；proxy 限端点、标签白名单、专属目录、非特权容器；平台化前 rootless/Kata/gVisor |
 | Agent 端构建风险 | 不可信 Dockerfile 在 NAS 执行任意代码；宿主机 BuildKit 依赖 | 自用接受；临时目录隔离、禁 privileged/host net、secret 不入上下文；P2 rootless/独立 buildkitd/出网白名单；Phase 0 已验证 buildx 0.85 s 可用 |
-| 阿里云内存/磁盘有限 | available 内存仅 ~596 MiB（现有 adep-app RSS ~347 MiB）；根盘可用 9.2 GB（Docker 镜像 7.5 GB 可回收）；不能加 Caddy/独立 DB | 复用现有 adep-app 与 1Panel OpenResty；Hub 只存元数据与短日志；游戏/导出/缓存只在 NAS；日志环形缓冲在节点；relay 进程内限额；上线前清镜像/空闲 pool 容器或升配 |
+| 阿里云内存/磁盘有限 | available 内存 ~656 MiB（现有 adep-app RSS ~302 MiB）；根盘可用 9.2 GB（Docker 镜像 7.5 GB 可回收）；不能加 Caddy/独立 DB | 复用现有 adep-app 与 1Panel OpenResty；Hub 只存元数据与短日志；游戏/导出/缓存只在 NAS；日志环形缓冲在节点；relay 进程内限额；上线前清镜像/空闲 pool 容器或升配 |
 | 节点离线/休眠/重启 | NAS 关机、断网导致 Service 不可达 | Agent/容器自动重启策略；Hub 断连本地继续做种；重连对账；页面提示 unreachable；fastresume 恢复 |
 | 单节点单盘故障 | Volume 绑定单节点，坏盘丢数据 | 提示重要数据备份；SQLite 在线备份到另一磁盘；P2 快照/导出迁移；游戏数据可重新下载 |
 | 隧道实现复杂 | 多路复用 + 流控 + 大流量转发门槛高 | Phase 1 只做 control/http/tcp/build/logs/rpc；复用成熟 mux/流控设计；协议类型进 `@adep/types` 并有契约测试；UDP/QUIC 后置 |
