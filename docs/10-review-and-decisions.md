@@ -183,3 +183,13 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 | `docs/11-phase0-validation.md` | 修正 Agent IPv6 上报状态、16881 实验项与"仍不落地业务代码"的时点说明 |
 | `docs/12-implementation-progress.md`（新增） | 1a A–R 逐单元证据迁移与状态表（实现/真实环境验证两列） |
 | `docs/13-verification-debt.md`（新增） | 验证债台账：P0/P1 债务、豁免项、维护规则 |
+## 十、2026-12-19 后续执行决策（用户授权按推荐方案）
+
+用户于 2026-12-19 要求「待决策事项按推荐方案直接决策」。落地如下：
+
+| 事项 | 决策 | 依据与影响 |
+| --- | --- | --- |
+| D3 Agent 容器内构建引擎 | **Phase 1 保留 classic builder**（`DOCKER_BUILDKIT=0 docker build` → Docker API `/build`）；**不将宿主机 `docker.sock` 挂入 Agent**，保持 `docker-socket-proxy` 安全边界；Agent 容器内 buildx 与支持 HTTP/2 gRPC 的代理留 Phase 2 评估 | classic builder 已实测可完整构建 TSB 镜像（r2–r4，含 libtorrent）；buildx 已在 NAS 主机 D9 验证；`07-roadmap` 1c 第 2 条措辞同步为「Agent 本地构建成功（Phase 1 classic builder）」；D3 债项归 done |
+| `p1-d3-smoke` 测试项目与残留 | **删除** `p1-d3-smoke` 项目及其离线节点（`adep projects delete p1-d3-smoke --yes`，`projects info` 返回 `PROJECT_NOT_FOUND`）；清理 NAS 旧 Agent 状态备份 `/opt/adep/agent/state.smoke-bak-20261219-050602.json` | 仅 D3 冒烟测试数据，生产 Service 已归属 `torrentseedbox` 项目 |
+| M1 最小页面单游戏输入 | S2 目录聚合落地前，最小页面 `/` 采用**磁力链接直接输入**（`POST /api/tasks` 已预留 `game_id` 路径，S2 落地后页面切到目录选择）；M1 不含分享密码/限速/多上游/完整 SPA | 保证 M1 单游戏端到端闭环不依赖目录源；分享密码接口当前明确返回 400 `TSB_SHARE_PASSWORD_UNSUPPORTED` |
+| 外部 IPv6 直连复测 | 本机 Mac 无公网 IPv6 源地址（仅 Tailscale ULA/link-local）、Hub 无 IPv6 出网，路由器 SSH 需密码；不在本次尝试改路由器防火墙，登记 **D10/D12** 待在具备公网 IPv6 源的环境补测 | NAS 本机访问自身全局 IPv6 与 `[::1]:18080` 均 200；服务端仅证明到监听/直连基地址生成，未从公网 IPv6 客户端完成 `curl -r` |

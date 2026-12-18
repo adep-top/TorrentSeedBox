@@ -148,7 +148,7 @@
 | topic_id | TEXT NULL | 关联目录条目（直接磁力创建为空） |
 | title | TEXT | 任务名（元数据就绪后用种子名，否则目录标题） |
 | magnet | TEXT | 原始磁力 |
-| save_path | TEXT | 相对数据根目录路径（默认 `<btih>/`） |
+| save_path | TEXT | 相对数据根目录路径（默认 `data/<btih>/`，实际数据目录 `<data-root>/data/<btih>/`） |
 | state | TEXT | `queued / fetching_metadata / downloading / seeding / paused / checking / error` |
 | wanted / seeding | INTEGER | 1 下载+做种 / 0 仅做种；是否允许做种 |
 | download_limit / upload_limit | INTEGER | 单任务限速字节/秒，0 跟随全局 |

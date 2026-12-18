@@ -69,18 +69,37 @@ def test_landing_page_standalone_html(client: TestClient) -> None:
     assert "/assets/" not in response.text
 
 
+def _create_share(client: TestClient, magnet: str | None = None, title: str = "Demo") -> dict:
+    magnet = magnet or ("magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Demo")
+    created = client.post(
+        "/api/tasks",
+        json={"magnet": magnet, "title": title},
+        headers=sign_headers(method="POST", path="/api/tasks"),
+    )
+    assert created.status_code in (200, 201)
+    task_id = created.json()["task"]["id"]
+    share_path = f"/api/tasks/{task_id}/share"
+    shared = client.post(
+        share_path, json={}, headers=sign_headers(method="POST", path=share_path)
+    )
+    assert shared.status_code == 200
+    return shared.json()
+
+
 def test_share_page_relative_without_valid_direct_base(client: TestClient) -> None:
-    response = client.get("/s/tok_ABC-123")
+    share = _create_share(client)
+    token = share["token"]
+    response = client.get(f"/s/{token}")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert response.headers["cache-control"] == "no-store"
     assert 'data-mode="relative"' in response.text
-    assert 'href="/s/tok_ABC-123"' in response.text
+    assert f'href="/s/{token}"' in response.text
     assert "/assets/" not in response.text
 
     # 伪造/过期直连基地址头必须被忽略，保持相对链接
     forged = client.get(
-        "/s/tok_ABC-123",
+        f"/s/{token}",
         headers={
             "X-Adep-Direct-Base": "http://[2001:db8::9]:18080",
             "X-Adep-Direct-Ts": "1",
@@ -93,11 +112,13 @@ def test_share_page_relative_without_valid_direct_base(client: TestClient) -> No
 
 
 def test_share_page_valid_direct_base_emits_direct_link(client: TestClient) -> None:
+    share = _create_share(client)
+    token = share["token"]
     base = "http://[2001:db8:6ce9:8200::1]:18080"
-    response = client.get("/s/tok_ABC-123", headers=direct_headers(base))
+    response = client.get(f"/s/{token}", headers=direct_headers(base))
     assert response.status_code == 200
     assert 'data-mode="direct"' in response.text
-    assert f'href="{base}/s/tok_ABC-123"' in response.text
+    assert f'href="{base}/s/{token}"' in response.text
 
 
 def test_share_page_invalid_token_returns_404_envelope(client: TestClient) -> None:

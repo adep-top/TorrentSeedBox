@@ -51,7 +51,7 @@
 1. **D1 共享密钥注入 + 签名链路**：Hub/Agent 同值配置；Agent 按 `secretRefs` 注入 `ADEP_GATEWAY_SECRET`；Service 校验签名与时间窗；缺失 fail loud。（平台侧 adep `ff510a8d`；2026-12-19 S1 真机联调完成：本仓 Service 经 `box.adep.top` 登录 200、未登录 401、直连 18080 伪造签名/过期 401，容器注入 64 位密钥）
 2. **D1b 公开分享页资源**：M1 分享页用独立 HTML；若走 SPA 则 `/assets/*` 进公开白名单。（网关白名单与直连基地址头 adep `ff510a8d`；2026-12-19 未登录 `/s/{token}` 200 并输出 `X-Adep-Direct-Base` 校验后的 IPv6 直连链接）
 3. **D2 healthcheck + 生命周期**：Agent 本地 HTTP 探活（不转 Docker `HEALTHCHECK`）+ `stop/restart/delete` Service API 与 desired 对账联动（delete 软删保留 Volume）。（2026-12-19 平台侧完成 adep `4d59ef9e`；真实 NAS 冒烟在 D3）
-4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、构建、卷删除回收全链路实测。（2026-12-19 NAS 实测已完成加入→上线→构建→部署→卷→IPv6 端口→日志→健康切换→stop/restart/delete→卷回收回收站；同日 TSB 真实项目 `torrentseedbox` 经 build API 构建 r2、声明部署 Service `running`（classic builder）；部署约束见 06；**剩余**：Agent 容器内 buildx 受 socket-proxy `/grpc` 限制，当前用 classic builder，引擎选型待决策）
+4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、构建、卷删除回收全链路实测。（2026-12-19 NAS 实测已完成加入→上线→构建→部署→卷→IPv6 端口→日志→健康切换→stop/restart/delete→卷回收回收站；同日 TSB 真实项目 `torrentseedbox` 经 build API 构建 r4 并部署 Service `running`（classic builder）；**2026-12-19 决策（用户授权按推荐方案）**：Phase 1 保留 classic builder，不将 `docker.sock` 挂入 Agent（保持 socket-proxy 安全边界），buildx 已在 NAS 主机 D9 实测，Phase 2 再评估支持 HTTP/2 gRPC 的代理；D3 归 done，外部 IPv6 入站复测归 D10）
 5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。（2026-12-19 NAS 实测完成：基础镜像 `python:3.11-slim-bookworm` + 清华 pip 装 `libtorrent==2.1.3` + npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 冒烟 16s，见 13/12）
 
 **1a 收尾（1c 前，P1）**：D4 构建与全量门禁（nitro build、全量 test、覆盖率）；D5 PG 契约按 ADR-0038 冻结豁免并记录；D6 流控/背压记录；D10 IPv6 地址变化长期验证；D11 最小 CLI `adep services deploy/logs`（控制台面板可后置）。
@@ -62,22 +62,22 @@
 
 | 单元 | 内容 | 验收要点 | 状态 |
 | --- | --- | --- | --- |
-| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | done（2026-12-19 单测 33 passed；NAS 项目 `torrentseedbox`/Service `torrentseedbox`（镜像 r2）真机部署；`box.adep.top` 登录 200、未登录 401、直连 18080 401/伪造签名 401、分享页浏览器未登录完整渲染且输出 IPv6 直连链接；证据见 12） |
+| **S1** 骨架与网关签名 | FastAPI 应用、配置加载、SQLite 初始化/迁移、`ADEP_GATEWAY_SECRET` 校验（`/api/*` HMAC+时间窗）、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 读取与短签名校验、独立分享页 HTML（M1 用，不依赖 SPA assets） | 经 `box.adep.top` 登录访问；伪造/缺失签名 401；直连 `/api/*` 401；`/healthz` 200；容器缺 secret fail loud | done（2026-12-19 单测 33 passed；NAS 项目 `torrentseedbox`/Service `torrentseedbox`（镜像 r4）真机部署；`box.adep.top` 登录 200、未登录 401、直连 18080 401/伪造签名 401、分享页浏览器未登录完整渲染且输出 IPv6 直连链接；证据见 12） |
 | **S2** 目录上游与聚合 | 上游源 CRUD（`json_url`/`local_file`、镜像列表、语言、优先级、启停）、单源测试/同步、条件请求、单源失败隔离、去重合并、FTS 搜索/筛选/分页 | Gitea `zh_hans` 主源同步 7,387 条；多源（含故意错误源）互不影响；搜索/分页/详情正确；坏条目计数 | pending |
 | **S3** 目录发布 | 按语言导出 `ZH_Hans_catalog.json` + `catalog_diff.json`、ETag/304/HEAD、墓碑、令牌前缀 `/c/{token}/...`、原子替换 | TorrentShopNX 兼容；`If-None-Match` 304/200；撤销/令牌错误 404；路径穿越拒绝 | pending |
-| **S4** 引擎与任务 | libtorrent session、magnet 添加、状态机、自动做种、暂停/恢复/重校验/删除（可选删数据）、全局/任务限速、fastresume 持久化与重启恢复、磁盘阈值暂停新任务 | 小种子互传下载→自动做种；重启 Service/Agent 后任务与做种恢复；低于 50 GB 暂停新任务 | pending |
-| **S5** 分享 | 令牌创建/撤销/过期/限次/可选密码、文件列表、Range/206/416/HEAD/If-Range、流量统计与限速、`direct_url` 由 Hub 注入 base 生成、直连路径相对链接 | Hub 分享页稳定可打开并给出当前 `direct_url`；IPv6 直连 `curl -r` 206；撤销 404/410；路径穿越拒绝；旧直连链接随 IPv6 变化失效 | pending |
-| **S6** 前端 SPA | Vue 3 + Vite + Naive UI：目录浏览 `/games`、任务、分享、上游源、目录发布、设置；WebSocket 实时刷新；构建产物由 Service 托管 | 经 Hub 登录使用全功能；`/assets/*` 公开白名单生效；WS 快照 1s 刷新；移动端可用 | pending |
+| **S4** 引擎与任务 | libtorrent session、magnet 添加、状态机、自动做种、暂停/恢复/重校验/删除（可选删数据）、全局/任务限速、fastresume 持久化与重启恢复、磁盘阈值暂停新任务 | 小种子互传下载→自动做种；重启 Service/Agent 后任务与做种恢复；低于 50 GB 暂停新任务 | in_progress（2026-12-19 M1 最小已落地：`libtorrent==2.1.3` 引擎、magnet 创建/去重、`game_id` 预留、状态机、暂停/恢复/重校验/删除（可选删数据）、单任务限速、fastresume 导出/恢复、重启恢复、`/api/system/stats`；真机 r3/r4 验证引擎就绪、任务生命周期、重启恢复；**待做/待验**：真实小种子互传下载→做种、磁盘阈值暂停新任务、全局限速热应用、导入已有数据） |
+| **S5** 分享 | 令牌创建/撤销/过期/限次/可选密码、文件列表、Range/206/416/HEAD/If-Range、流量统计与限速、`direct_url` 由 Hub 注入 base 生成、直连路径相对链接 | Hub 分享页稳定可打开并给出当前 `direct_url`；IPv6 直连 `curl -r` 206；撤销 404/410；路径穿越拒绝；旧直连链接随 IPv6 变化失效 | in_progress（2026-12-19 M1 最小已落地：令牌创建/撤销/过期/限次、文件列表（引擎元数据/目录扫描回退）、单文件 Range/206/416/HEAD/If-Range、`Content-Disposition`、下载次数/流量统计、直连 base 输出与相对链接回退、路径穿越/符号链接拒绝；**待做/待验**：密码分享、分享限速/令牌桶、Hub 直连公网 `curl -r` 实测） |
+| **S6** 前端 SPA | Vue 3 + Vite + Naive UI：目录浏览 `/games`、任务、分享、上游源、目录发布、设置；WebSocket 实时刷新；构建产物由 Service 托管 | 经 Hub 登录使用全功能；`/assets/*` 公开白名单生效；WS 快照 1s 刷新；移动端可用 | pending（M1 最小页面为 `/` 独立 HTML 内联 JS，不依赖 SPA；S6 完整 SPA 待做） |
 
 **业务线里程碑**：
-- **M1（进行中）**：S1 已完成联调；**待做** S4 最小（libtorrent 下载/做种）+ S5 最小（分享下载）+ 最小页面（输入/选择单游戏、看进度、创建分享）+ 独立分享页扩展；**不包含**多上游/聚合/发布/完整 SPA/分享密码限次。M1 在平台线 D1/D1b/D2/D3/D9 清零后联调验收。
+- **M1（代码完成，待真实种子端到端验收）**：S1 已完成联调；S4 最小（libtorrent 引擎/任务生命周期/fastresume/重启恢复）+ S5 最小（令牌/文件列表/Range/直连链接）+ 最小页面（`/` 独立 HTML：磁力输入、进度轮询、暂停/恢复/重校验/删除、创建/撤销分享；S2 未实现前不提供目录选择）+ 独立分享页扩展已落地并部署 `r4`；单测 52 passed、真实容器冒烟通过。**待验**：真实小种子互传下载→自动做种、经公网 IPv6 直连 `curl -r` 206 与下载流量统计（见 13 D12/D10）；**不包含**多上游/聚合/发布/完整 SPA/分享密码与限速。
 - **M2**：S2 + S3（目录同步/聚合/发布，TorrentShopNX 目录源兼容）。
 - **M3**：S6 完整 SPA + S5 增强 + 1c 十条全过。
 
 ### 1c. 端到端验收（全部通过才算 Phase 1 完成）
 
 1. 阿里云 Hub 在现有 `/opt/adep`/OpenResty 上启动、HTTPS 正常（`*.adep.top` 证书有效期正常）；NAS 上 Agent（`/vol1/adep`）使用一次性令牌加入并显示 online；`docker-socket-proxy` 生效；Hub 扩展内存增量在预算内。
-2. 从 Hub CLI/API 触发 TorrentSeedBox 构建：Agent 本地 buildx 构建成功（amd64），镜像/日志/digest 在 Hub 可见；构建不依赖公网不可达基础镜像（依赖源按 D9 结论）。
+2. 从 Hub CLI/API 触发 TorrentSeedBox 构建：Agent 本地构建成功（amd64；Phase 1 按 2026-12-19 决策采用 classic builder，buildx 已在 NAS 主机 D9 实测），镜像/日志/digest 在 Hub 可见；构建不依赖公网不可达基础镜像（依赖源按 D9 结论）。
 3. 部署 Service：Volume 创建在 NAS `/vol1/adep/volumes/...`，容器启动健康；阿里云磁盘无明显增长（游戏数据只在 NAS）。
 4. 浏览器经 `https://box.adep.top` 登录 Hub 后可使用 TorrentSeedBox；未登录访问 `/api/*` 返回 401/redirect；伪造 `X-Adep-*` 头无效；**Service 校验 Hub 签名与时间窗（D1）**；**`X-Adep-Direct-Base` 短签名可验**；公开 `/s/*` 未登录可完整打开（D1b）；Hub 文件代理默认关闭。
 5. 添加两个以上上游（至少一个可用 Gitea 镜像或 `local_file`，其中一个故意错误地址）互不影响完成聚合；中文目录同步成功；搜索并开始下载小体量种子；重启 Agent/Service 后任务与做种自动恢复。

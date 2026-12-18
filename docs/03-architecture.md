@@ -68,21 +68,17 @@
 | ipv6 reporter | 采集默认路由接口的全局 IPv6 地址与端口发布能力，周期/变化时上报 Hub（DDNS 自动化 Phase 2） |
 | autonomy | 持久化期望状态与当前状态；Hub 断连时维持容器；重连按 revision 对账 |
 
-### TorrentSeedBox Service（业务模块，沿用 v1 设计）
+### TorrentSeedBox Service（业务模块；2026-12-19 已落地 S1 + M1 最小切片，其余按 07 S2–S6）
 
-| 模块 | 职责 |
+| 模块（实际文件） | 职责 |
 | --- | --- |
-| `app/web/` | FastAPI 路由、网关签名校验、WebSocket、静态 SPA、异常处理 |
-| `app/services/catalog.py` | 多上游目录源管理、同步、去重合并、搜索查询 |
-| `app/services/catalog_publish.py` | 导出客户端兼容整包与 `catalog_diff.json` 快照、ETag |
-| `app/services/tasks.py` | 任务编排：创建、暂停、恢复、重校验、删除、导入 |
-| `app/services/shares.py` | 分享链接、统计、限速 |
-| `app/services/settings.py` / `stats.py` | 设置热应用、磁盘与速率统计 |
-| `app/engine/` | libtorrent session 生命周期、alert 泵、句柄封装、fastresume |
-| `app/repo/` | SQLite 模型与查询（catalog_sources / games / published / tasks / shares / settings） |
-| `app/catalog_http/` | 对外目录 HTTP 路由：整包、diff、ETag/304、可选令牌 |
-| `app/share/` | 公开分享路由、路径安全校验、Range 响应、限速 |
-| `web/` | Vue 3 SPA；目录页 `/games`，`/catalog/*` 让给目录源接口 |
+| `app/main.py` / `app/config.py` / `app/auth.py` / `app/errors.py` | FastAPI 入口与生命周期、配置加载（`ADEP_GATEWAY_SECRET` fail loud）、网关签名与直连短签名校验、统一错误信封 |
+| `app/db.py` + `app/migrations/001_init.sql` | SQLite（WAL）初始化/迁移/默认设置；业务表含 catalog_sources/games/games_fts/tasks/share_links/published/settings |
+| `app/tasks.py` | 任务编排：magnet/`game_id` 创建与去重、状态同步、暂停/恢复/重校验/限速、删除（可删数据）、重启恢复、系统统计 |
+| `app/shares.py` | 分享链接（创建/撤销/过期/限次）、文件列表与路径安全、Range/206/416/HEAD/If-Range、下载次数/流量统计、动态 `direct_url` |
+| `app/engine.py` | libtorrent 2.x 会话适配（magnet、状态/文件、fastresume、限速）与测试 `FakeTorrentEngine` / 未安装 `UnavailableEngine` 兜底 |
+| `app/web/share.py` | `/` 最小管理页（内联 JS/CSS，无 SPA 依赖）与 `/s/{token}` 独立分享页 |
+| 计划中（S2/S3/S6 及 S4/S5 增强） | 多上游目录源聚合、目录发布与 `/catalog/*`、完整 Vue 3 SPA（`web/`）、目录浏览 `/games`、分享密码/限速、磁盘阈值暂停新任务、导入已有数据 |
 
 ## 核心流程
 

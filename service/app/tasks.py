@@ -1,0 +1,490 @@
+"""任务编排（M1：S4 最小）：magnet 添加、去重、状态同步、暂停/恢复/重校验/删除与重启恢复。
+
+DB 为唯一真源（`tasks` 表），实时状态从注入的 `TorrentEngine` 轮询并回写；数据目录为
+`<data-root>/data/<btih>/`，以相对数据根路径 `data/<btih>` 记录在 `tasks.save_path`。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import re
+import shutil
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+from .config import Settings
+from .db import connect, read_setting
+from .engine import EngineError, TorrentSnapshot, TorrentEngine
+from .errors import ApiError
+
+_HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
+_BASE32 = re.compile(r"^[A-Za-z2-7]{32}$")
+_MAGNET_BTIH = re.compile(r"(?:^|[?&])xt=urn:btih:([A-Za-z0-9]{32,40})", re.IGNORECASE)
+_TITLE_MAX = 512
+_LIMIT_MAX = 10 * 1024 * 1024 * 1024
+
+
+def parse_btih(magnet: str) -> str | None:
+    """从 magnet 提取并规范化 40 位小写 hex btih（支持 32 位 base32）。"""
+    if not isinstance(magnet, str):
+        return None
+    trimmed = magnet.strip()
+    if not trimmed.lower().startswith("magnet:?"):
+        return None
+    match = _MAGNET_BTIH.search(trimmed)
+    if match is None:
+        return None
+    raw = match.group(1)
+    if len(raw) == 40 and _HEX40.match(raw):
+        return raw.lower()
+    if len(raw) == 32 and _BASE32.match(raw):
+        try:
+            return base64.b32decode(raw.upper()).hex()
+        except (binascii.Error, ValueError):
+            return None
+    return None
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+class TaskService:
+    def __init__(self, settings: Settings, engine: TorrentEngine) -> None:
+        self.settings = settings
+        self.engine = engine
+
+    # —— 基础查询 ——
+
+    def _connect(self) -> sqlite3.Connection:
+        return connect(self.settings.db_path)
+
+    def _ensure_settings_seed(self, conn: sqlite3.Connection) -> None:
+        # 正常情况下 lifespan 已种子化；单测直接构造服务时兜底。
+        if read_setting(conn, "bt.seed_after_download") is None:
+            from .db import seed_settings
+
+            seed_settings(conn, self.settings)
+
+    def save_dir(self, row: Any) -> Path:
+        try:
+            raw = row["save_path"]
+        except (KeyError, IndexError):
+            raw = None
+        relative = str(raw or "").strip() or f"data/{row['btih']}"
+        candidate = (self.settings.data_root / relative).resolve()
+        root = self.settings.data_root.resolve()
+        if root not in candidate.parents and candidate != root:
+            raise ApiError(500, "TSB_TASK_PATH_INVALID", "任务保存路径越界")
+        return candidate
+
+    def _find(self, conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在")
+        return row
+
+    def _share_counts(self, conn: sqlite3.Connection, task_id: int) -> tuple[int, int]:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN enabled = 1 AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END) AS active "
+            "FROM share_links WHERE task_id = ?",
+            (_now(), task_id),
+        ).fetchone()
+        return int(row["total"] or 0), int(row["active"] or 0)
+
+    def _view(
+        self,
+        conn: sqlite3.Connection,
+        row: Mapping[str, Any],
+        snapshot: Any | None = None,
+        *,
+        include_files: bool = False,
+    ) -> dict[str, Any]:
+        total_shares, active_shares = self._share_counts(conn, int(row["id"]))
+        progress = (
+            float(snapshot.progress)
+            if snapshot is not None
+            else (1.0 if row["state"] == "seeding" else 0.0)
+        )
+        view: dict[str, Any] = {
+            "id": row["id"],
+            "btih": row["btih"],
+            "topic_id": row["topic_id"],
+            "title": row["title"] or row["btih"],
+            "magnet": row["magnet"],
+            "state": snapshot.state if snapshot is not None else row["state"],
+            "progress": progress,
+            "total_size": snapshot.total_size if snapshot is not None else int(row["total_size"] or 0),
+            "downloaded_bytes": (
+                snapshot.downloaded_bytes
+                if snapshot is not None
+                else int(row["downloaded_bytes"] or 0)
+            ),
+            "uploaded_bytes": (
+                snapshot.uploaded_bytes
+                if snapshot is not None
+                else int(row["uploaded_bytes"] or 0)
+            ),
+            "ratio": snapshot.ratio if snapshot is not None else float(row["ratio"] or 0.0),
+            "dl_rate": snapshot.dl_rate if snapshot is not None else 0,
+            "ul_rate": snapshot.ul_rate if snapshot is not None else 0,
+            "num_peers": snapshot.num_peers if snapshot is not None else 0,
+            "num_seeds": snapshot.num_seeds if snapshot is not None else 0,
+            "save_path": row["save_path"],
+            "wanted": bool(row["wanted"]),
+            "seeding": bool(row["seeding"]),
+            "download_limit": int(row["download_limit"] or 0),
+            "upload_limit": int(row["upload_limit"] or 0),
+            "error": (
+                snapshot.error
+                if snapshot is not None and snapshot.error
+                else row["error"]
+            ),
+            "added_at": row["added_at"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"],
+            "updated_at": row["updated_at"],
+            "share_enabled": active_shares > 0,
+            "share_count": total_shares,
+            "active_share_count": active_shares,
+            "notes": row["notes"],
+        }
+        if include_files:
+            files = self.engine.files(str(row["btih"]))
+            view["files"] = [{"path": item.path, "size": item.size} for item in files]
+        return view
+
+    def _sync_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> TorrentSnapshot | None:
+        snapshot = self.engine.status(str(row["btih"]))
+        if snapshot is None:
+            return None
+        now = _now()
+        updates: dict[str, Any] = {}
+        if snapshot.state and snapshot.state != row["state"]:
+            # 恢复/暂停态以引擎为准；错误态保留引擎 errmsg
+            updates["state"] = snapshot.state
+        title = str(snapshot.name or "").strip()
+        if title and (not row["title"] or row["title"] == row["btih"]):
+            updates["title"] = title[: _TITLE_MAX]
+        for column, value in (
+            ("total_size", int(snapshot.total_size)),
+            ("downloaded_bytes", int(snapshot.downloaded_bytes)),
+            ("uploaded_bytes", int(snapshot.uploaded_bytes)),
+        ):
+            if int(row[column] or 0) != value:
+                updates[column] = value
+        ratio = float(snapshot.ratio)
+        if abs(float(row["ratio"] or 0.0) - ratio) > 1e-6:
+            updates["ratio"] = ratio
+        error_value = snapshot.error
+        if (row["error"] or None) != (error_value or None):
+            updates["error"] = error_value
+        if snapshot.state == "seeding" and row["completed_at"] is None:
+            updates["completed_at"] = now
+        if row["started_at"] is None and snapshot.state not in ("queued",):
+            updates["started_at"] = now
+        if updates:
+            updates["updated_at"] = now
+            columns = ", ".join(f"{name} = ?" for name in updates)
+            conn.execute(f"UPDATE tasks SET {columns} WHERE id = ?", [*updates.values(), row["id"]])
+            refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+            if refreshed is not None:
+                row = refreshed
+        return snapshot
+
+    # —— 生命周期 ——
+
+    def _add_to_engine(self, row: Mapping[str, Any], *, paused: bool) -> None:
+        directory = self.save_dir(row)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            self.engine.add(
+                str(row["btih"]),
+                str(row["magnet"]),
+                directory,
+                paused=paused,
+                download_limit=int(row["download_limit"] or 0),
+                upload_limit=int(row["upload_limit"] or 0),
+            )
+        except EngineError as cause:
+            raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
+        except Exception as cause:  # 防御性：libtorrent 绑定异常
+            raise ApiError(503, "TSB_ENGINE_ERROR", f"引擎操作失败：{cause}") from cause
+
+    def create_task(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        game_id = payload.get("game_id")
+        magnet_input = payload.get("magnet")
+        title_input = payload.get("title")
+        if game_id is not None and magnet_input not in (None, ""):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 与 magnet 只能提供一个")
+        if game_id is None and not magnet_input:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "需要提供 game_id 或 magnet")
+        if title_input is not None and not isinstance(title_input, str):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "title 须为字符串")
+
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            topic_id: str | None = None
+            title = (title_input or "").strip()[:_TITLE_MAX]
+            magnet_raw = ""
+            if game_id is not None:
+                if not isinstance(game_id, int) or isinstance(game_id, bool):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 须为整数")
+                game = conn.execute(
+                    "SELECT id, topic_id, title, magnet FROM games WHERE id = ?", (game_id,)
+                ).fetchone()
+                if game is None:
+                    raise ApiError(404, "TSB_GAME_NOT_FOUND", "游戏不存在")
+                magnet_raw = str(game["magnet"] or "").strip()
+                topic_id = str(game["topic_id"]) if game["topic_id"] is not None else None
+                title = title or str(game["title"] or "").strip()[:_TITLE_MAX]
+            else:
+                magnet_raw = str(magnet_input or "").strip()
+            btih = parse_btih(magnet_raw)
+            if btih is None:
+                raise ApiError(400, "TSB_INVALID_MAGNET", "磁力链接非法或缺少 btih")
+
+            existing = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            if existing is not None:
+                snapshot = self._sync_row(conn, existing)
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (existing["id"],)).fetchone()
+                return self._view(conn, row, snapshot), True
+
+            now = _now()
+            seeding = 1 if read_setting(conn, "bt.seed_after_download") else 0
+            conn.execute(
+                "INSERT INTO tasks (btih, topic_id, title, magnet, save_path, state, wanted, seeding, "
+                "added_at, updated_at, share_enabled) VALUES (?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, 0)",
+                (btih, topic_id, title or btih, magnet_raw, f"data/{btih}", seeding, now, now),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            try:
+                self._add_to_engine(row, paused=False)
+            except ApiError as exc:
+                conn.execute(
+                    "UPDATE tasks SET state = 'error', error = ?, updated_at = ? WHERE id = ?",
+                    (exc.message, _now(), row["id"]),
+                )
+                raise
+            conn.execute(
+                "UPDATE tasks SET state = 'fetching_metadata', started_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+            snapshot = self._sync_row(conn, row)
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+            return self._view(conn, row, snapshot), False
+        finally:
+            conn.close()
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
+            views: list[dict[str, Any]] = []
+            for row in rows:
+                snapshot = self._sync_row(conn, row)
+                fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+                views.append(self._view(conn, fresh, snapshot))
+            return views
+        finally:
+            conn.close()
+
+    def get_task(self, task_id: int) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            snapshot = self._sync_row(conn, row)
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._view(conn, fresh, snapshot, include_files=True)
+        finally:
+            conn.close()
+
+    def pause_task(self, task_id: int) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            try:
+                self.engine.pause(str(row["btih"]))
+            except EngineError as cause:
+                raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
+            now = _now()
+            conn.execute(
+                "UPDATE tasks SET state = 'paused', updated_at = ? WHERE id = ?", (now, task_id)
+            )
+            row = self._find(conn, task_id)
+            snapshot = self._sync_row(conn, row)
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._view(conn, fresh, snapshot)
+        finally:
+            conn.close()
+
+    def resume_task(self, task_id: int) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            try:
+                self.engine.resume(str(row["btih"]))
+            except EngineError as cause:
+                raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
+            conn.execute(
+                "UPDATE tasks SET state = 'downloading', updated_at = ? WHERE id = ?",
+                (_now(), task_id),
+            )
+            row = self._find(conn, task_id)
+            snapshot = self._sync_row(conn, row)
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._view(conn, fresh, snapshot)
+        finally:
+            conn.close()
+
+    def recheck_task(self, task_id: int) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            try:
+                self.engine.recheck(str(row["btih"]))
+            except EngineError as cause:
+                raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
+            conn.execute(
+                "UPDATE tasks SET state = 'checking', updated_at = ? WHERE id = ?",
+                (_now(), task_id),
+            )
+            row = self._find(conn, task_id)
+            snapshot = self._sync_row(conn, row)
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._view(conn, fresh, snapshot)
+        finally:
+            conn.close()
+
+    def update_task(self, task_id: int, payload: Mapping[str, Any]) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        for key in ("download_limit", "upload_limit"):
+            if key in payload and payload[key] is not None:
+                value = payload[key]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _LIMIT_MAX:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为 0~{_LIMIT_MAX} 的整数")
+                updates[key] = value
+        if "seeding" in payload and payload["seeding"] is not None:
+            if not isinstance(payload["seeding"], bool):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "seeding 须为布尔值")
+            updates["seeding"] = 1 if payload["seeding"] else 0
+        if "title" in payload and payload["title"] is not None:
+            if not isinstance(payload["title"], str) or payload["title"].strip() == "":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "title 须为非空字符串")
+            updates["title"] = payload["title"].strip()[:_TITLE_MAX]
+        if not updates:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "没有可更新的字段")
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            updates["updated_at"] = _now()
+            columns = ", ".join(f"{name} = ?" for name in updates)
+            conn.execute(f"UPDATE tasks SET {columns} WHERE id = ?", [*updates.values(), task_id])
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if "download_limit" in updates or "upload_limit" in updates:
+                try:
+                    self.engine.set_limits(
+                        str(fresh["btih"]),
+                        int(fresh["download_limit"] or 0),
+                        int(fresh["upload_limit"] or 0),
+                    )
+                except EngineError:
+                    pass
+            snapshot = self._sync_row(conn, fresh)
+            fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._view(conn, fresh, snapshot)
+        finally:
+            conn.close()
+
+    def delete_task(self, task_id: int, *, delete_data: bool = False) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._find(conn, task_id)
+            btih = str(row["btih"])
+            directory = self.save_dir(row)
+            try:
+                self.engine.remove(btih)
+            except Exception:
+                pass
+            conn.execute("DELETE FROM share_links WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            if delete_data and directory.is_dir():
+                data_root = self.settings.data_dir.resolve()
+                if data_root in directory.parents or directory == data_root:
+                    shutil.rmtree(directory, ignore_errors=True)
+            try:
+                (self.settings.state_dir / f"{btih}.fastresume").unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"deleted": True, "id": task_id, "data_deleted": bool(delete_data)}
+        finally:
+            conn.close()
+
+    # —— 启动恢复 / 统计 ——
+
+    def restore_on_startup(self) -> None:
+        """重启后按 DB 恢复任务：优先 fastresume（引擎内部处理），保留暂停状态。"""
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+            for row in rows:
+                if row["state"] == "error":
+                    continue
+                try:
+                    self._add_to_engine(row, paused=row["state"] == "paused")
+                except ApiError:
+                    now = _now()
+                    conn.execute(
+                        "UPDATE tasks SET state = 'error', error = ?, updated_at = ? WHERE id = ?",
+                        ("启动恢复失败（引擎不可用）", now, row["id"]),
+                    )
+                    continue
+                self._sync_row(conn, row)
+        finally:
+            conn.close()
+
+    def system_stats(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT btih, state FROM tasks").fetchall()
+            counts: dict[str, int] = {}
+            btihs: list[str] = []
+            for row in rows:
+                counts[str(row["state"])] = counts.get(str(row["state"]), 0) + 1
+                btihs.append(str(row["btih"]))
+            port = read_setting(conn, "bt.listen_port") or 6881
+            global_dl = read_setting(conn, "bt.global_download_limit") or 0
+            global_ul = read_setting(conn, "bt.global_upload_limit") or 0
+        finally:
+            conn.close()
+        usage = shutil.disk_usage(self.settings.data_root)
+        total_dl = 0
+        total_ul = 0
+        for btih in btihs:
+            snapshot = self.engine.status(btih)
+            if snapshot is not None:
+                total_dl += snapshot.dl_rate
+                total_ul += snapshot.ul_rate
+        return {
+            "engine_ready": bool(getattr(self.engine, "ready", False)),
+            "listen_port": int(port),
+            "global_download_limit": int(global_dl),
+            "global_upload_limit": int(global_ul),
+            "dl_rate": total_dl,
+            "ul_rate": total_ul,
+            "task_counts": counts,
+            "free_space": usage.free,
+            "total_space": usage.total,
+            "data_root": str(self.settings.data_root),
+        }

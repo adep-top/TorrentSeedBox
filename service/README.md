@@ -2,15 +2,18 @@
 
 Phase 1 业务线（1b）源码目录；部署在 adep Agent 托管的 NAS Volume（容器内数据根 `/var/lib/torrentseedbox`，宿主机 `/vol1/adep/volumes/<volume>`）。
 
-当前进度：**S1 骨架与网关签名已完成并经真机联调验收（2026-12-19）**（FastAPI、配置加载、SQLite 初始化/迁移、Hub 网关签名校验、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 短签名校验、独立分享页 HTML）。生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（镜像 `adep/torrentseedbox:r2`，NAS `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）。S2–S6 见 `../docs/07-roadmap.md`，下一步 M1 的 S4 最小 + S5 最小 + 最小页面。
+当前进度：**S1 骨架与网关签名真机联调验收（2026-12-19）；M1 最小切片（S4 最小 + S5 最小 + 最小页面）代码与真机冒烟完成（2026-12-19，镜像 r4）**。已实现 FastAPI、配置加载、SQLite 初始化/迁移、Hub 网关签名校验、`/api/me`、`/healthz`、`X-Adep-Direct-Base` 短签名、独立分享页、libtorrent 任务引擎（magnet/状态机/暂停/恢复/重校验/删除/fastresume/重启恢复）、分享（令牌/过期/限次/撤销/Range/HEAD/If-Range/流量统计）与 `/` 最小管理页。生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（最新镜像 `adep/torrentseedbox:r4`，NAS `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）。待验证：真实小种子互传做种与公网 IPv6 直连下载；S2/S3/S6 与 S4/S5 增强见 `../docs/07-roadmap.md`。
 
 ## 目录
 
 - `app/config.py`：环境变量 + `<data-root>/config/config.toml` 配置加载；`ADEP_GATEWAY_SECRET` 缺失/为空启动 fail loud。
 - `app/auth.py`：Hub 网关签名（`/api/*`，HMAC-SHA256 + 时间窗）与直连基地址短签名（`X-Adep-Direct-*`，失败静默忽略）。
 - `app/db.py` + `app/migrations/001_init.sql`：SQLite（WAL）初始化与迁移；业务表见 `../docs/04-data-model.md`。
-- `app/web/share.py`：独立分享页 HTML（不依赖 SPA `/assets/*`；有效直连基地址时展示直连链接，否则回退 Hub 相对链接）。
-- `app/main.py`：FastAPI 应用工厂 `create_app(settings)` 与 `app = create_app()`（uvicorn 入口）。
+- `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表、fastresume、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
+- `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 预留、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、`system_stats`）。
+- `app/shares.py`：分享链接（创建/撤销/过期/限次）、文件列表（引擎元数据/目录扫描回退）、路径安全校验、Range/206/416/HEAD/If-Range、下载次数与流量统计、动态 `direct_url`（`X-Adep-Direct-Base` 短签名）。
+- `app/web/share.py`：`/` 最小管理页（内联 JS/CSS，磁力输入、2s 轮询进度、暂停/恢复/重校验/删除、创建/撤销分享；不依赖 SPA `/assets/*`）与 `/s/{token}` 独立分享页（进度、文件列表与直连/相对下载链接）。
+- `app/main.py`：FastAPI 应用工厂 `create_app(settings, engine=None)` 与 `app = create_app()`（uvicorn 入口）；生命周期初始化数据库、构造引擎/服务、恢复任务，退出时保存 fastresume。
 
 ## 配置（环境变量）
 
@@ -31,14 +34,25 @@ max_skew_sec = 60
 public_base_url = "https://box.adep.top"
 ```
 
-## 接口（S1）
+## 接口（S1 + M1 最小切片）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | 公开 | 存活检查：`{"status":"ok","service":"torrentseedbox","version":"0.1.0"}` |
 | GET | `/api/me` | Hub 网关签名 | 返回网关注入身份 `{authenticated,user_id,email,service,permissions}` |
-| GET | `/s/{token}` | 公开 | 独立分享页 HTML；校验 `X-Adep-Direct-Base`/`-Ts`/`-Signature` 短签名（失败回退相对链接） |
-| GET | `/` | 公开 | S1 占位页 |
+| GET | `/api/tasks` | Hub 网关签名 | 任务实时快照列表（状态/进度/速率/上传/分享率/peers/seeds/大小/分享摘要） |
+| POST | `/api/tasks` | Hub 网关签名 | `{game_id}` 或 `{magnet, title?}` 创建；重复 btih 返回 200 `{task, duplicate:true}`；非法磁力 400 `TSB_INVALID_MAGNET`；引擎不可用 503 `TSB_ENGINE_ERROR` |
+| GET | `/api/tasks/{id}` | Hub 网关签名 | 详情（含 `files` 元数据文件列表） |
+| PATCH | `/api/tasks/{id}` | Hub 网关签名 | 修改 `download_limit` / `upload_limit`（≥0 整数）、`seeding`（bool）、`title` |
+| POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | Hub 网关签名 | 暂停 / 恢复 / 重新校验 |
+| DELETE | `/api/tasks/{id}?delete_data=false` | Hub 网关签名 | 删除任务；`delete_data=true` 同时删除 `data/<btih>/` 并撤销分享 |
+| POST | `/api/tasks/{id}/share` | Hub 网关签名 | `{expires_in_days?, max_downloads?}` 创建分享，返回 `page_url`（`https://box.adep.top/s/{token}`）、`direct_url`（按请求的 `X-Adep-Direct-Base` 短签名头动态生成，缺失为空）、`token` 等；M1 不支持密码（400 `TSB_SHARE_PASSWORD_UNSUPPORTED`） |
+| GET | `/api/shares` | Hub 网关签名 | 全部分享（状态 active/revoked/expired/exhausted、次数/流量；`direct_url` 按请求动态生成） |
+| DELETE | `/api/shares/{id}` | Hub 网关签名 | 撤销分享（`enabled=0`） |
+| GET | `/api/system/stats` | Hub 网关签名 | 引擎就绪、监听端口、任务计数、磁盘剩余、总速率、全局限速配置 |
+| GET | `/s/{token}` | 公开 | 独立分享页 HTML：标题/状态/进度/文件列表与下载链接；校验 `X-Adep-Direct-Base`/`-Ts`/`-Signature`（失败回退相对链接）；不存在/撤销 404、过期/次数耗尽 410 |
+| GET/HEAD | `/s/{token}/{path}` | 公开 | 单文件下载：`Accept-Ranges`、`Range`（206/416）、`If-Range`、`ETag`/`Last-Modified`、`Content-Disposition`；GET 计下载次数/流量；路径穿越与符号链接逃逸拒绝（400 `TSB_INVALID_PATH`） |
+| GET | `/` | 公开 HTML（写操作经 Hub 登录） | 最小管理页（M1）：磁力添加、进度轮询、任务操作、创建/撤销分享 |
 
 - `/api/*` 全部经 Hub 网关签名校验：`METHOD\nPATH\nX-Adep-User-Id\nX-Adep-Ts` 的 HMAC-SHA256 与 `X-Adep-Signature` 一致，且 `X-Adep-Ts` 在 ±`gateway_max_skew_sec` 内；签名路径为 origin-form `pathname + search`；缺失/伪造/过期返回 `401 {"error":{"code":"...","message":"..."}}`。
 - 直连基地址短签名使用同一密钥：`HMAC-SHA256(secret, "direct-base\n" + base + "\n" + ts)`；失败或缺失时静默忽略，页面用相对链接。直连 18080（无网关头）不会信任客户端伪造头。
@@ -48,11 +62,14 @@ public_base_url = "https://box.adep.top"
 
 ```bash
 cd service
-python -m pytest
+python -m pytest   # 2026-12-19：52 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine）
 # 或：uv venv && uv pip install -e '.[dev]' && .venv/bin/pytest
 ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
   uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --workers 1
 ```
+
+- 运行时依赖：`requirements.txt` 含 `libtorrent==2.1.3`（容器内清华源安装；本地未安装时 `UnavailableEngine` 兜底，应用可启动但创建任务返回 503 `TSB_ENGINE_ERROR` 并记任务错误）。
+- 配置：引擎读取 `settings` 表中 `bt.listen_port`（6881）、`bt.dht/pex/lsd/upnp`、`bt.global_download_limit/upload_limit`、`bt.seed_after_download` 等；设置热更新接口在 S6/S4 增强。
 
 ## 构建
 

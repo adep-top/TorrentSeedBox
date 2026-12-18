@@ -1,0 +1,541 @@
+"""下载 / 做种引擎（M1：S4 最小）：libtorrent 适配层、测试用 Fake 与未安装兜底。
+
+- `LibtorrentEngine`：真实 libtorrent 2.x 会话，magnet 添加、暂停/恢复/重校验、
+  状态快照、fastresume 导出与恢复、单任务限速；所有句柄以 40 位小写 hex btih 为键。
+- `FakeTorrentEngine`：单测/本地无 libtorrent 时使用（显式注入 `create_app(settings, engine=...)`）。
+- `UnavailableEngine`：本地未安装 libtorrent 且未注入引擎时的兜底（不阻断 S1 既有路由，
+  添加任务时返回明确 `EngineError`）。
+
+`create_engine(settings)` 在应用生命周期内使用；libtorrent 只在真实实现构造时延迟导入。
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from .config import Settings
+from .db import connect, read_setting
+
+
+class EngineError(RuntimeError):
+    """引擎操作失败（未安装 libtorrent、会话/句柄异常等）。"""
+
+
+@dataclass(frozen=True)
+class TorrentFile:
+    path: str
+    size: int
+
+
+@dataclass
+class TorrentSnapshot:
+    btih: str
+    state: str = "queued"
+    name: str = ""
+    has_metadata: bool = False
+    progress: float = 0.0
+    total_size: int = 0
+    downloaded_bytes: int = 0
+    uploaded_bytes: int = 0
+    ratio: float = 0.0
+    dl_rate: int = 0
+    ul_rate: int = 0
+    num_peers: int = 0
+    num_seeds: int = 0
+    error: str | None = None
+    files: list[TorrentFile] = field(default_factory=list)
+
+
+class TorrentEngine(Protocol):
+    ready: bool
+
+    def add(
+        self,
+        btih: str,
+        magnet: str,
+        save_path: Path,
+        *,
+        paused: bool = False,
+        download_limit: int = 0,
+        upload_limit: int = 0,
+        restore_fastresume: bool = True,
+    ) -> None: ...
+
+    def status(self, btih: str) -> TorrentSnapshot | None: ...
+    def files(self, btih: str) -> list[TorrentFile]: ...
+    def pause(self, btih: str) -> None: ...
+    def resume(self, btih: str) -> None: ...
+    def recheck(self, btih: str) -> None: ...
+    def remove(self, btih: str) -> None: ...
+    def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None: ...
+    def save_fastresume(self, btih: str) -> bool: ...
+    def close(self) -> None: ...
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+class LibtorrentEngine:
+    """libtorrent 2.x 真实引擎（延迟导入；容器内由 requirements 安装 libtorrent==2.1.3）。"""
+
+    ready = True
+
+    def __init__(self, settings: Settings) -> None:
+        try:
+            import libtorrent as lt  # type: ignore[import-not-found]
+        except Exception as cause:  # pragma: no cover - 依赖容器环境
+            raise EngineError(f"libtorrent 不可用：{cause}") from cause
+        self._lt = lt
+        self._settings = settings
+        self._lock = threading.RLock()
+        self._handles: dict[str, Any] = {}
+        self._state_dir = settings.state_dir
+        self._session = self._create_session()
+
+    def _create_session(self) -> Any:
+        conn = connect(self._settings.db_path)
+        try:
+            port = read_setting(conn, "bt.listen_port") or 6881
+            dht = bool(read_setting(conn, "bt.dht"))
+            lsd = bool(read_setting(conn, "bt.lsd"))
+            upnp = bool(read_setting(conn, "bt.upnp"))
+            dl_limit = int(read_setting(conn, "bt.global_download_limit") or 0)
+            ul_limit = int(read_setting(conn, "bt.global_upload_limit") or 0)
+        finally:
+            conn.close()
+        lt = self._lt
+        pack: dict[str, Any] = {
+            "listen_interfaces": f"0.0.0.0:{int(port)},[::]:{int(port)}",
+            "enable_dht": dht,
+            "enable_lsd": lsd,
+            "enable_upnp": upnp,
+            "enable_natpmp": upnp,
+            "download_rate_limit": max(0, dl_limit),
+            "upload_rate_limit": max(0, ul_limit),
+            "alert_mask": 0,
+        }
+        try:
+            return lt.session(pack)
+        except TypeError:  # pragma: no cover - 旧 binding 形态
+            session = lt.session()
+            session.apply_settings(pack)
+            return session
+
+    def _fastresume_path(self, btih: str) -> Path:
+        return self._state_dir / f"{btih}.fastresume"
+
+    def _apply_limits(self, handle: Any, download_limit: int, upload_limit: int) -> None:
+        for name, value in (
+            ("set_download_limit", download_limit),
+            ("set_upload_limit", upload_limit),
+        ):
+            method = getattr(handle, name, None)
+            if callable(method):
+                try:
+                    method(max(0, int(value)))
+                except Exception:
+                    pass
+
+    def add(
+        self,
+        btih: str,
+        magnet: str,
+        save_path: Path,
+        *,
+        paused: bool = False,
+        download_limit: int = 0,
+        upload_limit: int = 0,
+        restore_fastresume: bool = True,
+    ) -> None:
+        with self._lock:
+            if btih in self._handles:
+                return
+            lt = self._lt
+            save_path.mkdir(parents=True, exist_ok=True)
+            params: Any | None = None
+            resume_path = self._fastresume_path(btih)
+            if restore_fastresume and resume_path.is_file():
+                try:
+                    reader = getattr(lt, "read_resume_data", None)
+                    if callable(reader):
+                        params = reader(resume_path.read_bytes())
+                except Exception:
+                    params = None
+            if params is None:
+                try:
+                    params = lt.parse_magnet_uri(magnet)
+                except Exception as cause:
+                    raise EngineError(f"解析磁力失败：{cause}") from cause
+            try:
+                params.save_path = str(save_path)
+            except Exception as cause:
+                raise EngineError(f"设置保存路径失败：{cause}") from cause
+            try:
+                handle = self._session.add_torrent(params)
+            except Exception as cause:
+                raise EngineError(f"添加任务失败：{cause}") from cause
+            if paused:
+                try:
+                    handle.pause()
+                except Exception:
+                    pass
+            else:
+                # fastresume 可能带有历史 paused 标志：非暂停恢复时清除。
+                try:
+                    unset = getattr(handle, "unset_flags", None)
+                    paused_flag = getattr(getattr(lt, "torrent_flags", None), "paused", None)
+                    if callable(unset) and paused_flag is not None:
+                        unset(paused_flag)
+                except Exception:
+                    pass
+            self._apply_limits(handle, download_limit, upload_limit)
+            self._handles[btih] = handle
+
+    def _files_locked(self, handle: Any) -> list[TorrentFile]:
+        try:
+            info = handle.torrent_file()
+        except Exception:
+            info = None
+        if info is None:
+            return []
+        result: list[TorrentFile] = []
+        try:
+            storage = info.files()
+            count = int(storage.num_files()) if hasattr(storage, "num_files") else len(storage)
+            for index in range(count):
+                if hasattr(storage, "file_at"):
+                    entry = storage.file_at(index)
+                else:
+                    entry = storage[index]
+                path_value = getattr(entry, "path", None)
+                if path_value is None:
+                    continue
+                result.append(TorrentFile(path=str(path_value), size=int(entry.size)))
+        except Exception:
+            return []
+        return result
+
+    def files(self, btih: str) -> list[TorrentFile]:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return []
+            return self._files_locked(handle)
+
+    def status(self, btih: str) -> TorrentSnapshot | None:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return None
+            try:
+                status = handle.status()
+            except Exception as cause:
+                return TorrentSnapshot(btih=btih, state="error", error=f"读取状态失败：{cause}")
+            errmsg = str(getattr(status, "errmsg", "") or "").strip()
+            has_metadata = bool(getattr(status, "has_metadata", False))
+            state_raw = str(getattr(status, "state", "") or "")
+            paused = bool(getattr(status, "paused", False))
+            if not paused:
+                flags = getattr(status, "flags", None)
+                paused_flag = getattr(getattr(self._lt, "torrent_flags", None), "paused", None)
+                if flags is not None and paused_flag is not None:
+                    try:
+                        paused = bool(int(flags) & int(paused_flag))
+                    except Exception:
+                        paused = False
+            if errmsg:
+                state = "error"
+            elif paused:
+                state = "paused"
+            elif bool(getattr(status, "is_seeding", False)):
+                state = "seeding"
+            elif not has_metadata:
+                state = "fetching_metadata"
+            elif "checking" in state_raw.lower():
+                state = "checking"
+            else:
+                state = "downloading"
+            total_size = int(getattr(status, "total_wanted", 0) or getattr(status, "total", 0) or 0)
+            downloaded = int(getattr(status, "total_done", 0) or 0)
+            uploaded = int(getattr(status, "total_upload", 0) or 0)
+            try:
+                ratio = float(getattr(status, "ratio", 0.0))
+            except (TypeError, ValueError):
+                ratio = 0.0
+            if ratio < 0:
+                ratio = uploaded / downloaded if downloaded > 0 else 0.0
+            try:
+                progress = float(getattr(status, "progress", 0.0))
+            except (TypeError, ValueError):
+                progress = 0.0
+            snapshot = TorrentSnapshot(
+                btih=btih,
+                state=state,
+                name=str(getattr(status, "name", "") or ""),
+                has_metadata=has_metadata,
+                progress=max(0.0, min(1.0, progress)),
+                total_size=total_size,
+                downloaded_bytes=downloaded,
+                uploaded_bytes=uploaded,
+                ratio=max(0.0, ratio),
+                dl_rate=int(getattr(status, "download_rate", 0) or 0),
+                ul_rate=int(getattr(status, "upload_rate", 0) or 0),
+                num_peers=int(getattr(status, "num_peers", 0) or 0),
+                num_seeds=int(getattr(status, "num_seeds", 0) or 0),
+                error=errmsg or None,
+                files=self._files_locked(handle) if has_metadata else [],
+            )
+            return snapshot
+
+    def _set_flag(self, handle: Any, set_name: str, clear_name: str) -> None:
+        """2.x 优先 pause()/resume()；不可用时退回 torrent_flags 位操作。"""
+        flags = getattr(self._lt, "torrent_flags", None)
+        try:
+            flag = getattr(flags, set_name)
+            clear = getattr(flags, clear_name)
+            handle.unset_flags(clear)
+            handle.set_flags(flag)
+        except Exception:
+            pass
+
+    def pause(self, btih: str) -> None:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return
+            method = getattr(handle, "pause", None)
+            try:
+                if callable(method):
+                    method()
+                else:
+                    self._set_flag(handle, "paused", "auto_managed")
+            except Exception:
+                self._set_flag(handle, "paused", "auto_managed")
+
+    def resume(self, btih: str) -> None:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return
+            method = getattr(handle, "resume", None)
+            try:
+                if callable(method):
+                    method()
+                else:
+                    self._set_flag(handle, "auto_managed", "paused")
+            except Exception:
+                self._set_flag(handle, "auto_managed", "paused")
+
+    def recheck(self, btih: str) -> None:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return
+            method = getattr(handle, "force_recheck", None)
+            if callable(method):
+                method()
+
+    def remove(self, btih: str) -> None:
+        with self._lock:
+            handle = self._handles.pop(btih, None)
+            if handle is not None:
+                try:
+                    self._session.remove_torrent(handle)
+                except Exception:
+                    pass
+            try:
+                self._fastresume_path(btih).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is not None:
+                self._apply_limits(handle, download_limit, upload_limit)
+
+    def save_fastresume(self, btih: str) -> bool:
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return False
+            writer = getattr(self._lt, "write_resume_data", None)
+            if not callable(writer):
+                return False
+            try:
+                data = writer(handle)
+                if isinstance(data, tuple):
+                    data = data[0]
+                if not isinstance(data, (bytes, bytearray)):
+                    return False
+                _atomic_write(self._fastresume_path(btih), bytes(data))
+                return True
+            except Exception:
+                return False
+
+    def close(self) -> None:
+        with self._lock:
+            for btih in list(self._handles):
+                self.save_fastresume(btih)
+            self._handles.clear()
+
+
+class UnavailableEngine:
+    """未安装 libtorrent 时的兜底：应用可启动，添加任务 fail loud。"""
+
+    ready = False
+
+    def __init__(self, reason: str = "libtorrent 未安装") -> None:
+        self.reason = reason
+
+    def _raise(self) -> None:
+        raise EngineError(f"引擎不可用：{self.reason}")
+
+    def add(self, btih: str, magnet: str, save_path: Path, **_: Any) -> None:
+        self._raise()
+
+    def status(self, btih: str) -> TorrentSnapshot | None:
+        return None
+
+    def files(self, btih: str) -> list[TorrentFile]:
+        return []
+
+    def pause(self, btih: str) -> None:
+        self._raise()
+
+    def resume(self, btih: str) -> None:
+        self._raise()
+
+    def recheck(self, btih: str) -> None:
+        self._raise()
+
+    def remove(self, btih: str) -> None:
+        return None
+
+    def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None:
+        return None
+
+    def save_fastresume(self, btih: str) -> bool:
+        return False
+
+    def close(self) -> None:
+        return None
+
+
+class FakeTorrentEngine:
+    """测试/本地开发用内存引擎：状态可编程推进，不访问网络。"""
+
+    ready = True
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self._settings = settings
+        self._lock = threading.RLock()
+        self._snapshots: dict[str, TorrentSnapshot] = {}
+        self.added: list[str] = []
+        self.removed: list[str] = []
+
+    def add(
+        self,
+        btih: str,
+        magnet: str,
+        save_path: Path,
+        *,
+        paused: bool = False,
+        download_limit: int = 0,
+        upload_limit: int = 0,
+        restore_fastresume: bool = True,
+    ) -> None:
+        with self._lock:
+            save_path.mkdir(parents=True, exist_ok=True)
+            if btih in self._snapshots:
+                if paused:
+                    self._snapshots[btih].state = "paused"
+                return
+            snapshot = TorrentSnapshot(
+                btih=btih,
+                state="paused" if paused else "fetching_metadata",
+                name=btih,
+            )
+            self._snapshots[btih] = snapshot
+            self.added.append(btih)
+
+    def set_snapshot(self, btih: str, **updates: Any) -> None:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            if snapshot is None:
+                snapshot = TorrentSnapshot(btih=btih)
+                self._snapshots[btih] = snapshot
+            for key, value in updates.items():
+                setattr(snapshot, key, value)
+
+    def complete(self, btih: str, *, files: list[TorrentFile] | None = None) -> None:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            if snapshot is None:
+                snapshot = TorrentSnapshot(btih=btih)
+                self._snapshots[btih] = snapshot
+            total = sum(f.size for f in files) if files else max(snapshot.total_size, 1)
+            snapshot.state = "seeding"
+            snapshot.has_metadata = True
+            snapshot.progress = 1.0
+            snapshot.total_size = total
+            snapshot.downloaded_bytes = total
+            if files is not None:
+                snapshot.files = list(files)
+
+    def status(self, btih: str) -> TorrentSnapshot | None:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            return copy.deepcopy(snapshot) if snapshot is not None else None
+
+    def files(self, btih: str) -> list[TorrentFile]:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            return list(snapshot.files) if snapshot is not None else []
+
+    def pause(self, btih: str) -> None:
+        with self._lock:
+            if btih in self._snapshots:
+                self._snapshots[btih].state = "paused"
+
+    def resume(self, btih: str) -> None:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            if snapshot is not None and snapshot.state == "paused":
+                snapshot.state = "seeding" if snapshot.progress >= 1.0 else "downloading"
+
+    def recheck(self, btih: str) -> None:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            if snapshot is not None:
+                snapshot.state = "checking"
+
+    def remove(self, btih: str) -> None:
+        with self._lock:
+            self._snapshots.pop(btih, None)
+            self.removed.append(btih)
+
+    def set_limits(self, btih: str, download_limit: int, upload_limit: int) -> None:
+        return None
+
+    def save_fastresume(self, btih: str) -> bool:
+        return False
+
+    def close(self) -> None:
+        return None
+
+
+def create_engine(settings: Settings) -> TorrentEngine:
+    """优先构造真实 libtorrent 引擎；失败时返回 UnavailableEngine（不阻断应用启动）。"""
+    try:
+        return LibtorrentEngine(settings)
+    except EngineError as cause:
+        return UnavailableEngine(str(cause))

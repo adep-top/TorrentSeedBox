@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.auth import direct_base_signature, gateway_signature
 from app.config import Settings
+from app.engine import FakeTorrentEngine
 from app.main import create_app
 
 TEST_SECRET = "test-gateway-secret-0123456789"
@@ -25,8 +26,13 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture()
-def client(settings: Settings) -> TestClient:
-    with TestClient(create_app(settings)) as test_client:
+def engine(settings: Settings) -> FakeTorrentEngine:
+    return FakeTorrentEngine(settings)
+
+
+@pytest.fixture()
+def client(settings: Settings, engine: FakeTorrentEngine) -> TestClient:
+    with TestClient(create_app(settings, engine=engine)) as test_client:
         yield test_client
 
 

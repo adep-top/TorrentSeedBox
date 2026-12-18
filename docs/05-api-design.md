@@ -140,6 +140,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
+> 实现状态（2026-12-19）：S1 + M1 最小切片已实现 `/api/me`、`/healthz`、`/`（独立 HTML 最小管理页）、`/api/tasks*`、`/api/shares*`、`/api/system/stats`、公开 `/s/{token}` 与 `/s/{token}/{path}`（GET/HEAD/Range）；目录/发布/设置/WS/导入等属 S2/S3/S6 与 S4/S5 增强，尚未实现。M1 最小页面在 S2 前用磁力链接输入（`POST /api/tasks` 已预留 `game_id`）。
+
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
 ### 身份
