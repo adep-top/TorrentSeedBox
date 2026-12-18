@@ -12,7 +12,7 @@
 | C | Agent Docker 适配层 | ✅ | ❌ 假 Unix socket daemon；未连真实 Docker/socket-proxy | 真实 NAS 冒烟必测 |
 | D | 本地目录卷管理 | ✅ | ❌ 临时目录单测；未在 NAS `/vol1/adep` 实跑 | 真实 NAS 冒烟必测 |
 | E | Hub `services` 域 | ✅ | ⚠️ 单测；未下发 reconcile（后续 G 已接） | 见 D2 生命周期 |
-| F | Agent desired-current 对账器 | ✅ | ❌ 假 Docker daemon | `secretRefs`/`healthcheck` 未注入（D1/D2） |
+| F | Agent desired-current 对账器 | ✅ | ❌ 假 Docker daemon | `secretRefs` 注入已补（清债 D1 平台侧，adep `ff510a8d`）；`healthcheck` 仍透传未转 Docker（D2） |
 | G | 隧道 desired/current 闭环 | ✅ | ⚠️ Bun WSS e2e（假对账回调） | 真实 Docker 待冒烟 |
 | H | Agent 镜像/Dockerfile/Compose | ✅ | ⚠️ 真实 Docker 构建冒烟（本机）；NAS 未重建 | 含单元 R 需重建镜像 |
 | I | Agent buildx 执行器 | ✅ | ⚠️ 真实 buildx 冒烟（本机 Docker Desktop）；NAS 容器内未测 | 依赖源未验证（D9） |
@@ -24,11 +24,19 @@
 | O | service_instances / service_ports 域 | ✅ | ⚠️ 单测/e2e；实例清理未实现 | 见 04 对齐 |
 | P | 主机快照 IPv6/磁盘 + 周期上报 | ✅ | ⚠️ 本机冒烟（macOS）；NAS 真实 `/proc/net/ipv6_route` 未测 | 长期地址变化验证 D10 |
 | Q | volumes 域 | ✅ | ⚠️ WSS e2e 假 Docker；NAS 回收目录未实测 | 仅移回收目录 |
-| R | HTTP 网关 + `/ports` | ✅ | ⚠️ 真实 WSS e2e + 假上游 HTTP/SSE/WS；真实 NAS/Service 未测 | 镜像需重建；`/assets/*` 见 D1 |
+| R | HTTP 网关 + `/ports` | ✅ | ⚠️ 真实 WSS e2e + 假上游 HTTP/SSE/WS；真实 NAS/Service 未测 | 镜像需重建；`/assets/*` 与直连基地址头已实现（清债 D1b 平台侧，adep `ff510a8d`） |
 | S | BT TCP 中转 | ⏸ 实验项 | — | 2026-12-19 降级：默认关闭，移出 1c，见 10/07 |
 
 > 状态口径：**实现** = 代码与单测已落地；**真实环境验证** = 真实 Docker/NAS/WSS 链路证据。
 > `⚠️` 表示仅有本机/假实现/部分证据；`❌` 表示关键真实链路尚未验证。
+
+## 清债进展（2026-12-19，平台线 P0）
+
+- **D1 / D1b 平台侧（adep `ff510a8d`）**：
+  - Hub：`BOX_GATEWAY_SECRET_FILE` 支持（`BOX_GATEWAY_SECRET` 缺失时读文件，不可读/为空 fail loud；`.env.example` 同步）；box 网关对全部请求（含公开路由）注入 `X-Adep-Direct-Base` / `-Ts` / `-Signature`（`hex(HMAC-SHA256(secret, "direct-base\n" + BASE + "\n" + TS))`），由节点最新 IPv6 + 启用 `ipv6_direct`+`http` 端口的 `publicPort ?? containerPort` 生成，无 IPv6 或未声明直连端口时不下发；公开白名单加入 `/assets/*`、`/favicon.ico`，`isBoxPublicPath` 拒绝 `.`/`..`/反斜杠。
+  - Agent：新增 `packages/agent/src/secrets.ts`（`ADEP_GATEWAY_SECRET` 环境变量优先，`ADEP_GATEWAY_SECRET_FILE` 回落，文件不可读/为空启动 fail loud）；仅对 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 的 Service 注入同名 env；未知 ref 或缺密钥时该 Service 对账记 `failed` 且不创建容器；CLI `run`/`start` 加载密钥；compose 模板挂载 `gateway_secret`。
+  - 自验证：`pnpm vitest run server/domains/gateway/__tests__/box.test.ts server/wiring/__tests__/box-gateway.test.ts server/__tests__/config.test.ts server/__tests__/env-contract.test.ts packages/agent/src/__tests__/secrets.test.ts packages/agent/src/__tests__/reconcile.test.ts` → 6 files / 210 tests passed；`typecheck`、`lint`（0/0）、`db:check-parity`（153/153）、`validate:docs`、`validate:arch`（23 门 0 违规）、`test:contracts`、`audit:gate` 通过。全量 `pnpm run test` 1128 files passed / 11 files failed（44 tests）均为沙箱环境限制（`Broker request timed out while waiting for an IPC slot` / `cp` 受限），与本次改动无关，登记于 D4。
+  - 未完成：Service 侧签名校验（1b S1）、真实 NAS 容器注入冒烟（D3）、M1 分享页浏览器验证（1b S1）；D2/D3/D9 未开始。
 
 ## 单元记录原文（自 07-roadmap v2 迁入）
 

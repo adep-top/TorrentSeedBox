@@ -67,7 +67,7 @@ secrets:
 
 > 不要新增占用 80/443 的 Caddy/nginx 容器：主机 80/443 已由 1Panel OpenResty 占用，且阿里云可用内存约 656 MiB。现有 adep 部署已挂载 `/var/run/docker.sock`，扩展 Hub 时保持最小权限与内存预算；若扩展后 OOM，优先清理 Docker 无用镜像或停掉空闲的 `adep-pool` 容器，仍不足再升配。
 >
-> **网关共享密钥（清债 D1）**：Phase 1a 用 `BOX_GATEWAY_SECRET`（Hub）与 `ADEP_GATEWAY_SECRET`（Agent，注入到 Service 容器）同一值；支持环境变量或 secret 文件，未配置/过短（≥16 字符）时 Hub 返回 503 `BOX_GATEWAY_SECRET_MISSING`、Agent 启动 fail loud。不按 Service 生成/轮换（Phase 2），密钥不进日志/仓库/文档。
+> **网关共享密钥（清债 D1）**：Phase 1a 用 `BOX_GATEWAY_SECRET`（Hub）与 `ADEP_GATEWAY_SECRET`（Agent，注入到 Service 容器）同一值；支持环境变量或 secret 文件（`BOX_GATEWAY_SECRET_FILE` / `ADEP_GATEWAY_SECRET_FILE`）。Hub 已配置 `BOX_GATEWAY_SERVICE` 但缺密钥或密钥短于 16 字符时配置校验 fail loud（运行时缺密钥返回 503 `BOX_GATEWAY_SECRET_MISSING`）；Agent 配置了 secret 文件但不可读/为空时启动 fail loud，Service 声明 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 而 Agent 未配置密钥时该 Service 对账失败并记错误（不创建容器）。不按 Service 生成/轮换（Phase 2），密钥不进日志/仓库/文档。
 
 OpenResty 路由示意（在 1Panel 站点配置中新增/复用 vhost；`box.adep.top` 使用 `adep.top` 证书（ssl id=3，覆盖 `*.adep.top`）；`adep.jajabjbj.top` 已作为旧域下线，活动 conf 缺失属预期，如需保留旧域须单独加 301）：
 
@@ -158,7 +158,7 @@ secrets:
 
 - 容器入口为 `adep-agent start`：首次启动无状态文件时读取令牌文件调 Hub 注册并保存 `/adep/agent/state.json`（0600，含长期节点密钥，不写日志/仓库），随后进入出站 WSS 隧道并执行期望状态对账；重启复用状态文件，不再重复加入。宿主机 `/vol1/adep` 需对容器 uid 10001 可写。
 - 镜像内置 Node 22、`docker` CLI 28.5.2 与 `buildx` 0.29.1（供 build 流在容器内构建 Service 镜像）。
-- **密钥注入（清债 D1）**：`ADEP_GATEWAY_SECRET`（或 `ADEP_GATEWAY_SECRET_FILE`）缺失时 Agent 启动 fail loud；Agent 仅在 Service 的 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时把值注入容器环境变量，并允许该白名单名通过敏感 env 校验；不按 Service 生成/轮换（Phase 2）。
+- **密钥注入（清债 D1）**：Agent 支持 `ADEP_GATEWAY_SECRET`（环境变量优先）或 `ADEP_GATEWAY_SECRET_FILE`；配置了 secret 文件但不可读/为空时 Agent 启动 fail loud；Service 声明 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 而 Agent 未配置密钥时该 Service 对账失败并记错误（不创建容器）。Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时把值注入容器环境变量，并允许该白名单名通过敏感 env 校验；不按 Service 生成/轮换（Phase 2）。
 - **镜像重建（清债 D3）**：Agent 镜像自单元 H 后未重建，1b 联调前必须用当前源码重建并 `docker load` 到 NAS，否则缺失 `secretRefs` 注入、健康检查等修复；`packages/agent/deploy/` 模板与 compose 需同步更新。
 - **NAS 构建依赖（清债 D9）**：Service 镜像（Python 3.11 + libtorrent + Vue 构建产物）在 NAS 上构建前，先实测 apt/pip/npm 镜像与 `libtorrent` 轮子/编译可用性；若不稳定，回退为在开发机预构建基础镜像（含 libtorrent 与 Node 构建阶段产物）后推到本地 registry 或 `docker load`，NAS 只做薄层构建。不把未经实测的 Dockerfile 写入计划为"已可构建"。
 
