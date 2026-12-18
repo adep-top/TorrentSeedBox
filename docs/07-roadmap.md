@@ -35,7 +35,7 @@
 | F | Agent desired-current 对账器 | ✅ | ❌ 假 daemon | D1/D2/D3 |
 | G | 隧道 desired/current 闭环 | ✅ | ⚠️ WSS e2e（假对账回调） | D3 |
 | H | Agent 镜像/Dockerfile/Compose | ✅ | ⚠️ 本机 Docker 构建冒烟；NAS 未重建 | D3 |
-| I | Agent buildx 执行器 | ✅ | ⚠️ 本机 buildx 冒烟；NAS 容器内未测 | D3/D9 |
+| I | Agent buildx 执行器 | ✅ | ⚠️ 本机 buildx 冒烟；NAS 容器内未测 | D3 |
 | J | 隧道多路复用流协议 | ✅ | ⚠️ WSS e2e；无流控 | D6 |
 | K | Hub `builds` 域 | ✅ | ⚠️ 单测/契约 | D4 |
 | L | 构建调度/执行链路 | ✅ | ⚠️ e2e 假 executor | D3/D9 |
@@ -52,7 +52,7 @@
 2. **D1b 公开分享页资源**：M1 分享页用独立 HTML；若走 SPA 则 `/assets/*` 进公开白名单。（网关白名单与直连基地址头已完成 adep `ff510a8d`；M1 页面渲染在 S1）
 3. **D2 healthcheck + 生命周期**：Agent 本地 HTTP 探活（不转 Docker `HEALTHCHECK`）+ `stop/restart/delete` Service API 与 desired 对账联动（delete 软删保留 Volume）。（2026-12-19 平台侧完成 adep `4d59ef9e`；真实 NAS 冒烟在 D3）
 4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、buildx、卷删除回收全链路实测。
-5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。
+5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。（2026-12-19 NAS 实测完成：基础镜像 `python:3.11-slim-bookworm` + 清华 pip 装 `libtorrent==2.1.3` + npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 冒烟 16s，见 13/12）
 
 **1a 收尾（1c 前，P1）**：D4 构建与全量门禁（nitro build、全量 test、覆盖率）；D5 PG 契约按 ADR-0038 冻结豁免并记录；D6 流控/背压记录；D10 IPv6 地址变化长期验证；D11 最小 CLI `adep services deploy/logs`（控制台面板可后置）。
 

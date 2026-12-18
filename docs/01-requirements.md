@@ -115,7 +115,7 @@ TorrentShopNX 使用公开目录数据库分发游戏磁力链接，客户端直
 | 公网入口 | 管理/元数据/目录：`https://adep.<域名>` 与 `https://box.<域名>` 由现有 1Panel OpenResty 反代到现有 `/opt/adep` 的 Hub（不新增 Caddy）；管理 API 必须经 Hub 网关；目录发布默认同域 `https://box.<域名>/catalog/...`（首次整包约 48 s，304 后流量小） |
 | HTTP 分享与数据路径 | **稳定分享页 URL**：`https://box.<域名>/s/{token}`（Hub 域名）；**直连 URL 动态**：Hub 按节点最新 IPv6 生成 `http://[IPv6]:18080/s/...`（宿主 18080→容器 8080）并通过 `X-Adep-Direct-Base` 注入；直连 18080 用相对链接；接受明文 HTTP 与旧直连链接随地址变化失效；`share.hub_proxy_enabled=false` 默认关闭（阿里云出方向仅 ~3.6 Mbps）；目录源可经 Hub 或 IPv6 直连 |
 | BT 连通策略 | IPv6 直连优先（Phase 0 已通过，默认 `ipv6_direct=true`，NAS 发布 6881 TCP/UDP；需动态 IPv6 防火墙 + Agent 上报地址）+ 出站做种；**阿里云 16881 TCP 中转降级为实验项**（默认关闭、移出 Phase 1 验收；安全组已放行但 Phase 1 不监听；Phase 2 先补 IPv4 peer 发现机制再评估）；BT UDP 中转 Phase 2；**IPv4-only 用户无 HTTP 分享兜底、无 BT 入站兜底** |
-| 镜像构建与源码 | Service 源码放本仓 `service/`；构建上下文由 adep CLI/脚本打包 tar 调 Hub build API；Service 镜像由 adep-agent 本地 buildx 构建（经宿主机 Docker sock，NAS 实测 0.85 s、amd64），Hub 不构建 Service 镜像；NAS 构建依赖源先实测（D9），失败切预构建基础镜像 |
+| 镜像构建与源码 | Service 源码放本仓 `service/`；构建上下文由 adep CLI/脚本打包 tar 调 Hub build API；Service 镜像由 adep-agent 本地 buildx 构建（经宿主机 Docker sock，NAS 实测 0.85 s、amd64），Hub 不构建 Service 镜像；NAS 构建依赖源已实测（D9，2026-12-19：`python:3.11-slim-bookworm` + 清华 pip `libtorrent==2.1.3` 轮子 + npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 16s；见 02/06/13），预构建基础镜像兜底保留备选 |
 | 默认目录语言与上游 | 仅 `zh_hans`；**Phase 1 主源为已就绪的 Gitea 镜像 `a/switch-game-collection`**（`zh_hans`，NAS 整包 0.23 s）；仍支持 `local_file`/多上游；官方 GitHub raw 在 NAS 实测不可用，仅保留为可选 |
 | 发布语言与路径 | v1 仅发布 `zh_hans`：`/catalog/zh_hans/ZH_Hans_catalog.json` 与同目录 `catalog_diff.json` |
 | 运行目录 | NAS 宿主机 `/vol1/adep/`（Agent 数据根，可配；实测可用 ~395 GB）；TorrentSeedBox Volume 挂载到容器 `/var/lib/torrentseedbox`（内含 `config/`、`data/`、`cache/`、`exports/`）；阿里云不落业务数据 |

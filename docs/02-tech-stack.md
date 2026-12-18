@@ -58,7 +58,7 @@
 
 - Hub：复用阿里云现有 `/opt/adep`（`adep-app`，`127.0.0.1:3000` + 1Panel OpenResty 80/443；不新起 Caddy；Phase 1 不启用 relay 监听）；安全组 80/443 已通、`16881/tcp` 已放行并实测可达（**实验项默认关闭，Phase 1 不监听**）；available 内存 ~656 MiB、根盘可用 ~9.2 GB，扩展需控制内存；域名沿用现有 `adep.<域名>`/`box.<域名>`；两张证书（`*.jajabjbj.top`、`adep.top`/`*.adep.top`）均已续期至 2027-03-18 并外部验证；服务域名定为 `box.adep.top`（已解析到 Hub，`*.adep.top` 覆盖）。上游 `zh_hans` 主源使用自建 Gitea 镜像，仍支持 `local_file`/多上游。
 - Agent：NAS 上 Docker Compose（`adep-agent` + 可选 `docker-socket-proxy`），宿主机目录 `/vol1/adep` 挂到 Agent；一次性加入令牌注册；NAS 为 amd64、Debian 12、Docker 28.5.2 / buildx 0.29.1；宿主机需配合路由器动态 IPv6 放行（Phase 1 提供脚本）。**镜像需重建含 1a 单元 R（http 流）**。
-- Service 源码与镜像：源码落本仓 `service/`（FastAPI + libtorrent + Vue 3）；构建上下文由 adep CLI/脚本打包 tar 调 Hub `POST /api/v1/projects/:projectId/builds`；由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动；基础镜像本地已有 `python:3.11-slim-bookworm` 等。**NAS 的 apt/pip/npm 镜像与 `python-libtorrent` 可用性先实测（D9）**，失败则切「Mac/CI 预构建基础镜像 `docker load` 到 NAS」兜底。
+- Service 源码与镜像：源码落本仓 `service/`（FastAPI + libtorrent + Vue 3）；构建上下文由 adep CLI/脚本打包 tar 调 Hub `POST /api/v1/projects/:projectId/builds`；由 Agent 在 NAS 上 buildx 构建（Phase 0 冒烟 0.85 s，`linux/amd64`）；标签 `adep/<project>-<service>:<releaseId>`，固定在本机启动。**D9 实测结论（2026-12-19，见 13/12）**：基础镜像 `python:3.11-slim-bookworm`（NAS 本地已有），apt 默认源可用，pip 固定清华源 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`（阿里云备用；默认 PyPI 的 `files.pythonhosted.org` 下载轮子超时），`libtorrent==2.1.3` manylinux x86_64 轮子可装且 `lt.session()` 可用，npm 用 npmmirror，前端 builder 用本地已有 `oven/bun:1.3.14-alpine`（构建阶段拉 npm）；临时两阶段 Dockerfile buildx 构建成功（16s），不需预构建基础镜像兜底。
 - 开发环境：Mac mini 可用于写代码、跑单测与本地构建；Phase 0 已完成（2026-12-18，结论「调整后 Go」）；不作为生产数据面。
 
 ## 候选方案对比（数据面 BT 引擎）

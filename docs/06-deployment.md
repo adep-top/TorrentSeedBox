@@ -10,7 +10,7 @@
 | 公网入口 | `https://adep.top`（控制台，已代理 `127.0.0.1:3000`）与 `https://box.adep.top`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行；`16881/tcp` 历史已放行并实测可达，但 BT 中转已降级为**默认关闭的实验项**（不在默认 compose 中监听，仅保留开关）；两张通配证书均已于 2026-12-18 续期成功（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 **2027-03-18** 并外部验证；**服务域名定为 `https://box.adep.top`**（已解析到 Hub，由 `*.adep.top` 覆盖；`box.jajabjbj.top` 现解析到家庭 IPv4，不可用，需删除或改指向 Hub） |
 | BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**；Agent 心跳周期采集默认路由接口全局 IPv6 上报已实现，节点 IPv6 变化记 `ipv6_changed` 事件）；阿里云固定 TCP 中转降级为**默认关闭的实验项**（`16881/tcp`、`max_kbps=1024`、`monthly_budget_gb=100`，不属 Phase 1 验收）；UDP 中转 Phase 2；**IPv4-only 用户接受仅出站做种**（无 HTTP 分享兜底、无 BT 入站兜底） |
 | 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头（Phase 1a 共享密钥 `BOX_GATEWAY_SECRET` = `ADEP_GATEWAY_SECRET`） |
-| 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s）；**构建上下文由 adep CLI/脚本打包成 tar 提交到 Hub 构建 API**，不依赖 Hub 拉取源码；**D9：先实测 NAS 上 apt/pip/npm 镜像与 libtorrent 可用性再定 Dockerfile，失败回退预构建基础镜像** |
+| 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s）；**构建上下文由 adep CLI/脚本打包成 tar 提交到 Hub 构建 API**，不依赖 Hub 拉取源码；**D9 已实测（2026-12-19）：NAS 基础镜像 `python:3.11-slim-bookworm` + 清华 pip（libtorrent 2.1.3 轮子 2–4s 可装可 import）+ npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 构建 16s 成功，不需预构建基础镜像兜底** |
 | 磁盘保护 | Volume 剩余低于 `50 GB` 暂停新任务并提示，不自动删数据 |
 | 开发机 | Mac mini（arm64）仅用于开发、单测与 Phase 0 测试；不再作为生产主节点 |
 | Hub 资源约束 | 阿里云 2 vCPU / 1870 MiB RAM，available 约 656 MiB（现有 `adep-app` RSS ~302 MiB、17 个容器含 8 个空闲 `adep-pool` 约 100 MiB），根盘可用约 9.2 GB；扩展须复用现有进程与 OpenResty，不新增独立 DB/Caddy 容器；详见 `11-phase0-validation.md` |
@@ -160,7 +160,7 @@ secrets:
 - 镜像内置 Node 22、`docker` CLI 28.5.2 与 `buildx` 0.29.1（供 build 流在容器内构建 Service 镜像）。
 - **密钥注入（清债 D1）**：Agent 支持 `ADEP_GATEWAY_SECRET`（环境变量优先）或 `ADEP_GATEWAY_SECRET_FILE`；配置了 secret 文件但不可读/为空时 Agent 启动 fail loud；Service 声明 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 而 Agent 未配置密钥时该 Service 对账失败并记错误（不创建容器）。Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时把值注入容器环境变量，并允许该白名单名通过敏感 env 校验；不按 Service 生成/轮换（Phase 2）。
 - **镜像重建（清债 D3）**：Agent 镜像自单元 H 后未重建，1b 联调前必须用当前源码重建并 `docker load` 到 NAS，否则缺失 `secretRefs` 注入、健康检查等修复；`packages/agent/deploy/` 模板与 compose 需同步更新。
-- **NAS 构建依赖（清债 D9）**：Service 镜像（Python 3.11 + libtorrent + Vue 构建产物）在 NAS 上构建前，先实测 apt/pip/npm 镜像与 `libtorrent` 轮子/编译可用性；若不稳定，回退为在开发机预构建基础镜像（含 libtorrent 与 Node 构建阶段产物）后推到本地 registry 或 `docker load`，NAS 只做薄层构建。不把未经实测的 Dockerfile 写入计划为"已可构建"。
+- **NAS 构建依赖（清债 D9，2026-12-19 实测 done）**：Service 镜像基础 `python:3.11-slim-bookworm`（本地已有）+ apt 默认源 + 清华 pip 源（`PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`，阿里云备用；`libtorrent==2.1.3` manylinux 轮子可装可 import）+ npmmirror（npm）+ `oven/bun:1.3.14-alpine`（本地已有，前端 builder）；两阶段 buildx 冒烟 16s 成功。默认 PyPI 的 `files.pythonhosted.org` 在 NAS 上超时，不可用于 Dockerfile；预构建基础镜像兜底保留备选但不启用。
 
 - `adep-net` 是共享 bridge 网络：Agent 容器与 Agent 创建的 TorrentSeedBox 容器都接入该网络，Agent 按容器名访问 Service 的 8080 端口；默认不向宿主机/LAN 暴露 8080。
 - Agent 镜像获取：Phase 1 可先在开发机/CI 构建后通过 NAS 本机 `docker load` 导入（镜像 `adep-agent:local`），或放私有 registry/GHCR；镜像本身较小，不占阿里云磁盘。

@@ -42,7 +42,15 @@
   - Hub：`services` 域新增 `stopService`（未部署 409 `SERVICES_NOT_DEPLOYED`；已 `stopped` 幂等返回；`desiredRevision+1`；`stop_requested` 事件）、`restartService`（`status='deploying'` + `restart_requested`，期望态 `restartRequested=true` 触发 Agent 重启）、`deleteService`（软删 `deletedAt` + `status='stopped'` + `delete_requested`）；`findServiceOrThrow` / `listServices` 隐藏软删行；`declareService` 同名复活软删行（清 `deletedAt`/`currentReleaseId`，`status='draft'`，`created=true`）；`buildDesiredState` 跳过软删行并输出 `desiredState`（`stopped` → `'stopped'`，否则 `running`）与 `restartRequested`（`status='deploying'`）；`applyReportedState` 忽略软删行、映射 `unhealthy`，进入 `unhealthy` 记 `health_check_failed`、`unhealthy → running` 记 `health_recovered` 事件；隧道 `current_state` 状态白名单加入 `unhealthy`；路由新增 `POST .../stop`、`POST .../restart`、`DELETE .../services/:name`（manage 权限），`docs:endpoints` 重新生成 `rest.md`。
   - 自验证：`pnpm vitest run packages/agent/src/__tests__/health.test.ts packages/agent/src/__tests__/tunnel-client.test.ts packages/agent/src/__tests__/reconcile.test.ts packages/agent/src/__tests__/secrets.test.ts server/domains/services/__tests__/services.test.ts server/domains/nodes/__tests__ server/wiring/__tests__/box-gateway.test.ts` → 9 files / 142 tests passed；改动 server 文件覆盖率 `service.ts` 90.08% lines / 81.1% branches、`routes.ts` 91.91% / 80%、`tunnel.ts` 94.92% / 89.21%；`typecheck`、`lint`（0/0）、`db:check-parity`（153/153）、`validate:docs`、`validate:arch`（23 门 0 违规）、`test:contracts`、`audit:gate` 通过。全量 `test` / `build` / `test:e2e` / `test:mutation` 未跑（D4 跟踪）。
   - 未完成：真实 NAS 冒烟（D3）；`healthcheck` 走 Agent 本地探活而非 Docker `HEALTHCHECK`，`rpc` 流仍未实现（探活/重启/停止走 desired 对账）；健康检查失败后的按策略自动重启未实现（重启由 Hub `restart` 触发）。
-- 未开始：D3 / D9。
+- **D9 NAS 构建依赖源（2026-12-19 实测，done）**：
+  - 环境：NAS `NAS-01`（x86_64/amd64，Docker 28.5.2、buildx 0.29.1），镜像 `python:3.11-slim-bookworm`、`oven/bun:1.3.14-alpine` 本地已有。
+  - 可达性：容器内 `https://deb.debian.org/debian/` 200/0.42s、`https://mirrors.aliyun.com/debian/` 200/0.19s、`https://pypi.org/simple/libtorrent/` 200/0.4s、`https://pypi.tuna.tsinghua.edu.cn/simple/libtorrent/` 200/0.17s、`https://mirrors.aliyun.com/pypi/simple/libtorrent/` 200/0.5s、`https://registry.npmjs.org/vue` 200/0.53s、`https://registry.npmmirror.com/vue` 200/0.26s。
+  - apt：`python:3.11-slim-bookworm` 内 `apt-get update -qq && apt-get install -y -qq --no-install-recommends jq` 3s 成功（`jq-1.6`）。
+  - pip/libtorrent：默认 PyPI 源 `pip download --only-binary=:all: libtorrent` 49s 报 `ReadTimeoutError: files.pythonhosted.org Read timed out` 无产物；清华源 2s、阿里云源 3s 下载 `libtorrent-2.1.3-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl`（8.0 MB）；清华源 `pip install libtorrent==2.1.3 fastapi uvicorn` 4s 后 `import libtorrent as lt, fastapi, uvicorn; lt.session()` 成功（libtorrent 2.1.3.0 / fastapi 0.168.3 / uvicorn 0.58.0）。
+  - npm：NAS 主机 `npm view vue version` npmjs 1.56s、npmmirror 0.27s，均返回 `3.5.48`。
+  - 构建冒烟：临时两阶段 Dockerfile（svc：`python:3.11-slim-bookworm` + `apt-get` + `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` 安装 `libtorrent==2.1.3 fastapi uvicorn`；fe：`oven/bun:1.3.14-alpine` + `bun install vue ^3.5.0`）`docker buildx build --load` 两阶段均成功，合计 16s；测试镜像与临时目录已删除。
+  - 结论：Service Dockerfile 基础镜像 `python:3.11-slim-bookworm`，pip 固定清华源（阿里云备用），npm 用 npmmirror，前端 builder 用本地已有 `oven/bun:1.3.14-alpine`，无需预构建基础镜像兜底。未验证：TSB 完整依赖集与真实 Service 镜像构建（S1/S4/S6 落地时随 1b 验证）。
+- 未开始：D3。
 
 ## 单元记录原文（自 07-roadmap v2 迁入）
 
