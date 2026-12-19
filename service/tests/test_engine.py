@@ -226,6 +226,7 @@ class _SeedSession:
 
 def test_add_sets_seed_mode_flag_when_requested(tmp_path: Any) -> None:
     import threading
+    import time
 
     btih = "a" * 40
     engine = object.__new__(LibtorrentEngine)
@@ -234,10 +235,78 @@ def test_add_sets_seed_mode_flag_when_requested(tmp_path: Any) -> None:
     engine._lt = _SeedLt
     engine._session = _SeedSession()
     engine._state_dir = tmp_path
+    engine._kick_state = {}
     save_path = tmp_path / "data" / btih
+    before = time.monotonic()
     engine.add(btih, f"magnet:?xt=urn:btih:{btih}", save_path, seed_mode=True)
     params = engine._session.params
     assert params is not None
     assert params.flags == 2 | 8
     assert params.save_path == str(save_path)
     assert btih in engine._handles
+    # 新增任务应安排首次 DHT 补发（延迟约 2.5s）。
+    assert before + 2.0 < engine._kick_state[btih] <= time.monotonic() + 2.6
+
+
+class _KickStatus:
+    def __init__(self, **values: Any) -> None:
+        self.paused = False
+        self.is_seeding = False
+        self.has_metadata = False
+        self.progress = 0.0
+        self.num_peers = 0
+        for key, value in values.items():
+            setattr(self, key, value)
+
+
+class _KickHandle:
+    def __init__(self, status: _KickStatus) -> None:
+        self._status = status
+        self.forced = 0
+
+    def status(self) -> _KickStatus:
+        return self._status
+
+    def force_dht_announce(self) -> None:
+        self.forced += 1
+
+
+def _engine_for_kick(handles: dict[str, _KickHandle], due: dict[str, float]) -> LibtorrentEngine:
+    import threading
+
+    engine = object.__new__(LibtorrentEngine)
+    engine._lock = threading.RLock()
+    engine._handles = dict(handles)
+    engine._kick_state = dict(due)
+    return engine
+
+
+def test_kick_forces_dht_announce_for_missing_metadata_and_respects_due() -> None:
+    handle = _KickHandle(_KickStatus())
+    engine = _engine_for_kick({"h1": handle}, {"h1": 100.0})
+    assert engine._kick_announces(now=99.0) == 0
+    assert handle.forced == 0
+    assert engine._kick_announces(now=100.0) == 1
+    assert handle.forced == 1
+    assert engine._kick_state["h1"] == 100.0 + 15.0
+    # 未到下次时间不再补发
+    assert engine._kick_announces(now=110.0) == 0
+    assert handle.forced == 1
+
+
+def test_kick_skips_paused_seeding_and_kicks_stalled_without_peers() -> None:
+    paused = _KickHandle(_KickStatus(paused=True))
+    seeding = _KickHandle(_KickStatus(is_seeding=True, has_metadata=True, progress=1.0))
+    with_peers = _KickHandle(_KickStatus(has_metadata=True, progress=0.5, num_peers=2))
+    stalled = _KickHandle(_KickStatus(has_metadata=True, progress=0.5, num_peers=0))
+    engine = _engine_for_kick(
+        {"p": paused, "s": seeding, "w": with_peers, "t": stalled},
+        {"p": 0.0, "s": 0.0, "w": 0.0, "t": 0.0},
+    )
+    assert engine._kick_announces(now=50.0) == 1
+    assert paused.forced == 0
+    assert seeding.forced == 0
+    assert with_peers.forced == 0
+    assert stalled.forced == 1
+    assert engine._kick_state["t"] == 50.0 + 30.0
+    assert engine._kick_state["w"] == 50.0 + 30.0

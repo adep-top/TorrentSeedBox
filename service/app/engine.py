@@ -86,6 +86,23 @@ def _atomic_write(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
+# DHT 补发（force_dht_announce）节奏：libtorrent 2.x 中，若 torrent 在会话创建瞬间（DHT 尚未启动）添加，
+# 或在磁力 tracker 不可达时首次 DHT 查找失败，下一次自动 DHT announce 会被推迟到 dht_announce_interval
+# （默认 15 分钟）甚至更久，表现为「获取元数据」进度长时间不动。由后台线程按下面的节奏主动补发。
+_KICK_FIRST_DELAY = 2.5      # 首次补发延迟（等会话的 DHT 启动完成，过早调用会被忽略）
+_KICK_METADATA_INTERVAL = 15.0  # 尚未拿到元数据时的补发间隔
+_KICK_STALLED_INTERVAL = 30.0   # 已拿元数据但无 peer 且未完成时的补发间隔
+
+_DHT_BOOTSTRAP_NODES = ",".join(
+    [
+        "router.bittorrent.com:6881",
+        "router.utorrent.com:6881",
+        "dht.transmissionbt.com:6881",
+        "dht.libtorrent.org:25401",
+    ]
+)
+
+
 class LibtorrentEngine:
     """libtorrent 2.x 真实引擎（延迟导入；容器内由 requirements 安装 libtorrent==2.1.3）。"""
 
@@ -101,7 +118,13 @@ class LibtorrentEngine:
         self._lock = threading.RLock()
         self._handles: dict[str, Any] = {}
         self._state_dir = settings.state_dir
+        self._kick_state: dict[str, float] = {}
+        self._stop_event = threading.Event()
         self._session = self._create_session()
+        self._kicker = threading.Thread(
+            target=self._announce_loop, name="tsb-dht-kicker", daemon=True
+        )
+        self._kicker.start()
 
     def _create_session(self) -> Any:
         conn = connect(self._settings.db_path)
@@ -121,6 +144,7 @@ class LibtorrentEngine:
             "enable_lsd": lsd,
             "enable_upnp": upnp,
             "enable_natpmp": upnp,
+            "dht_bootstrap_nodes": _DHT_BOOTSTRAP_NODES,
             "download_rate_limit": max(0, dl_limit),
             "upload_rate_limit": max(0, ul_limit),
             "alert_mask": 0,
@@ -211,6 +235,60 @@ class LibtorrentEngine:
                     pass
             self._apply_limits(handle, download_limit, upload_limit)
             self._handles[btih] = handle
+            kick_state = getattr(self, "_kick_state", None)
+            if kick_state is not None:
+                kick_state[btih] = time.monotonic() + _KICK_FIRST_DELAY
+
+    def _force_dht_announce(self, handle: Any) -> None:
+        method = getattr(handle, "force_dht_announce", None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                pass
+
+    def _kick_announces(self, now: float | None = None) -> int:
+        """对仍缺元数据 / 已停滞无 peer 的未暂停任务补发一次 DHT announce；返回补发次数。"""
+        current = time.monotonic() if now is None else now
+        kicked = 0
+        with self._lock:
+            items = list(self._handles.items())
+        for btih, handle in items:
+            due = self._kick_state.get(btih)
+            if due is None or current < due:
+                continue
+            try:
+                status = handle.status()
+            except Exception:
+                self._kick_state[btih] = current + _KICK_METADATA_INTERVAL
+                continue
+            if bool(getattr(status, "paused", False)) or bool(getattr(status, "is_seeding", False)):
+                self._kick_state[btih] = current + _KICK_STALLED_INTERVAL
+                continue
+            has_metadata = bool(getattr(status, "has_metadata", False))
+            if has_metadata:
+                try:
+                    progress = float(getattr(status, "progress", 0.0) or 0.0)
+                    peers = int(getattr(status, "num_peers", 0) or 0)
+                except (TypeError, ValueError):
+                    progress, peers = 0.0, 0
+                if progress >= 1.0 or peers > 0:
+                    self._kick_state[btih] = current + _KICK_STALLED_INTERVAL
+                    continue
+                interval = _KICK_STALLED_INTERVAL
+            else:
+                interval = _KICK_METADATA_INTERVAL
+            self._force_dht_announce(handle)
+            self._kick_state[btih] = current + interval
+            kicked += 1
+        return kicked
+
+    def _announce_loop(self) -> None:
+        while not self._stop_event.wait(1.0):
+            try:
+                self._kick_announces()
+            except Exception:
+                pass
 
     def _files_locked(self, handle: Any) -> list[TorrentFile]:
         try:
@@ -379,6 +457,9 @@ class LibtorrentEngine:
     def remove(self, btih: str) -> None:
         with self._lock:
             handle = self._handles.pop(btih, None)
+            kick_state = getattr(self, "_kick_state", None)
+            if kick_state is not None:
+                kick_state.pop(btih, None)
             if handle is not None:
                 try:
                     self._session.remove_torrent(handle)
@@ -500,10 +581,19 @@ class LibtorrentEngine:
                 return False
 
     def close(self) -> None:
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        kicker = getattr(self, "_kicker", None)
+        if kicker is not None and kicker.is_alive():
+            kicker.join(timeout=2.0)
         with self._lock:
             for btih in list(self._handles):
                 self.save_fastresume(btih)
             self._handles.clear()
+            kick_state = getattr(self, "_kick_state", None)
+            if kick_state is not None:
+                kick_state.clear()
 
 
 class UnavailableEngine:
