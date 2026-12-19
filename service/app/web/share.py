@@ -1,16 +1,17 @@
 """独立页面（M1 最小 Web + 分享页；不依赖 SPA `/assets/*`，直连 18080 与 Hub 网关都能渲染）。
 
 - 首页 `/`：最小管理页（输入磁力创建任务、进度轮询、暂停/恢复/重校验/删除、创建/撤销分享）；
-- 分享页 `/s/{token}`：任务标题/进度、文件列表与下载链接；`X-Adep-Direct-Base` 仅在短签名
-  校验通过时生效（见 app/auth.py），否则回退 Hub 相对链接，绝不信任客户端伪造基地址；
-  直连 18080 无网关头时同样使用相对链接。所有动态值经 HTML 转义。
+- 分享页 `/s/{token}`：任务标题/进度、文件列表与下载链接；下载链接一律使用相对路径，
+  跟随当前访问地址：经域名（IPv4，Hub 网关）访问走 Hub 转发，经 IPv6 直连地址访问走 IPv6
+  直连。不再使用 Hub 注入的 `X-Adep-Direct-Base`（否则域名页面链接会被改写成 IPv6 字面量）。
+  所有动态值经 HTML 转义。
 """
 
 from __future__ import annotations
 
 import html
 from typing import Any, Mapping
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 _TOKEN_PATH_SAFE = "-_"
 
@@ -306,26 +307,24 @@ def _format_bytes(value: int) -> str:
     return f"{amount:.0f} TiB"
 
 
-def _link(token: str, path: str, direct_base: str | None) -> str:
+def _link(token: str, path: str) -> str:
     safe_token = quote(token, safe=_TOKEN_PATH_SAFE)
     quoted_path = "/".join(quote(part, safe="") for part in path.split("/"))
-    if direct_base is not None:
-        return f"{direct_base}/s/{safe_token}/{quoted_path}"
     return f"/s/{safe_token}/{quoted_path}"
 
 
-def render_share_page(token: str, direct_base: str | None, context: Mapping[str, Any] | None = None) -> str:
-    """渲染分享页：上下文包含任务状态与文件列表；有效 `direct_base` 时输出直连链接。"""
+def render_share_page(
+    token: str, context: Mapping[str, Any] | None = None
+) -> str:
+    """渲染分享页：上下文包含任务状态与文件列表；下载链接使用相对路径跟随当前访问地址。"""
     context = context or {}
     safe_token = quote(token, safe=_TOKEN_PATH_SAFE)
-    if direct_base is not None:
-        root_href = f"{direct_base}/s/{safe_token}"
-        link_mode = "direct"
-        hint = "当前通过 Hub 注入的节点 IPv6 直连基地址生成下载入口。"
-    else:
-        root_href = f"/s/{safe_token}"
-        link_mode = "relative"
-        hint = "未取得有效直连基地址，使用 Hub 相对链接。"
+    root_href = f"/s/{safe_token}"
+    link_mode = "relative"
+    hint = (
+        "下载链接跟随当前访问地址：经域名（IPv4）访问走 Hub 转发，"
+        "经 IPv6 直连地址访问走 IPv6 直连。"
+    )
     escaped_root = html.escape(root_href, quote=True)
     escaped_token = html.escape(token)
     title = html.escape(f"分享 {token}")
@@ -379,7 +378,7 @@ def render_share_page(token: str, direct_base: str | None, context: Mapping[str,
             raw_path = str(item.get("path") or "")
             if raw_path == "":
                 continue
-            href = html.escape(_link(token, raw_path, direct_base), quote=True)
+            href = html.escape(_link(token, raw_path), quote=True)
             label = html.escape(raw_path)
             size_text = html.escape(_format_bytes(int(item.get("size") or 0)))
             rows.append(
@@ -400,17 +399,3 @@ def render_share_page(token: str, direct_base: str | None, context: Mapping[str,
             parts.append('<p id="share-files-empty" class="muted">暂无可下载文件（可能尚未下载或数据已删除）。</p>')
     return _page(title, "\n".join(parts))
 
-
-def safe_direct_base_for_page(direct_base: str | None) -> str | None:
-    """防御性检查：基地址只接受 http(s) 绝对 URL 且无路径（由 auth.normalize_direct_base 保证）。"""
-    if direct_base is None:
-        return None
-    try:
-        parts = urlsplit(direct_base)
-    except ValueError:
-        return None
-    if parts.scheme not in ("http", "https") or parts.netloc == "":
-        return None
-    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username:
-        return None
-    return direct_base.rstrip("/")

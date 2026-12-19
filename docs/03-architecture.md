@@ -38,7 +38,7 @@
 └────────────────────────────────────────┘
 ```
 
-管理请求始终经 Hub 网关（`https://box.<域名>`）完成鉴权并注入签名头；公开只读路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录（不注入身份头，但注入 `X-Adep-Direct-Base` + 短签名头）。IPv6 直连只面向公开路由与 BT 端口（宿主 HTTP `18080`、BT `6881 tcp/udp`），`/api/*` 无 Hub 签名时由 Service 拒绝。**大文件分享不走 Hub 代理**（阿里云出方向实测 ~3.6 Mbps）：稳定分享页 URL 走 `https://box.<域名>/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入；直连 18080 使用相对链接；接受明文 HTTP 与旧直连链接随地址变化失效。
+管理请求始终经 Hub 网关（`https://box.<域名>`）完成鉴权并注入签名头；公开只读路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录（不注入身份头，但注入 `X-Adep-Direct-Base` + 短签名头）。IPv6 直连只面向公开路由与 BT 端口（宿主 HTTP `18080`、BT `6881 tcp/udp`），`/api/*` 无 Hub 签名时由 Service 拒绝。**大文件分享不走 Hub 代理**（阿里云出方向实测 ~3.6 Mbps）：稳定分享页 URL 走 `https://box.<域名>/s/{token}`，`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入（用于 API/直连入口展示）；**分享页内下载链接一律用相对路径跟随当前访问地址**（域名访问走 Hub 转发/IPv4，`http://[IPv6]:18080` 直连访问走 IPv6），不再用注入的直连基地址改写页面链接（2026-12-19 r20）；接受明文 HTTP 与旧直连链接随地址变化失效。
 
 ## 模块划分
 
@@ -100,12 +100,12 @@
 1. 浏览器访问 `https://adep.<域名>`（Hub 控制台）登录；访问 `https://box.<域名>`（TorrentSeedBox）时由 Hub 网关检查登录会话/OIDC。
 2. 网关剥离客户端自带的 `X-Adep-*` 头，校验登录后注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature`（HMAC-SHA256）。**Phase 1a 密钥方案**：Hub 与 Agent 共享同一个 `BOX_GATEWAY_SECRET`（Hub 环境变量/secret 文件 `BOX_GATEWAY_SECRET` = Agent 环境变量/secret 文件 `ADEP_GATEWAY_SECRET`，缺失即 fail loud）；Agent 仅在 Service 的 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时注入容器环境变量（明文 env 校验放行该白名单名），不在平台侧生成/轮换，Phase 2 再引入按 Service 生成与轮换。
 3. 网关打开隧道 `http` 流 → Agent 本地代理 → `http://<service-container>:8080`；全程流式转发，不落 Hub 磁盘。此路径用于管理 API、分享页/元数据、目录 JSON；**不默认代理大文件字节**。对所有 box 请求（含公开路由 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`）网关额外注入 `X-Adep-Direct-Base`（按节点最新 IPv6 动态拼出 `http://[IPv6]:18080`）与对应的短签名头 `X-Adep-Direct-Signature`/`X-Adep-Direct-Ts`；公开路由不注入身份头。
-4. Service 对 `/api/*` 校验签名与时间窗（±60 秒），不通过返回 401；对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 跳过身份校验（仅校验直连基地址短签名，失败则回退为 Hub 相对链接）；**SPA 静态资源 `/assets/*` 必须对匿名分享页访问者放行**（不返回登录跳转或 401），公开路由只读且无敏感数据。
+4. Service 对 `/api/*` 校验签名与时间窗（±60 秒），不通过返回 401；对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 跳过身份校验（`X-Adep-Direct-Base` 短签名仅用于 API `direct_url`/目录直连地址，校验失败忽略；分享页下载链接始终为相对路径）；**SPA 静态资源 `/assets/*` 必须对匿名分享页访问者放行**（不返回登录跳转或 401），公开路由只读且无敏感数据。
 5. 直接通过 IPv6 访问 `http://[IPv6]:18080` 时只能使用公开路由；管理 API 因无签名被拒，管理操作统一走 Hub。直连 18080 不依赖 `X-Adep-Direct-Base`，页面链接一律用相对路径；接受明文 HTTP，IPv6 变化后旧直连链接失效（以 Hub 生成的 `direct_url` 为准）。
 
 ### 3. 公网 HTTP 分享与目录源（大文件直连优先）
 
-1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；页面由 Hub 注入的 `X-Adep-Direct-Base` 生成 IPv6 直连下载地址（`direct_url` 也由 Hub 按节点最新 IPv6 动态生成，Service 不持久化它）；`page_url` 是稳定的 `https://box.<域名>/s/{token}`。
+1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；**分享页内下载链接一律用相对路径跟随当前访问地址**：经 `https://box.<域名>` 访问 → 链接解析回域名（IPv4，经 Hub 隧道转发）；经 `http://[IPv6]:18080` 直连访问 → 相对链接自然解析为 IPv6 直连。不再使用 `X-Adep-Direct-Base` 改写页面链接（2026-12-19 r20）；`direct_url` 仍由 Hub 按节点最新 IPv6 动态生成（API/直连入口展示），Service 不持久化它；`page_url` 是稳定的 `https://box.<域名>/s/{token}`。
 2. **默认文件下载走 IPv6 直连**：`GET http://[IPv6]:18080/s/{token}/{path}` 支持 `HEAD`、`Range`（206/416）、`If-Range`，响应头透传 `Accept-Ranges`、`Content-Length`、`Content-Range`、`Content-Disposition`；Service 按令牌/全局限速并统计流量，不经过阿里云。经 Hub 打开的分享页内下载链接为直连绝对地址；经直连 18080 打开的页面使用相对链接（避免写死已失效的 IPv6）。
 3. 目录源兼容经 Hub：`GET https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 与 `/catalog/zh_hans/catalog_diff.json`，透传 `ETag`、`Last-Modified`、`If-None-Match` → 304，不 gzip（首次整包 ~21.8 MB 约 48 s，304 后流量可忽略）；也可提供 IPv6 直连目录地址。
 4. **Hub 大文件代理默认关闭**（`share.hub_proxy_enabled=false`）：Phase 0 实测阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），经云代理大文件不可用且产生流量成本；仅显式开启时供小文件/测试并独立限速。管理仍走 Hub。

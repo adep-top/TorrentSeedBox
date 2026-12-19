@@ -111,14 +111,32 @@ def test_share_page_relative_without_valid_direct_base(client: TestClient) -> No
     assert "2001:db8::9" not in forged.text
 
 
-def test_share_page_valid_direct_base_emits_direct_link(client: TestClient) -> None:
+def test_share_page_ignores_injected_direct_base_keeps_relative_links(client: TestClient) -> None:
+    """域名（Hub）访问时页面链接保持相对路径，跟随当前访问地址走 IPv4，不被改写成 IPv6 字面量。"""
     share = _create_share(client)
     token = share["token"]
     base = "http://[2001:db8:6ce9:8200::1]:18080"
-    response = client.get(f"/s/{token}", headers=direct_headers(base))
+    response = client.get(
+        f"/s/{token}", headers={**direct_headers(base), "Host": "box.adep.top"}
+    )
     assert response.status_code == 200
-    assert 'data-mode="direct"' in response.text
-    assert f'href="{base}/s/{token}"' in response.text
+    assert 'data-mode="relative"' in response.text
+    assert f'href="/s/{token}"' in response.text
+    assert base not in response.text
+    assert "2001:db8" not in response.text
+
+
+def test_share_page_direct_ipv6_host_uses_relative_ipv6_link(client: TestClient) -> None:
+    """IPv6 直连地址访问时页面链接相对路径，浏览器按 IPv6 字面量源站解析。"""
+    share = _create_share(client)
+    token = share["token"]
+    response = client.get(
+        f"/s/{token}", headers={"Host": "[2001:db8:6c4e:2d00::234]:18080"}
+    )
+    assert response.status_code == 200
+    assert 'data-mode="relative"' in response.text
+    assert f'href="/s/{token}"' in response.text
+    assert "http://" not in response.text
 
 
 def test_share_page_invalid_token_returns_404_envelope(client: TestClient) -> None:

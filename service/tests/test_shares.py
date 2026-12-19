@@ -175,15 +175,18 @@ def test_share_page_lists_files_with_direct_and_relative_links(
     token = share["token"]
     encoded = "folder/%E7%94%B5%E5%BD%B1%20file.bin"
 
+    # 即使 Hub 注入有效 IPv6 直连基地址，分享页仍输出相对链接（域名访问走 IPv4/Hub，
+    # IPv6 直连地址访问时相对链接自然解析到 IPv6 字面量）。
     direct_page = client.get(f"/s/{token}", headers=direct_headers(BASE))
     assert direct_page.status_code == 200
     assert direct_page.headers["content-type"].startswith("text/html")
     assert direct_page.headers["cache-control"] == "no-store"
-    assert 'data-mode="direct"' in direct_page.text
-    assert f'href="{BASE}/s/{token}"' in direct_page.text
+    assert 'data-mode="relative"' in direct_page.text
+    assert f'href="/s/{token}"' in direct_page.text
+    assert BASE not in direct_page.text
     assert "Demo Game" in direct_page.text
     assert "100.0%" in direct_page.text
-    assert f'href="{BASE}/s/{token}/{encoded}"' in direct_page.text
+    assert f'href="/s/{token}/{encoded}"' in direct_page.text
     assert "10 B" in direct_page.text
 
     relative_page = client.get(f"/s/{token}")

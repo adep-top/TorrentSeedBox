@@ -42,7 +42,6 @@ from .web.share import (
     render_landing_page,
     render_share_page,
     render_share_password_form,
-    safe_direct_base_for_page,
 )
 
 _SHARE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -598,14 +597,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         task_view = task_service.get_task(int(task_row["id"]))
         files = share_service.list_task_files(task_row)
-        direct_base = verify_direct_base(
-            headers=request.headers,
-            secret=resolved.gateway_secret,
-            max_skew_sec=resolved.gateway_max_skew_sec,
-        )
         share_service.record_share_hit(int(share_row["id"]))
         context = {"task": task_view, "files": files, "share": share_row}
-        html = render_share_page(token, safe_direct_base_for_page(direct_base), context)
+        html = render_share_page(token, context)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.post("/s/{token}/verify")

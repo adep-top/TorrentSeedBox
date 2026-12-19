@@ -373,3 +373,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **界面**：主界面显示「目录: 7387 款游戏 · 已更新 19.12.2026」，目录新品卡片正常（截图 `docs/evidence/d13-client/tsnx-client-home.png`）。
 - **证据文件**：`docs/evidence/d13-client/tsnx-client-home.png`、`client-catalog-log.txt`（三轮 log 关键行）、`hub-access-log.txt`（三条访问记录）。
 - **局限**：仅验证 `zh_hans`；diff 到期为改配置模拟（未等满 12 h 墙钟）；实测为 PC 桌面版（与 Switch 版同源码，未上 Switch 真机）。
+
+### 分享页链接按访问地址分流（2026-12-19 r20）
+
+- **问题**：经 `https://box.adep.top/s/{token}` 访问时，Hub 网关按节点最新 IPv6 注入 `X-Adep-Direct-Base`，Service 分享页用它把所有文件链接改写成 `http://[2001:db8:...]:18080/s/...`，IPv4-only 客户端点击后无法访问；而经 `http://[2001:db8:...]:18080/s/{token}` 直连访问时页面本是相对链接（自然为 IPv6）。
+- **改动**：`service/app/web/share.py` 分享页下载链接与「打开下载入口」一律改为相对路径（忽略 `X-Adep-Direct-Base`），访问地址决定协议/主机：域名访问 → `https://box.adep.top/s/...`（IPv4/Hub 隧道转发），IPv6 字面量访问 → `http://[2001:db8:...]:18080/s/...`（IPv6 直连）；移除 `safe_direct_base_for_page` 及路由中的直连基地址校验（`/api/shares` 等 API 的 `direct_url` 仍保留 Hub 动态 IPv6 直连地址）。单测 `test_api.py` / `test_shares.py` 更新并新增 IPv6 Host 用例，95 passed。
+- **构建与部署**：源码 tar 481,280 B 经 Hub build API 构建 `adep/torrentseedbox:r20`（build `9f05b9a5-8d70-44d1-8074-454b5eb8fd90`，`sha256:31029de87a690fb3c0e66242c926eaa5fb68de198c8cb91b5847c3c7a976c852`）→ `adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r20 --wait` → rev 50 / desiredRevision 51，running；`https://box.adep.top/healthz` 200。
+- **真机验证**：`GET https://box.adep.top/s/X_wrta6oz2rfDQbcgtc4oZnEp2x5mqyr` 页面所有 `href` 均为 `/s/...` 相对链接、`data-mode="relative"`、页面无 IPv6 字面量；同 URL 经 `curl -r 0-15` 返回 `206`（`content-range: bytes 0-15/28715035`）；NAS 本机 `curl http://[2001:db8:6c4e:2d00::234]:18080/s/X_wrta...` 返回 200 且链接同为相对路径（浏览器解析为 IPv6 直连）。既有任务 28/29/30 正常恢复运行。

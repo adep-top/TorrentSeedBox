@@ -107,7 +107,7 @@ X-Adep-Direct-Ts: <Unix 秒>
 X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Adep-Direct-Base + "\n" + X-Adep-Direct-Ts))
 ```
 
-- 目的：`direct_url` 与分享页内下载链接由 Hub 按节点最新 IPv6 动态生成；Service 不持久化 IPv6，也不信任客户端伪造的基地址头（直连 18080 的请求没有该头，页面一律用相对链接）。
+- 目的：`direct_url` 与发布状态中的直连目录地址由 Hub 按节点最新 IPv6 动态生成；Service 不持久化 IPv6，也不信任客户端伪造的基地址头。**分享页内下载链接不使用该头（2026-12-19 r20）**：始终用相对路径跟随当前访问地址（域名访问 → IPv4/Hub 转发；IPv6 直连地址访问 → IPv6）。
 - Service 校验 `X-Adep-Direct-Ts` 时间窗（±60s，可配 `auth.gateway_max_skew_sec`）与 HMAC；失败或缺失时忽略该头，页面回退为 Hub 相对链接，不报错。
 - 网关对 `/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 同样注入该组头（公开路由只读、不注入身份头）；`direct_url` 由 Hub 在分享 API 响应/页面渲染时动态拼出，不落库。
 
@@ -211,7 +211,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?, download_limit?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`password` 为 1~128 字符可选访问密码（PBKDF2-HMAC-SHA256 加盐存 hash，明文不入库）；`download_limit` 为单分享限速字节/秒（0 跟随 `share.global_download_limit`，两者均非零取较小值）；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
 | GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
-| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内直连下载链接取网关注入的 `X-Adep-Direct-Base`（校验短签名），无有效注入时用 Hub 相对链接；直连 18080 访问时用相对链接；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
+| — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内下载链接一律用相对路径跟随当前访问地址（`https://box.<域名>` 访问 → IPv4/Hub 转发；`http://[IPv6]:18080` 访问 → IPv6 直连），不取网关注入的 `X-Adep-Direct-Base`（2026-12-19 r20）；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
 | — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
 | — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
 
