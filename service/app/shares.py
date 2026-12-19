@@ -24,6 +24,7 @@ from typing import Any, Mapping
 from .auth import verify_direct_base
 from .config import Settings
 from .db import connect, read_setting
+from .passwords import hash_password, verify_password
 from .errors import ApiError
 from .tasks import TaskService
 
@@ -32,7 +33,6 @@ _MAX_SHARE_DAYS = 3650
 _MAX_SHARE_DOWNLOADS = 1_000_000_000
 _MAX_SHARE_LIMIT_BPS = 1_000_000_000
 _MAX_SHARE_PASSWORD_LEN = 128
-_PASSWORD_ITERATIONS = 120_000
 _RANGE_PATTERN = re.compile(r"^(?P<start>\d*)-(?P<end>\d*)$")
 
 
@@ -54,30 +54,12 @@ def _now() -> int:
 
 
 def hash_share_password(password: str) -> str:
-    """PBKDF2-HMAC-SHA256 加盐哈希，格式 `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`。"""
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS
-    )
-    return f"pbkdf2_sha256${_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+    """分享访问密码哈希（与管理员密码共用 PBKDF2-HMAC-SHA256 实现）。"""
+    return hash_password(password)
 
 
 def verify_share_password(password: str, encoded: str) -> bool:
-    try:
-        algorithm, iterations_raw, salt_hex, digest_hex = encoded.split("$")
-        if algorithm != "pbkdf2_sha256":
-            return False
-        iterations = int(iterations_raw)
-        if iterations <= 0 or iterations > 5_000_000:
-            return False
-        salt = bytes.fromhex(salt_hex)
-        expected = bytes.fromhex(digest_hex)
-    except (ValueError, TypeError):
-        return False
-    candidate = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, iterations
-    )
-    return hmac.compare_digest(candidate, expected)
+    return verify_password(password, encoded)
 
 
 def share_cookie_name(token: str) -> str:
@@ -100,6 +82,8 @@ class ShareService:
         return connect(self.settings.db_path)
 
     def direct_base_for(self, headers: Mapping[str, str]) -> str | None:
+        if self.settings.auth_mode != "gateway":
+            return None
         return verify_direct_base(
             headers=headers,
             secret=self.settings.gateway_secret,
@@ -299,7 +283,7 @@ class ShareService:
     def share_cookie_value(self, token: str, password_hash: str) -> str:
         message = f"share-auth:v1:{token}:{password_hash}".encode("utf-8")
         return hmac.new(
-            self.settings.gateway_secret.encode("utf-8"), message, hashlib.sha256
+            self.settings.app_secret.encode("utf-8"), message, hashlib.sha256
         ).hexdigest()
 
     def share_password_verified(

@@ -5,11 +5,13 @@ import SharesView from './views/SharesView.vue'
 import SourcesView from './views/SourcesView.vue'
 import PublishView from './views/PublishView.vue'
 import SettingsView from './views/SettingsView.vue'
+import LoginView from './views/LoginView.vue'
 import { auth, loadMe } from './auth'
 
 const routes = [
   { path: '/', redirect: '/games' },
   { path: '/games', name: 'games', component: GamesView, meta: { title: '游戏目录' } },
+  { path: '/login', name: 'login', component: LoginView, meta: { title: '登录' } },
   { path: '/tasks', name: 'tasks', component: TasksView, meta: { title: '任务', requiresAuth: true } },
   { path: '/shares', name: 'shares', component: SharesView, meta: { title: '分享', requiresAuth: true } },
   { path: '/sources', name: 'sources', component: SourcesView, meta: { title: '上游源', requiresAuth: true } },
@@ -24,11 +26,21 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to) => {
+  if (!auth.ready) {
+    await loadMe()
+  }
+  if (to.path === '/login') {
+    if (auth.mode === 'standalone' && auth.authenticated) return { path: '/tasks' }
+    return true
+  }
   if (!(to.meta && to.meta.requiresAuth)) return true
-  if (!auth.ready || !auth.authenticated) {
+  if (!auth.authenticated) {
     await loadMe()
   }
   if (!auth.authenticated) {
+    if (auth.mode === 'standalone') {
+      return { path: '/login', query: { redirect: to.fullPath } }
+    }
     return { path: '/games' }
   }
   return true

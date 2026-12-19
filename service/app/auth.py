@@ -1,17 +1,21 @@
-"""Hub 网关签名校验（S1）：`/api/*` 身份签名与 `X-Adep-Direct-Base` 短签名。
+"""鉴权：Hub/adep 网关签名校验 + 独立部署会话 Cookie。
 
-签名口径严格对齐 docs/05-api-design.md §「签名头规范（Hub → Service）」：
+网关模式（`TSB_AUTH_MODE=gateway`，adep 平台部署时启用）：
 - 身份：hex(HMAC-SHA256(secret, METHOD + "\\n" + PATH + "\\n" + X-Adep-User-Id + "\\n" + X-Adep-Ts))
 - 直连：hex(HMAC-SHA256(secret, "direct-base\\n" + X-Adep-Direct-Base + "\\n" + X-Adep-Direct-Ts))
+签名口径对齐 docs/05-api-design.md §「签名头规范（Hub → Service）」。
 
-PATH 为 origin-form 请求目标 `pathname + search`（含 query）；时间窗默认 ±60s（可配）。
-密钥只从调用方传入的内存配置读取，不写日志、不落库。
+独立模式（`TSB_AUTH_MODE=standalone`，默认）：
+- 管理员密码登录后下发 `tsb_session` HttpOnly Cookie，值 = base64url(payload) + "." + HMAC-SHA256；
+- 密钥只从调用方传入的内存配置读取，不写日志、不落库。
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -158,3 +162,69 @@ def verify_direct_base(
     if not hmac.compare_digest(expected, provided):
         return None
     return normalized_base
+
+
+# —— 独立部署（standalone）会话 Cookie ——
+
+SESSION_COOKIE_NAME = "tsb_session"
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def create_session_token(
+    secret: str,
+    *,
+    subject: str = "admin",
+    ttl_sec: int,
+    now: int | None = None,
+) -> str:
+    """生成签名会话令牌：`base64url(payload).hex(HMAC-SHA256(secret, base64url(payload)))`。"""
+    issued = int(time.time()) if now is None else now
+    payload = json.dumps(
+        {"sub": subject, "iat": issued, "exp": issued + int(ttl_sec)},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    body = _b64url_encode(payload)
+    signature = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{signature}"
+
+
+def verify_session_token(
+    token: str | None,
+    secret: str,
+    *,
+    now: int | None = None,
+) -> str | None:
+    """校验会话令牌；有效返回 subject，无效/过期/签名不符返回 None。"""
+    if not token or not secret or "." not in token:
+        return None
+    body, _, signature = token.partition(".")
+    if not body or not signature:
+        return None
+    expected = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature.strip().lower()):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    subject = payload.get("sub")
+    expires = payload.get("exp")
+    if not isinstance(subject, str) or not subject:
+        return None
+    if not isinstance(expires, int):
+        return None
+    current = int(time.time()) if now is None else now
+    if expires <= current:
+        return None
+    return subject

@@ -1,12 +1,37 @@
+# 依赖与构建产物
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+node_modules/
+web/node_modules/
+web/dist/
+service/static/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 运行时数据与本地配置
+.env
+.env.*
+!.env.example
 config/config.toml
 config/app.db
 config/state/
 data/
 cache/
-web/node_modules/
-web/dist/
+tsb-data/
+service/data/
+service/config/
+service/cache/
+service/exports/
+service/state/
+
+# 编辑器 / 系统
 .DS_Store
-.workbuddy-ai
+.idea/
+.vscode/
+*.swp
+
+# 内部工具与交接记录（不随开源仓库发布）
+.workbuddy-ai/

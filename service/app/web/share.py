@@ -1,10 +1,9 @@
 """独立页面（M1 最小 Web + 分享页；不依赖 SPA `/assets/*`，直连 18080 与 Hub 网关都能渲染）。
 
-- 首页 `/`：最小管理页（输入磁力创建任务、进度轮询、暂停/恢复/重校验/删除、创建/撤销分享）；
+- 首页 `/`：前端尚未构建时的最小管理页（输入磁力创建任务、进度轮询、暂停/恢复/重校验/删除、
+  创建/撤销分享；请求自动携带同源会话 Cookie，独立部署模式登录后可操作）；
 - 分享页 `/s/{token}`：任务标题/进度、文件列表与下载链接；下载链接一律使用相对路径，
-  跟随当前访问地址：经域名（IPv4，Hub 网关）访问走 Hub 转发，经 IPv6 直连地址访问走 IPv6
-  直连。不再使用 Hub 注入的 `X-Adep-Direct-Base`（否则域名页面链接会被改写成 IPv6 字面量）。
-  所有动态值经 HTML 转义。
+  跟随当前访问地址（反向代理域名或直连地址均可）。所有动态值经 HTML 转义。
 """
 
 from __future__ import annotations
@@ -57,8 +56,8 @@ _STYLE = """
 
 _LANDING_BODY = """
 <h1>TorrentSeedBox</h1>
-<p class="muted">最小管理页（M1）：输入磁力创建下载/做种任务，查看进度并创建分享。管理登录由 Hub 网关负责。</p>
-<p id="login-hint" class="error hidden">未登录或会话已失效：请经 Hub 登录后刷新本页。</p>
+<p class="muted">最小管理页：输入磁力创建下载/做种任务，查看进度并创建分享。管理登录由鉴权层负责（独立部署为 /login 密码登录，adep 平台为 Hub 登录）。</p>
+<p id="login-hint" class="error hidden">未登录或会话已失效：请先登录管理端后刷新本页。</p>
 
 <form id="add-form">
   <label for="magnet">磁力链接（magnet:?xt=urn:btih:...）</label>
@@ -150,7 +149,7 @@ _LANDING_SCRIPT = r"""
 
   function shareHtml(s) {
     const statusMap = {active: '有效', revoked: '已撤销', expired: '已过期', exhausted: '已用完'};
-    const direct = s.direct_url ? `<a href="${esc(s.direct_url)}" target="_blank" rel="noopener">${esc(s.direct_url)}</a>` : '<span class="muted">（当前请求无有效 IPv6 直连基地址）</span>';
+    const direct = s.direct_url ? `<a href="${esc(s.direct_url)}" target="_blank" rel="noopener">${esc(s.direct_url)}</a>` : '<span class="muted">（无直连地址）</span>';
     const revoke = s.status === 'active' ? `<button class="secondary" data-revoke="${s.id}">撤销</button>` : '';
     const exp = s.expires_at ? `到期 ${esc(fmtTime(s.expires_at))}` : '永久有效';
     const maxDl = s.max_downloads == null ? '不限次数' : `已下载 ${s.download_count}/${s.max_downloads}`;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import time
 from pathlib import Path
 from typing import Mapping
@@ -28,6 +29,17 @@ def settings(tmp_path: Path) -> Settings:
 @pytest.fixture()
 def engine(settings: Settings) -> FakeTorrentEngine:
     return FakeTorrentEngine(settings)
+
+
+@pytest.fixture(autouse=True)
+def fake_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单测不依赖开发机真实剩余磁盘（默认低空间阈值 50 GB）；低空间场景在用例内显式覆写。"""
+    monkeypatch.setattr(
+        "app.tasks.shutil.disk_usage",
+        lambda _path: shutil._ntuple_diskusage(
+            total=10 * 1024**4, used=9 * 1024**4, free=1024**4
+        ),
+    )
 
 
 @pytest.fixture()

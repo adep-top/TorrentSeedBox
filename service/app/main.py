@@ -1,7 +1,11 @@
-"""FastAPI 入口：S1 骨架/网关签名 + M1 最小切片（任务、分享、最小页面、Range 下载）+ S2/S3 目录聚合与发布。
+"""FastAPI 入口：任务、分享、目录聚合/发布、SPA 托管与鉴权中间件。
 
-uvicorn 以工厂方式启动（`app.main:create_app --factory`）：`ADEP_GATEWAY_SECRET` 缺失/为空时在
-`create_app()` 阶段 fail loud（进程退出非 0），不会接受任何请求。导入模块本身无环境依赖，便于单测。
+鉴权双模式（见 `app/config.py`）：
+- `gateway`：adep 平台部署，校验 Hub 网关注入的 `X-Adep-*` HMAC 身份签名（`ADEP_GATEWAY_SECRET`）；
+- `standalone`：独立部署，内置管理员密码登录（`POST /api/auth/login`）并下发 `tsb_session` Cookie。
+
+uvicorn 以工厂方式启动（`app.main:create_app --factory`）：鉴权配置缺失时在 `create_app()` 阶段
+fail loud（进程退出非 0），不会接受任何请求。导入模块本身无环境依赖，便于单测。
 """
 
 from __future__ import annotations
@@ -31,13 +35,21 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .alerts import AlertService
-from .auth import verify_direct_base, verify_gateway_request
+from .auth import (
+    SESSION_COOKIE_NAME,
+    GatewayIdentity,
+    create_session_token,
+    verify_direct_base,
+    verify_gateway_request,
+    verify_session_token,
+)
 from .catalog import CatalogService
-from .config import Settings, load_settings
+from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
 from .media import MediaError, MediaProxy
 from .errors import ApiError
+from .passwords import verify_password
 from .publish import PublishService
 from .settings import SettingsService
 from .shares import ShareService, share_cookie_name
@@ -178,7 +190,7 @@ def _is_public_api_read(method: str, path: str) -> bool:
 
 
 def _is_anonymous_request(request: Request) -> bool:
-    return getattr(request.state, "gateway_identity", None) is None
+    return getattr(request.state, "identity", None) is None
 
 
 def _strip_task_fields(views: list[Any]) -> None:
@@ -212,6 +224,14 @@ async def _json_body(request: Request) -> dict[str, Any]:
 def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None = None) -> FastAPI:
     """创建应用；未传 settings 时从环境变量/配置文件加载（缺 secret 抛 ConfigError）。"""
     resolved = settings if settings is not None else load_settings()
+    if resolved.auth_mode == "gateway" and not resolved.gateway_secret:
+        raise ConfigError("gateway 模式缺少网关共享密钥（ADEP_GATEWAY_SECRET / TSB_GATEWAY_SECRET）")
+    if resolved.auth_mode == "standalone" and (
+        not resolved.admin_password_hash or not resolved.session_secret
+    ):
+        raise ConfigError("standalone 模式缺少管理员密码或会话密钥配置")
+    if resolved.auth_mode not in ("gateway", "standalone"):
+        raise ConfigError(f"不支持的鉴权模式：{resolved.auth_mode!r}")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -266,29 +286,79 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     app = FastAPI(title="TorrentSeedBox", version=__version__, lifespan=lifespan)
     app.state.settings = resolved
 
+    standalone = resolved.auth_mode == "standalone"
+    login_failures: dict[str, list[float]] = {}
+    login_failures_lock = threading.Lock()
+    login_window_sec = 300.0
+    login_max_failures = 10
+
+    def _client_key(request: Request) -> str:
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        return forwarded or (request.client.host if request.client else "unknown")
+
+    def _recent_login_failures(key: str, now: float) -> list[float]:
+        with login_failures_lock:
+            entries = [ts for ts in login_failures.get(key, []) if now - ts < login_window_sec]
+            if entries:
+                login_failures[key] = entries
+            else:
+                login_failures.pop(key, None)
+            return entries
+
+    def _record_login_failure(key: str, now: float) -> None:
+        with login_failures_lock:
+            entries = [ts for ts in login_failures.get(key, []) if now - ts < login_window_sec]
+            entries.append(now)
+            login_failures[key] = entries
+
+    def _clear_login_failures(key: str) -> None:
+        with login_failures_lock:
+            login_failures.pop(key, None)
+
+    def _session_identity(request: Request) -> GatewayIdentity | None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        subject = verify_session_token(token, resolved.session_secret)
+        if subject is None:
+            return None
+        return GatewayIdentity(user_id=subject, email="admin", service="torrentseedbox")
+
     @app.middleware("http")
-    async def gateway_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
         path = request.url.path
         if _is_protected_api_path(path):
-            public_read = _is_public_api_read(request.method, path)
-            has_identity_headers = any(
-                header in request.headers for header in _GATEWAY_IDENTITY_HEADERS
-            )
-            if public_read and not has_identity_headers:
-                # 访客匿名只读：不注入身份，下游按匿名视角裁剪响应
-                request.state.gateway_identity = None
-            else:
-                try:
-                    identity = verify_gateway_request(
-                        method=request.method,
-                        path_with_query=origin_form_target(request.scope),
-                        headers=request.headers,
-                        secret=resolved.gateway_secret,
-                        max_skew_sec=resolved.gateway_max_skew_sec,
+            request.state.auth_mode = resolved.auth_mode
+            if standalone:
+                identity = _session_identity(request)
+                request.state.identity = identity
+                is_auth_endpoint = path in ("/api/auth/login", "/api/auth/logout")
+                is_me = path == "/api/me" and request.method in ("GET", "HEAD")
+                public_read = _is_public_api_read(request.method, path)
+                if identity is None and not (is_auth_endpoint or is_me or public_read):
+                    return _error_response(
+                        401, "TSB_AUTH_MISSING", "未登录：请先登录管理端"
                     )
-                except ApiError as exc:
-                    return _error_response(exc.status, exc.code, exc.message, exc.headers or None)
-                request.state.gateway_identity = identity
+            else:
+                public_read = _is_public_api_read(request.method, path)
+                has_identity_headers = any(
+                    header in request.headers for header in _GATEWAY_IDENTITY_HEADERS
+                )
+                if public_read and not has_identity_headers:
+                    # 访客匿名只读：不注入身份，下游按匿名视角裁剪响应
+                    request.state.identity = None
+                else:
+                    try:
+                        identity = verify_gateway_request(
+                            method=request.method,
+                            path_with_query=origin_form_target(request.scope),
+                            headers=request.headers,
+                            secret=resolved.gateway_secret,
+                            max_skew_sec=resolved.gateway_max_skew_sec,
+                        )
+                    except ApiError as exc:
+                        return _error_response(
+                            exc.status, exc.code, exc.message, exc.headers or None
+                        )
+                    request.state.identity = identity
         return await call_next(request)
 
     @app.exception_handler(ApiError)
@@ -324,17 +394,80 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/me")
     def api_me(request: Request) -> dict[str, object]:
-        identity = getattr(request.state, "gateway_identity", None)
+        identity = getattr(request.state, "identity", None)
         if identity is None:
+            if standalone:
+                return {"authenticated": False, "auth_mode": "standalone"}
             # 中间件应已拦截；防御性兜底，避免内部调用绕过时泄露默认身份
             raise ApiError(401, "TSB_AUTH_MISSING", "缺少 Hub 网关身份签名头（X-Adep-*）")
+        if standalone:
+            return {
+                "authenticated": True,
+                "auth_mode": "standalone",
+                "user_id": identity.user_id,
+                "email": identity.email,
+                "name": "管理员",
+                "service": identity.service,
+                "permissions": {},
+            }
         return {
             "authenticated": True,
+            "auth_mode": "gateway",
             "user_id": identity.user_id,
             "email": identity.email,
             "service": identity.service,
             "permissions": {},
         }
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(request: Request) -> JSONResponse:
+        if not standalone:
+            raise ApiError(404, "TSB_NOT_FOUND", "当前为网关签名鉴权模式，不支持密码登录")
+        client_key = _client_key(request)
+        now = time.time()
+        if len(_recent_login_failures(client_key, now)) >= login_max_failures:
+            raise ApiError(429, "TSB_AUTH_RATE_LIMITED", "登录失败次数过多，请稍后再试")
+        payload = await _json_body(request)
+        password = payload.get("password")
+        if not isinstance(password, str) or not verify_password(
+            password, resolved.admin_password_hash
+        ):
+            _record_login_failure(client_key, now)
+            raise ApiError(401, "TSB_AUTH_INVALID_CREDENTIALS", "密码不正确")
+        _clear_login_failures(client_key)
+        token = create_session_token(
+            resolved.session_secret, subject="admin", ttl_sec=resolved.session_ttl_sec
+        )
+        response = JSONResponse(
+            {
+                "authenticated": True,
+                "user_id": "admin",
+                "name": "管理员",
+                "service": "torrentseedbox",
+            }
+        )
+        forwarded = (
+            (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        )
+        secure_cookie = request.url.scheme == "https" or forwarded == "https"
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            max_age=resolved.session_ttl_sec,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout() -> JSONResponse:
+        if not standalone:
+            raise ApiError(404, "TSB_NOT_FOUND", "当前为网关签名鉴权模式，不支持密码登录")
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        return response
 
     # —— 任务 API（M1 / S4 最小） ——
 
@@ -560,6 +693,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     # —— 目录发布 API（S3） ——
 
     def _direct_base(request: Request) -> str | None:
+        if standalone:
+            return None
         return verify_direct_base(
             headers=request.headers,
             secret=resolved.gateway_secret,
@@ -757,6 +892,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         if index is None:
             raise ApiError(404, "TSB_NOT_FOUND", "前端页面尚未构建")
         return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/login", response_class=HTMLResponse)
+    def spa_login() -> HTMLResponse:
+        return _spa_index()
 
     @app.get("/games", response_class=HTMLResponse)
     def spa_games() -> HTMLResponse:
@@ -957,17 +1096,23 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             if isinstance(raw_query, (bytes, bytearray)) and raw_query
             else path_value
         )
-        try:
-            verify_gateway_request(
-                method="GET",
-                path_with_query=target,
-                headers=websocket.headers,
-                secret=resolved.gateway_secret,
-                max_skew_sec=resolved.gateway_max_skew_sec,
-            )
-        except ApiError:
-            await websocket.close(code=1008)
-            return
+        if standalone:
+            token = websocket.cookies.get(SESSION_COOKIE_NAME)
+            if verify_session_token(token, resolved.session_secret) is None:
+                await websocket.close(code=1008)
+                return
+        else:
+            try:
+                verify_gateway_request(
+                    method="GET",
+                    path_with_query=target,
+                    headers=websocket.headers,
+                    secret=resolved.gateway_secret,
+                    max_skew_sec=resolved.gateway_max_skew_sec,
+                )
+            except ApiError:
+                await websocket.close(code=1008)
+                return
         await websocket.accept()
 
         async def sender() -> None:

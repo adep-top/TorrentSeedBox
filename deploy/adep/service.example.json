@@ -1,0 +1,42 @@
+{
+  "image": "adep/torrentseedbox:latest",
+  "ports": [
+    {
+      "name": "http",
+      "containerPort": 8080,
+      "protocol": "http",
+      "exposure": "hub_http"
+    },
+    {
+      "name": "direct",
+      "containerPort": 8080,
+      "protocol": "http",
+      "exposure": "ipv6_direct",
+      "publicPort": 18080
+    }
+  ],
+  "volumes": [
+    {
+      "name": "torrentseedbox-data",
+      "mountPath": "/var/lib/torrentseedbox"
+    }
+  ],
+  "resources": {
+    "cpu": 1,
+    "memoryMb": 1024
+  },
+  "healthcheck": {
+    "httpGet": "/healthz",
+    "intervalSec": 5
+  },
+  "restartPolicy": "unless-stopped",
+  "env": {
+    "TSB_AUTH_MODE": "gateway",
+    "TSB_PUBLIC_BASE_URL": "https://box.example.com",
+    "TSB_DATA_ROOT": "/var/lib/torrentseedbox"
+  },
+  "secretRefs": ["ADEP_GATEWAY_SECRET"],
+  "placement": {
+    "labels": ["arch=amd64"]
+  }
+}

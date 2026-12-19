@@ -221,7 +221,7 @@ def _http_fetch(url: str, timeout: float = FETCH_TIMEOUT_SEC) -> tuple[bytes, st
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; TorrentSeedBox/1.0; +https://box.adep.top)",
+            "User-Agent": "Mozilla/5.0 (compatible; TorrentSeedBox/1.0)",
             "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.2",
             "Accept-Encoding": "identity",
         },

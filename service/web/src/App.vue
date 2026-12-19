@@ -19,7 +19,13 @@
             <span class="pill" :class="live.connected ? 'dot-ok' : 'dot-off'">
               {{ live.connected ? '实时' : '轮询' }}
             </span>
-            <span v-if="auth.me" class="pill hide-sm">{{ auth.me.email }}</span>
+            <span v-if="auth.me" class="pill hide-sm">{{ auth.me.name || auth.me.email }}</span>
+            <n-button
+              v-if="auth.mode === 'standalone'"
+              size="small"
+              quaternary
+              @click="handleLogout"
+            >退出</n-button>
           </template>
           <n-button v-else-if="auth.ready" size="small" secondary @click="goLogin">登录</n-button>
           <n-button quaternary size="small" class="menu-btn" @click="drawerOpen = true">菜单</n-button>
@@ -44,7 +50,7 @@
       <main class="content">
         <div v-if="sessionExpired" class="auth-banner">
           登录状态已失效，当前为访客浏览模式。请
-          <a class="auth-link" href="/tasks" @click.prevent="goLogin">重新登录</a>
+          <a class="auth-link" href="/login" @click.prevent="goLogin">重新登录</a>
           后使用任务、分享等管理功能。
         </div>
         <router-view />
@@ -66,7 +72,17 @@
             </router-link>
           </nav>
           <template #footer>
-            <span v-if="auth.authenticated && auth.me" class="muted">{{ auth.me.email }}</span>
+            <template v-if="auth.authenticated && auth.me">
+              <span class="muted">{{ auth.me.name || auth.me.email }}</span>
+              <n-button
+                v-if="auth.mode === 'standalone'"
+                size="small"
+                secondary
+                block
+                style="margin-top: 8px"
+                @click="handleLogout"
+              >退出登录</n-button>
+            </template>
             <n-button v-else-if="auth.ready" size="small" secondary block @click="goLogin">登录</n-button>
           </template>
         </n-drawer-content>
@@ -80,8 +96,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { darkTheme } from 'naive-ui'
 import { fmtBytes, fmtRate } from './api'
-import { auth, goLogin, loadMe, markGuest } from './auth'
+import { auth, goLogin, loadMe, logout, markGuest } from './auth'
 import { live, startWs, stopWs } from './ws'
+import { message } from './ui'
 
 const route = useRoute()
 const router = useRouter()
@@ -131,6 +148,19 @@ async function initAuth() {
   }
 }
 
+async function handleLogout() {
+  try {
+    await logout()
+    message.success('已退出登录')
+  } catch (cause) {
+    // 即使服务端退出失败也清理本地状态
+  }
+  stopWs()
+  if (route.meta && route.meta.requiresAuth) {
+    router.replace('/games')
+  }
+}
+
 function onAuthRequired() {
   if (auth.authenticated) {
     sessionExpired.value = true
@@ -146,6 +176,18 @@ watch(
   () => route.path,
   () => {
     drawerOpen.value = false
+  }
+)
+
+watch(
+  () => auth.authenticated,
+  (authenticated) => {
+    if (authenticated) {
+      sessionExpired.value = false
+      startWs()
+    } else {
+      stopWs()
+    }
   }
 )
 

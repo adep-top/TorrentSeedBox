@@ -1,2 +1,2 @@
 [install]
-registry = "https://registry.npmmirror.com"
+# 默认使用官方 npm 源；国内网络可在 docker build 时传入 --build-arg NPM_REGISTRY=https://registry.npmmirror.com

@@ -1,22 +1,42 @@
-"""配置加载（S1）：环境变量 + `<data-root>/config/config.toml`。
+"""配置加载：环境变量 + `<data-root>/config/config.toml`。
 
-`ADEP_GATEWAY_SECRET` 由 adep Agent 按 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 注入
-（与 Hub `BOX_GATEWAY_SECRET` 同值）；缺失或为空必须 fail loud，不自动生成、不落库、不打印。
+鉴权模式（`TSB_AUTH_MODE`）：
+- `auto`（默认）：配置了网关密钥（`ADEP_GATEWAY_SECRET` / `TSB_GATEWAY_SECRET`）时走 `gateway`，否则 `standalone`；
+- `gateway`：部署在 adep 平台，由 Hub 网关注入 `X-Adep-*` 身份签名，密钥缺失/为空必须 fail loud；
+- `standalone`：独立部署，内置管理员密码登录（`TSB_ADMIN_PASSWORD` / `TSB_ADMIN_PASSWORD_HASH`），
+  会话 Cookie 签名密钥取 `TSB_SESSION_SECRET` 或自动生成并保存在 `<data-root>/config/session_secret`（0600）。
+
+密钥只从环境变量 / 配置文件 / 数据根文件读取，不自动生成网关密钥、不写日志、不落库。
 """
 
 from __future__ import annotations
 
 import os
+import secrets
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .passwords import hash_password, is_password_hash
+
 DEFAULT_DATA_ROOT = "/var/lib/torrentseedbox"
-DEFAULT_PUBLIC_BASE_URL = "https://box.adep.top"
+# adep 网关部署沿用既有默认；独立部署默认本机地址，可用 TSB_PUBLIC_BASE_URL 覆盖。
+DEFAULT_GATEWAY_PUBLIC_BASE_URL = "https://box.adep.top"
+DEFAULT_STANDALONE_PUBLIC_BASE_URL = "http://localhost:8080"
+# Settings 默认与默认鉴权模式（gateway）一致；独立模式在 load_settings 中取 DEFAULT_STANDALONE_PUBLIC_BASE_URL。
+DEFAULT_PUBLIC_BASE_URL = DEFAULT_GATEWAY_PUBLIC_BASE_URL
 DEFAULT_MAX_SKEW_SEC = 60
 MIN_MAX_SKEW_SEC = 1
 MAX_MAX_SKEW_SEC = 3600
+DEFAULT_SESSION_TTL_HOURS = 168
+MIN_SESSION_TTL_HOURS = 1
+MAX_SESSION_TTL_HOURS = 8760
+AUTH_MODE_AUTO = "auto"
+AUTH_MODE_GATEWAY = "gateway"
+AUTH_MODE_STANDALONE = "standalone"
+VALID_AUTH_MODES = (AUTH_MODE_AUTO, AUTH_MODE_GATEWAY, AUTH_MODE_STANDALONE)
+SESSION_SECRET_FILE_NAME = "session_secret"
 
 
 class ConfigError(RuntimeError):
@@ -26,11 +46,20 @@ class ConfigError(RuntimeError):
 @dataclass(frozen=True)
 class Settings:
     data_root: Path
-    gateway_secret: str
+    gateway_secret: str = ""
     gateway_max_skew_sec: int = DEFAULT_MAX_SKEW_SEC
     public_base_url: str = DEFAULT_PUBLIC_BASE_URL
     static_dir: Path | None = None
     feishu_webhook: str | None = None
+    auth_mode: str = AUTH_MODE_GATEWAY
+    admin_password_hash: str = ""
+    session_secret: str = ""
+    session_ttl_sec: int = DEFAULT_SESSION_TTL_HOURS * 3600
+
+    @property
+    def app_secret(self) -> str:
+        """应用内签名密钥：网关模式用共享密钥，独立模式用会话密钥。"""
+        return self.gateway_secret if self.auth_mode == AUTH_MODE_GATEWAY else self.session_secret
 
     @property
     def config_dir(self) -> Path:
@@ -114,20 +143,72 @@ def _parse_public_base_url(raw: Any, source: str) -> str:
     return value
 
 
+def _parse_session_ttl_hours(raw: Any, source: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ConfigError(f"session_ttl_hours 非法（{source}）：{raw!r}（须为整数）")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as cause:
+        raise ConfigError(f"session_ttl_hours 非法（{source}）：{raw!r}（须为整数）") from cause
+    if value < MIN_SESSION_TTL_HOURS or value > MAX_SESSION_TTL_HOURS:
+        raise ConfigError(
+            f"session_ttl_hours 超出范围（{source}）：{value}"
+            f"（仅 {MIN_SESSION_TTL_HOURS}~{MAX_SESSION_TTL_HOURS}）"
+        )
+    return value
+
+
+def _env_or_toml(
+    env: Mapping[str, str], env_name: str, section: Mapping[str, Any], key: str, default: Any
+) -> tuple[Any, str]:
+    if env_name in env and str(env[env_name]).strip() != "":
+        return str(env[env_name]).strip(), env_name
+    if key in section:
+        return section[key], f"config.toml [auth].{key}"
+    return default, "默认值"
+
+
+def _load_or_create_session_secret(config_dir: Path) -> str:
+    path = config_dir / SESSION_SECRET_FILE_NAME
+    try:
+        if path.exists():
+            value = path.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+            raise ConfigError(f"会话密钥文件为空：{path}")
+        config_dir.mkdir(parents=True, exist_ok=True)
+        value = secrets.token_hex(32)
+        # 先以 0600 创建文件再写入，避免短暂宽权限窗口。
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(value + "\n")
+        except Exception:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return value
+    except ConfigError:
+        raise
+    except OSError as cause:
+        raise ConfigError(
+            f"无法读取或创建会话密钥文件 {path}：{cause}（请设置 TSB_SESSION_SECRET 或确保数据根可写）"
+        ) from cause
+
+
 def load_settings(
     env: Mapping[str, str] | None = None,
     *,
     data_root: Path | None = None,
 ) -> Settings:
-    """从环境变量与配置文件构造 Settings；`ADEP_GATEWAY_SECRET` 缺失/为空抛 ConfigError。"""
+    """从环境变量与配置文件构造 Settings。
+
+    鉴权模式为 `gateway` 时 `ADEP_GATEWAY_SECRET`（或 `TSB_GATEWAY_SECRET`）缺失/为空抛 ConfigError；
+    为 `standalone` 时需配置管理员密码（`TSB_ADMIN_PASSWORD` 或 `TSB_ADMIN_PASSWORD_HASH`），缺失抛 ConfigError。
+    """
     source_env = os.environ if env is None else env
-    secret_raw = source_env.get("ADEP_GATEWAY_SECRET")
-    if secret_raw is None or secret_raw.strip() == "":
-        raise ConfigError(
-            "ADEP_GATEWAY_SECRET 未配置或为空：Service 需要与 Hub BOX_GATEWAY_SECRET 同值的共享密钥"
-            "（adep Agent 按 secretRefs: [\"ADEP_GATEWAY_SECRET\"] 注入）"
-        )
-    secret = secret_raw.strip()
 
     if data_root is not None:
         resolved_root = data_root
@@ -142,6 +223,82 @@ def load_settings(
     gateway_section = config.get("gateway") if isinstance(config.get("gateway"), dict) else {}
     publish_section = config.get("publish") if isinstance(config.get("publish"), dict) else {}
     alert_section = config.get("alert") if isinstance(config.get("alert"), dict) else {}
+    auth_section = config.get("auth") if isinstance(config.get("auth"), dict) else {}
+
+    gateway_secret_raw = ""
+    for name in ("ADEP_GATEWAY_SECRET", "TSB_GATEWAY_SECRET"):
+        candidate = source_env.get(name)
+        if candidate is not None and candidate.strip() != "":
+            gateway_secret_raw = candidate.strip()
+            break
+    gateway_secret = gateway_secret_raw
+
+    mode_raw, mode_source = _env_or_toml(
+        source_env, "TSB_AUTH_MODE", auth_section, "mode", AUTH_MODE_AUTO
+    )
+    mode_value = str(mode_raw or "").strip().lower() or AUTH_MODE_AUTO
+    if mode_value not in VALID_AUTH_MODES:
+        raise ConfigError(
+            f"TSB_AUTH_MODE 非法（{mode_source}）：{mode_raw!r}（可选：auto / gateway / standalone）"
+        )
+    if mode_value == AUTH_MODE_AUTO:
+        auth_mode = AUTH_MODE_GATEWAY if gateway_secret else AUTH_MODE_STANDALONE
+    else:
+        auth_mode = mode_value
+
+    admin_password_hash = ""
+    session_secret = ""
+    session_ttl_sec = DEFAULT_SESSION_TTL_HOURS * 3600
+    if auth_mode == AUTH_MODE_GATEWAY:
+        if not gateway_secret:
+            raise ConfigError(
+                "ADEP_GATEWAY_SECRET 未配置或为空：gateway 模式（adep 平台部署）需要与 Hub "
+                "BOX_GATEWAY_SECRET 同值的共享密钥（也可用 TSB_GATEWAY_SECRET，或 Agent 按 "
+                "secretRefs: [\"ADEP_GATEWAY_SECRET\"] 注入）"
+            )
+    else:
+        hash_env = source_env.get("TSB_ADMIN_PASSWORD_HASH")
+        hash_toml = auth_section.get("admin_password_hash")
+        hash_raw = hash_env if (hash_env is not None and hash_env.strip() != "") else hash_toml
+        plain_env = source_env.get("TSB_ADMIN_PASSWORD")
+        plain_toml = auth_section.get("admin_password")
+        plain_raw = plain_env if (plain_env is not None and plain_env != "") else plain_toml
+        if isinstance(hash_raw, str) and hash_raw.strip() != "":
+            admin_password_hash = hash_raw.strip()
+            if not is_password_hash(admin_password_hash):
+                raise ConfigError(
+                    "admin_password_hash 格式非法：须为 pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>"
+                )
+        elif isinstance(plain_raw, str) and plain_raw != "":
+            admin_password_hash = hash_password(plain_raw)
+        else:
+            raise ConfigError(
+                "standalone 模式未配置管理员密码：请设置 TSB_ADMIN_PASSWORD（或 TSB_ADMIN_PASSWORD_HASH，"
+                "或在 config.toml [auth] 配置 admin_password / admin_password_hash）；"
+                "也可设置 ADEP_GATEWAY_SECRET 使用 adep 网关模式"
+            )
+        secret_raw = ""
+        for name in ("TSB_SESSION_SECRET",):
+            candidate = source_env.get(name)
+            if candidate is not None and candidate.strip():
+                secret_raw = candidate.strip()
+                break
+        if not secret_raw and isinstance(auth_section.get("session_secret"), str):
+            secret_raw = str(auth_section.get("session_secret")).strip()
+        if secret_raw:
+            session_secret = secret_raw
+        else:
+            session_secret = _load_or_create_session_secret(resolved_root / "config")
+        if len(session_secret) < 16:
+            raise ConfigError("TSB_SESSION_SECRET 过短（至少 16 个字符）")
+        ttl_raw, ttl_source = _env_or_toml(
+            source_env,
+            "TSB_SESSION_TTL_HOURS",
+            auth_section,
+            "session_ttl_hours",
+            DEFAULT_SESSION_TTL_HOURS,
+        )
+        session_ttl_sec = _parse_session_ttl_hours(ttl_raw, ttl_source) * 3600
 
     webhook_raw: Any = alert_section.get("feishu_webhook", "")
     if "TSB_FEISHU_WEBHOOK" in source_env and source_env["TSB_FEISHU_WEBHOOK"].strip() != "":
@@ -159,7 +316,12 @@ def load_settings(
         skew_source = "TSB_GATEWAY_MAX_SKEW_SEC"
     max_skew = _parse_skew(skew_raw, skew_source)
 
-    public_raw: Any = publish_section.get("public_base_url", DEFAULT_PUBLIC_BASE_URL)
+    default_public_base = (
+        DEFAULT_GATEWAY_PUBLIC_BASE_URL
+        if auth_mode == AUTH_MODE_GATEWAY
+        else DEFAULT_STANDALONE_PUBLIC_BASE_URL
+    )
+    public_raw: Any = publish_section.get("public_base_url", default_public_base)
     public_source = "config.toml"
     if "TSB_PUBLIC_BASE_URL" in source_env and source_env["TSB_PUBLIC_BASE_URL"].strip() != "":
         public_raw = source_env["TSB_PUBLIC_BASE_URL"].strip()
@@ -173,9 +335,13 @@ def load_settings(
 
     return Settings(
         data_root=resolved_root,
-        gateway_secret=secret,
+        gateway_secret=gateway_secret,
         gateway_max_skew_sec=max_skew,
         public_base_url=public_base_url,
         static_dir=static_dir,
         feishu_webhook=feishu_webhook,
+        auth_mode=auth_mode,
+        admin_password_hash=admin_password_hash,
+        session_secret=session_secret,
+        session_ttl_sec=session_ttl_sec,
     )

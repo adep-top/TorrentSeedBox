@@ -49,7 +49,7 @@
         </div>
         <div class="form-row">
           <span class="form-label">公开地址前缀</span>
-          <n-input v-model:value="cfg.public_base_url" placeholder="https://box.adep.top" />
+          <n-input v-model:value="cfg.public_base_url" placeholder="https://box.example.com" />
         </div>
         <div class="form-row full">
           <span class="form-label">发布语言（可添加自定义语言标签，如 zh_hans / en / ru）</span>
@@ -191,7 +191,7 @@ const cfg = reactive({
   enabled: true,
   auto_publish: true,
   access_token_enabled: false,
-  public_base_url: 'https://box.adep.top',
+  public_base_url: window.location.origin,
   languages: ['zh_hans'],
 })
 

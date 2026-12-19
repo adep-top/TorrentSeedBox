@@ -1,0 +1,47 @@
+# 独立部署（standalone 模式）：复制为 .env 后修改 TSB_ADMIN_PASSWORD
+#   cp .env.example .env && docker compose up -d --build
+services:
+  torrentseedbox:
+    build:
+      context: ./service
+      args:
+        BUILD_REF: ${TSB_BUILD_REF:-dev}
+        # 国内网络可取消注释：
+        # PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+        # NPM_REGISTRY: https://registry.npmmirror.com
+    image: torrentseedbox:local
+    container_name: torrentseedbox
+    restart: unless-stopped
+    ports:
+      - "8080:8080"        # Web 管理端 / 分享页 / 目录发布
+      - "6881:6881/tcp"    # BitTorrent 监听（TCP）
+      - "6881:6881/udp"    # BitTorrent 监听（UDP：DHT / uTP）
+    environment:
+      TSB_AUTH_MODE: standalone
+      TSB_ADMIN_PASSWORD: ${TSB_ADMIN_PASSWORD:?请复制 .env.example 为 .env 并设置 TSB_ADMIN_PASSWORD}
+      # TSB_ADMIN_PASSWORD_HASH: ${TSB_ADMIN_PASSWORD_HASH:-}
+      # TSB_SESSION_SECRET: ${TSB_SESSION_SECRET:-}
+      TSB_SESSION_TTL_HOURS: ${TSB_SESSION_TTL_HOURS:-168}
+      TSB_PUBLIC_BASE_URL: ${TSB_PUBLIC_BASE_URL:-http://localhost:8080}
+      TSB_DATA_ROOT: /var/lib/torrentseedbox
+      # 可选：运行告警飞书机器人 Webhook
+      # TSB_FEISHU_WEBHOOK: ${TSB_FEISHU_WEBHOOK:-}
+    volumes:
+      - tsb-data:/var/lib/torrentseedbox
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  tsb-data:

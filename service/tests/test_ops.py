@@ -85,6 +85,10 @@ def test_low_space_pauses_and_resumes_active_downloads(tmp_path: Path, monkeypat
         write_settings(conn, {"bt.min_free_space_gb": 50})
     finally:
         conn.close()
+    monkeypatch.setattr(
+        "app.tasks.shutil.disk_usage",
+        lambda _path: shutil._ntuple_diskusage(total=1024**4, used=0, free=10 * 1024**3),
+    )
     # 预检：剩余空间低于阈值直接 507 且不落库
     with pytest.raises(ApiError) as exc_info:
         tasks.create_task({"magnet": _magnet(10)})

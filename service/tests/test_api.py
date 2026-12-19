@@ -32,6 +32,7 @@ def test_api_me_requires_valid_gateway_signature(client: TestClient) -> None:
     assert ok.status_code == 200
     assert ok.json() == {
         "authenticated": True,
+        "auth_mode": "gateway",
         "user_id": "user-1",
         "email": "ops@example.test",
         "service": "proj/torrentseedbox",
