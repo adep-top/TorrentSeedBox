@@ -215,7 +215,7 @@ def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         if isinstance(screenshots_raw, list)
         else []
     )
-    return {
+    normalized = {
         "topic_id": topic_id,
         "title": title,
         "title_clean": clean_title(title),
@@ -237,6 +237,10 @@ def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "description": _text(raw.get("description")),
         "raw": raw,
     }
+    for extra in ("variants", "selected_file_path", "schema_version", "console"):
+        if extra in raw and raw.get(extra) not in (None, "", []):
+            normalized[extra] = raw[extra]
+    return normalized
 
 
 def _columns_from_raw(
@@ -251,9 +255,14 @@ def _columns_from_raw(
         else []
     )
     titles_value = raw.get("titles")
-    titles_json = (
-        json.dumps(titles_value, ensure_ascii=False) if titles_value is not None else "[]"
-    )
+    titles_list = list(titles_value) if isinstance(titles_value, list) else []
+    alt_titles = raw.get("alt_titles")
+    if isinstance(alt_titles, str):
+        for part in alt_titles.split("|"):
+            text_part = part.strip()
+            if text_part and text_part not in titles_list:
+                titles_list.append(text_part)
+    titles_json = json.dumps(titles_list, ensure_ascii=False)
     return {
         "title": title,
         "title_clean": clean_title(title),
@@ -277,6 +286,104 @@ def _columns_from_raw(
     }
 
 
+def _parse_retro_v2_document(parsed: Mapping[str, Any]) -> list[dict[str, Any] | Any]:
+    """把 TorrentShopNX 复古目录 Schema v2 文档（sources.romsets + games + variants）展开为内部条目。
+
+    兼容 romset 变体：变体通过 `source_id` 引用 `sources.romsets` 时解析出磁力/topic；
+    有 `file_path` 的条目会在 topic_id 上追加 `::file_path` 保证同一 romset 中多个游戏唯一，
+    并把解析后的 `variants` 与 `selected_file_path` 保留在 raw_json 中供详情页选择。
+    """
+    if not isinstance(parsed, Mapping) or not isinstance(parsed.get("games"), list):
+        raise CatalogFetchError("上游目录须为 JSON 数组或复古 schema v2 文档（含 games 数组）")
+    sources_raw = parsed.get("sources") if isinstance(parsed.get("sources"), Mapping) else {}
+    romsets: dict[str, Mapping[str, Any]] = {}
+    romsets_raw = sources_raw.get("romsets") if isinstance(sources_raw, Mapping) else None
+    if isinstance(romsets_raw, list):
+        for item in romsets_raw:
+            if isinstance(item, Mapping) and _text(item.get("id")):
+                romsets[_text(item.get("id"))] = item
+    elif isinstance(romsets_raw, Mapping):
+        for key, item in romsets_raw.items():
+            if isinstance(item, Mapping):
+                romsets[str(key)] = item
+    console = _text(parsed.get("console"))
+    entries: list[dict[str, Any]] = []
+    for game in parsed["games"]:
+        if not isinstance(game, Mapping):
+            entries.append(game)  # 交给上层计入坏条数
+            continue
+        variants_raw = game.get("variants") if isinstance(game.get("variants"), list) else []
+        resolved: list[dict[str, Any]] = []
+        seen_variants: set[tuple[str, str]] = set()
+        for index, variant in enumerate(variants_raw):
+            if not isinstance(variant, Mapping):
+                continue
+            item = dict(variant)
+            source_id = _text(item.get("source_id"))
+            source = romsets.get(source_id) if source_id else None
+            magnet = _text(item.get("magnet"))
+            topic_id = _text(item.get("topic_id"))
+            url = _text(item.get("url"))
+            if source is not None:
+                magnet = magnet or _text(source.get("magnet"))
+                topic_id = topic_id or _text(source.get("topic_id"))
+                url = url or _text(source.get("url"))
+            if not magnet and not topic_id:
+                continue
+            file_path = _text(item.get("file_path")).strip().lstrip("/")
+            key = (topic_id or magnet, file_path)
+            if key in seen_variants:
+                continue
+            seen_variants.add(key)
+            item["id"] = _text(item.get("id")) or f"v{index}"
+            item["kind"] = _text(item.get("kind")) or "original"
+            item["label"] = _text(item.get("label")) or _text(item.get("region")) or item["id"]
+            item["magnet"] = magnet
+            item["topic_id"] = topic_id
+            item["url"] = url
+            item["source_id"] = source_id or None
+            item["file_path"] = file_path
+            resolved.append(item)
+        root = dict(game)
+        root_magnet = _text(root.get("magnet"))
+        root_topic = _text(root.get("topic_id"))
+        root_url = _text(root.get("url"))
+        root_file = _text(root.get("file_path")).strip().lstrip("/")
+        chosen = None
+        if not root_magnet and resolved:
+            chosen = next((item for item in resolved if _text(item.get("magnet"))), resolved[0])
+            root_magnet = _text(chosen.get("magnet"))
+            root_topic = root_topic or _text(chosen.get("topic_id"))
+            root_url = root_url or _text(chosen.get("url"))
+            root_file = root_file or _text(chosen.get("file_path"))
+        if root_magnet and not root_file:
+            # 顶层磁力若与某个变体一致，采用该变体的 file_path/变体级 topic
+            if chosen is None:
+                chosen = next(
+                    (item for item in resolved if _text(item.get("magnet")) == root_magnet),
+                    None,
+                )
+            if chosen is not None:
+                root_file = _text(chosen.get("file_path"))
+        if root_file:
+            base_topic = root_topic or _text((chosen or {}).get("topic_id"))
+            if base_topic:
+                root_topic = f"{base_topic}::{root_file}"
+        root["magnet"] = root_magnet
+        root["topic_id"] = root_topic
+        root["url"] = root_url
+        root["selected_file_path"] = root_file
+        root["variants"] = resolved
+        root["schema_version"] = 2
+        if console:
+            root["console"] = console
+        alt_titles = _text(root.get("alt_titles"))
+        if alt_titles and not isinstance(root.get("titles"), list):
+            root["titles"] = [part.strip() for part in alt_titles.split("|") if part.strip()]
+        entries.append(root)
+    return entries
+
+
 def parse_catalog_bytes(data: bytes) -> tuple[list[dict[str, Any]], int, int, int]:
     """解析上游目录 JSON 数组；返回 (有效记录, 坏条数, 同源重复 topic 条数, 无合法 magnet 条数)。"""
     try:
@@ -287,8 +394,10 @@ def parse_catalog_bytes(data: bytes) -> tuple[list[dict[str, Any]], int, int, in
         parsed = json.loads(text)
     except (json.JSONDecodeError, ValueError) as cause:
         raise CatalogFetchError("上游返回非法 JSON") from cause
+    if isinstance(parsed, dict):
+        parsed = _parse_retro_v2_document(parsed)
     if not isinstance(parsed, list):
-        raise CatalogFetchError("上游目录须为 JSON 数组")
+        raise CatalogFetchError("上游目录须为 JSON 数组或复古 schema v2 文档")
     records: list[dict[str, Any]] = []
     bad = 0
     invalid_magnet = 0
@@ -1370,6 +1479,10 @@ class CatalogService:
             "version": raw.get("version", ""),
             "is_romset": raw.get("is_romset", False),
             "content_type": raw.get("content_type", ""),
+            "schema_version": raw.get("schema_version", 1),
+            "console": raw.get("console", ""),
+            "selected_file_path": raw.get("selected_file_path") or raw.get("file_path") or "",
+            "variants": raw.get("variants") if isinstance(raw.get("variants"), list) else [],
             "performance": raw.get("performance", ""),
             "source_id": row["source_id"],
             "source_ids": source_ids if isinstance(source_ids, list) else [],

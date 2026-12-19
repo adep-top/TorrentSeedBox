@@ -30,6 +30,7 @@ class Settings:
     gateway_max_skew_sec: int = DEFAULT_MAX_SKEW_SEC
     public_base_url: str = DEFAULT_PUBLIC_BASE_URL
     static_dir: Path | None = None
+    feishu_webhook: str | None = None
 
     @property
     def config_dir(self) -> Path:
@@ -140,6 +141,16 @@ def load_settings(
     config = _read_toml(resolved_root / "config" / "config.toml")
     gateway_section = config.get("gateway") if isinstance(config.get("gateway"), dict) else {}
     publish_section = config.get("publish") if isinstance(config.get("publish"), dict) else {}
+    alert_section = config.get("alert") if isinstance(config.get("alert"), dict) else {}
+
+    webhook_raw: Any = alert_section.get("feishu_webhook", "")
+    if "TSB_FEISHU_WEBHOOK" in source_env and source_env["TSB_FEISHU_WEBHOOK"].strip() != "":
+        webhook_raw = source_env["TSB_FEISHU_WEBHOOK"].strip()
+    feishu_webhook: str | None = None
+    if isinstance(webhook_raw, str) and webhook_raw.strip():
+        value = webhook_raw.strip()
+        if value.startswith("https://") or value.startswith("http://"):
+            feishu_webhook = value
 
     skew_raw: Any = gateway_section.get("max_skew_sec", DEFAULT_MAX_SKEW_SEC)
     skew_source = "config.toml"
@@ -166,4 +177,5 @@ def load_settings(
         gateway_max_skew_sec=max_skew,
         public_base_url=public_base_url,
         static_dir=static_dir,
+        feishu_webhook=feishu_webhook,
     )

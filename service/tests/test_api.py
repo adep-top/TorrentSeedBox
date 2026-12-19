@@ -12,7 +12,11 @@ from tests.conftest import TEST_SECRET, direct_headers, sign_headers
 def test_healthz_public_and_db_initialized(client: TestClient, settings: Settings) -> None:
     response = client.get("/healthz")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "service": "torrentseedbox", "version": "0.1.0"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "torrentseedbox"
+    assert body["version"] == "0.1.0"
+    assert set(body["build"].keys()) == {"ref", "commit", "time"}
     assert settings.db_path.is_file()
 
 

@@ -310,9 +310,10 @@ class PublishService:
 
     def _write_catalog_temp(
         self, tmp_path: Path, conn: sqlite3.Connection, lang: str
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, dict[str, str]]:
         hasher = hashlib.sha256()
         count = 0
+        item_hashes: dict[str, str] = {}
         with tmp_path.open("wb") as handle:
             def write_text(text: str) -> None:
                 data = text.encode("utf-8")
@@ -329,12 +330,16 @@ class PublishService:
                 entry = self._entry_from_row(row)
                 if count:
                     write_text(",")
-                write_text(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+                entry_text = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+                write_text(entry_text)
+                item_hashes[str(entry.get("topic_id"))] = hashlib.sha256(
+                    entry_text.encode("utf-8")
+                ).hexdigest()[:16]
                 count += 1
             write_text("]")
             handle.flush()
             os.fsync(handle.fileno())
-        return hasher.hexdigest(), count
+        return hasher.hexdigest(), count, item_hashes
 
     def _write_diff_temp(
         self,
@@ -462,7 +467,7 @@ class PublishService:
                         lang_dir.mkdir(parents=True, exist_ok=True)
                         catalog_tmp = lang_dir / f".tmp-{file_name}-{uuid.uuid4().hex}"
                         tmp_files.append(catalog_tmp)
-                        sha, count = self._write_catalog_temp(catalog_tmp, conn, lang)
+                        sha, count, item_hashes = self._write_catalog_temp(catalog_tmp, conn, lang)
                         existing = existing_rows.get(lang)
                         catalog_file = lang_dir / file_name
                         catalog_same = (
@@ -479,6 +484,7 @@ class PublishService:
                                 "catalog_file": catalog_file,
                                 "sha": sha,
                                 "count": count,
+                                "item_hashes": item_hashes,
                                 "catalog_same": catalog_same,
                                 "existing": existing,
                             }
@@ -576,6 +582,70 @@ class PublishService:
                         diff_tmp.unlink()
                     except OSError:
                         pass
+                    # 目录发布版本化：每次有变化的语言生成一个不可变快照并记录差异统计，保留近 N 版
+                    keep_raw = read_setting(conn, "publish.keep_releases")
+                    try:
+                        keep_releases = max(1, min(20, int(keep_raw) if keep_raw is not None else 5))
+                    except (TypeError, ValueError):
+                        keep_releases = 5
+                    for plan in plans:
+                        lang = plan["lang"]
+                        existing = plan["existing"]
+                        info = results.get(lang)
+                        if not info or not info.get("changed"):
+                            continue
+                        prev_map: dict[str, str] = {}
+                        prev_row = conn.execute(
+                            "SELECT topics_json FROM catalog_releases WHERE lang = ? "
+                            "ORDER BY id DESC LIMIT 1",
+                            (lang,),
+                        ).fetchone()
+                        if prev_row is not None:
+                            try:
+                                parsed_prev = json.loads(prev_row["topics_json"] or "{}")
+                                if isinstance(parsed_prev, dict):
+                                    prev_map = {str(k): str(v) for k, v in parsed_prev.items()}
+                            except (TypeError, json.JSONDecodeError):
+                                prev_map = {}
+                        new_map: dict[str, str] = plan["item_hashes"]
+                        added_count = len([k for k in new_map if k not in prev_map])
+                        deleted_count = len([k for k in prev_map if k not in new_map])
+                        updated_count = len(
+                            [k for k in new_map if k in prev_map and prev_map[k] != new_map[k]]
+                        )
+                        info["added_count"] = added_count
+                        info["updated_count"] = updated_count
+                        info["deleted_count"] = deleted_count
+                        release_uuid = uuid.uuid4().hex
+                        snapshot_rel = f"exports/{lang}/releases/{release_uuid}"
+                        snapshot_dir = self.settings.data_root / snapshot_rel
+                        snapshot_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(plan["catalog_file"], snapshot_dir / plan["file_name"])
+                        diff_file = plan["lang_dir"] / DIFF_FILE_NAME
+                        if diff_file.is_file():
+                            shutil.copyfile(diff_file, snapshot_dir / DIFF_FILE_NAME)
+                        conn.execute(
+                            "INSERT INTO catalog_releases (lang, catalog_version, item_count, sha256, etag, "
+                            "diff_sha256, diff_etag, published_at, added_count, updated_count, deleted_count, "
+                            "snapshot_dir, topics_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                lang, catalog_version, plan["count"], plan["sha"], info["etag"],
+                                diff_sha, info["diff_etag"], now, added_count, updated_count,
+                                deleted_count, snapshot_rel,
+                                json.dumps(new_map, ensure_ascii=False, separators=(",", ":")), now,
+                            ),
+                        )
+                        old_releases = conn.execute(
+                            "SELECT id, snapshot_dir FROM catalog_releases WHERE lang = ? "
+                            "ORDER BY id DESC LIMIT -1 OFFSET ?",
+                            (lang, keep_releases),
+                        ).fetchall()
+                        for old in old_releases:
+                            old_dir = (self.settings.data_root / str(old["snapshot_dir"])).resolve(strict=False)
+                            exports_root = self.settings.exports_dir.resolve()
+                            if exports_root in old_dir.parents and old_dir.is_dir():
+                                shutil.rmtree(old_dir, ignore_errors=True)
+                            conn.execute("DELETE FROM catalog_releases WHERE id = ?", (int(old["id"]),))
                     conn.execute("COMMIT")
                 except Exception:
                     conn.execute("ROLLBACK")
@@ -607,6 +677,139 @@ class PublishService:
         return self.rebuild()
 
     # —— 预览 ——
+
+    def list_releases(self, lang: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """已保存的发布版本（按时间倒序，最多 limit 条，不含 topics_json 大字段）。"""
+        conn = self._connect()
+        try:
+            params: list[Any] = []
+            where = ""
+            if lang:
+                normalized = _validate_lang(lang)
+                where = "WHERE r.lang = ?"
+                params.append(normalized)
+            params.append(max(1, min(200, int(limit))))
+            rows = conn.execute(
+                "SELECT r.id, r.lang, r.catalog_version, r.item_count, r.sha256, r.etag, "
+                "r.diff_sha256, r.diff_etag, r.published_at, r.added_count, r.updated_count, "
+                "r.deleted_count, r.created_at, p.sha256 AS active_sha256 "
+                "FROM catalog_releases r LEFT JOIN published_catalogs p "
+                "ON p.lang = r.lang AND p.enabled = 1 "
+                f"{where} ORDER BY r.id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "id": int(row["id"]),
+                "lang": str(row["lang"]),
+                "catalog_version": int(row["catalog_version"]),
+                "item_count": int(row["item_count"]),
+                "sha256": str(row["sha256"]),
+                "etag": str(row["etag"]),
+                "diff_sha256": str(row["diff_sha256"]),
+                "diff_etag": str(row["diff_etag"]),
+                "published_at": int(row["published_at"]),
+                "created_at": int(row["created_at"]),
+                "added_count": int(row["added_count"]),
+                "updated_count": int(row["updated_count"]),
+                "deleted_count": int(row["deleted_count"]),
+                "active": bool(row["active_sha256"] == row["sha256"]),
+            }
+            for row in rows
+        ]
+
+    def rollback(self, release_id: int, direct_base: str | None = None) -> dict[str, Any]:
+        """回滚到指定发布版本：恢复快照文件与 published_catalogs/published_topics 元数据。"""
+        if isinstance(release_id, bool) or not isinstance(release_id, int) or release_id <= 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "release_id 须为正整数")
+        with self._lock:
+            conn = self._connect()
+            try:
+                release = conn.execute(
+                    "SELECT * FROM catalog_releases WHERE id = ?", (release_id,)
+                ).fetchone()
+                if release is None:
+                    raise ApiError(404, "TSB_RELEASE_NOT_FOUND", "发布版本不存在")
+                lang = str(release["lang"])
+                exports_root = self.settings.exports_dir.resolve()
+                snapshot_dir = (self.settings.data_root / str(release["snapshot_dir"])).resolve(strict=False)
+                if exports_root not in snapshot_dir.parents or not snapshot_dir.is_dir():
+                    raise ApiError(410, "TSB_RELEASE_SNAPSHOT_MISSING", "发布版本快照已不存在")
+                file_name = catalog_file_name(lang)
+                snapshot_catalog = snapshot_dir / file_name
+                if not snapshot_catalog.is_file():
+                    raise ApiError(410, "TSB_RELEASE_SNAPSHOT_MISSING", "发布版本目录快照缺失")
+                live_dir = exports_root / lang
+                live_dir.mkdir(parents=True, exist_ok=True)
+                live_catalog = live_dir / file_name
+                live_diff = live_dir / DIFF_FILE_NAME
+                for source, target in (
+                    (snapshot_catalog, live_catalog),
+                    (snapshot_dir / DIFF_FILE_NAME, live_diff),
+                ):
+                    if source.is_file():
+                        temp = target.with_name(f".tmp-{target.name}-{uuid.uuid4().hex}")
+                        shutil.copyfile(source, temp)
+                        os.replace(temp, target)
+                published = conn.execute(
+                    "SELECT access_token FROM published_catalogs WHERE lang = ?", (lang,)
+                ).fetchone()
+                if published is None:
+                    publish_settings = self._publish_settings(conn)
+                    access_token = publish_settings["access_token"]
+                else:
+                    access_token = str(published["access_token"])
+                now = _now()
+                conn.execute(
+                    "INSERT INTO published_catalogs (lang, file_name, catalog_version, item_count, "
+                    "sha256, etag, diff_sha256, diff_etag, published_at, access_token, enabled, public_path) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?) "
+                    "ON CONFLICT(lang) DO UPDATE SET file_name = excluded.file_name, "
+                    "catalog_version = excluded.catalog_version, item_count = excluded.item_count, "
+                    "sha256 = excluded.sha256, etag = excluded.etag, "
+                    "diff_sha256 = excluded.diff_sha256, diff_etag = excluded.diff_etag, "
+                    "published_at = excluded.published_at, enabled = 1, public_path = excluded.public_path",
+                    (
+                        lang,
+                        file_name,
+                        int(release["catalog_version"]),
+                        int(release["item_count"]),
+                        str(release["sha256"]),
+                        str(release["etag"]),
+                        str(release["diff_sha256"]),
+                        str(release["diff_etag"]),
+                        now,
+                        access_token,
+                        f"exports/{lang}/{file_name}",
+                    ),
+                )
+                conn.execute("DELETE FROM published_topics WHERE lang = ?", (lang,))
+                try:
+                    catalog_items = json.loads(snapshot_catalog.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ApiError(410, "TSB_RELEASE_SNAPSHOT_MISSING", f"发布快照无法读取：{exc}")
+                if isinstance(catalog_items, list):
+                    topic_ids = sorted(
+                        {
+                            str(item.get("topic_id"))
+                            for item in catalog_items
+                            if isinstance(item, dict) and item.get("topic_id") not in (None, "")
+                        }
+                    )
+                    if topic_ids:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO published_topics (lang, topic_id) VALUES (?, ?)",
+                            [(lang, topic_id) for topic_id in topic_ids],
+                        )
+                write_settings(conn, {"publish.last_rebuild_at": now})
+            finally:
+                conn.close()
+        status = self.status(direct_base)
+        status["rolled_back"] = True
+        status["rollback_release_id"] = release_id
+        return status
 
     def preview(self, raw_lang: str, limit: int = 5) -> dict[str, Any]:
         lang = _validate_lang(raw_lang)

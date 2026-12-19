@@ -342,6 +342,35 @@
             复制磁力
           </n-button>
         </div>
+        <template v-if="detail.game.variants && detail.game.variants.length > 1">
+          <div class="divider"></div>
+          <div class="form-label" style="margin-bottom: 6px">版本 / ROM 选择（{{ detail.game.variants.length }}，romset 仅下载所选文件）</div>
+          <div class="variant-list">
+            <div v-for="variant in detail.game.variants" :key="variant.id" class="url-row variant-row">
+              <div class="variant-main">
+                <strong>{{ variant.label || variant.id }}</strong>
+                <span v-if="variant.kind" class="muted">{{ variant.kind }}</span>
+                <span v-if="variant.region" class="muted">{{ variant.region }}</span>
+                <span v-if="variant.size" class="muted">{{ variant.size }}</span>
+                <span v-if="variant.file_path" class="muted mono">{{ variant.file_path }}</span>
+              </div>
+              <div class="actions-row" style="margin-top: 0">
+                <n-button size="small" secondary :disabled="!(variant.magnet || detail.game.magnet)" @click="copy(variant.magnet || detail.game.magnet)">
+                  复制磁力
+                </n-button>
+                <n-button
+                  size="small"
+                  type="primary"
+                  :disabled="!detail.game.publishable"
+                  :loading="addingId === `${detail.game.id}:${variant.id}`"
+                  @click="addTask(detail.game, variant)"
+                >
+                  加入任务
+                </n-button>
+              </div>
+            </div>
+          </div>
+        </template>
         <template v-if="detail.game.screenshots && detail.game.screenshots.length">
           <div class="divider"></div>
           <div class="form-label" style="margin-bottom: 6px">截图</div>
@@ -979,14 +1008,17 @@ function onPage(value) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-async function addTask(game) {
+async function addTask(game, variant = null) {
   if (!game || !game.publishable) {
     message.warning('该条目缺少合法磁力链接，无法创建任务')
     return
   }
-  addingId.value = game.id
+  const addingKey = variant ? `${game.id}:${variant.id}` : game.id
+  addingId.value = addingKey
   try {
-    const result = await apiPost('/api/tasks', { game_id: game.id })
+    const body = { game_id: game.id }
+    if (variant && variant.id !== undefined && variant.id !== null) body.variant_id = variant.id
+    const result = await apiPost('/api/tasks', body)
     const task = result.task
     if (result.duplicate) {
       message.success(`任务已存在（#${task.id}）`)
@@ -1008,6 +1040,10 @@ async function addTask(game) {
       detail.value.game.has_task = true
       detail.value.game.task_id = task.id
       detail.value.game.task_state = task.state
+      if (variant && task.selected_file) {
+        const v = (detail.value.game.variants || []).find((entry) => String(entry.id) === String(variant.id))
+        if (v) v.file_path = task.selected_file
+      }
     }
   } catch (cause) {
     message.error(cause.message || '创建任务失败')

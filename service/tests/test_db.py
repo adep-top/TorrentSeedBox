@@ -30,6 +30,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "003_share_limits",
         "004_seed_queue",
         "005_collections",
+        "006_ops_platform",
     ]
     for directory in (
         settings.config_dir,
@@ -52,6 +53,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "003_share_limits",
             "004_seed_queue",
             "005_collections",
+            "006_ops_platform",
         ]
         names = table_names(settings.db_path)
         assert {

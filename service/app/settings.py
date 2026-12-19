@@ -21,9 +21,15 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "bt.extra_trackers": ("str_list", None, None),
     "bt.max_active_downloads": ("int", 0, 1000),
     "bt.max_active_seeds": ("int", 0, 10000),
+    "bt.slow_skip_hours": ("int", 0, 720),
+    "bt.seed_ratio_limit": ("float", 0, 100),
+    "bt.seed_time_limit_hours": ("int", 0, 100000),
     "catalog.sync_interval_hours": ("int", 1, 720),
     "share.default_expire_days": ("int", 0, 3650),
     "share.global_download_limit": ("int", 0, 10**12),
+    "alert.enabled": ("bool", None, None),
+    "alert.cooldown_minutes": ("int", 1, 1440),
+    "publish.keep_releases": ("int", 1, 20),
 }
 
 SETTING_DEFAULTS: dict[str, Any] = {
@@ -35,9 +41,15 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "bt.extra_trackers": list(DEFAULT_PUBLIC_TRACKERS),
     "bt.max_active_downloads": 3,
     "bt.max_active_seeds": 0,
+    "bt.slow_skip_hours": 6,
+    "bt.seed_ratio_limit": 0.0,
+    "bt.seed_time_limit_hours": 0,
     "catalog.sync_interval_hours": 12,
     "share.default_expire_days": 0,
     "share.global_download_limit": 0,
+    "alert.enabled": True,
+    "alert.cooldown_minutes": 15,
+    "publish.keep_releases": 5,
 }
 
 
@@ -67,6 +79,11 @@ class SettingsService:
                     values[key] = [str(item).strip() for item in raw if str(item).strip()]
                 else:
                     values[key] = list(SETTING_DEFAULTS[key])
+            elif kind == "float":
+                try:
+                    values[key] = float(raw)
+                except (TypeError, ValueError):
+                    values[key] = float(SETTING_DEFAULTS[key])
             else:
                 try:
                     values[key] = int(raw)
@@ -104,6 +121,14 @@ class SettingsService:
                     updates[key] = normalize_tracker_list(value)
                 except TrackerListError as cause:
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
+            elif kind == "float":
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为数字")
+                if minimum is not None and value < minimum:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 不能小于 {minimum}")
+                if maximum is not None and value > maximum:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 不能大于 {maximum}")
+                updates[key] = round(float(value), 4)
             else:
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为整数")
@@ -167,8 +192,16 @@ class SettingsService:
                 rebalancer = getattr(self.tasks, "rebalance_seeds", None)
                 if callable(rebalancer):
                     rebalancer()
-            if "bt.max_active_downloads" in updates and self.tasks is not None:
-                rebalancer = getattr(self.tasks, "rebalance_downloads", None)
-                if callable(rebalancer):
-                    rebalancer()
+            if (
+                "bt.max_active_downloads" in updates
+                or "bt.slow_skip_hours" in updates
+                or "bt.seed_ratio_limit" in updates
+                or "bt.seed_time_limit_hours" in updates
+            ) and self.tasks is not None:
+                maintainer = getattr(self.tasks, "maintenance", None)
+                if callable(maintainer):
+                    try:
+                        maintainer()
+                    except Exception:
+                        pass
         return {"settings": new_values}

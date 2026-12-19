@@ -48,6 +48,10 @@
           <span class="form-label">标题（可选）</span>
           <n-input v-model:value="title" placeholder="留空则元数据就绪后使用种子名" />
         </div>
+        <div class="form-row">
+          <span class="form-label">优先级（高优先级优先占用下载槽位）</span>
+          <n-select v-model:value="addPriority" :options="priorityOptions" />
+        </div>
         <div class="form-row" style="justify-content: flex-end">
           <span class="form-label">&nbsp;</span>
           <n-button type="primary" :loading="adding" @click="addMagnet">添加任务</n-button>
@@ -66,12 +70,14 @@
           <n-tag :type="taskStateType(task.state)" size="small" :bordered="false">
             {{ TASK_STATE_LABELS[task.state] || task.state }}
           </n-tag>
-          <n-tag v-if="task.state === 'queued'" type="warning" size="small" :bordered="false">
+          <n-tag v-if="task.state === 'queued' && !task.auto_paused" type="warning" size="small" :bordered="false">
             等待下载槽位{{ task.queue_position ? ` #${task.queue_position}` : '' }}
           </n-tag>
           <n-tag v-if="task.auto_paused" type="warning" size="small" :bordered="false">
-            等待做种槽位
+            {{ autoPauseLabel(task) }}
           </n-tag>
+          <n-tag v-if="task.priority === 2" type="error" size="small" :bordered="false">高优先级</n-tag>
+          <n-tag v-else-if="task.priority === 0" type="default" size="small" :bordered="false">低优先级</n-tag>
           <n-tag v-if="task.notes && String(task.notes).startsWith('import:')" type="default" size="small" :bordered="false">
             导入
           </n-tag>
@@ -100,6 +106,9 @@
           限速 {{ task.download_limit ? fmtRate(task.download_limit) : '不限' }} / {{ task.upload_limit ? fmtRate(task.upload_limit) : '不限' }}
         </span>
         <span>添加于 {{ fmtTime(task.added_at) }}</span>
+      </div>
+      <div v-if="task.selected_file" class="meta-row">
+        <span>单文件选择：{{ task.selected_file }}{{ task.selection_applied ? '（已应用）' : '（等待元数据后应用）' }}</span>
       </div>
       <div v-if="task.error" class="error-text" style="margin-top: 6px">{{ task.error }}</div>
       <div class="actions-row">
@@ -156,6 +165,10 @@
         <div class="form-row">
           <span class="form-label">允许做种</span>
           <n-switch v-model:value="limitForm.seeding" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">任务优先级</span>
+          <n-select v-model:value="limitForm.priority" :options="priorityOptions" />
         </div>
       </div>
       <div class="actions-row" style="margin-top: 16px">
@@ -250,6 +263,7 @@ import {
   fmtRate,
   fmtTime,
   taskStateType,
+  autoPauseLabel,
 } from '../api'
 import { message } from '../ui'
 import { live } from '../ws'
@@ -260,6 +274,12 @@ const loading = ref(false)
 const adding = ref(false)
 const magnet = ref('')
 const title = ref('')
+const addPriority = ref(1)
+const priorityOptions = [
+  { label: '低（0）', value: 0 },
+  { label: '普通（1）', value: 1 },
+  { label: '高（2）', value: 2 },
+]
 
 const importShow = ref(false)
 const importing = ref(false)
@@ -268,7 +288,7 @@ const importForm = reactive({ path: '', magnet: '', title: '', seedMode: false }
 const limitShow = ref(false)
 const limitTarget = ref(null)
 const savingLimits = ref(false)
-const limitForm = reactive({ downloadKiB: 0, uploadKiB: 0, seeding: true })
+const limitForm = reactive({ downloadKiB: 0, uploadKiB: 0, seeding: true, priority: 1 })
 
 const shareShow = ref(false)
 const shareTarget = ref(null)
@@ -303,7 +323,7 @@ async function addMagnet() {
   }
   adding.value = true
   try {
-    const body = { magnet: magnet.value.trim() }
+    const body = { magnet: magnet.value.trim(), priority: addPriority.value }
     if (title.value.trim()) body.title = title.value.trim()
     const result = await apiPost('/api/tasks', body)
     const task = result.task
@@ -316,6 +336,7 @@ async function addMagnet() {
     }
     magnet.value = ''
     title.value = ''
+    addPriority.value = 1
     await load()
   } catch (cause) {
     message.error(cause.message || '添加任务失败')
@@ -370,6 +391,7 @@ function openLimits(task) {
   limitForm.downloadKiB = Math.round((task.download_limit || 0) / 1024)
   limitForm.uploadKiB = Math.round((task.upload_limit || 0) / 1024)
   limitForm.seeding = Boolean(task.seeding)
+  limitForm.priority = Number(task.priority ?? 1)
   limitShow.value = true
 }
 
@@ -381,6 +403,7 @@ async function saveLimits() {
       download_limit: Math.max(0, Math.round(Number(limitForm.downloadKiB || 0) * 1024)),
       upload_limit: Math.max(0, Math.round(Number(limitForm.uploadKiB || 0) * 1024)),
       seeding: Boolean(limitForm.seeding),
+      priority: Number(limitForm.priority),
     }
     await apiPatch(`/api/tasks/${limitTarget.value.id}`, body)
     message.success('已保存')

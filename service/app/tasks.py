@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import shutil
 import sqlite3
@@ -63,6 +64,53 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+_PRIORITY_VALUES = {"low": 0, "normal": 1, "high": 2}
+_SIZE_TEXT_RE = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*(TB|GB|MB|KB|B)\s*$", re.IGNORECASE)
+_SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
+
+
+def _parse_size_text(text: str | None) -> int | None:
+    if not isinstance(text, str):
+        return None
+    match = _SIZE_TEXT_RE.match(text)
+    if match is None:
+        return None
+    return max(0, int(float(match.group(1).replace(",", ".")) * _SIZE_MULT[match.group(2).upper()]))
+
+
+def parse_priority(value: Any) -> int:
+    """任务优先级：0 低 / 1 普通 / 2 高（也接受 low/normal/high 字符串）。"""
+    if isinstance(value, bool):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "priority 须为 0~2 或 low/normal/high")
+    if isinstance(value, int):
+        if value not in (0, 1, 2):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "priority 须为 0~2（0 低 / 1 普通 / 2 高）")
+        return value
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in _PRIORITY_VALUES:
+            return _PRIORITY_VALUES[key]
+        if key.isdigit() and int(key) in (0, 1, 2):
+            return int(key)
+    raise ApiError(400, "TSB_INVALID_REQUEST", "priority 须为 0~2 或 low/normal/high")
+
+
+def _validate_selected_file(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "selected_file 须为字符串")
+    value = raw.strip()
+    if not value:
+        return None
+    if len(value) > 1024 or value.startswith("/") or "\\" in value or "\x00" in value:
+        raise ApiError(400, "TSB_INVALID_REQUEST", "selected_file 须为种子内相对路径")
+    parts = [part for part in value.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts) or not parts:
+        raise ApiError(400, "TSB_INVALID_REQUEST", "selected_file 不能包含 ..")
+    return "/".join(parts)
+
+
 class TaskService:
     def __init__(self, settings: Settings, engine: TorrentEngine) -> None:
         self.settings = settings
@@ -88,26 +136,68 @@ class TaskService:
             value = 0
         return max(0, value)
 
+    def _seed_ratio_limit(self, conn: sqlite3.Connection) -> float:
+        raw = read_setting(conn, "bt.seed_ratio_limit")
+        try:
+            value = float(raw) if raw is not None else 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        return max(0.0, value)
+
+    def _seed_time_limit_hours(self, conn: sqlite3.Connection) -> int:
+        raw = read_setting(conn, "bt.seed_time_limit_hours")
+        try:
+            value = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            value = 0
+        return max(0, value)
+
     def _rebalance_seeds(self, conn: sqlite3.Connection) -> dict[str, int]:
-        """按 bt.max_active_seeds 收紧/释放做种槽位：超出时按加入顺序保留较早任务，
-        暂停较新的做种任务（auto_paused=1）；有空余槽位（或上限为 0 不限）时按加入顺序
-        依次恢复 auto_paused 任务。"""
+        """做种槽位与生命周期仲裁。
+
+        - 超出来自 bt.max_active_seeds 的做种任务暂停并标记 auto_paused_reason='seed_slot'；
+        - 达到 bt.seed_ratio_limit / bt.seed_time_limit_hours 的做种任务自动暂停并标记
+          auto_paused_reason='seed_lifecycle'（不会自动恢复，需手工恢复或调高阈值）；
+        - 仅自动恢复 reason 为空或 'seed_slot' 的等待任务（慢任务跳过/低空间/生命周期不自动恢复）。
+        """
         limit = self._seed_limit(conn)
         paused = 0
         resumed = 0
-        if limit > 0:
-            rows = conn.execute(
-                "SELECT id, btih FROM tasks WHERE state = 'seeding' "
-                "ORDER BY added_at ASC, id ASC"
-            ).fetchall()
-            for item in rows[limit:]:
+        lifecycle_paused = 0
+        now = _now()
+        ratio_limit = self._seed_ratio_limit(conn)
+        time_limit_sec = self._seed_time_limit_hours(conn) * 3600
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE state = 'seeding' ORDER BY added_at ASC, id ASC"
+        ).fetchall()
+        survivors: list[sqlite3.Row] = []
+        for item in rows:
+            ratio = float(item["ratio"] or 0.0)
+            since = item["seeding_since"] or item["completed_at"]
+            timed_out = bool(time_limit_sec > 0 and since and now - int(since) >= time_limit_sec)
+            if (ratio_limit > 0 and ratio >= ratio_limit) or timed_out:
                 try:
                     self.engine.pause(str(item["btih"]))
                 except Exception:
                     continue
                 conn.execute(
-                    "UPDATE tasks SET state = 'paused', auto_paused = 1, updated_at = ? WHERE id = ?",
-                    (_now(), int(item["id"])),
+                    "UPDATE tasks SET state = 'paused', auto_paused = 1, "
+                    "auto_paused_reason = 'seed_lifecycle', updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
+                )
+                lifecycle_paused += 1
+            else:
+                survivors.append(item)
+        if limit > 0:
+            for item in survivors[limit:]:
+                try:
+                    self.engine.pause(str(item["btih"]))
+                except Exception:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET state = 'paused', auto_paused = 1, "
+                    "auto_paused_reason = 'seed_slot', updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
                 )
                 paused += 1
         active_row = conn.execute(
@@ -118,6 +208,7 @@ class TaskService:
         if slots > 0:
             query = (
                 "SELECT id, btih FROM tasks WHERE state = 'paused' AND auto_paused = 1 "
+                "AND (auto_paused_reason IS NULL OR auto_paused_reason = 'seed_slot') "
                 "ORDER BY added_at ASC, id ASC"
             )
             params: tuple[Any, ...] = ()
@@ -130,11 +221,17 @@ class TaskService:
                 except Exception:
                     continue
                 conn.execute(
-                    "UPDATE tasks SET state = 'seeding', auto_paused = 0, updated_at = ? WHERE id = ?",
-                    (_now(), int(item["id"])),
+                    "UPDATE tasks SET state = 'seeding', auto_paused = 0, "
+                    "auto_paused_reason = NULL, updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
                 )
                 resumed += 1
-        return {"paused": paused, "resumed": resumed, "active_seeds": active + resumed}
+        return {
+            "paused": paused,
+            "resumed": resumed,
+            "lifecycle_paused": lifecycle_paused,
+            "active_seeds": active + resumed,
+        }
 
     def rebalance_seeds(self) -> dict[str, int]:
         conn = self._connect()
@@ -165,19 +262,93 @@ class TaskService:
         limit = self._download_limit(conn)
         return limit <= 0 or self._active_download_count(conn) < limit
 
-    def _rebalance_downloads(self, conn: sqlite3.Connection) -> dict[str, int]:
-        """按 bt.max_active_downloads 收紧/释放下载槽位：超出时按加入顺序保留较早的活跃
-        下载任务，较新的活跃任务引擎暂停并置为 queued（排队等待）；有空余槽位（或上限为 0
-        不限）时按加入顺序把 queued 任务恢复下载。"""
+    def _min_free_bytes(self, conn: sqlite3.Connection) -> int:
+        raw = read_setting(conn, "bt.min_free_space_gb")
+        try:
+            min_free_gb = int(raw) if raw is not None else 50
+        except (TypeError, ValueError):
+            min_free_gb = 50
+        return max(0, min_free_gb) * 1024**3
+
+    def _slow_skip_seconds(self, conn: sqlite3.Connection) -> int:
+        raw = read_setting(conn, "bt.slow_skip_hours")
+        try:
+            hours = int(raw) if raw is not None else 6
+        except (TypeError, ValueError):
+            hours = 6
+        return max(0, hours) * 3600
+
+    def _rebalance_downloads(
+        self, conn: sqlite3.Connection, *, check_low_space: bool = True
+    ) -> dict[str, int]:
+        """下载槽位仲裁：优先级（高→低）+ 加入顺序 FIFO；支持低空间暂停与慢元数据降级。
+
+        - 低空间（剩余 < bt.min_free_space_gb）：暂停活跃下载并标记 auto_paused_reason='low_space'，
+          空间恢复后自动恢复；
+        - 慢元数据（fetching_metadata 超过 bt.slow_skip_hours 且尚未拿到元数据）：暂停并标记
+          auto_paused_reason='slow_metadata'，不自动重试，需手工恢复（避免长期占用下载槽位）；
+        - 超出 bt.max_active_downloads 的活跃任务回到 queued（auto_paused=False，仅等待槽位）；
+        - 空余槽位按 priority DESC, added_at ASC, id ASC 恢复 queued（跳过 auto_paused 的特殊暂停）。
+        """
         limit = self._download_limit(conn)
         queued = 0
         resumed = 0
-        if limit > 0:
+        low_space_paused = 0
+        slow_skipped = 0
+        now = _now()
+        low_space = False
+        if check_low_space:
+            min_free = self._min_free_bytes(conn)
+            if min_free > 0:
+                free = shutil.disk_usage(self.settings.data_root).free
+                low_space = free < min_free
+        if low_space:
+            actives = conn.execute(
+                "SELECT id, btih FROM tasks WHERE state IN "
+                "('fetching_metadata', 'downloading', 'checking') "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "ORDER BY priority DESC, added_at ASC, id ASC"
+            ).fetchall()
+            for item in actives:
+                try:
+                    self.engine.pause(str(item["btih"]))
+                except Exception:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET state = 'queued', auto_paused = 1, "
+                    "auto_paused_reason = 'low_space', updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
+                )
+                queued += 1
+                low_space_paused += 1
+        slow_sec = self._slow_skip_seconds(conn)
+        if slow_sec > 0:
+            stale = conn.execute(
+                "SELECT id, btih FROM tasks WHERE state = 'fetching_metadata' "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "AND COALESCE(total_size, 0) <= 0 "
+                "AND metadata_started_at IS NOT NULL AND metadata_started_at <= ?",
+                (now - slow_sec,),
+            ).fetchall()
+            for item in stale:
+                try:
+                    self.engine.pause(str(item["btih"]))
+                except Exception:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET state = 'queued', auto_paused = 1, "
+                    "auto_paused_reason = 'slow_metadata', metadata_started_at = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
+                )
+                queued += 1
+                slow_skipped += 1
+        if limit > 0 and not low_space:
             rows = conn.execute(
                 "SELECT id, btih FROM tasks WHERE state IN "
                 "('fetching_metadata', 'downloading', 'checking') "
                 "AND COALESCE(notes, '') NOT LIKE 'import:%' "
-                "ORDER BY added_at ASC, id ASC"
+                "ORDER BY priority DESC, added_at ASC, id ASC"
             ).fetchall()
             for item in rows[limit:]:
                 try:
@@ -185,16 +356,19 @@ class TaskService:
                 except Exception:
                     continue
                 conn.execute(
-                    "UPDATE tasks SET state = 'queued', updated_at = ? WHERE id = ?",
-                    (_now(), int(item["id"])),
+                    "UPDATE tasks SET state = 'queued', auto_paused = 0, "
+                    "auto_paused_reason = NULL, updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
                 )
                 queued += 1
         active = self._active_download_count(conn)
-        slots = 10**9 if limit <= 0 else max(0, limit - active)
+        slots = 0 if low_space else (10**9 if limit <= 0 else max(0, limit - active))
         if slots > 0:
             query = (
                 "SELECT id, btih FROM tasks WHERE state = 'queued' "
-                "ORDER BY added_at ASC, id ASC"
+                "AND (auto_paused = 0 OR auto_paused_reason IS NULL "
+                "OR auto_paused_reason IN ('download_slot', 'low_space')) "
+                "ORDER BY priority DESC, added_at ASC, id ASC"
             )
             params: tuple[Any, ...] = ()
             if limit > 0:
@@ -205,14 +379,22 @@ class TaskService:
                     self.engine.resume(str(item["btih"]))
                 except Exception:
                     continue
-                now = _now()
                 conn.execute(
-                    "UPDATE tasks SET state = 'fetching_metadata', "
+                    "UPDATE tasks SET state = 'fetching_metadata', auto_paused = 0, "
+                    "auto_paused_reason = NULL, "
+                    "metadata_started_at = COALESCE(metadata_started_at, ?), "
                     "started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?",
-                    (now, now, int(item["id"])),
+                    (now, now, now, int(item["id"])),
                 )
                 resumed += 1
-        return {"queued": queued, "resumed": resumed, "active_downloads": active + resumed}
+        return {
+            "queued": queued,
+            "resumed": resumed,
+            "active_downloads": active + resumed,
+            "low_space_paused": low_space_paused,
+            "slow_skipped": slow_skipped,
+            "low_space": low_space,
+        }
 
     def rebalance_downloads(self) -> dict[str, int]:
         conn = self._connect()
@@ -268,11 +450,14 @@ class TaskService:
             snapshot.state if snapshot is not None else row["state"]
         )
         queue_position: int | None = None
+        priority = int(row["priority"] if "priority" in row.keys() and row["priority"] is not None else 1)
         if row["state"] == "queued":
+            # 优先级高的排在前面；同优先级按加入时间与 id FIFO
             qrow = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE state = 'queued' "
-                "AND (added_at < ? OR (added_at = ? AND id <= ?))",
-                (row["added_at"], row["added_at"], row["id"]),
+                "AND (COALESCE(priority, 1) > ? OR (COALESCE(priority, 1) = ? AND "
+                "(added_at < ? OR (added_at = ? AND id <= ?))))",
+                (priority, priority, row["added_at"], row["added_at"], row["id"]),
             ).fetchone()
             queue_position = int(qrow["c"] or 0)
         view: dict[str, Any] = {
@@ -302,8 +487,13 @@ class TaskService:
             "save_path": row["save_path"],
             "wanted": bool(row["wanted"]),
             "seeding": bool(row["seeding"]),
+            "priority": priority,
             "auto_paused": bool(row["auto_paused"]),
+            "auto_paused_reason": row["auto_paused_reason"] if "auto_paused_reason" in row.keys() else None,
             "queue_position": queue_position,
+            "selected_file": row["selected_file"] if "selected_file" in row.keys() else None,
+            "selection_applied": bool(row["selection_applied"]) if "selection_applied" in row.keys() else False,
+            "seeding_since": row["seeding_since"] if "seeding_since" in row.keys() else None,
             "download_limit": int(row["download_limit"] or 0),
             "upload_limit": int(row["upload_limit"] or 0),
             "error": (
@@ -354,6 +544,8 @@ class TaskService:
             updates["error"] = error_value
         if snapshot.state == "seeding" and row["completed_at"] is None:
             updates["completed_at"] = now
+        if snapshot.state == "seeding" and ("seeding_since" in row.keys() and row["seeding_since"] is None):
+            updates["seeding_since"] = now
         if snapshot.state == "seeding" and row["state"] != "seeding":
             # 首次进入做种（下载完成或重启校验通过）时立即落盘 resume data（含 info 字典）。
             try:
@@ -361,13 +553,30 @@ class TaskService:
             except Exception:
                 pass
         if snapshot.state == "seeding" and row["auto_paused"]:
-            updates["auto_paused"] = 0
+            reason = row["auto_paused_reason"] if "auto_paused_reason" in row.keys() else None
+            if reason in (None, "", "seed_slot"):
+                updates["auto_paused"] = 0
+                updates["auto_paused_reason"] = None
         if (
             row["started_at"] is None
             and row["state"] != "queued"
             and snapshot.state not in ("queued", "paused")
         ):
             updates["started_at"] = now
+        if (
+            "selected_file" in row.keys()
+            and row["selected_file"]
+            and not ("selection_applied" in row.keys() and row["selection_applied"])
+            and int(snapshot.total_size or 0) > 0
+        ):
+            selector = getattr(self.engine, "select_files", None)
+            if callable(selector):
+                try:
+                    matched = int(selector(str(row["btih"]), str(row["selected_file"])))
+                except Exception:
+                    matched = 0
+                if matched > 0:
+                    updates["selection_applied"] = 1
         if updates:
             updates["updated_at"] = now
             columns = ", ".join(f"{name} = ?" for name in updates)
@@ -416,7 +625,7 @@ class TaskService:
         except Exception as cause:  # 防御性：libtorrent 绑定异常
             raise ApiError(503, "TSB_ENGINE_ERROR", f"引擎操作失败：{cause}") from cause
 
-    def _check_disk_space(self, conn: sqlite3.Connection) -> None:
+    def _check_disk_space(self, conn: sqlite3.Connection, estimated_bytes: int = 0) -> None:
         min_free_gb = read_setting(conn, "bt.min_free_space_gb")
         try:
             min_free_gb = int(min_free_gb) if min_free_gb is not None else 50
@@ -424,11 +633,15 @@ class TaskService:
             min_free_gb = 50
         if min_free_gb > 0:
             usage = shutil.disk_usage(self.settings.data_root)
-            if usage.free < min_free_gb * 1024**3:
+            threshold = min_free_gb * 1024**3
+            estimated = max(0, int(estimated_bytes or 0))
+            if usage.free < threshold or (estimated > 0 and usage.free - estimated < threshold):
+                need_gb = (threshold + estimated) / 1024**3
                 raise ApiError(
                     507,
                     "TSB_LOW_DISK_SPACE",
-                    f"数据卷剩余空间低于阈值（需 {min_free_gb} GB），已暂停新任务",
+                    f"数据卷剩余空间不足（需保留 {min_free_gb} GB，任务预计 {estimated / 1024**3:.2f} GB，"
+                    f"至少需剩余 {need_gb:.2f} GB），已暂停新任务",
                 )
 
     def _resolve_import_dir(self, raw_path: Any) -> tuple[Path, str]:
@@ -474,8 +687,13 @@ class TaskService:
         game_id = payload.get("game_id")
         magnet_input = payload.get("magnet")
         title_input = payload.get("title")
+        variant_input = payload.get("variant_id")
+        priority = parse_priority(payload.get("priority", 1)) if payload.get("priority") is not None else 1
+        selected_file = _validate_selected_file(payload.get("selected_file"))
         if game_id is not None and magnet_input not in (None, ""):
             raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 与 magnet 只能提供一个")
+        if variant_input is not None and game_id is None:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "variant_id 须与 game_id 一起使用")
         if game_id is None and not magnet_input:
             raise ApiError(400, "TSB_INVALID_REQUEST", "需要提供 game_id 或 magnet")
         if title_input is not None and not isinstance(title_input, str):
@@ -487,17 +705,54 @@ class TaskService:
             topic_id: str | None = None
             title = (title_input or "").strip()[:_TITLE_MAX]
             magnet_raw = ""
+            estimated_bytes = 0
             if game_id is not None:
                 if not isinstance(game_id, int) or isinstance(game_id, bool):
                     raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 须为整数")
                 game = conn.execute(
-                    "SELECT id, topic_id, title, magnet FROM games WHERE id = ?", (game_id,)
+                    "SELECT id, topic_id, title, magnet, size_bytes, raw_json FROM games WHERE id = ?",
+                    (game_id,),
                 ).fetchone()
                 if game is None:
                     raise ApiError(404, "TSB_GAME_NOT_FOUND", "游戏不存在")
                 magnet_raw = str(game["magnet"] or "").strip()
                 topic_id = str(game["topic_id"]) if game["topic_id"] is not None else None
                 title = title or str(game["title"] or "").strip()[:_TITLE_MAX]
+                estimated_bytes = int(game["size_bytes"] or 0)
+                raw: dict[str, Any] = {}
+                try:
+                    parsed_raw = json.loads(game["raw_json"] or "{}")
+                    if isinstance(parsed_raw, dict):
+                        raw = parsed_raw
+                except (TypeError, json.JSONDecodeError):
+                    raw = {}
+                if selected_file is None:
+                    default_file = raw.get("selected_file_path") or raw.get("file_path")
+                    selected_file = _validate_selected_file(default_file)
+                if variant_input is not None:
+                    variants = raw.get("variants") if isinstance(raw.get("variants"), list) else []
+                    chosen = None
+                    if isinstance(variant_input, int) and not isinstance(variant_input, bool):
+                        if 0 <= variant_input < len(variants):
+                            chosen = variants[variant_input]
+                    else:
+                        for candidate in variants:
+                            if isinstance(candidate, dict) and str(candidate.get("id") or "") == str(variant_input):
+                                chosen = candidate
+                                break
+                    if not isinstance(chosen, dict):
+                        raise ApiError(404, "TSB_VARIANT_NOT_FOUND", "游戏版本/ROM 变体不存在")
+                    variant_magnet = str(chosen.get("magnet") or "").strip()
+                    if variant_magnet:
+                        magnet_raw = variant_magnet
+                    if chosen.get("topic_id") not in (None, ""):
+                        topic_id = str(chosen["topic_id"])
+                    variant_file = _validate_selected_file(chosen.get("file_path"))
+                    if variant_file is not None:
+                        selected_file = variant_file
+                    variant_size = _parse_size_text(str(chosen.get("size") or ""))
+                    if variant_size:
+                        estimated_bytes = variant_size
             else:
                 magnet_raw = str(magnet_input or "").strip()
             btih = parse_btih(magnet_raw)
@@ -509,17 +764,21 @@ class TaskService:
                 fresh, snapshot = self._sync_and_rebalance(conn, existing)
                 return self._view(conn, fresh, snapshot), True
 
-            self._check_disk_space(conn)
+            self._check_disk_space(conn, estimated_bytes)
             # 活跃下载槽位已满时不再拒绝，而是入队等待（引擎暂停，Db 状态 queued），
-            # 槽位释放（暂停/删除/下载完成/调高上限）后按加入顺序自动恢复。
+            # 槽位释放（暂停/删除/下载完成/调高上限）后按优先级+FIFO 自动恢复。
             queued = not self._has_download_slot(conn)
 
             now = _now()
             seeding = 1 if read_setting(conn, "bt.seed_after_download") else 0
             conn.execute(
                 "INSERT INTO tasks (btih, topic_id, title, magnet, save_path, state, wanted, seeding, "
-                "added_at, updated_at, share_enabled) VALUES (?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, 0)",
-                (btih, topic_id, title or btih, magnet_raw, f"data/{btih}", seeding, now, now),
+                "added_at, updated_at, share_enabled, priority, selected_file, selection_applied, "
+                "metadata_started_at) VALUES (?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, 0, ?, ?, 0, ?)",
+                (
+                    btih, topic_id, title or btih, magnet_raw, f"data/{btih}", seeding, now, now,
+                    priority, selected_file, None if queued else now,
+                ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
             try:
@@ -635,8 +894,8 @@ class TaskService:
                 )
                 raise
             conn.execute(
-                "UPDATE tasks SET started_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, row["id"]),
+                "UPDATE tasks SET started_at = ?, metadata_started_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, now, row["id"]),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
             fresh, snapshot = self._sync_and_rebalance(conn, row)
@@ -687,7 +946,8 @@ class TaskService:
                 raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
             now = _now()
             conn.execute(
-                "UPDATE tasks SET state = 'paused', auto_paused = 0, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET state = 'paused', auto_paused = 0, auto_paused_reason = NULL, "
+                "updated_at = ? WHERE id = ?",
                 (now, task_id),
             )
             row = self._find(conn, task_id)
@@ -724,8 +984,8 @@ class TaskService:
             ):
                 # 下载并发已满：不报错，进入下载队列等待槽位（与新建任务入队同一队列）。
                 conn.execute(
-                    "UPDATE tasks SET state = 'queued', auto_paused = 0, updated_at = ? "
-                    "WHERE id = ?",
+                    "UPDATE tasks SET state = 'queued', auto_paused = 0, auto_paused_reason = NULL, "
+                    "metadata_started_at = NULL, updated_at = ? WHERE id = ?",
                     (_now(), task_id),
                 )
                 row = self._find(conn, task_id)
@@ -736,9 +996,10 @@ class TaskService:
             except EngineError as cause:
                 raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
             conn.execute(
-                "UPDATE tasks SET state = 'downloading', auto_paused = 0, updated_at = ? "
+                "UPDATE tasks SET state = 'downloading', auto_paused = 0, auto_paused_reason = NULL, "
+                "metadata_started_at = COALESCE(metadata_started_at, ?), updated_at = ? "
                 "WHERE id = ?",
-                (_now(), task_id),
+                (_now(), _now(), task_id),
             )
             row = self._find(conn, task_id)
             fresh, snapshot = self._sync_and_rebalance(conn, row)
@@ -780,6 +1041,8 @@ class TaskService:
             if not isinstance(payload["title"], str) or payload["title"].strip() == "":
                 raise ApiError(400, "TSB_INVALID_REQUEST", "title 须为非空字符串")
             updates["title"] = payload["title"].strip()[:_TITLE_MAX]
+        if "priority" in payload and payload["priority"] is not None:
+            updates["priority"] = parse_priority(payload["priority"])
         if not updates:
             raise ApiError(400, "TSB_INVALID_REQUEST", "没有可更新的字段")
         conn = self._connect()
@@ -837,9 +1100,21 @@ class TaskService:
         try:
             self._ensure_settings_seed(conn)
             rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+            now_reset = _now()
             for row in rows:
                 if row["state"] == "error":
                     continue
+                if row["state"] == "queued":
+                    conn.execute(
+                        "UPDATE tasks SET metadata_started_at = NULL WHERE id = ?", (row["id"],)
+                    )
+                elif row["state"] == "fetching_metadata":
+                    conn.execute(
+                        "UPDATE tasks SET metadata_started_at = COALESCE(metadata_started_at, ?) WHERE id = ?",
+                        (now_reset, row["id"]),
+                    )
+                if row["selected_file"]:
+                    conn.execute("UPDATE tasks SET selection_applied = 0 WHERE id = ?", (row["id"],))
                 try:
                     self._add_to_engine(row, paused=row["state"] in ("paused", "queued"))
                 except ApiError:
@@ -855,6 +1130,67 @@ class TaskService:
         finally:
             conn.close()
 
+    def maintenance(self) -> dict[str, Any]:
+        """后台维护：队列/做种仲裁、断点续传自愈、单文件选择补应用与低空间保护。"""
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            now = _now()
+            healed_resume = 0
+            reattached = 0
+            selections = 0
+            rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+            for row in rows:
+                if row["state"] == "error":
+                    continue
+                btih = str(row["btih"])
+                snapshot = self.engine.status(btih)
+                if snapshot is None:
+                    # DB 有任务但引擎丢失（非暂停/排队态）：按原状态重新挂载
+                    try:
+                        self._add_to_engine(row, paused=row["state"] in ("paused", "queued"))
+                        reattached += 1
+                    except ApiError:
+                        continue
+                    snapshot = self.engine.status(btih)
+                elif row["state"] in ("seeding", "downloading"):
+                    resume_path = self.settings.state_dir / f"{btih}.fastresume"
+                    if not resume_path.is_file():
+                        try:
+                            if self.engine.save_fastresume(btih):
+                                healed_resume += 1
+                        except Exception:
+                            pass
+                if snapshot is not None and row["selected_file"] and not row["selection_applied"]:
+                    if int(snapshot.total_size or 0) > 0:
+                        selector = getattr(self.engine, "select_files", None)
+                        if callable(selector):
+                            try:
+                                if int(selector(btih, str(row["selected_file"]))) > 0:
+                                    conn.execute(
+                                        "UPDATE tasks SET selection_applied = 1, updated_at = ? WHERE id = ?",
+                                        (now, int(row["id"])),
+                                    )
+                                    selections += 1
+                            except Exception:
+                                pass
+                if snapshot is not None and snapshot.state == "seeding" and row["seeding_since"] is None:
+                    conn.execute(
+                        "UPDATE tasks SET seeding_since = COALESCE(completed_at, ?) WHERE id = ?",
+                        (now, int(row["id"])),
+                    )
+            dl = self._rebalance_downloads(conn)
+            seeds = self._rebalance_seeds(conn)
+            return {
+                "reattached": reattached,
+                "healed_resume": healed_resume,
+                "selections": selections,
+                "downloads": dl,
+                "seeds": seeds,
+            }
+        finally:
+            conn.close()
+
     def system_stats(self) -> dict[str, Any]:
         conn = self._connect()
         try:
@@ -867,6 +1203,11 @@ class TaskService:
             port = read_setting(conn, "bt.listen_port") or 6881
             global_dl = read_setting(conn, "bt.global_download_limit") or 0
             global_ul = read_setting(conn, "bt.global_upload_limit") or 0
+            min_free_gb = read_setting(conn, "bt.min_free_space_gb")
+            try:
+                min_free_gb = int(min_free_gb) if min_free_gb is not None else 50
+            except (TypeError, ValueError):
+                min_free_gb = 50
         finally:
             conn.close()
         usage = shutil.disk_usage(self.settings.data_root)
@@ -887,5 +1228,7 @@ class TaskService:
             "task_counts": counts,
             "free_space": usage.free,
             "total_space": usage.total,
+            "min_free_space_gb": min_free_gb,
+            "low_space": bool(min_free_gb > 0 and usage.free < min_free_gb * 1024**3),
             "data_root": str(self.settings.data_root),
         }

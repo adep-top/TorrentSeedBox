@@ -1439,3 +1439,9 @@ code {
     grid-template-columns: 1fr;
   }
 }
+
+/* 复古目录变体 / ROM 选择 */
+.variant-list { display: flex; flex-direction: column; gap: 8px; }
+.variant-row { align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 0; }
+.variant-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.variant-main .mono { word-break: break-all; }

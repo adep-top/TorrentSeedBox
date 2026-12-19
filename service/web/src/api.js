@@ -129,3 +129,18 @@ export function mediaUrl(url, width = 360) {
   if (!/^https?:\/\//i.test(value)) return value
   return `/api/media/image?u=${encodeURIComponent(value)}&w=${encodeURIComponent(width)}`
 }
+
+export const TASK_PRIORITY_LABELS = { 0: '低优先级', 1: '普通优先级', 2: '高优先级' }
+
+export const AUTO_PAUSE_REASONS = {
+  seed_slot: '等待做种槽位',
+  seed_lifecycle: '达到做种分享率/时长上限',
+  low_space: '磁盘空间不足（恢复后自动继续）',
+  slow_metadata: '获取元数据超时已降级（需手动恢复）',
+  download_slot: '等待下载槽位',
+}
+
+export function autoPauseLabel(task) {
+  if (!task || !task.auto_paused) return ''
+  return AUTO_PAUSE_REASONS[task.auto_paused_reason] || '自动暂停'
+}

@@ -10,6 +10,7 @@ import asyncio
 import threading
 import json
 import logging
+import os
 import mimetypes
 import re
 import time
@@ -29,6 +30,7 @@ from fastapi.responses import (
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .alerts import AlertService
 from .auth import verify_direct_base, verify_gateway_request
 from .catalog import CatalogService
 from .config import Settings, load_settings
@@ -120,6 +122,24 @@ async def _catalog_scheduler_loop(
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
+async def _ops_scheduler_loop(tasks: TaskService, alerts: AlertService) -> None:
+    """后台运维循环：任务自愈/队列仲裁/低空间保护 + 告警评估与飞书通知。"""
+    while True:
+        try:
+            await asyncio.to_thread(tasks.maintenance)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _catalog_scheduler_logger.exception("task maintenance tick failed")
+        try:
+            await asyncio.to_thread(alerts.evaluate)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _catalog_scheduler_logger.exception("alert evaluation tick failed")
+        await asyncio.sleep(_SCHEDULER_TICK_SEC)
+
+
 def origin_form_target(scope: dict) -> str:
     """从 ASGI scope 还原网关签名的 origin-form 目标：`raw pathname + search`（含 query）。"""
     raw_path = scope.get("raw_path")
@@ -170,6 +190,14 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         catalog_service = CatalogService(resolved)
         publish_service = PublishService(resolved)
         media_proxy = MediaProxy(resolved)
+        alert_service = AlertService(
+            resolved,
+            task_service,
+            active_engine,
+            media=media_proxy,
+            catalog=catalog_service,
+            publish=publish_service,
+        )
         settings_service = SettingsService(resolved, active_engine, tasks=task_service)
         app.state.engine = active_engine
         app.state.tasks = task_service
@@ -178,21 +206,25 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.publish = publish_service
         app.state.media = media_proxy
         app.state.settings_service = settings_service
+        app.state.alerts = alert_service
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
+        ops_task: asyncio.Task[None] | None = None
         if engine is None:
             scheduler_task = asyncio.create_task(
                 _catalog_scheduler_loop(catalog_service, publish_service)
             )
+            ops_task = asyncio.create_task(_ops_scheduler_loop(task_service, alert_service))
         try:
             yield
         finally:
-            if scheduler_task is not None:
-                scheduler_task.cancel()
-                try:
-                    await scheduler_task
-                except asyncio.CancelledError:
-                    pass
+            for pending in (scheduler_task, ops_task):
+                if pending is not None:
+                    pending.cancel()
+                    try:
+                        await pending
+                    except asyncio.CancelledError:
+                        pass
             try:
                 active_engine.close()
             except Exception:
@@ -234,13 +266,21 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return _error_response(422, "TSB_INVALID_REQUEST", "请求参数校验失败")
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    def healthz() -> dict[str, Any]:
         conn = connect(resolved.db_path)
         try:
             conn.execute("SELECT 1").fetchone()
         finally:
             conn.close()
-        return {"status": "ok", "service": "torrentseedbox", "version": __version__}
+        build_ref = os.environ.get("TSB_BUILD_REF", "").strip() or "dev"
+        build_commit = os.environ.get("TSB_BUILD_COMMIT", "").strip() or "unknown"
+        build_time = os.environ.get("TSB_BUILD_TIME", "").strip() or "unknown"
+        return {
+            "status": "ok",
+            "service": "torrentseedbox",
+            "version": __version__,
+            "build": {"ref": build_ref, "commit": build_commit, "time": build_time},
+        }
 
     @app.get("/api/me")
     def api_me(request: Request) -> dict[str, object]:
@@ -501,6 +541,22 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为 1~20 的整数") from cause
         return service.preview(lang, limit)
 
+    @app.get("/api/publish/releases")
+    def api_publish_releases(request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        lang = request.query_params.get("lang") or None
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = int(raw_limit) if raw_limit else 50
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为整数") from cause
+        return {"items": service.list_releases(lang, limit=limit)}
+
+    @app.post("/api/publish/releases/{release_id}/rollback")
+    def api_publish_rollback(release_id: int, request: Request) -> dict[str, Any]:
+        service: PublishService = request.app.state.publish
+        return {"publish": service.rollback(release_id, _direct_base(request))}
+
     @app.post("/api/publish/access-token/rotate")
     def api_publish_access_token_rotate(request: Request) -> dict[str, Any]:
         service: PublishService = request.app.state.publish
@@ -566,6 +622,27 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_system_stats(request: Request) -> dict[str, Any]:
         service: TaskService = request.app.state.tasks
         return service.system_stats()
+
+    @app.get("/api/system/alerts")
+    def api_system_alerts(request: Request) -> dict[str, Any]:
+        service: AlertService = request.app.state.alerts
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = int(raw_limit) if raw_limit else 20
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为整数") from cause
+        return service.status(limit=limit)
+
+    @app.post("/api/system/alerts/check")
+    def api_system_alerts_check(request: Request) -> dict[str, Any]:
+        service: AlertService = request.app.state.alerts
+        result = service.evaluate()
+        return {"result": result, "status": service.status()}
+
+    @app.get("/api/system/media-health")
+    def api_system_media_health(request: Request) -> dict[str, Any]:
+        service: MediaProxy = request.app.state.media
+        return service.health()
 
     # —— 页面与公开分享 ——
 

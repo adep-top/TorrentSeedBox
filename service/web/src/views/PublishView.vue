@@ -121,6 +121,33 @@
     </template>
     <div v-else-if="!loading" class="empty">加载发布状态失败或尚无发布配置</div>
 
+    <div class="panel">
+      <h2 class="panel-title">发布历史版本（保留最近 N 版，可回滚）</h2>
+      <div v-if="releases.length === 0" class="muted">暂无历史版本；下次目录内容变化并重建发布会自动生成快照。</div>
+      <div v-for="rel in releases" :key="rel.id" class="url-row" style="margin-top: 8px; flex-wrap: wrap">
+        <n-tag :type="rel.active ? 'success' : 'default'" size="small" :bordered="false">
+          {{ rel.active ? '当前生效' : '历史' }}
+        </n-tag>
+        <strong>#{{ rel.id }} · {{ rel.lang }}</strong>
+        <span class="muted">{{ fmtTime(rel.published_at) }} · {{ rel.item_count }} 条</span>
+        <span class="muted">+{{ rel.added_count }} / ~{{ rel.updated_count }} / -{{ rel.deleted_count }}</span>
+        <code>{{ String(rel.etag || '').replace(/"/g, '').slice(0, 12) }}</code>
+        <n-button
+          v-if="!rel.active"
+          size="small"
+          type="warning"
+          secondary
+          :loading="rollingBack === rel.id"
+          @click="rollbackRelease(rel)"
+        >
+          回滚到此版本
+        </n-button>
+      </div>
+      <p class="muted" style="margin-bottom: 0">
+        增 / 改 / 删统计相对于上一版本；回滚会恢复该版本的整包、增量文件、ETag 与已发布 topic 记录。
+      </p>
+    </div>
+
     <n-modal v-model:show="previewShow" preset="card" :title="`发布预览 · ${previewLang}`" style="width: 720px; max-width: 94vw">
       <template v-if="preview">
         <div class="kv-grid">
@@ -157,6 +184,8 @@ const saving = ref(false)
 const rebuilding = ref(false)
 const rotating = ref(false)
 const rebuildReport = ref(null)
+const releases = ref([])
+const rollingBack = ref(null)
 
 const cfg = reactive({
   enabled: true,
@@ -200,14 +229,39 @@ function syncForm(data) {
 async function load() {
   loading.value = true
   try {
-    const data = await apiGet('/api/publish')
+    const [data, releaseData] = await Promise.all([
+      apiGet('/api/publish'),
+      apiGet('/api/publish/releases?limit=50'),
+    ])
     publish.value = data
+    releases.value = releaseData.items || []
     syncForm(data)
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载发布状态失败')
   } finally {
     loading.value = false
   }
+}
+
+function rollbackRelease(rel) {
+  dialog.warning({
+    title: '回滚发布版本',
+    content: `确认将 ${rel.lang} 目录回滚到 #${rel.id}（${fmtTime(rel.published_at)}，${rel.item_count} 条）？恢复后对外整包与 diff 将立即切换到该版本。`,
+    positiveText: '确认回滚',
+    negativeText: '取消',
+    async onPositiveClick() {
+      rollingBack.value = rel.id
+      try {
+        await apiPost(`/api/publish/releases/${rel.id}/rollback`, {})
+        message.success(`已回滚到版本 #${rel.id}`)
+        await load()
+      } catch (cause) {
+        message.error(cause.message || '回滚失败')
+      } finally {
+        rollingBack.value = null
+      }
+    },
+  })
 }
 
 async function save() {

@@ -16,6 +16,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     TSB_DATA_ROOT=/var/lib/torrentseedbox
 
+ARG BUILD_REF=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+ENV TSB_BUILD_REF=$BUILD_REF \
+    TSB_BUILD_COMMIT=$BUILD_COMMIT \
+    TSB_BUILD_TIME=$BUILD_TIME
+
 WORKDIR /app
 
 # 非 root 运行（与 Agent 挂载 Volume 的 uid/gid 10001 对齐）

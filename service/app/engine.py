@@ -76,6 +76,7 @@ class TorrentEngine(Protocol):
 
     def status(self, btih: str) -> TorrentSnapshot | None: ...
     def files(self, btih: str) -> list[TorrentFile]: ...
+    def select_files(self, btih: str, selector: str) -> int: ...
     def pause(self, btih: str) -> None: ...
     def resume(self, btih: str) -> None: ...
     def recheck(self, btih: str) -> None: ...
@@ -513,6 +514,54 @@ class LibtorrentEngine:
                 return []
             return self._files_locked(handle)
 
+    @staticmethod
+    def _selector_matches(path: str, selector: str) -> bool:
+        normalized = selector.strip().strip("/")
+        if not normalized:
+            return False
+        return path == normalized or path.startswith(normalized + "/")
+
+    def select_files(self, btih: str, selector: str) -> int:
+        """单文件/子目录选择：仅下载匹配 selector 的文件，其余文件优先级置 0。"""
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return 0
+            try:
+                info = handle.torrent_file()
+            except Exception:
+                info = None
+            if info is None:
+                return 0
+            files = self._files_locked(handle)
+            if not files:
+                return 0
+            matched = [item.path for item in files if self._selector_matches(item.path, selector)]
+            if not matched:
+                return 0
+            try:
+                storage = info.files()
+                num_files = getattr(storage, "num_files", None)
+                count = int(num_files()) if callable(num_files) else len(storage)
+                priorities: list[int] = []
+                for index in range(count):
+                    raw_path = None
+                    try:
+                        if callable(getattr(storage, "file_path", None)):
+                            raw_path = storage.file_path(index)
+                        else:
+                            entry = storage.file_at(index) if hasattr(storage, "file_at") else storage[index]
+                            raw_path = getattr(entry, "path", None)
+                    except Exception:
+                        raw_path = None
+                    if isinstance(raw_path, (bytes, bytearray)):
+                        raw_path = bytes(raw_path).decode("utf-8", "replace")
+                    priorities.append(4 if raw_path is not None and self._selector_matches(str(raw_path), selector) else 0)
+                handle.prioritize_files(priorities)
+                return len(matched)
+            except Exception:
+                return 0
+
     def status(self, btih: str) -> TorrentSnapshot | None:
         with self._lock:
             handle = self._handles.get(btih)
@@ -851,6 +900,7 @@ class FakeTorrentEngine:
         self.added: list[str] = []
         self.removed: list[str] = []
         self.seed_modes: dict[str, bool] = {}
+        self.selections: dict[str, str] = {}
         self.global_download_limit = 0
         self.global_upload_limit = 0
         self.extra_trackers = list(DEFAULT_PUBLIC_TRACKERS)
@@ -918,6 +968,21 @@ class FakeTorrentEngine:
         with self._lock:
             snapshot = self._snapshots.get(btih)
             return list(snapshot.files) if snapshot is not None else []
+
+    def select_files(self, btih: str, selector: str) -> int:
+        with self._lock:
+            snapshot = self._snapshots.get(btih)
+            if snapshot is None or not snapshot.has_metadata:
+                return 0
+            normalized = selector.strip().strip("/")
+            matched = [
+                item for item in snapshot.files
+                if item.path == normalized or item.path.startswith(normalized + "/")
+            ]
+            if not matched:
+                return 0
+            self.selections[btih] = normalized
+            return len(matched)
 
     def pause(self, btih: str) -> None:
         with self._lock:

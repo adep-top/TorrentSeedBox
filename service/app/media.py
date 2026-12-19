@@ -278,6 +278,41 @@ class MediaProxy:
         # 限制同时解码的图片数量，避免多张大图并发解码在 1 GiB 容器内抬高峰值内存
         self._process_slots = threading.Semaphore(2)
         self._writes_since_prune = 0
+        self._stats = {"requests": 0, "cache_hits": 0, "fetched": 0, "failed": 0, "mirror_fallbacks": 0}
+
+    def health(self) -> dict[str, Any]:
+        """镜像健康快照：主机冷却状态、负缓存与请求计数（供告警/状态面板使用）。"""
+        now = self._now()
+        with self._lock:
+            hosts = []
+            for host, state in sorted(self._hosts.items()):
+                remaining = max(0, int(state.cooldown_until - now))
+                hosts.append(
+                    {
+                        "host": host,
+                        "failures": state.failures,
+                        "last_error": state.last_error,
+                        "cooldown_remaining": remaining,
+                        "degraded": remaining > 0,
+                    }
+                )
+            try:
+                cache_files = [item for item in self.cache_dir.iterdir() if item.is_file() and not item.name.startswith(".")]
+                cache_bytes = sum(item.stat().st_size for item in cache_files)
+                cache_entries = len([item for item in cache_files if item.name.endswith(".webp")])
+            except OSError:
+                cache_bytes = 0
+                cache_entries = 0
+            return {
+                "configured": True,
+                "cache_entries": cache_entries,
+                "cache_bytes": cache_bytes,
+                "cache_limit_bytes": self.max_cache_bytes,
+                "stats": dict(self._stats),
+                "hosts": hosts,
+                "degraded_hosts": [item["host"] for item in hosts if item["degraded"]],
+                "negative_entries": len(self._negative),
+            }
 
     @staticmethod
     def _clamp_width(width: Any) -> int:
@@ -431,8 +466,12 @@ class MediaProxy:
         normalized_url = normalize_image_url(raw_url)
         clamped_width = self._clamp_width(width)
         key = self._cache_key(normalized_url, clamped_width)
+        with self._lock:
+            self._stats["requests"] += 1
         cached = self._read_cache(key, if_none_match)
         if cached is not None:
+            with self._lock:
+                self._stats["cache_hits"] += 1
             return cached
         negative = self._negative_hit(normalized_url)
         if negative is not None:
@@ -505,8 +544,13 @@ class MediaProxy:
             with self._lock:
                 self._preferred[normalized_url] = candidate
                 self._negative.pop(normalized_url, None)
+                self._stats["fetched"] += 1
+                if candidates and candidate != candidates[0]:
+                    self._stats["mirror_fallbacks"] += 1
             return MediaResult(200, body, "image/webp", etag, out_width, out_height)
 
+        with self._lock:
+            self._stats["failed"] += 1
         if permanent is not None and transient_status == 0:
             status, message = permanent
             # 404/410 对外统一 404；被拒绝的格式/过大图片用 422

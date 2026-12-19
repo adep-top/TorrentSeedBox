@@ -33,9 +33,36 @@
           <span class="form-label">最大活跃下载任务数（0 = 不限，超出自动排队等待）</span>
           <n-input-number v-model:value="form.maxActiveDownloads" :min="0" :max="1000" :show-button="false" />
         </div>
+        <div class="form-row full">
+          <span class="form-label">并发档位（当前容器 1 GiB 内存，建议 1–3，不建议拉满）</span>
+          <div class="actions-row" style="margin-top: 0">
+            <n-button
+              v-for="preset in concurrencyPresets"
+              :key="preset.value"
+              size="small"
+              :type="form.maxActiveDownloads === preset.value ? 'primary' : 'default'"
+              secondary
+              @click="form.maxActiveDownloads = preset.value"
+            >
+              {{ preset.label }}
+            </n-button>
+          </div>
+        </div>
+        <div class="form-row">
+          <span class="form-label">慢元数据降级阈值（小时，0 = 关闭；超时仍未拿到元数据则暂停并让出槽位，需手动恢复）</span>
+          <n-input-number v-model:value="form.slowSkipHours" :min="0" :max="720" :show-button="false" />
+        </div>
         <div class="form-row">
           <span class="form-label">最大活跃做种数（0 = 不限，超出自动暂停并排队等待槽位）</span>
           <n-input-number v-model:value="form.maxActiveSeeds" :min="0" :max="10000" :show-button="false" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">做种分享率上限（0 = 不限制；达到后自动暂停，需手动恢复或调高）</span>
+          <n-input-number v-model:value="form.seedRatioLimit" :min="0" :max="100" :step="0.1" :show-button="false" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">做种时长上限（小时，0 = 不限制；达到后自动暂停）</span>
+          <n-input-number v-model:value="form.seedTimeLimitHours" :min="0" :max="100000" :show-button="false" />
         </div>
         <div class="form-row">
           <span class="form-label">始终为磁力追加公共 tracker（关闭后仅在磁力无 tr= 或 DHT 关闭时追加）</span>
@@ -68,6 +95,41 @@
           <span class="form-label">分享全局下载限速（KiB/s，0 = 不限）</span>
           <n-input-number v-model:value="form.shareLimitKiB" :min="0" :show-button="false" />
         </div>
+        <div class="form-row">
+          <span class="form-label">目录发布历史保留版本数（1–20）</span>
+          <n-input-number v-model:value="form.keepReleases" :min="1" :max="20" :show-button="false" />
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">运行告警（飞书机器人）</h2>
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">启用告警评估与通知</span>
+          <n-switch v-model:value="form.alertEnabled" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">同类告警冷却/重复提醒间隔（分钟）</span>
+          <n-input-number v-model:value="form.alertCooldownMinutes" :min="1" :max="1440" :show-button="false" />
+        </div>
+      </div>
+      <div class="meta-row" style="margin-top: 12px">
+        <span>Webhook：{{ alertsStatus.webhook_configured ? '已配置（环境变量 TSB_FEISHU_WEBHOOK 或 config.toml [alert].feishu_webhook）' : '未配置（仅在事件记录中标记 unconfigured，不会外发）' }}</span>
+        <span>活跃告警：{{ alertsStatus.active_count ?? 0 }}</span>
+        <span v-if="alertsStatus.last_check">最近检查：{{ fmtTime(alertsStatus.last_check) }}</span>
+      </div>
+      <div v-if="alertsStatus.active && Object.keys(alertsStatus.active).length" class="error-text" style="margin-top: 8px">
+        <div v-for="(issue, key) in alertsStatus.active" :key="key">· [{{ issue.level }}] {{ key }}：{{ issue.message }}</div>
+      </div>
+      <div v-if="alertsStatus.events && alertsStatus.events.length" class="meta-row" style="margin-top: 10px; flex-direction: column; align-items: flex-start; gap: 4px">
+        <span class="muted">最近告警事件</span>
+        <span v-for="ev in alertsStatus.events.slice(0, 8)" :key="ev.created_at + ev.key + ev.kind">
+          {{ fmtTime(ev.created_at) }} · {{ ev.kind }} · {{ ev.key }} · {{ ev.delivery }} · {{ ev.message }}
+        </span>
+      </div>
+      <div class="actions-row" style="margin-top: 12px">
+        <n-button size="small" secondary :loading="checkingAlerts" @click="checkAlerts">立即检查并通知</n-button>
       </div>
       <div class="actions-row" style="margin-top: 14px">
         <n-button type="primary" :loading="saving" @click="save">保存设置</n-button>
@@ -79,11 +141,20 @@
 
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
-import { apiGet, apiPut } from '../api'
+import { apiGet, apiPost, apiPut, fmtTime } from '../api'
 import { message } from '../ui'
 
 const loading = ref(false)
 const saving = ref(false)
+const checkingAlerts = ref(false)
+const alertsStatus = ref({})
+const concurrencyPresets = [
+  { label: '省资源 1', value: 1 },
+  { label: '均衡 2', value: 2 },
+  { label: '推荐 3', value: 3 },
+  { label: '激进 5', value: 5 },
+  { label: '不限 0', value: 0 },
+]
 const form = reactive({
   downloadKiB: 0,
   uploadKiB: 0,
@@ -91,6 +162,12 @@ const form = reactive({
   seedAfter: true,
   maxActiveDownloads: 3,
   maxActiveSeeds: 0,
+  slowSkipHours: 6,
+  seedRatioLimit: 0,
+  seedTimeLimitHours: 0,
+  keepReleases: 5,
+  alertEnabled: true,
+  alertCooldownMinutes: 15,
   autoPublicTrackers: true,
   extraTrackersText: '',
   syncIntervalHours: 12,
@@ -105,6 +182,12 @@ function apply(settings) {
   form.seedAfter = Boolean(settings['bt.seed_after_download'])
   form.maxActiveDownloads = Number(settings['bt.max_active_downloads'] ?? 3)
   form.maxActiveSeeds = Number(settings['bt.max_active_seeds'] ?? 0)
+  form.slowSkipHours = Number(settings['bt.slow_skip_hours'] ?? 6)
+  form.seedRatioLimit = Number(settings['bt.seed_ratio_limit'] ?? 0)
+  form.seedTimeLimitHours = Number(settings['bt.seed_time_limit_hours'] ?? 0)
+  form.keepReleases = Number(settings['publish.keep_releases'] ?? 5)
+  form.alertEnabled = settings['alert.enabled'] !== false
+  form.alertCooldownMinutes = Number(settings['alert.cooldown_minutes'] ?? 15)
   form.autoPublicTrackers = settings['bt.auto_public_trackers'] !== false
   form.extraTrackersText = Array.isArray(settings['bt.extra_trackers'])
     ? settings['bt.extra_trackers'].join('\n')
@@ -114,11 +197,20 @@ function apply(settings) {
   form.shareLimitKiB = Math.round((settings['share.global_download_limit'] || 0) / 1024)
 }
 
+async function loadAlerts() {
+  try {
+    alertsStatus.value = await apiGet('/api/system/alerts?limit=20')
+  } catch (cause) {
+    if (cause.status !== 401) message.error(cause.message || '加载告警状态失败')
+  }
+}
+
 async function load() {
   loading.value = true
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
+    await loadAlerts()
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {
@@ -137,6 +229,9 @@ async function save() {
         'bt.seed_after_download': Boolean(form.seedAfter),
         'bt.max_active_downloads': Math.max(0, Math.round(Number(form.maxActiveDownloads || 0))),
         'bt.max_active_seeds': Math.max(0, Math.round(Number(form.maxActiveSeeds || 0))),
+        'bt.slow_skip_hours': Math.max(0, Math.round(Number(form.slowSkipHours || 0))),
+        'bt.seed_ratio_limit': Math.max(0, Number(form.seedRatioLimit || 0)),
+        'bt.seed_time_limit_hours': Math.max(0, Math.round(Number(form.seedTimeLimitHours || 0))),
         'bt.auto_public_trackers': Boolean(form.autoPublicTrackers),
         'bt.extra_trackers': String(form.extraTrackersText || '')
           .split('\n')
@@ -145,15 +240,32 @@ async function save() {
         'catalog.sync_interval_hours': Math.max(1, Math.round(Number(form.syncIntervalHours || 12))),
         'share.default_expire_days': Math.max(0, Math.round(Number(form.shareDefaultExpireDays || 0))),
         'share.global_download_limit': Math.max(0, Math.round(Number(form.shareLimitKiB || 0) * 1024)),
+        'publish.keep_releases': Math.max(1, Math.round(Number(form.keepReleases || 5))),
+        'alert.enabled': Boolean(form.alertEnabled),
+        'alert.cooldown_minutes': Math.max(1, Math.round(Number(form.alertCooldownMinutes || 15))),
       },
     }
     const data = await apiPut('/api/settings', payload)
     apply(data.settings || {})
+    await loadAlerts()
     message.success('设置已保存并应用')
   } catch (cause) {
     message.error(cause.message || '保存设置失败')
   } finally {
     saving.value = false
+  }
+}
+
+async function checkAlerts() {
+  checkingAlerts.value = true
+  try {
+    const data = await apiPost('/api/system/alerts/check', {})
+    alertsStatus.value = data.status || {}
+    message.success('已完成告警检查')
+  } catch (cause) {
+    message.error(cause.message || '告警检查失败')
+  } finally {
+    checkingAlerts.value = false
   }
 }
 
