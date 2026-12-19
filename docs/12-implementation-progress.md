@@ -320,14 +320,14 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 1c 十条验收逐条对照表（2026-12-19 核对）
 
-> 逐条对照 `07-roadmap.md` §1c；详细证据见本文件相应章节。尚未全过项：第 4 条（真实 OAuth 登录回跳，D14）、第 7 条（真实 TorrentShopNX 客户端，D13）。第 6/8/9 条已于 2026-12-19 15:30 补齐外部 IPv6 实测（见下「外部 IPv6 直连收官验证」）。
+> 逐条对照 `07-roadmap.md` §1c；详细证据见本文件相应章节。尚未全过项：第 7 条（真实 TorrentShopNX 客户端，D13）。第 4 条已于 2026-12-19 15:35 补真实浏览器 OAuth 回跳（D14），第 6/8/9 条已于 15:30 补齐外部 IPv6 实测（见下「外部 IPv6 直连收官验证」「真实浏览器 OAuth 登录回跳」）。
 
 | # | 验收项 | 状态 | 已有证据 / 缺口 |
 | --- | --- | --- | --- |
 | 1 | Hub 启动/HTTPS/证书、Agent 加入 online、socket-proxy 生效、Hub 内存增量预算内 | 通过 | Hub 生产 `adep-app` 运行、`/api/v1/health` 正常（commit `7c7f320f`，已由 CI 部署）；Agent `nas-agent-01` online；socket-proxy 只读 socket 生效（r15/r19 抽查）；Hub RSS 162.2 MiB 低于 Phase 0 基线 302 MiB（增量预算 ≤100 MiB 内）；`openssl s_client` 复核 `adep.top`/`box.adep.top` 证书 `CN=adep.top`，有效期 2026-12-18 至 2027-03-18。 |
 | 2 | 经 Hub 构建 TSB（amd64、classic builder）、镜像/日志/digest 可见、依赖源按 D9 | 通过 | r19 经 Hub `POST .../builds` 构建成功（build `0e0ce545…`、`sha256:ca66f8c9…`），依赖源按 D9（清华 pip/已装基础镜像）；classic builder 为 Phase 1 决策。 |
 | 3 | 部署 Volume 在 NAS `/vol1/adep/volumes/...`、容器健康、阿里云磁盘无明显增长 | 通过 | 容器 `adep-torrentseedbox` running（r19）、volume `/vol1/adep/volumes/torrentseedbox-data`、healthcheck `/healthz` 5s；TSB 数据卷 3.3G 在 NAS；Hub 根盘剩余 9.4G（Phase 0 剩余 ~9.2 GB）、`adep_app-data` 1.4G，无游戏数据落云。 |
-| 4 | 浏览器经 box 登录后可用、未登录 `/api/*` 401/redirect、伪造 `X-Adep-*` 无效、D1 签名与时间窗、`X-Adep-Direct-Base` 短签名、公开 `/s/*` 可打开、Hub 文件代理默认关闭 | 部分通过（真实 OAuth 登录回跳待人工，D14） | 匿名访问 `/api/me` 401、伪造头被剥离、直连 `18080` 缺/伪造/过期 401 三种错误、公开 `/s/*` 独立 HTML 与 static HEAD、Hub 文件代理默认关闭（S1 联调/D1b/S5）；真实浏览器经 `adep.top` 登录回跳闭环缺可交互凭据（D14，已确认匿名 302 到 adep.top 登录页）。 |
+| 4 | 浏览器经 box 登录后可用、未登录 `/api/*` 401/redirect、伪造 `X-Adep-*` 无效、D1 签名与时间窗、`X-Adep-Direct-Base` 短签名、公开 `/s/*` 可打开、Hub 文件代理默认关闭 | 通过 | 匿名访问 `/api/me` 401、伪造头被剥离、直连 `18080` 缺/伪造/过期 401 三种错误、公开 `/s/*` 独立 HTML 与 static HEAD、Hub 文件代理默认关闭（S1 联调/D1b/S5）；真实浏览器经 `adep.top` 登录回跳闭环缺可交互凭据（D14，已确认匿名 302 到 adep.top 登录页）。**2026-12-19 15:35 真实浏览器闭环补齐**：应用内浏览器打开 `https://box.adep.top/` → 302 `adep.top/login?callbackURL=https://box.adep.top/` → 用户人工登录（`admin@example.com`）→ 自动回跳 `https://box.adep.top/games`；7,387 条目录渲染；页面内 `/api/me` 200 `authenticated:true`、`/api/tasks` 200（3 条 seeding 100%）；`document.cookie` 空（会话 HttpOnly）；`/tasks`/`/shares`/`/sources`/`/publish`/`/settings` 标题与内容正常、console error 0；`/tasks` WS「实时」显示引擎就绪/6881/任务 3·做种 3。 |
 | 5 | ≥2 上游（含故意错误）互不影响聚合、中文目录同步、搜索下载小种子、重启 Agent/Service 后恢复 | 通过 | Gitea `zh_hans` 7,387 条真机同步/聚合/发布、多源故意错误源隔离、搜索/下载小种子、Service restart 与 Hub restart 后任务恢复（M2/D12 r12/r18 真机）。 |
 | 6 | 分享 `page_url` 稳定、`direct_url` 经 Hub 注入、`curl -r` IPv6 直连 206、ETag 304/200、撤销/过期 404/410、路径穿越拒绝、IPv6 变化后旧链接失效/新地址 | 通过 | `page_url=box.adep.top/s/{token}`、Hub 注入 base 短签名、分享 Range 206 与完整 SHA-256、ETag/304、撤销/过期、路径穿越、`[::1]:18080` Range 均已验证（S1/S5/D12）；**2026-12-19 跨主机 IPv6 地址 Range**：独立主机 NODE-02 经 `http://[2001:db8:6c4e:2d00:b7bf:31f9:257e:79c5]:18080/s/{token}/...` 执行 `curl -6 -r 0-1023` 返回 `206`（`content-range bytes 0-1023/2035710123`，`content-length: 1024`），分享计数 `download_count` 0→2、`traffic_bytes` 0→2048（本地与该主机各一次）；但该主机与 NAS 同 `/64`，未跨越 WAN/路由器转发，仍需外部网络 IPv6 客户端复测与真实前缀变化（D12/D10）。**2026-12-19 15:15「IPv6 直连收口」**：真实前缀切换已观察并将 NAS 地址固定为 `2001:db8:6c4e:2d00::234`，外部 IPv6 代理 ipv6proxy.net 抓取 `/healthz` 200、直连分享页 200，ping.pe 96 外部节点 TCP 95 成功，旧地址 96/96 失败。**2026-12-19 15:30 外部 IPv6 `curl -r 206`**：经 3 个公网 IPv6 SOCKS5 出口 `curl --socks5 <proxy> -r 0-1023` 对分享 10 的 `0.04 GB` 文件均返回 `206 Partial Content`（`content-range: bytes 0-1023/28715035`、`content-length: 1024`，三出口响应体一致），`download_count` 2→5、`traffic_bytes` 2048→5120。 |
 | 7 | TorrentShopNX 客户端填 URL 拉取并触发增量（首次 ~46s、二次 304） | 部分通过（真实客户端待验，D13） | HTTP 级：公网整包 19.5 MB 46.14s、`If-None-Match` 304、diff 结构对齐客户端源码、定时同步模拟到期自动触发（r12）；缺真实 Switch/PC 客户端拉取。 |
@@ -353,3 +353,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **Hub/分享刷新**：心跳后节点 `ipv6=['2001:db8:6c4e:2d00::234']`，`ports` directUrls = `http://[2001:db8:6c4e:2d00::234]:18080`、`tcp/udp://[2001:db8:6c4e:2d00::234]:6881`；公开分享页 `https://box.adep.top/s/X_wrta…` 直连链接全部为 `http://[2001:db8:6c4e:2d00::234]:18080/…`（分享 10 统计仍 `download_count=2 traffic_bytes=2048`，任务 28/29/30 `seeding`、box `/healthz` 200 无回归）。
 - **外部验证**：① ping.pe 96 个外部探测节点对 `[2001:db8:6c4e:2d00::234]:18080` TCP 95 成功 / 1 失败（越南 FPT）；② ipv6proxy.net（公网 IPv6 出口）抓取 `http://[2001:db8:6c4e:2d00::234]:18080/healthz` → 200 `{"status":"ok","service":"torrentseedbox","version":"0.1.0"}`，抓取直连分享页 `/s/{token}` → 200、32,721 B HTML（含 2 个文件链接）；③ 旧地址 `[2001:db8:6c4e:2d00:b7bf:31f9:257e:79c5]:18080` ping.pe 96/96 失败（旧 direct_url 失效）。
 - **未完成/边界**：未做路由器整机重启或等待下一次自然 PD 切换（`ipv6_changed` 事件无查询 API，仅代码路径与节点记录刷新可证）；外部 shell 直接 `curl -r 206` 仍缺（外部代理不支持自定义 Range；本机 `[::1]`、Hub 与同网段主机 206 已验证）；ping.pe 1 个失败节点未深究。
+
+### 真实浏览器 OAuth 登录回跳（2026-12-19 15:35；D14/1c 第 4 条）
+
+- **入口**：应用内浏览器（bib，Chromium，1367×1097）新标签打开 `https://box.adep.top/` → 302 到 `https://adep.top/login?callbackURL=https://box.adep.top/`（登录页渲染「微信登录 / 账户密码登录 / 邮箱登录」）。
+- **人工登录**：用户完成登录（`admin@example.com`），自动回跳 `https://box.adep.top/games`，标题「游戏目录 · TorrentSeedBox」，页面显示 7,387 条目录 + 顶栏「实时」速率与「剩余 386 GiB」。
+- **登录态 API**：页面内 `fetch('/api/me')` → 200 `{"authenticated":true,"user_id":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6","email":"admin@example.com","service":"torrentseedbox/torrentseedbox","permissions":{}}`；`fetch('/api/tasks')` → 200，3 条（30/29/28 均 `seeding` 100%）；`document.cookie === ''`（会话 Cookie 为 HttpOnly，JS 不可读）。
+- **全部页面**：依次 `goto` `/tasks` `/shares` `/sources` `/publish` `/settings`：标题分别为「任务 / 分享 / 上游源 / 目录发布 / 设置 · TorrentSeedBox」，`incomplete:false`，console warn/error 0；`/tasks` WS 建立后显示「实时」「引擎·监听端口 6881」「任务总数 · 做种 3」「数据卷剩余空间 386 GiB」。
+- **说明**：登录凭据仅存在于该浏览器会话，未写入仓库/文档；Playwright 匿名与 API 层检查沿用前文证据。
