@@ -6,6 +6,15 @@
 
 项目是**独立服务**，不修改 TorrentShopNX 源码，既不依赖 adep 平台也可以独立部署；同时也原生支持部署到 adep 平台（网关签名鉴权 + Agent 托管）。
 
+## 🚀 一键部署到 adep（推荐）
+
+**[👉 点这里，把这套游戏盒子部署成你自己的实例](https://adep.top/dashboard?importRepo=https%3A%2F%2Fgit.a.jajabjbj.top%3A6602%2Fa%2FTorrentSeedBox)**
+
+**在线示例**：https://box.adep.top/games （访客只读：可浏览目录、搜索、复制磁力；登录后可下载与做种）
+
+> **VIP 专属**：通过 adep 平台的 **Docker 部署能力**（Service 声明 / 部署）部署本项目需要 adep VIP（专业版 / 团队版）；
+> 也可以按下方「快速开始」在你自己的服务器上免费 Docker 自部署，不受此限制。
+
 ## 功能特性
 
 - **游戏目录**：配置多个上游目录源（URL / 本地文件 / 镜像，支持多语言）并聚合成一份本地目录，支持全文搜索、类型/语言/大小筛选、合集与相关推荐。
