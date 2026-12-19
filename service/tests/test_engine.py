@@ -310,3 +310,87 @@ def test_kick_skips_paused_seeding_and_kicks_stalled_without_peers() -> None:
     assert stalled.forced == 1
     assert engine._kick_state["t"] == 50.0 + 30.0
     assert engine._kick_state["w"] == 50.0 + 30.0
+
+
+class _StatusLt:
+    class torrent_flags:
+        paused = 1
+
+
+class _StatusSnapshot:
+    def __init__(self, **fields: Any) -> None:
+        self.__dict__.update(fields)
+
+
+class _StatusHandle:
+    def __init__(self, snapshot: _StatusSnapshot) -> None:
+        self._snapshot = snapshot
+
+    def status(self) -> _StatusSnapshot:
+        return self._snapshot
+
+    def torrent_file(self) -> Any:
+        return None
+
+
+def _engine_for_status(btih: str, snapshot: _StatusSnapshot) -> LibtorrentEngine:
+    import threading
+
+    engine = object.__new__(LibtorrentEngine)
+    engine._lock = threading.RLock()
+    engine._handles = {btih: _StatusHandle(snapshot)}
+    engine._lt = _StatusLt
+    return engine
+
+
+def _lt_213_seed_status(**overrides: Any) -> _StatusSnapshot:
+    # 对齐 libtorrent 2.1.3：torrent_status 没有 ratio / errmsg 字段
+    fields: dict[str, Any] = {
+        "has_metadata": True,
+        "state": "seeding",
+        "paused": False,
+        "flags": 0,
+        "is_seeding": True,
+        "total_wanted": 1000,
+        "total_done": 1000,
+        "total_upload": 250,
+        "progress": 1.0,
+        "name": "Sample",
+        "download_rate": 0,
+        "upload_rate": 0,
+        "num_peers": 0,
+        "num_seeds": 0,
+        "error": "",
+        "errc": None,
+    }
+    fields.update(overrides)
+    return _StatusSnapshot(**fields)
+
+
+def test_status_computes_ratio_when_libtorrent_213_lacks_ratio_attr() -> None:
+    btih = "e" * 40
+    engine = _engine_for_status(btih, _lt_213_seed_status())
+    snapshot = engine.status(btih)
+    assert snapshot is not None
+    assert snapshot.state == "seeding"
+    assert snapshot.ratio == 0.25
+    assert snapshot.error is None
+
+
+def test_status_reads_error_string_when_libtorrent_213_lacks_errmsg_attr() -> None:
+    btih = "f" * 40
+    engine = _engine_for_status(
+        btih,
+        _lt_213_seed_status(
+            state="downloading",
+            is_seeding=False,
+            progress=0.5,
+            total_done=500,
+            error="disk I/O error",
+        ),
+    )
+    snapshot = engine.status(btih)
+    assert snapshot is not None
+    assert snapshot.state == "error"
+    assert snapshot.error == "disk I/O error"
+    assert snapshot.ratio == 0.5

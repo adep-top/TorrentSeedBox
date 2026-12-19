@@ -351,7 +351,17 @@ class LibtorrentEngine:
                 status = handle.status()
             except Exception as cause:
                 return TorrentSnapshot(btih=btih, state="error", error=f"读取状态失败：{cause}")
+            # libtorrent 2.1.3 的 torrent_status 没有 errmsg 字段（错误字符串在 error，错误码在 errc）。
             errmsg = str(getattr(status, "errmsg", "") or "").strip()
+            if not errmsg:
+                errmsg = str(getattr(status, "error", "") or "").strip()
+            if not errmsg:
+                errc = getattr(status, "errc", None)
+                try:
+                    if errc is not None and int(errc.value()) != 0:
+                        errmsg = str(errc.message() or "").strip()
+                except Exception:
+                    pass
             has_metadata = bool(getattr(status, "has_metadata", False))
             state_raw = str(getattr(status, "state", "") or "")
             paused = bool(getattr(status, "paused", False))
@@ -378,10 +388,12 @@ class LibtorrentEngine:
             total_size = int(getattr(status, "total_wanted", 0) or getattr(status, "total", 0) or 0)
             downloaded = int(getattr(status, "total_done", 0) or 0)
             uploaded = int(getattr(status, "total_upload", 0) or 0)
+            raw_ratio = getattr(status, "ratio", None)
             try:
-                ratio = float(getattr(status, "ratio", 0.0))
+                ratio = float(raw_ratio) if raw_ratio is not None else -1.0
             except (TypeError, ValueError):
-                ratio = 0.0
+                ratio = -1.0
+            # libtorrent 2.1.3 的 torrent_status 也没有 ratio 字段：按已上传/已下载计算分享率。
             if ratio < 0:
                 ratio = uploaded / downloaded if downloaded > 0 else 0.0
             try:
