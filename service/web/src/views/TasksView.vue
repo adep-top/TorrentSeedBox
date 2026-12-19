@@ -109,6 +109,7 @@
         <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
         <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
         <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
+        <n-button size="small" secondary @click="copy(taskMagnet(task))">复制磁力</n-button>
         <n-button size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
         <span class="muted mono">{{ task.btih }}</span>
       </div>
@@ -448,6 +449,12 @@ async function confirmDelete() {
   } finally {
     deleting.value = false
   }
+}
+
+function taskMagnet(task) {
+  const magnet = String(task.magnet || '').trim()
+  if (magnet) return magnet
+  return `magnet:?xt=urn:btih:${task.btih}`
 }
 
 async function copy(text) {
