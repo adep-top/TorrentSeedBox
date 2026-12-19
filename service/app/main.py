@@ -157,6 +157,38 @@ def _is_protected_api_path(path: str) -> bool:
     return path == "/api" or path.startswith("/api/")
 
 
+# 访客匿名可读的目录接口（只读 GET/HEAD）：与 Hub 网关公开白名单保持一致；
+# 无网关签名头时按匿名访客处理，其余 /api/* 仍必须携带有效网关身份签名。
+_PUBLIC_CATALOG_READ_RE = re.compile(r"^/api/catalog/games(?:/\d+)?$")
+_PUBLIC_CATALOG_READ_PATHS = frozenset({"/api/catalog/collections", "/api/media/image"})
+_GATEWAY_IDENTITY_HEADERS = (
+    "X-Adep-User-Id",
+    "X-Adep-Email",
+    "X-Adep-Service",
+    "X-Adep-Ts",
+    "X-Adep-Signature",
+)
+_TASK_VIEW_FIELDS = ("has_task", "task_id", "task_state")
+
+
+def _is_public_api_read(method: str, path: str) -> bool:
+    if method.upper() not in ("GET", "HEAD"):
+        return False
+    return path in _PUBLIC_CATALOG_READ_PATHS or bool(_PUBLIC_CATALOG_READ_RE.fullmatch(path))
+
+
+def _is_anonymous_request(request: Request) -> bool:
+    return getattr(request.state, "gateway_identity", None) is None
+
+
+def _strip_task_fields(views: list[Any]) -> None:
+    """匿名访客响应移除任务归属字段（has_task/task_id/task_state），避免泄露任务列表信息。"""
+    for view in views:
+        if isinstance(view, dict):
+            for key in _TASK_VIEW_FIELDS:
+                view.pop(key, None)
+
+
 def _error_response(
     status: int, code: str, message: str, headers: dict[str, str] | None = None
 ) -> JSONResponse:
@@ -238,17 +270,25 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def gateway_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
         path = request.url.path
         if _is_protected_api_path(path):
-            try:
-                identity = verify_gateway_request(
-                    method=request.method,
-                    path_with_query=origin_form_target(request.scope),
-                    headers=request.headers,
-                    secret=resolved.gateway_secret,
-                    max_skew_sec=resolved.gateway_max_skew_sec,
-                )
-            except ApiError as exc:
-                return _error_response(exc.status, exc.code, exc.message, exc.headers or None)
-            request.state.gateway_identity = identity
+            public_read = _is_public_api_read(request.method, path)
+            has_identity_headers = any(
+                header in request.headers for header in _GATEWAY_IDENTITY_HEADERS
+            )
+            if public_read and not has_identity_headers:
+                # 访客匿名只读：不注入身份，下游按匿名视角裁剪响应
+                request.state.gateway_identity = None
+            else:
+                try:
+                    identity = verify_gateway_request(
+                        method=request.method,
+                        path_with_query=origin_form_target(request.scope),
+                        headers=request.headers,
+                        secret=resolved.gateway_secret,
+                        max_skew_sec=resolved.gateway_max_skew_sec,
+                    )
+                except ApiError as exc:
+                    return _error_response(exc.status, exc.code, exc.message, exc.headers or None)
+                request.state.gateway_identity = identity
         return await call_next(request)
 
     @app.exception_handler(ApiError)
@@ -475,7 +515,16 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.get("/api/catalog/games")
     def api_list_games(request: Request) -> dict[str, Any]:
         service: CatalogService = request.app.state.catalog
-        return service.list_games(dict(request.query_params))
+        anonymous = _is_anonymous_request(request)
+        params = dict(request.query_params)
+        if anonymous:
+            # 访客不可按任务归属筛选/推断任务列表
+            params.pop("has_task", None)
+        result = service.list_games(params)
+        if anonymous:
+            _strip_task_fields(result.get("items") or [])
+            _strip_task_fields(result.get("similar_items") or [])
+        return result
 
     @app.get("/api/catalog/collections")
     def api_list_collections(request: Request) -> dict[str, Any]:
@@ -492,14 +541,20 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_get_game(game_id: int, request: Request) -> dict[str, Any]:
         service: CatalogService = request.app.state.catalog
         game = service.get_game(game_id)
+        anonymous = _is_anonymous_request(request)
         task = None
-        task_id = game.get("task_id")
-        if task_id is not None:
-            task_service: TaskService = request.app.state.tasks
-            try:
-                task = task_service.get_task(int(task_id))
-            except ApiError:
-                task = None
+        if anonymous:
+            _strip_task_fields(
+                [game, *(game.get("versions") or []), *(game.get("related") or [])]
+            )
+        else:
+            task_id = game.get("task_id")
+            if task_id is not None:
+                task_service: TaskService = request.app.state.tasks
+                try:
+                    task = task_service.get_task(int(task_id))
+                except ApiError:
+                    task = None
         return {"game": game, "task": task}
 
     # —— 目录发布 API（S3） ——

@@ -165,5 +165,7 @@ def test_media_endpoint_signed_and_error_cases(client: TestClient, settings: Set
     assert blocked.status_code == 403
     assert blocked.json()["error"]["code"] == "TSB_MEDIA_HOST_BLOCKED"
 
-    unsigned = client.get(path)
-    assert unsigned.status_code == 401
+    # 访客公开目录需要加载封面/截图：匿名 GET 免登录放行
+    guest = client.get(path)
+    assert guest.status_code == 200, guest.text
+    assert guest.headers["content-type"].startswith("image/webp")

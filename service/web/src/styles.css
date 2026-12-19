@@ -215,6 +215,11 @@ a:hover {
   color: #ffd1d1;
 }
 
+.auth-link {
+  color: #8fb8ff;
+  text-decoration: underline;
+}
+
 .page-head {
   display: flex;
   align-items: flex-start;

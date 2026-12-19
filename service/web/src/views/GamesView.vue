@@ -5,6 +5,7 @@
         <h1 class="page-title">游戏目录</h1>
         <p class="page-sub">
           聚合自多个上游目录源 · 共 {{ meta.total_games || total }} 条 · 按榜单与分类浏览，支持评分 / 热度排序与一键复制磁力
+          <template v-if="auth.ready && !auth.authenticated"> · 访客模式：可浏览目录、复制磁力，登录后可加入下载任务</template>
         </p>
       </div>
     </div>
@@ -53,7 +54,13 @@
             精选榜单与评分来自上游合集
             <template v-if="meta.fetched_at"> · 更新于 {{ formatTime(meta.fetched_at) }}</template>
           </div>
-          <n-button size="tiny" secondary :loading="refreshingCollections" @click="refreshCollections">
+          <n-button
+            v-if="auth.authenticated"
+            size="tiny"
+            secondary
+            :loading="refreshingCollections"
+            @click="refreshCollections"
+          >
             刷新榜单数据
           </n-button>
         </div>
@@ -104,6 +111,7 @@
               style="width: 142px"
             />
             <n-select
+              v-if="auth.authenticated"
               v-model:value="filters.hasTask"
               :options="hasTaskOptions"
               style="width: 132px"
@@ -222,6 +230,7 @@
                   复制磁力
                 </button>
                 <button
+                  v-if="auth.authenticated"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!game.publishable || game.has_task || addingId === game.id"
@@ -284,6 +293,7 @@
                   <button type="button" class="cat-btn ghost" @click="openDetail(game)">详情</button>
                   <button type="button" class="cat-btn copy" :disabled="!game.magnet" @click="copyMagnet(game)">复制磁力</button>
                   <button
+                    v-if="auth.authenticated"
                     type="button"
                     class="cat-btn primary"
                     :disabled="!game.publishable || game.has_task || addingId === game.id"
@@ -359,6 +369,7 @@
                   复制磁力
                 </n-button>
                 <n-button
+                  v-if="auth.authenticated"
                   size="small"
                   type="primary"
                   :disabled="!detail.game.publishable"
@@ -416,6 +427,7 @@
                 <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
                 <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
                 <button
+                  v-if="auth.authenticated"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!item.publishable || item.has_task || addingId === item.id"
@@ -450,6 +462,7 @@
                 <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
                 <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
                 <button
+                  v-if="auth.authenticated"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!item.publishable || item.has_task || addingId === item.id"
@@ -463,6 +476,7 @@
         </template>
         <div class="actions-row" style="margin-top: 16px">
           <n-button
+            v-if="auth.authenticated"
             type="primary"
             :disabled="!detail.game.publishable || detail.game.has_task"
             :loading="addingId === detail.game.id"
@@ -483,6 +497,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiGet, apiPost, copyText, mediaUrl } from '../api'
+import { auth } from '../auth'
 import { message } from '../ui'
 
 const FAVORITES_KEY = 'tsb.games.favorites.v1'
@@ -900,7 +915,7 @@ function buildParams() {
   params.set('sort', sort)
   if (filters.q.trim()) params.set('q', filters.q.trim())
   if (filters.language) params.set('language', filters.language)
-  if (filters.hasTask) params.set('has_task', filters.hasTask)
+  if (filters.hasTask && auth.authenticated) params.set('has_task', filters.hasTask)
   if (filters.rated) params.set('rated', 'true')
 
   const [minText, maxText] = String(filters.sizeRange || '').split('-')
@@ -961,6 +976,10 @@ async function loadCollections() {
 }
 
 async function refreshCollections() {
+  if (!auth.authenticated) {
+    message.warning('请先登录后再刷新榜单')
+    return
+  }
   refreshingCollections.value = true
   try {
     const data = await apiPost('/api/catalog/collections/refresh')
@@ -1009,6 +1028,10 @@ function onPage(value) {
 }
 
 async function addTask(game, variant = null) {
+  if (!auth.authenticated) {
+    message.warning('请先登录后再加入下载任务')
+    return
+  }
   if (!game || !game.publishable) {
     message.warning('该条目缺少合法磁力链接，无法创建任务')
     return
