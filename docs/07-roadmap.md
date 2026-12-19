@@ -84,10 +84,10 @@
 6. 分享：`page_url` 稳定为 `https://box.adep.top/s/{token}`；经 Hub 分享页拿到当前 `direct_url`（Hub 注入 base）；用 `curl -r` 经 IPv6 直连验证 206；带 `If-None-Match` 验证目录整包与 diff 304/200；撤销/过期分享返回 404/410；路径穿越请求被拒绝；**IPv6 变化后旧直连链接失效、分享页给出新地址（D10）**。
 7. 经 TorrentShopNX 客户端填 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json` 能拉取目录并触发增量更新（首次 ~48 s，第二次 304）。（2026-12-19 HTTP 级已验证：公网整包 46.14s、`If-None-Match` 304、diff 结构与客户端源码对齐；真实客户端拉取登记 D13）
 8. BT 连通：外部经 `[NAS IPv6]:6881` TCP/UDP 直连可用（路由器动态放行已安装，TCP 外部探测已通过，UDP 待 Service 实测）；**出站做种可用**；**不包含 16881 中转验收**（实验项默认关闭）；IPv6 条件未就绪时 `ipv6_direct` 可关闭且其余验收通过；IPv4-only 用户限制已在文档明示。
-9. 断开 Hub（或停 Hub 容器）时 NAS 做种继续；恢复 Hub 后节点重连并对账；停掉 Agent 容器再启动，托管容器与做种恢复；NAS IPv6 地址变化后 Agent 上报、`ipv6_changed` 事件与分享直连地址刷新（动态防火墙脚本更新，不写死地址）。
+9. 断开 Hub（或停 Hub 容器）时 NAS 做种继续；恢复 Hub 后节点重连并对账；停掉 Agent 容器再启动，托管容器与做种恢复；NAS IPv6 地址变化后 Agent 上报、`ipv6_changed` 事件与分享直连地址刷新（动态防火墙脚本更新，不写死地址）。**2026-12-19 演练完成（停 Agent / 停 Hub）**：停 Agent 时 TSB 容器未重启（StartedAt 不变）且任务 30 下载继续（+3.3 MB）、`box` 网关 503 而直连 18080 仍 200；Agent 启动后隧道重连、对账 `revision 49, actions 1, failed 0`；停 Hub（06:40:47Z）期间 TSB 做种/下载继续（任务 30 +4.88 MB）、直连 18080 200；Hub 重启（06:41:21Z）后 Agent 自动重连对账 `failed 0`、`box` 网关恢复 200；剩余 IPv6 前缀变化未验（D10）。
 10. 安全抽查：Service 容器非 privileged、无 host network；Agent 容器未挂宿主机业务目录；secret/令牌未出现在日志与仓库；路由器只放行固定端口，默认拒绝其他入站；共享密钥不写日志/不入库明文。**2026-12-19 抽查通过（r15 首查 + r19 复测）**：Service user 10001:10001 / privileged=false / readOnlyRootfs=true / capDrop=ALL / capAdd=null / no-new-privileges / adep-net / ipc=private / 仅 `torrentseedbox-data` RW 卷，端口仅 `[::]:6881` tcp+udp 与 `[::]:18080`；Agent 不挂 `docker.sock`（仅 docker-socket-proxy 只读挂载），`readOnlyRootfs`+capDrop ALL；Hub/Service/Agent 日志、app-data、Agent token 日志、TSB SQLite 中共享密钥/令牌命中计数均为 0（仅计数不打印值）；路由器 forward/input policy drop 且仅放行 `@tsb_nas6` 的 18080/tcp、6881/tcp、6881/udp；仓库仅 README 第 87 行 `dev-secret-0123456789` 与单测 `secret-value-123456` 占位假值；详见 12「1c 第 10 条安全抽查」。
 
-> 逐条核对与缺口见 12「1c 十条验收逐条对照表」（2026-12-19）：第 1/2/3/5/10 条通过，第 4/6/7/8 条部分通过，第 9 条待演练（缺口见 D10/D12/D13/D14）。
+> 逐条核对与缺口见 12「1c 十条验收逐条对照表」（2026-12-19）：第 1/2/3/5/10 条通过，第 4/6/7/8 条部分通过，第 9 条部分通过（断 Hub/停 Agent 已演练，IPv6 变化待验，缺口见 D10/D12/D13/D14）。
 
 ## Phase 2：分布式与生产化增强
 
