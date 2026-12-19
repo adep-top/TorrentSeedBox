@@ -158,7 +158,7 @@
               <img
                 v-if="game.cover && !coverFailed[game.id]"
                 :src="game.cover"
-                :alt="game.title_clean || game.title"
+                :alt="displayTitle(game)"
                 loading="lazy"
                 referrerpolicy="no-referrer"
                 @error="coverFailed[game.id] = true"
@@ -192,7 +192,7 @@
             </div>
             <div class="cat-body">
               <h3 class="cat-title" :title="game.title" @click="openDetail(game)">
-                {{ game.title_clean || game.title }}
+                {{ displayTitle(game) }}
               </h3>
               <div class="cat-meta">
                 <span>{{ game.size || '—' }}</span>
@@ -626,6 +626,12 @@ function toggleFavorite(game) {
     if (page.value > 1 && items.value.length <= 1) page.value -= 1
     load()
   }
+}
+
+function displayTitle(game) {
+  const raw = String(game.title || game.title_clean || '')
+  const cleaned = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim()
+  return cleaned || raw
 }
 
 function scoreClass(score) {
