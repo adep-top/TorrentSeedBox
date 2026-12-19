@@ -34,6 +34,7 @@ from .catalog import CatalogService
 from .config import Settings, load_settings
 from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
+from .media import MediaError, MediaProxy
 from .errors import ApiError
 from .publish import PublishService
 from .settings import SettingsService
@@ -168,12 +169,14 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         share_service = ShareService(resolved, task_service)
         catalog_service = CatalogService(resolved)
         publish_service = PublishService(resolved)
+        media_proxy = MediaProxy(resolved)
         settings_service = SettingsService(resolved, active_engine, tasks=task_service)
         app.state.engine = active_engine
         app.state.tasks = task_service
         app.state.shares = share_service
         app.state.catalog = catalog_service
         app.state.publish = publish_service
+        app.state.media = media_proxy
         app.state.settings_service = settings_service
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
@@ -405,6 +408,29 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             "aggregate": aggregate,
             "publish": publish_summary,
         }
+
+    @app.get("/api/media/image")
+    def api_media_image(request: Request, u: str = "", w: int = 360) -> Response:
+        proxy: MediaProxy = request.app.state.media
+        if not u.strip():
+            raise ApiError(400, "TSB_MEDIA_INVALID_URL", "缺少图片地址参数 u")
+        try:
+            result = proxy.get_image(u, w, request.headers.get("if-none-match"))
+        except MediaError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message) from exc
+        headers = {
+            "Cache-Control": "private, max-age=604800",
+            "ETag": result.etag,
+            "Vary": "Accept",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if result.status == 304:
+            return Response(status_code=304, headers=headers)
+        return Response(
+            content=result.body or b"",
+            media_type=result.media_type,
+            headers=headers,
+        )
 
     @app.get("/api/catalog/games")
     def api_list_games(request: Request) -> dict[str, Any]:

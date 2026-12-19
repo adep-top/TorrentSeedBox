@@ -122,3 +122,10 @@ export function taskStateType(state) {
   if (state === 'paused' || state === 'queued') return 'warning'
   return 'default'
 }
+
+export function mediaUrl(url, width = 360) {
+  const value = String(url || '').trim()
+  if (!value) return ''
+  if (!/^https?:\/\//i.test(value)) return value
+  return `/api/media/image?u=${encodeURIComponent(value)}&w=${encodeURIComponent(width)}`
+}

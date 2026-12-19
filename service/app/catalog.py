@@ -51,6 +51,13 @@ from .collections import (
 from .config import Settings
 from .db import connect, read_setting
 from .errors import ApiError
+from .search import (
+    SIMILAR_LIMIT,
+    build_candidate,
+    normalize_base_title,
+    normalize_search_text,
+    rank_similar_candidates,
+)
 from .tasks import parse_btih
 
 logger = logging.getLogger("tsb.catalog")
@@ -1520,47 +1527,57 @@ class CatalogService:
 
         where_clauses: list[str] = []
         where_args: list[Any] = []
+        base_where_clauses: list[str] = []
+        base_where_args: list[Any] = []
         if q:
             like = _like_escape(q)
             q_conditions = [
                 "g.title_clean LIKE ? ESCAPE '\\'",
+                "g.title LIKE ? ESCAPE '\\'",
+                "g.titles_json LIKE ? ESCAPE '\\'",
+                "g.title_id LIKE ? ESCAPE '\\'",
                 "g.developer LIKE ? ESCAPE '\\'",
                 "g.genre LIKE ? ESCAPE '\\'",
                 "g.description LIKE ? ESCAPE '\\'",
             ]
-            where_args.extend([like, like, like, like])
+            where_args.extend([like] * len(q_conditions))
             if fts_expr:
                 q_conditions.insert(0, "f.id IS NOT NULL")
             where_clauses.append("(" + " OR ".join(q_conditions) + ")")
         if genre:
-            where_clauses.append("g.genre = ? COLLATE NOCASE")
-            where_args.append(genre)
+            base_where_clauses.append("g.genre = ? COLLATE NOCASE")
+            base_where_args.append(genre)
         if lang:
-            where_clauses.append(
+            base_where_clauses.append(
                 "(g.lang = ? COLLATE NOCASE OR g.interface_lang LIKE ? ESCAPE '\\')"
             )
-            where_args.extend([lang, _like_escape(lang)])
+            base_where_args.extend([lang, _like_escape(lang)])
         if language:
-            where_clauses.append("instr(',' || g.lang_codes || ',', ',' || ? || ',') > 0")
-            where_args.append(language)
+            base_where_clauses.append("instr(',' || g.lang_codes || ',', ',' || ? || ',') > 0")
+            base_where_args.append(language)
         if min_size is not None:
-            where_clauses.append("g.size_bytes IS NOT NULL AND g.size_bytes >= ?")
-            where_args.append(min_size)
+            base_where_clauses.append("g.size_bytes IS NOT NULL AND g.size_bytes >= ?")
+            base_where_args.append(min_size)
         if max_size is not None:
-            where_clauses.append("g.size_bytes IS NOT NULL AND g.size_bytes <= ?")
-            where_args.append(max_size)
+            base_where_clauses.append("g.size_bytes IS NOT NULL AND g.size_bytes <= ?")
+            base_where_args.append(max_size)
         if has_task is True:
-            where_clauses.append("t.id IS NOT NULL")
+            base_where_clauses.append("t.id IS NOT NULL")
         elif has_task is False:
-            where_clauses.append("t.id IS NULL")
+            base_where_clauses.append("t.id IS NULL")
         if rated is True:
-            where_clauses.append("g.metacritic IS NOT NULL")
+            base_where_clauses.append("g.metacritic IS NOT NULL")
         elif rated is False:
-            where_clauses.append("g.metacritic IS NULL")
+            base_where_clauses.append("g.metacritic IS NULL")
         if ids:
-            where_clauses.append("g.id IN (" + ",".join("?" for _ in ids) + ")")
-            where_args.extend(ids)
+            base_where_clauses.append("g.id IN (" + ",".join("?" for _ in ids) + ")")
+            base_where_args.extend(ids)
+        where_clauses.extend(base_where_clauses)
+        where_args.extend(base_where_args)
         where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        base_where_sql = (
+            " WHERE " + " AND ".join(base_where_clauses) if base_where_clauses else ""
+        )
 
         order_by = {
             "relevance": (
@@ -1610,6 +1627,77 @@ class CatalogService:
                 self._game_view(row, collections_list=members.get(int(row["id"]), []))
                 for row in rows
             ]
+            similar_items: list[dict[str, Any]] = []
+            similar_total = 0
+            if q and page == 1:
+                exact_ids: set[int] = set()
+                if total > 0:
+                    exact_rows = conn.execute(
+                        f"SELECT g.id {from_sql}{where_sql}", all_args
+                    ).fetchall()
+                    exact_ids = {int(row["id"]) for row in exact_rows}
+                candidate_rows = conn.execute(
+                    "SELECT g.id, g.title, g.title_clean, g.titles_json, g.developer, g.genre, "
+                    f"g.metacritic, g.hot_score {from_sql}{base_where_sql}",
+                    [*args, *base_where_args],
+                ).fetchall()
+                candidates = [
+                    build_candidate(
+                        int(row["id"]),
+                        row["title"],
+                        row["title_clean"],
+                        row["titles_json"],
+                        row["developer"],
+                        row["genre"],
+                    )
+                    for row in candidate_rows
+                ]
+                ranked = rank_similar_candidates(
+                    q,
+                    candidates,
+                    exclude_ids=exact_ids,
+                    limit=SIMILAR_LIMIT * 3,
+                )
+                meta_by_id = {int(row["id"]): row for row in candidate_rows}
+                ranked.sort(
+                    key=lambda item: (
+                        -item[1],
+                        -(float(meta_by_id[item[0]]["metacritic"]) if meta_by_id[item[0]]["metacritic"] is not None else -1.0),
+                        -(float(meta_by_id[item[0]]["hot_score"] or 0.0)),
+                        item[0],
+                    )
+                )
+                ranked = ranked[:SIMILAR_LIMIT]
+                similar_total = len(ranked)
+                similar_ids = [game_id for game_id, _score in ranked]
+                if similar_ids:
+                    placeholders = ",".join("?" for _ in similar_ids)
+                    similar_rows = conn.execute(
+                        "SELECT g.*, t.id AS task_id, t.state AS task_state, NULL AS fts_rank "
+                        "FROM games g LEFT JOIN tasks t ON t.btih = g.btih "
+                        f"WHERE g.id IN ({placeholders})",
+                        similar_ids,
+                    ).fetchall()
+                    similar_by_id = {int(row["id"]): row for row in similar_rows}
+                    similar_members: dict[int, list[str]] = {}
+                    for member in conn.execute(
+                        f"SELECT game_id, collection_id FROM game_collections "
+                        f"WHERE game_id IN ({placeholders}) ORDER BY collection_id",
+                        similar_ids,
+                    ).fetchall():
+                        similar_members.setdefault(int(member["game_id"]), []).append(
+                            str(member["collection_id"])
+                        )
+                    for game_id, score in ranked:
+                        similar_row = similar_by_id.get(game_id)
+                        if similar_row is None:
+                            continue
+                        view = self._game_view(
+                            similar_row,
+                            collections_list=similar_members.get(game_id, []),
+                        )
+                        view["search_score"] = round(score, 3)
+                        similar_items.append(view)
         finally:
             conn.close()
         total_pages = math.ceil(total / page_size) if total > 0 else 0
@@ -1621,6 +1709,9 @@ class CatalogService:
             "total_pages": total_pages,
             "sort": sort,
             "collection": collection,
+            "similar_items": similar_items,
+            "similar_total": similar_total,
+            "query_normalized": normalize_search_text(q) if q else "",
         }
 
     def get_game(self, game_id: int) -> dict[str, Any]:
@@ -1641,9 +1732,104 @@ class CatalogService:
                     (game_id,),
                 ).fetchall()
             ]
-            return self._game_view(row, collections_list=member_ids)
+            view = self._game_view(row, collections_list=member_ids)
+            versions, related = self._related_games(conn, row, member_ids)
+            view["versions"] = versions
+            view["related"] = related
+            return view
         finally:
             conn.close()
+
+    @staticmethod
+    def _related_view(row: sqlite3.Row, relation: str) -> dict[str, Any]:
+        try:
+            lang_codes = [code for code in str(row["lang_codes"] or "").split(",") if code]
+        except (IndexError, KeyError):
+            lang_codes = []
+        return {
+            "id": int(row["id"]),
+            "title": row["title"],
+            "title_clean": row["title_clean"],
+            "metacritic": row["metacritic"],
+            "lang_codes": lang_codes,
+            "lang_primary": row["lang_primary"] or "",
+            "lang": row["lang"] or "",
+            "size": row["size_text"] or "",
+            "size_bytes": row["size_bytes"],
+            "year": row["year"] or "",
+            "genre": row["genre"] or "",
+            "developer": row["developer"] or "",
+            "cover": row["cover"] or "",
+            "magnet": row["magnet"] or "",
+            "btih": row["btih"],
+            "is_port": bool(row["is_port"]),
+            "publishable": bool(row["btih"]),
+            "has_task": row["task_id"] is not None,
+            "task_id": row["task_id"],
+            "task_state": row["task_state"],
+            "relation": relation,
+        }
+
+    def _related_games(
+        self,
+        conn: sqlite3.Connection,
+        current: sqlite3.Row,
+        member_ids: list[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """详情页的「其他版本」与「相关作品」：按 Title ID / 基础标题 / 开发商 / 合集关联。"""
+        base_title = normalize_base_title(current["title"])
+        title_id = str(current["title_id"] or "").strip().lower()
+        developer = str(current["developer"] or "").strip().casefold()
+        current_id = int(current["id"])
+        rows = conn.execute(
+            "SELECT g.id, g.title, g.title_clean, g.title_id, g.is_port, g.metacritic, "
+            "g.lang_codes, g.lang_primary, g.lang, g.size_text, g.size_bytes, g.year, "
+            "g.genre, g.developer, g.cover, g.magnet, g.btih, "
+            "t.id AS task_id, t.state AS task_state "
+            "FROM games g LEFT JOIN tasks t ON t.btih = g.btih"
+        ).fetchall()
+        collection_members: dict[int, set[str]] = {}
+        for member in conn.execute("SELECT game_id, collection_id FROM game_collections").fetchall():
+            collection_members.setdefault(int(member["game_id"]), set()).add(
+                str(member["collection_id"])
+            )
+        current_collections = set(member_ids)
+
+        version_candidates: list[tuple[int, float, int, sqlite3.Row, str]] = []
+        related_candidates: list[tuple[int, float, int, sqlite3.Row, str]] = []
+        for item in rows:
+            item_id = int(item["id"])
+            if item_id == current_id:
+                continue
+            same_title_id = bool(title_id) and str(item["title_id"] or "").strip().lower() == title_id
+            candidate_base = normalize_base_title(item["title"])
+            same_base = (
+                len(base_title) >= 4
+                and base_title not in ("game", "demo", "test")
+                and candidate_base == base_title
+            )
+            score = float(item["metacritic"]) if item["metacritic"] is not None else -1.0
+            if same_title_id:
+                version_candidates.append((0, score, item_id, item, "同 Title ID"))
+                continue
+            if same_base:
+                version_candidates.append((1, score, item_id, item, "其他版本"))
+                continue
+            item_dev = str(item["developer"] or "").strip().casefold()
+            if developer and len(developer) >= 2 and item_dev == developer:
+                related_candidates.append((0, score, item_id, item, "同开发商"))
+                continue
+            shared_collections = collection_members.get(item_id, set()) & current_collections
+            if shared_collections:
+                related_candidates.append((1, score, item_id, item, "同合集"))
+
+        version_candidates.sort(key=lambda entry: (entry[0], -entry[1], entry[2]))
+        versions = [self._related_view(entry[3], entry[4]) for entry in version_candidates[:8]]
+        version_ids = {entry[2] for entry in version_candidates}
+        related_candidates = [entry for entry in related_candidates if entry[2] not in version_ids]
+        related_candidates.sort(key=lambda entry: (entry[0], -entry[1], entry[2]))
+        related = [self._related_view(entry[3], entry[4]) for entry in related_candidates[:6]]
+        return versions, related
 
     # —— 目录增强：精选合集 / 评分 / 热度 ——
 

@@ -130,7 +130,7 @@
 
         <div class="catalog-heading">
           <div>
-            <span class="catalog-heading-title">本板块游戏</span>
+            <span class="catalog-heading-title">{{ activeQuery ? '精确匹配' : '本板块游戏' }}</span>
             <span class="muted">共 {{ total }} 款 · 第 {{ page }} / {{ Math.max(totalPages, 1) }} 页</span>
           </div>
           <div class="toolbar">
@@ -140,28 +140,37 @@
         </div>
 
         <div v-if="loading && items.length === 0" class="empty">加载中…</div>
-        <div v-else-if="!loading && items.length === 0 && activeCollection === 'favorites'" class="catalog-empty">
+        <div v-else-if="!loading && items.length === 0 && similarItems.length === 0 && activeCollection === 'favorites'" class="catalog-empty">
           <div class="catalog-empty-icon">☆</div>
           <div class="catalog-empty-title">还没有收藏的游戏</div>
           <div class="catalog-empty-sub">点击任意游戏封面右上角的星标即可收藏，收藏列表保存在当前浏览器</div>
         </div>
-        <div v-else-if="!loading && items.length === 0" class="catalog-empty">
+        <div v-else-if="!loading && items.length === 0 && similarItems.length === 0" class="catalog-empty">
           <div class="catalog-empty-icon">🔍</div>
           <div class="catalog-empty-title">没有匹配的游戏</div>
           <div class="catalog-empty-sub">换个关键词，或调整语言 / 大小 / 评分筛选试试</div>
           <n-button size="small" secondary @click="resetFilters">重置筛选</n-button>
         </div>
-        <div v-else class="catalog-grid">
+        <template v-else>
+          <div v-if="!loading && activeQuery && items.length === 0 && similarItems.length > 0" class="catalog-no-exact">
+            <span class="catalog-no-exact-icon">≈</span>
+            <div>
+              <div class="catalog-no-exact-title">没有精确匹配</div>
+              <div class="catalog-no-exact-sub">已为你列出拼写相近的游戏，请确认是否为目标作品</div>
+            </div>
+          </div>
+          <div class="catalog-grid">
           <article v-for="game in items" :key="game.id" class="cat-card">
             <div class="cat-cover" @click="openDetail(game)">
               <span class="cat-cover-fallback">NO COVER</span>
               <img
-                v-if="game.cover && !coverFailed[game.id]"
-                :src="game.cover"
+                v-if="coverSrc(game)"
+                :src="coverSrc(game)"
                 :alt="displayTitle(game)"
                 loading="lazy"
+                decoding="async"
                 referrerpolicy="no-referrer"
-                @error="coverFailed[game.id] = true"
+                @error="onCoverError(game)"
               />
               <span
                 v-if="game.metacritic !== null && game.metacritic !== undefined"
@@ -223,7 +232,8 @@
               </div>
             </div>
           </article>
-        </div>
+          </div>
+        </template>
 
         <div v-if="totalPages > 1" class="pagination-row">
           <n-pagination
@@ -234,6 +244,58 @@
             @update:page="onPage"
           />
         </div>
+
+        <section v-if="activeQuery && similarItems.length" class="similar-section">
+          <div class="catalog-heading similar-heading">
+            <div>
+              <span class="catalog-heading-title">相似匹配</span>
+              <span class="muted">共 {{ similarTotal }} 款 · 拼写相近的容错结果</span>
+            </div>
+            <span class="similar-badge">容错搜索</span>
+          </div>
+          <div class="similar-grid">
+            <article v-for="game in similarItems" :key="'similar-' + game.id" class="similar-card">
+              <div class="similar-cover" @click="openDetail(game)">
+                <span class="cat-cover-fallback">NO COVER</span>
+                <img
+                  v-if="similarCoverSrc(game)"
+                  :src="similarCoverSrc(game)"
+                  :alt="displayTitle(game)"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="onSimilarCoverError(game)"
+                />
+              </div>
+              <div class="similar-body">
+                <h3 class="similar-title" :title="game.title" @click="openDetail(game)">
+                  {{ displayTitle(game) }}
+                </h3>
+                <div class="similar-meta">
+                  <span v-if="game.metacritic !== null && game.metacritic !== undefined" class="similar-score" :class="scoreClass(game.metacritic)">
+                    ★ {{ Math.round(game.metacritic) }}
+                  </span>
+                  <span>{{ game.size || '—' }}</span>
+                  <span v-if="langBadge(game)">· {{ langBadge(game) }}</span>
+                  <span v-if="game.is_port">· 移植</span>
+                  <span v-if="game.has_task">· 已入库</span>
+                </div>
+                <div class="cat-actions">
+                  <button type="button" class="cat-btn ghost" @click="openDetail(game)">详情</button>
+                  <button type="button" class="cat-btn copy" :disabled="!game.magnet" @click="copyMagnet(game)">复制磁力</button>
+                  <button
+                    type="button"
+                    class="cat-btn primary"
+                    :disabled="!game.publishable || game.has_task || addingId === game.id"
+                    @click="addTask(game)"
+                  >
+                    {{ addingId === game.id ? '加入中…' : game.has_task ? '已加入' : '加入任务' }}
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
       </section>
     </div>
 
@@ -287,10 +349,12 @@
             <img
               v-for="(shot, index) in detail.game.screenshots"
               :key="index"
-              :src="shot"
+              :src="mediaUrl(shot, 960)"
               alt="screenshot"
               loading="lazy"
+              decoding="async"
               referrerpolicy="no-referrer"
+              @error="onScreenshotError($event, shot)"
             />
           </div>
         </template>
@@ -298,6 +362,75 @@
           <div class="divider"></div>
           <div class="form-label" style="margin-bottom: 6px">简介</div>
           <div class="desc">{{ detail.game.description }}</div>
+        </template>
+        <template v-if="detail.game.versions && detail.game.versions.length">
+          <div class="divider"></div>
+          <div class="form-label" style="margin-bottom: 8px">其他版本（{{ detail.game.versions.length }}）</div>
+          <div class="related-list">
+            <div v-for="item in detail.game.versions" :key="'version-' + item.id" class="related-item">
+              <div class="related-cover" @click="openDetail(item)">
+                <span class="cat-cover-fallback">NO COVER</span>
+                <img v-if="item.cover" :src="mediaUrl(item.cover, 120)" :alt="displayTitle(item)" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="hideOnError" />
+              </div>
+              <div class="related-main">
+                <div class="related-title" :title="item.title" @click="openDetail(item)">{{ displayTitle(item) }}</div>
+                <div class="related-meta">
+                  <span class="related-relation">{{ item.relation }}</span>
+                  <span v-if="langBadge(item)">{{ langBadge(item) }}</span>
+                  <span v-if="item.metacritic !== null && item.metacritic !== undefined">★ {{ Math.round(item.metacritic) }}</span>
+                  <span>{{ item.size || '—' }}</span>
+                  <span v-if="item.year">{{ item.year }}</span>
+                  <span v-if="item.is_port">移植</span>
+                </div>
+              </div>
+              <div class="related-actions">
+                <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
+                <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
+                <button
+                  type="button"
+                  class="cat-btn primary"
+                  :disabled="!item.publishable || item.has_task || addingId === item.id"
+                  @click="addTask(item)"
+                >
+                  {{ addingId === item.id ? '加入中…' : item.has_task ? '已加入' : '加入任务' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+        <template v-if="detail.game.related && detail.game.related.length">
+          <div class="divider"></div>
+          <div class="form-label" style="margin-bottom: 8px">相关推荐</div>
+          <div class="related-list">
+            <div v-for="item in detail.game.related" :key="'related-' + item.id" class="related-item">
+              <div class="related-cover" @click="openDetail(item)">
+                <span class="cat-cover-fallback">NO COVER</span>
+                <img v-if="item.cover" :src="mediaUrl(item.cover, 120)" :alt="displayTitle(item)" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="hideOnError" />
+              </div>
+              <div class="related-main">
+                <div class="related-title" :title="item.title" @click="openDetail(item)">{{ displayTitle(item) }}</div>
+                <div class="related-meta">
+                  <span class="related-relation">{{ item.relation }}</span>
+                  <span v-if="langBadge(item)">{{ langBadge(item) }}</span>
+                  <span v-if="item.metacritic !== null && item.metacritic !== undefined">★ {{ Math.round(item.metacritic) }}</span>
+                  <span>{{ item.size || '—' }}</span>
+                  <span v-if="item.genre">{{ item.genre }}</span>
+                </div>
+              </div>
+              <div class="related-actions">
+                <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
+                <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
+                <button
+                  type="button"
+                  class="cat-btn primary"
+                  :disabled="!item.publishable || item.has_task || addingId === item.id"
+                  @click="addTask(item)"
+                >
+                  {{ addingId === item.id ? '加入中…' : item.has_task ? '已加入' : '加入任务' }}
+                </button>
+              </div>
+            </div>
+          </div>
         </template>
         <div class="actions-row" style="margin-top: 16px">
           <n-button
@@ -320,7 +453,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { apiGet, apiPost, copyText } from '../api'
+import { apiGet, apiPost, copyText, mediaUrl } from '../api'
 import { message } from '../ui'
 
 const FAVORITES_KEY = 'tsb.games.favorites.v1'
@@ -332,7 +465,11 @@ const page = ref(1)
 const loading = ref(false)
 const error = ref('')
 const addingId = ref(null)
-const coverFailed = reactive({})
+const coverStage = reactive({})
+const similarCoverStage = reactive({})
+const similarItems = ref([])
+const similarTotal = ref(0)
+const activeQuery = ref('')
 const detail = ref(null)
 const detailShow = ref(false)
 const refreshingCollections = ref(false)
@@ -628,6 +765,47 @@ function toggleFavorite(game) {
   }
 }
 
+function coverSrc(game) {
+  if (!game || !game.cover) return ''
+  const stage = coverStage[game.id] || 0
+  if (stage >= 2) return ''
+  return stage === 0 ? mediaUrl(game.cover, 360) : game.cover
+}
+
+function onCoverError(game) {
+  if (!game) return
+  const stage = coverStage[game.id] || 0
+  coverStage[game.id] = stage === 0 ? 1 : 2
+}
+
+function similarCoverSrc(game) {
+  if (!game || !game.cover) return ''
+  const stage = similarCoverStage[game.id] || 0
+  if (stage >= 2) return ''
+  return stage === 0 ? mediaUrl(game.cover, 360) : game.cover
+}
+
+function onSimilarCoverError(game) {
+  if (!game) return
+  const stage = similarCoverStage[game.id] || 0
+  similarCoverStage[game.id] = stage === 0 ? 1 : 2
+}
+
+function hideOnError(event) {
+  if (event && event.target) event.target.style.display = 'none'
+}
+
+function onScreenshotError(event, shot) {
+  const img = event && event.target
+  if (!img) return
+  if (img.dataset.fallback === '1') {
+    img.style.display = 'none'
+    return
+  }
+  img.dataset.fallback = '1'
+  img.src = shot
+}
+
 function displayTitle(game) {
   const raw = String(game.title || game.title_clean || '')
   const cleaned = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim()
@@ -714,10 +892,13 @@ function buildParams() {
 
 async function load() {
   error.value = ''
+  activeQuery.value = filters.q.trim()
   if (activeCollection.value === 'favorites' && favorites.value.length === 0) {
     items.value = []
     total.value = 0
     totalPages.value = 0
+    similarItems.value = []
+    similarTotal.value = 0
     page.value = 1
     loading.value = false
     return
@@ -730,8 +911,12 @@ async function load() {
     total.value = data.total || 0
     totalPages.value = data.total_pages || 0
     page.value = data.page || 1
+    similarItems.value = data.similar_items || []
+    similarTotal.value = data.similar_total || 0
   } catch (cause) {
     error.value = cause.message || String(cause)
+    similarItems.value = []
+    similarTotal.value = 0
   } finally {
     loading.value = false
   }
