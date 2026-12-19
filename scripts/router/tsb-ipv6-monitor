@@ -1,0 +1,147 @@
+#!/bin/sh
+# TorrentSeedBox: IPv6 direct-connect health check (runs on OpenWrt router).
+# Usage: tsb-ipv6-monitor [--status|--json]
+# Exit code: 0 when all checks pass, 1 when degraded (only in --status mode; cron always 0).
+
+SET="tsb_nas6"
+LAN_DEV="br-lan"
+NAS_MACS="02:00:5e:10:00:01 02:00:5e:10:00:02"
+NAS_HOST="NAS-01"
+HINTS="/etc/tsb-nas6-hints"
+STATE_DIR="/etc/tsb-ipv6-monitor"
+STATE="$STATE_DIR/state"
+EVENTS="$STATE_DIR/events.log"
+MAX_EVENTS=200
+
+mkdir -p "$STATE_DIR" 2>/dev/null
+
+ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# --- prefix ---------------------------------------------------------------
+prefix=$(ip -6 route show dev "$LAN_DEV" 2>/dev/null | awk '$1 ~ /^[23][0-9a-fA-F]{3}:/ {print $1; exit}')
+[ -n "$prefix" ] && prefix_ok=ok || prefix_ok=fail
+
+# --- NAS addresses (same sources as tsb-nas6-sync) ------------------------
+TMP="/tmp/tsb-ipv6-mon.$$"
+trap 'rm -f "$TMP"' EXIT
+: > "$TMP"
+ip -6 neigh show dev "$LAN_DEV" 2>/dev/null | awk -v macs="$NAS_MACS" '
+BEGIN { n=split(macs,a," "); for (i=1;i<=n;i++) m[tolower(a[i])]=1 }
+{
+  ll="";
+  for (i=1;i<=NF;i++) if ($i=="lladdr") ll=tolower($(i+1));
+  if (ll in m && $1 ~ /^[23][0-9a-fA-F]{3}:/) print $1
+}' >> "$TMP"
+if [ -f /tmp/hosts/odhcpd ]; then
+    awk -v h="$NAS_HOST" '$2==h && $1 ~ /^[23][0-9a-fA-F]{3}:/ {print $1}' /tmp/hosts/odhcpd >> "$TMP" 2>/dev/null
+fi
+if [ -f "$HINTS" ]; then
+    grep -E '^[23][0-9a-fA-F]{3}:[0-9a-fA-F:]+$' "$HINTS" >> "$TMP" 2>/dev/null
+fi
+nas_addrs=$(sort -u "$TMP" | grep -vE '^(fe80:|::1$)' | while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    if ip -6 route get "$a" 2>/dev/null | grep -q "dev $LAN_DEV"; then printf '%s ' "$a"; fi
+done | sed 's/ $//')
+[ -n "$nas_addrs" ] && nas_ok=ok || nas_ok=fail
+
+primary=""
+for a in $nas_addrs; do
+    case "$a" in *::234) primary="$a"; break;; esac
+done
+[ -n "$primary" ] || primary=$(printf '%s' "$nas_addrs" | awk '{print $1}')
+case "$primary" in *::234) suffix_ok=ok;; *) suffix_ok=fail;; esac
+
+# --- firewall set ---------------------------------------------------------
+set_elems=$(nft list set inet fw4 "$SET" 2>/dev/null | tr '\n' ' ' | sed -n 's/.*elements = { *\([^}]*\) }.*/\1/p' | tr ',' '\n' | sed 's/[[:space:]]//g' | grep -v '^$' | sort -u | tr '\n' ' ' | sed 's/ $//')
+set_ok=fail
+if [ -n "$primary" ] && printf '%s\n' $set_elems | grep -qx "$primary"; then set_ok=ok; fi
+
+rules=$(nft list chain inet fw4 forward_wan 2>/dev/null | grep -c '@tsb_nas6')
+[ "${rules:-0}" -ge 3 ] && rules_ok=ok || rules_ok=fail
+
+# --- reachability ---------------------------------------------------------
+http_ok=fail
+if [ -n "$primary" ]; then
+    code=$(curl -g -6 -s -m 5 -o /dev/null -w '%{http_code}' "http://[$primary]:18080/healthz" 2>/dev/null)
+    [ "$code" = "200" ] && http_ok=ok
+fi
+
+bt_ok=fail
+if [ -n "$primary" ]; then
+    curl -g -6 -s -m 3 -o /dev/null "http://[$primary]:6881/" 2>/dev/null
+    rc=$?
+    # rc 28/52/56 = connected (timeout / empty reply); 7 = refused; 6 = dns; 97 = proxy
+    case "$rc" in 28|52|56|0) bt_ok=ok;; esac
+fi
+
+hub_ok=fail
+hcode=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://box.adep.top/healthz 2>/dev/null)
+[ "$hcode" = "200" ] && hub_ok=ok
+
+checks="prefix:$prefix_ok,nas:$nas_ok,suffix234:$suffix_ok,set:$set_ok,rules:$rules_ok,http:$http_ok,bt:$bt_ok,hub:$hub_ok"
+all_ok=ok
+for kv in $(printf '%s' "$checks" | tr ',' ' '); do
+    [ "${kv#*:}" = "fail" ] && all_ok=degraded
+done
+
+# --- state + events -------------------------------------------------------
+prev_status=""
+prev_prefix=""
+if [ -f "$STATE" ]; then
+    prev_status=$(sed -n 's/^status=//p' "$STATE" | head -1)
+    prev_prefix=$(sed -n 's/^prefix=//p' "$STATE" | head -1)
+fi
+
+{
+    echo "ts=$ts"
+    echo "status=$all_ok"
+    echo "prefix=$prefix"
+    echo "nas_addrs=$nas_addrs"
+    echo "nas_primary=$primary"
+    echo "set_elems=$set_elems"
+    echo "rules=$rules"
+    echo "checks=$checks"
+} > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+
+if [ -n "$prev_status" ] && [ "$prev_status" != "$all_ok" ]; then
+    echo "$ts status $prev_status->$all_ok checks=$checks primary=$primary prefix=$prefix" >> "$EVENTS"
+    logger -t tsb-ipv6-monitor "status $prev_status->$all_ok checks=$checks primary=$primary"
+elif [ -n "$prev_prefix" ] && [ "$prev_prefix" != "$prefix" ]; then
+    echo "$ts prefix $prev_prefix->$prefix primary=$primary checks=$checks" >> "$EVENTS"
+    logger -t tsb-ipv6-monitor "prefix $prev_prefix->$prefix primary=$primary"
+elif [ -z "$prev_status" ]; then
+    echo "$ts init status=$all_ok checks=$checks primary=$primary prefix=$prefix" >> "$EVENTS"
+fi
+
+# cap events log
+if [ -f "$EVENTS" ]; then
+    n=$(wc -l < "$EVENTS")
+    if [ "$n" -gt "$MAX_EVENTS" ]; then
+        tail -n "$MAX_EVENTS" "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+    fi
+fi
+
+case "$1" in
+    --status)
+        cat "$STATE"
+        echo "events:"
+        tail -n 5 "$EVENTS" 2>/dev/null
+        [ "$all_ok" = "ok" ] && exit 0 || exit 1
+        ;;
+    --json)
+        # key=value pairs to JSON object (single line, no escaping beyond quotes)
+        printf '{'
+        first=1
+        while IFS='=' read -r k v; do
+            [ -n "$k" ] || continue
+            v=$(printf '%s' "$v" | sed 's/"/\\"/g')
+            [ $first -eq 1 ] || printf ','
+            first=0
+            printf '"%s":"%s"' "$k" "$v"
+        done < "$STATE"
+        printf '}\n'
+        ;;
+    *)
+        exit 0
+        ;;
+esac
