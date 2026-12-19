@@ -353,7 +353,8 @@ def _lt_213_seed_status(**overrides: Any) -> _StatusSnapshot:
         "is_seeding": True,
         "total_wanted": 1000,
         "total_done": 1000,
-        "total_upload": 250,
+        "total_upload": 10,
+        "all_time_upload": 250,
         "progress": 1.0,
         "name": "Sample",
         "download_rate": 0,
@@ -373,8 +374,19 @@ def test_status_computes_ratio_when_libtorrent_213_lacks_ratio_attr() -> None:
     snapshot = engine.status(btih)
     assert snapshot is not None
     assert snapshot.state == "seeding"
+    assert snapshot.uploaded_bytes == 250
     assert snapshot.ratio == 0.25
     assert snapshot.error is None
+
+
+def test_status_uses_all_time_upload_and_falls_back_to_total_upload() -> None:
+    btih = "1" * 40
+    snapshot_obj = _lt_213_seed_status(total_upload=40, total_done=1000, total_wanted=1000)
+    del snapshot_obj.__dict__["all_time_upload"]
+    snapshot = _engine_for_status(btih, snapshot_obj).status(btih)
+    assert snapshot is not None
+    assert snapshot.uploaded_bytes == 40
+    assert snapshot.ratio == 0.04
 
 
 def test_status_reads_error_string_when_libtorrent_213_lacks_errmsg_attr() -> None:

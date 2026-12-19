@@ -387,7 +387,11 @@ class LibtorrentEngine:
                 state = "downloading"
             total_size = int(getattr(status, "total_wanted", 0) or getattr(status, "total", 0) or 0)
             downloaded = int(getattr(status, "total_done", 0) or 0)
-            uploaded = int(getattr(status, "total_upload", 0) or 0)
+            # total_upload 在会话重启后清零；all_time_upload 含 fastresume 恢复的累计上传量。
+            uploaded_raw = getattr(status, "all_time_upload", None)
+            if uploaded_raw is None:
+                uploaded_raw = getattr(status, "total_upload", 0)
+            uploaded = int(uploaded_raw or 0)
             raw_ratio = getattr(status, "ratio", None)
             try:
                 ratio = float(raw_ratio) if raw_ratio is not None else -1.0
