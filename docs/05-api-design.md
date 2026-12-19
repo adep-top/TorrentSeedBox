@@ -79,7 +79,7 @@ docker compose run --rm adep-agent join --hub https://adep.<域名> --token-file
 
 - `https://adep.<域名>` → adep 控制台。
 - `https://box.<域名>` → TorrentSeedBox Service（精确匹配 `box.<PLATFORM_DOMAIN|APP_DOMAIN>`；Phase 1a 由 `BOX_GATEWAY_SERVICE=<projectRef>/<serviceName>` 绑定单个 Service，缺省返回 404 `BOX_GATEWAY_NOT_CONFIGURED`，配置非法 503 `BOX_GATEWAY_MISCONFIGURED`，`BOX_GATEWAY_SECRET` 缺失 503 `BOX_GATEWAY_SECRET_MISSING`）。
-- 网关中间件顺序：剥离客户端 `X-Adep-*` 头、逐跳头与 `Host` → 判断路由是否需要登录（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录，且只剥离不注入任何身份签名头（直连基地址头除外，见下）；**`/assets/*` 供匿名分享页加载 SPA 静态资源，必须放行且不返回 401/登录跳转**（清债 D1b）；其余需要 Hub 登录会话）→ 未登录：`/api/*`、WS 升级、非 GET/HEAD、非 HTML 请求返回 401 `BOX_UNAUTHORIZED` 信封，浏览器 HTML GET/HEAD 302 到 `<AUTH_URL>/login?callbackURL=<编码后的 box 绝对地址>`（`x-forwarded-proto` 或 URL 协议 + `Host`）→ 已登录注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → **所有 box 请求（含公开路由）注入 `X-Adep-Direct-Base`（按节点最新 IPv6 动态生成 `http://[IPv6]:18080`）、`X-Adep-Direct-Ts`、`X-Adep-Direct-Signature`；无可用 IPv6 时不下发该头** → 打开隧道 `http` 流转发。
+- 网关中间件顺序：剥离客户端 `X-Adep-*` 头、逐跳头与 `Host` → 判断路由是否需要登录（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录，且只剥离不注入任何身份签名头（直连基地址头除外，见下）；**`/assets/*` 供匿名分享页加载 SPA 静态资源，必须放行且不返回 401/登录跳转**（清债 D1b）；**访客只读游戏目录（2026-12-19 新增）：SPA 入口 `/`、`/games` 与只读 GET/HEAD 的 `/api/catalog/games`、`/api/catalog/games/{id}`、`/api/catalog/collections`、`/api/media/image` 免登录**；其中三个目录 API 为「可选身份」公开路由——匿名直接放行不注入身份头，带有效 Hub 会话时仍注入签名头，供 Service 返回与登录态一致的任务字段；写操作与其余 `/api/*`（任务、分享、上游源、发布、设置、`/api/me`、WS）仍需要 Hub 登录会话）→ 未登录：`/api/*`、WS 升级、非 GET/HEAD、非 HTML 请求返回 401 `BOX_UNAUTHORIZED` 信封，浏览器 HTML GET/HEAD 302 到 `<AUTH_URL>/login?callbackURL=<编码后的 box 绝对地址>`（`x-forwarded-proto` 或 URL 协议 + `Host`）→ 已登录注入 `X-Adep-User-Id`、`X-Adep-Email`、`X-Adep-Service`、`X-Adep-Ts`、`X-Adep-Signature` → **所有 box 请求（含公开路由）注入 `X-Adep-Direct-Base`（按节点最新 IPv6 动态生成 `http://[IPv6]:18080`）、`X-Adep-Direct-Ts`、`X-Adep-Direct-Signature`；无可用 IPv6 时不下发该头** → 打开隧道 `http` 流转发。
 - 目标解析：`projectRef`（项目 ID 或 slug）→ Service 当前部署 Release → 首个启用且 `protocol=http`、`exposure=hub_http` 的端口（缺失 503 `BOX_SERVICE_PORT_NOT_FOUND`）→ 节点优先 running 实例所在在线节点，否则项目在线节点按 nodeId 排序首个（无则 503 `BOX_GATEWAY_NO_NODE`）→ 经隧道 `http` 流（meta `{service, port}`）发往 Agent，Agent 固定连接 `adep-<service>:<port>`（`adep-net` 内，不接受任意主机/端口）。
 - `http` 流协议（`@adep/types/agent-http`）：请求 = 单行 JSON `AgentHttpRequestHead {type:'http_request', method, path, headers, upgrade?}` + `\n` + 原始请求体字节；响应 = 单行 JSON `AgentHttpResponseHead {type:'http_response', status, statusText?, headers}` 或 `AgentHttpErrorHead {type:'http_error', code, message}` + `\n` + 原始响应体字节（先头行后流式字节，不落盘不整包缓存）。WS 升级：请求头 `upgrade: true`，上游 101 后同一流内用 `[1B type: 0 文本/1 二进制/2 关闭][4B 大端长度][payload]` 帧双向转发（关闭帧 payload = 2B 大端关闭码 + UTF-8 原因）。
 - 流式要求：请求/响应体不缓冲落盘；透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified` 与多值 `Set-Cookie`；不自动 gzip 目录 JSON；HEAD/1xx/204/304 不返回响应体；支持 WebSocket Upgrade；响应头等待超时（`BOX_GATEWAY_HEAD_TIMEOUT_MS` 默认 30000，超时 504 `BOX_UPSTREAM_TIMEOUT`）与流空闲超时（`BOX_GATEWAY_STREAM_IDLE_TIMEOUT_MS` 默认 300000，`<=0` 禁用；超时关流并终止响应流）独立于普通 API；错误信封统一 `{"error":{"code","message","traceId"}}`（上游不可达/拒绝升级 502 `BOX_UPSTREAM_UNREACHABLE`/`BOX_UPSTREAM_ERROR`，上游提前关闭/头行非法 502 `BOX_UPSTREAM_CLOSED`/`BOX_UPSTREAM_BAD_RESPONSE`）。
@@ -95,7 +95,7 @@ X-Adep-Ts: <Unix 秒>
 X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + X-Adep-User-Id + "\n" + X-Adep-Ts))
 ```
 
-- Service 对 `/api/*` 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入身份 `X-Adep-*` 头、不校验身份签名。
+- Service 对 `/api/*` 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入身份 `X-Adep-*` 头、不校验身份签名。**匿名只读目录白名单**（与网关一致，仅 GET/HEAD）：`/api/catalog/games`、`/api/catalog/games/{数字id}`、`/api/catalog/collections`、`/api/media/image`；无任何 `X-Adep-*` 头按匿名处理，携带任一头则仍严格验签（篡改/残缺 401）。匿名响应裁剪任务归属字段 `has_task/task_id/task_state`、详情 `task=null`、忽略 `has_task` 筛选；带有效签名时返回完整字段。其余 `/api/*` 仍必须带有效签名。
 - 签名口径：`METHOD` 为大写 HTTP 方法；`PATH` 为 origin-form 请求目标 `pathname + search`（含 query）；`X-Adep-Service` 为 `<项目 slug>/<service>`；`X-Adep-Ts` 为 Unix 秒（十进制字符串）。
 - Phase 1a 共享密钥由部署配置提供：Hub `BOX_GATEWAY_SECRET`（或 `BOX_GATEWAY_SECRET_FILE`）与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 必须同值（Agent 侧支持 `ADEP_GATEWAY_SECRET` 或 `ADEP_GATEWAY_SECRET_FILE`；Service 声明用 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 引用，不写进 `env`；Agent 仅在 `secretRefs` 含该名时注入，未知 ref 或缺密钥时该 Service 对账失败且不创建容器，文件不可读/为空时 Agent 启动 fail loud）；不写日志、不入库明文、不进前端；Phase 1a 不做按 Service 生成/轮换（Phase 2）。
 
@@ -156,8 +156,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance/size_desc/size_asc/updated`）、`page`、`page_size`（默认 24，最大 100） |
-| GET | `/api/catalog/games/{id}` | 游戏详情（截图、简介、磁力、关联任务状态） |
+| GET | `/api/catalog/games` | 查询参数：`q`、`genre`、`lang`、`min_size`、`max_size`、`has_task`、`sort`（`relevance/size_desc/size_asc/updated`）、`page`、`page_size`（默认 24，最大 100）。**访客匿名可读（只读公开）**：忽略 `has_task` 筛选并从条目中移除 `has_task/task_id/task_state`；签名请求返回完整字段 |
+| GET | `/api/catalog/games/{id}` | 游戏详情（截图、简介、磁力、关联任务状态）。**访客匿名可读**：`task=null` 且 game/versions/related 不含任务归属字段；签名请求返回完整任务对象 |
 | POST | `/api/catalog/sync` | 立即同步全部启用源（单源用 `/api/catalog/sources/{id}/sync`），返回 `{ok, results, aggregate, publish}`；单源同步返回 `{ok, result, source, aggregate, publish}`；`aggregate.changed` 且 `publish.auto_publish` 时自动重建发布文件 |
 | GET | `/api/catalog/sources` | 上游源列表：配置、启用、优先级、上次同步、状态、条目数、错误、是否 304 |
 | POST | `/api/catalog/sources` | 新增上游源：`{name, type, url, mirrors?, lang, priority?, enabled?, sync_interval_hours?, headers?}` |
@@ -220,7 +220,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 - 访问密码：`password`（1~128 字符）以 PBKDF2-HMAC-SHA256（120k 迭代、随机盐）哈希存 `share_links.password_hash`；未验证 `GET /s/{token}` 只返回验证表单，未验证下载/HEAD 返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；Cookie 名 `tsb_s_<sha256(token)[:16]>` 与令牌及当前密码 hash 绑定。
 - 单分享限速：`share_links.download_limit`（字节/秒，0 跟随全局）；下载流按 `share.global_download_limit` 与单分享值中非零较小值节流（仅一个非零用该值，两者皆 0 不限）。
 
-- 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）；`/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。
+- 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）及访客只读目录 API（`GET /api/catalog/games`、`GET /api/catalog/games/{id}`、`GET /api/catalog/collections`、`GET /api/media/image`，匿名响应已裁剪任务字段）；其余 `/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。
 
 ### 系统与事件
 
@@ -247,7 +247,7 @@ WebSocket 消息示例：
 
 ### 静态资源与前端路由
 
-- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口（登录态由 Hub 管理；未登录时 UI 显示跳转/提示）。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
+- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。**匿名访客（2026-12-19 r27）**：`/`、`/games` 经网关公开放行，前端以 `/api/me` 401 判定访客态——仅显示「游戏目录」与「登录」按钮，目录页隐藏「加入任务/刷新榜单/已入库筛选」，保留浏览、搜索、合集、详情、收藏与复制磁力；访问 `/tasks` 等管理页仍被网关 302 到 Hub 登录（登录后回跳 `/tasks`），路由守卫在直连 18080 场景下将访客重定向到 `/games`。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
 - `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET/HEAD；HEAD 返回 `Content-Length` 与长缓存头无响应体；路径穿越拒绝）。
 - `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
