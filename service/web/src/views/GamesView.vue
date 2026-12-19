@@ -1,133 +1,258 @@
 <template>
-  <div>
+  <div class="catalog-page">
     <div class="page-head">
       <div>
         <h1 class="page-title">游戏目录</h1>
-        <p class="page-sub">聚合自多个上游目录源 · 共 {{ total }} 条 · 搜索、筛选并一键加入下载/做种任务</p>
+        <p class="page-sub">
+          聚合自多个上游目录源 · 共 {{ meta.total_games || total }} 条 · 按榜单与分类浏览，支持评分 / 热度排序与一键复制磁力
+        </p>
       </div>
     </div>
 
-    <div class="panel">
-      <div class="form-grid">
-        <div class="form-row" style="grid-column: span 2; min-width: 220px">
-          <span class="form-label">关键词搜索（标题/开发商/类型/简介）</span>
-          <div class="toolbar">
+    <div class="catalog-layout">
+      <!-- 左侧：板块与分类精选 -->
+      <aside class="catalog-side">
+        <div class="side-section">
+          <div class="side-title">主要板块</div>
+          <div class="side-list">
+            <button
+              v-for="section in mainSections"
+              :key="section.id"
+              type="button"
+              class="side-item"
+              :class="{ active: activeCollection === section.id }"
+              @click="switchCollection(section.id)"
+            >
+              <span class="side-icon" :style="{ '--tone': section.tone }">{{ section.icon }}</span>
+              <span class="side-label">{{ section.name }}</span>
+              <span class="side-count">{{ section.count ?? '—' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="side-section">
+          <div class="side-title">分类精选</div>
+          <div class="side-list">
+            <button
+              v-for="section in genreSections"
+              :key="section.id"
+              type="button"
+              class="side-item"
+              :class="{ active: activeCollection === section.id }"
+              @click="switchCollection(section.id)"
+            >
+              <span class="side-icon" :style="{ '--tone': section.tone }">{{ section.icon }}</span>
+              <span class="side-label">{{ section.name }}</span>
+              <span class="side-count">{{ section.count ?? 0 }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="side-foot">
+          <div class="side-foot-text">
+            精选榜单与评分来自上游合集
+            <template v-if="meta.fetched_at"> · 更新于 {{ formatTime(meta.fetched_at) }}</template>
+          </div>
+          <n-button size="tiny" secondary :loading="refreshingCollections" @click="refreshCollections">
+            刷新榜单数据
+          </n-button>
+        </div>
+      </aside>
+
+      <!-- 右侧：横幅 + 工具栏 + 卡片列表 -->
+      <section class="catalog-main">
+        <div class="collection-banner" :style="{ '--tone': banner.tone }">
+          <div class="banner-glow"></div>
+          <div class="banner-body">
+            <div class="banner-chips">
+              <span v-for="chip in banner.chips" :key="chip" class="banner-chip">{{ chip }}</span>
+            </div>
+            <div class="banner-kicker">{{ banner.kicker }}</div>
+            <div class="banner-title">{{ banner.title }}</div>
+            <div class="banner-desc">{{ banner.desc }}</div>
+          </div>
+          <div class="banner-art">{{ banner.icon }}</div>
+        </div>
+
+        <div class="catalog-toolbar panel">
+          <div class="toolbar catalog-search-row">
             <n-input
               v-model:value="filters.q"
-              placeholder="如：塞尔达 / Zelda / Keeper"
+              :placeholder="searchPlaceholder"
               clearable
-              style="flex: 1; min-width: 170px"
+              style="flex: 1; min-width: 200px"
               @keydown.enter="search"
-            />
-            <n-button type="primary" :loading="loading" @click="search">搜索</n-button>
-          </div>
-        </div>
-        <div class="form-row">
-          <span class="form-label">类型（genre，精确匹配）</span>
-          <n-input v-model:value="filters.genre" placeholder="如 Role-Playing" clearable @keydown.enter="search" />
-        </div>
-        <div class="form-row">
-          <span class="form-label">语言（目录语言或接口语言标签）</span>
-          <n-select
-            v-model:value="filters.lang"
-            :options="langOptions"
-            clearable
-            filterable
-            tag
-            placeholder="全部"
-          />
-        </div>
-        <div class="form-row">
-          <span class="form-label">最小大小（GB）</span>
-          <n-input-number v-model:value="filters.minGb" :min="0" :show-button="false" placeholder="不限" clearable />
-        </div>
-        <div class="form-row">
-          <span class="form-label">最大大小（GB）</span>
-          <n-input-number v-model:value="filters.maxGb" :min="0" :show-button="false" placeholder="不限" clearable />
-        </div>
-        <div class="form-row">
-          <span class="form-label">任务状态</span>
-          <n-select v-model:value="filters.hasTask" :options="hasTaskOptions" />
-        </div>
-        <div class="form-row">
-          <span class="form-label">排序</span>
-          <n-select v-model:value="filters.sort" :options="sortOptions" />
-        </div>
-        <div class="form-row">
-          <span class="form-label">每页条数</span>
-          <n-select v-model:value="filters.pageSize" :options="pageSizeOptions" />
-        </div>
-      </div>
-      <div class="toolbar" style="margin-top: 12px">
-        <n-button type="primary" :loading="loading" @click="search">搜索</n-button>
-        <n-button @click="resetFilters">重置</n-button>
-        <span v-if="error" class="error-text">{{ error }}</span>
-      </div>
-    </div>
-
-    <div v-if="loading && items.length === 0" class="empty">加载中…</div>
-    <div v-else-if="!loading && items.length === 0" class="empty">没有匹配的游戏</div>
-    <div v-else class="card-grid">
-      <div v-for="game in items" :key="game.id" class="game-card">
-        <div class="cover">
-          <span class="cover-fallback">NO COVER</span>
-          <img
-            v-if="game.cover && !coverFailed[game.id]"
-            :src="game.cover"
-            :alt="game.title_clean || game.title"
-            loading="lazy"
-            referrerpolicy="no-referrer"
-            @error="coverFailed[game.id] = true"
-          />
-        </div>
-        <div class="game-body">
-          <div class="game-title" :title="game.title">{{ game.title_clean || game.title }}</div>
-          <div class="meta-row">
-            <span>{{ game.size || '—' }}</span>
-            <span v-if="game.genre">{{ game.genre }}</span>
-            <span v-if="game.year">{{ game.year }}</span>
-          </div>
-          <div class="meta-row">
-            <span v-if="game.developer">{{ game.developer }}</span>
-            <span v-if="game.interface_lang">{{ game.interface_lang }}</span>
-          </div>
-          <div class="tag-row">
-            <n-tag v-if="game.has_task" type="success" size="small" :bordered="false">已有任务</n-tag>
-            <n-tag v-if="!game.publishable" type="warning" size="small" :bordered="false">无合法磁力</n-tag>
-            <n-tag v-if="game.lang" size="small" :bordered="false">{{ game.lang }}</n-tag>
-          </div>
-          <div class="card-actions">
-            <n-button size="small" secondary @click="openDetail(game)">详情</n-button>
-            <n-button
-              size="small"
-              type="primary"
-              :disabled="!game.publishable"
-              :loading="addingId === game.id"
-              @click="addTask(game)"
             >
-              加入任务
-            </n-button>
+              <template #prefix>🔍</template>
+            </n-input>
+            <n-button type="primary" :loading="loading" @click="search">搜索</n-button>
+            <n-select
+              v-model:value="filters.sort"
+              :options="sortOptions"
+              style="width: 190px"
+            />
+          </div>
+          <div class="toolbar catalog-filter-row">
+            <n-select
+              v-model:value="filters.language"
+              :options="languageOptions"
+              style="width: 132px"
+            />
+            <n-select
+              v-model:value="filters.sizeRange"
+              :options="sizeOptions"
+              style="width: 142px"
+            />
+            <n-select
+              v-model:value="filters.hasTask"
+              :options="hasTaskOptions"
+              style="width: 132px"
+            />
+            <button
+              type="button"
+              class="filter-chip"
+              :class="{ active: filters.rated }"
+              @click="filters.rated = !filters.rated"
+            >
+              ★ 仅看有评分
+            </button>
+            <button
+              v-if="hasActiveFilters"
+              type="button"
+              class="filter-chip clear"
+              @click="resetFilters"
+            >
+              ✕ 重置筛选
+            </button>
+            <span v-if="error" class="error-text">{{ error }}</span>
           </div>
         </div>
-      </div>
+
+        <div class="catalog-heading">
+          <div>
+            <span class="catalog-heading-title">本板块游戏</span>
+            <span class="muted">共 {{ total }} 款 · 第 {{ page }} / {{ Math.max(totalPages, 1) }} 页</span>
+          </div>
+          <div class="toolbar">
+            <span class="muted">每页</span>
+            <n-select v-model:value="filters.pageSize" :options="pageSizeOptions" size="small" style="width: 100px" />
+          </div>
+        </div>
+
+        <div v-if="loading && items.length === 0" class="empty">加载中…</div>
+        <div v-else-if="!loading && items.length === 0 && activeCollection === 'favorites'" class="catalog-empty">
+          <div class="catalog-empty-icon">☆</div>
+          <div class="catalog-empty-title">还没有收藏的游戏</div>
+          <div class="catalog-empty-sub">点击任意游戏封面右上角的星标即可收藏，收藏列表保存在当前浏览器</div>
+        </div>
+        <div v-else-if="!loading && items.length === 0" class="catalog-empty">
+          <div class="catalog-empty-icon">🔍</div>
+          <div class="catalog-empty-title">没有匹配的游戏</div>
+          <div class="catalog-empty-sub">换个关键词，或调整语言 / 大小 / 评分筛选试试</div>
+          <n-button size="small" secondary @click="resetFilters">重置筛选</n-button>
+        </div>
+        <div v-else class="catalog-grid">
+          <article v-for="game in items" :key="game.id" class="cat-card">
+            <div class="cat-cover" @click="openDetail(game)">
+              <span class="cat-cover-fallback">NO COVER</span>
+              <img
+                v-if="game.cover && !coverFailed[game.id]"
+                :src="game.cover"
+                :alt="game.title_clean || game.title"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+                @error="coverFailed[game.id] = true"
+              />
+              <span
+                v-if="game.metacritic !== null && game.metacritic !== undefined"
+                class="cat-score"
+                :class="scoreClass(game.metacritic)"
+                title="Metacritic 评分"
+              >
+                {{ Math.round(game.metacritic) }}
+              </span>
+              <button
+                type="button"
+                class="cat-fav"
+                :class="{ active: isFavorite(game.id) }"
+                :title="isFavorite(game.id) ? '取消收藏' : '收藏'"
+                @click.stop="toggleFavorite(game)"
+              >
+                {{ isFavorite(game.id) ? '★' : '☆' }}
+              </button>
+              <span
+                v-if="langBadge(game)"
+                class="cat-lang"
+                :class="'lang-' + langBadgeTone(game)"
+              >
+                {{ langBadge(game) }}
+              </span>
+              <span v-if="game.is_port" class="cat-port">移植</span>
+              <span v-if="game.has_task" class="cat-task-flag">已入库</span>
+            </div>
+            <div class="cat-body">
+              <h3 class="cat-title" :title="game.title" @click="openDetail(game)">
+                {{ game.title_clean || game.title }}
+              </h3>
+              <div class="cat-meta">
+                <span>{{ game.size || '—' }}</span>
+                <template v-if="yearOf(game)">
+                  <span class="dot">·</span>
+                  <span>{{ yearOf(game) }}</span>
+                </template>
+              </div>
+              <div class="cat-actions">
+                <button type="button" class="cat-btn ghost" @click="openDetail(game)">详情</button>
+                <button
+                  type="button"
+                  class="cat-btn copy"
+                  :disabled="!game.magnet"
+                  title="复制磁力链接"
+                  @click="copyMagnet(game)"
+                >
+                  复制磁力
+                </button>
+                <button
+                  type="button"
+                  class="cat-btn primary"
+                  :disabled="!game.publishable || game.has_task || addingId === game.id"
+                  @click="addTask(game)"
+                >
+                  {{ addingId === game.id ? '加入中…' : game.has_task ? '已加入' : '加入任务' }}
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div v-if="totalPages > 1" class="pagination-row">
+          <n-pagination
+            :page="page"
+            :page-count="totalPages"
+            :page-slot="5"
+            :show-quick-jumper="false"
+            @update:page="onPage"
+          />
+        </div>
+      </section>
     </div>
 
-    <div v-if="totalPages > 1" class="pagination-row">
-      <n-pagination
-        :page="page"
-        :page-count="totalPages"
-        :page-slot="5"
-        :show-quick-jumper="false"
-        @update:page="onPage"
-      />
-    </div>
-
-    <n-modal v-model:show="detailShow" preset="card" title="游戏详情" style="width: 780px; max-width: 94vw">
+    <n-modal v-model:show="detailShow" preset="card" title="游戏详情" style="width: 820px; max-width: 94vw">
       <template v-if="detail">
-        <h3 style="margin: 0 0 8px">{{ detail.game.title }}</h3>
+        <div class="detail-head">
+          <h3 class="detail-title">{{ detail.game.title }}</h3>
+          <div v-if="detail.game.metacritic !== null && detail.game.metacritic !== undefined" class="detail-score" :class="scoreClass(detail.game.metacritic)">
+            <span class="detail-score-value">{{ Math.round(detail.game.metacritic) }}</span>
+            <span class="detail-score-label">Metacritic</span>
+          </div>
+        </div>
         <div class="tag-row" style="margin-bottom: 12px">
-          <n-tag size="small" :bordered="false">{{ detail.game.lang }}</n-tag>
+          <n-tag v-if="langBadge(detail.game)" size="small" :bordered="false">{{ langBadge(detail.game) }} · {{ detail.game.interface_lang || '—' }}</n-tag>
           <n-tag v-if="detail.game.genre" size="small" :bordered="false">{{ detail.game.genre }}</n-tag>
+          <n-tag v-if="detail.game.is_port" type="info" size="small" :bordered="false">移植 / 同人</n-tag>
+          <n-tag v-for="cid in detail.game.collections" :key="cid" size="small" type="warning" :bordered="false">
+            {{ collectionName(cid) }}
+          </n-tag>
           <n-tag v-if="detail.game.has_task" type="success" size="small" :bordered="false">
             已有任务 #{{ detail.game.task_id }}（{{ detail.game.task_state }}）
           </n-tag>
@@ -151,7 +276,9 @@
         <div class="form-label">磁力链接</div>
         <div class="url-row">
           <code style="flex: 1">{{ detail.game.magnet || '（无）' }}</code>
-          <n-button v-if="detail.game.magnet" size="small" @click="copy(detail.game.magnet)">复制</n-button>
+          <n-button v-if="detail.game.magnet" size="small" type="primary" secondary @click="copy(detail.game.magnet)">
+            复制磁力
+          </n-button>
         </div>
         <template v-if="detail.game.screenshots && detail.game.screenshots.length">
           <div class="divider"></div>
@@ -175,11 +302,14 @@
         <div class="actions-row" style="margin-top: 16px">
           <n-button
             type="primary"
-            :disabled="!detail.game.publishable"
+            :disabled="!detail.game.publishable || detail.game.has_task"
             :loading="addingId === detail.game.id"
             @click="addTask(detail.game)"
           >
-            加入下载任务
+            {{ detail.game.has_task ? '已在任务列表' : '加入下载任务' }}
+          </n-button>
+          <n-button secondary @click="toggleFavorite(detail.game)">
+            {{ isFavorite(detail.game.id) ? '★ 已收藏' : '☆ 收藏' }}
           </n-button>
           <n-button @click="detailShow = false">关闭</n-button>
         </div>
@@ -189,9 +319,11 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiGet, apiPost, copyText } from '../api'
 import { message } from '../ui'
+
+const FAVORITES_KEY = 'tsb.games.favorites.v1'
 
 const items = ref([])
 const total = ref(0)
@@ -203,57 +335,390 @@ const addingId = ref(null)
 const coverFailed = reactive({})
 const detail = ref(null)
 const detailShow = ref(false)
+const refreshingCollections = ref(false)
+
+const collectionState = ref({ items: [], meta: {}, total_games: 0, rated_games: 0 })
+const activeCollection = ref('all_games')
+const favorites = ref(loadFavorites())
 
 const filters = reactive({
   q: '',
-  genre: '',
-  lang: null,
-  minGb: null,
-  maxGb: null,
+  language: '',
+  sizeRange: '',
   hasTask: '',
-  sort: 'updated',
+  rated: false,
+  sort: 'hot',
   pageSize: 24,
 })
 
-const langOptions = [
-  { label: '中文目录 (zh_hans)', value: 'zh_hans' },
-  { label: 'English (en)', value: 'en' },
-  { label: 'Русский (ru)', value: 'ru' },
-  { label: '繁體中文 (zh_hant)', value: 'zh_hant' },
-  { label: '接口语言 ENG', value: 'ENG' },
-  { label: '接口语言 RUS', value: 'RUS' },
+const SECTION_VISUALS = {
+  all_games: { icon: '🎮', tone: '#4f8cff' },
+  ports_homebrew: { icon: '🕹️', tone: '#a97bff' },
+  favorites: { icon: '⭐', tone: '#f2b84b' },
+  new_release: { icon: '✨', tone: '#2fc2a5' },
+  top_100: { icon: '🏆', tone: '#f5b335' },
+  action_adventure: { icon: '⚔️', tone: '#ff7a59' },
+  arcade: { icon: '👾', tone: '#e45cff' },
+  horror: { icon: '👻', tone: '#8b6bff' },
+  metroidvania: { icon: '🗺️', tone: '#3fb7ff' },
+  party_multiplayer: { icon: '🎉', tone: '#ff5fa2' },
+  platformers: { icon: '🦘', tone: '#4fd18b' },
+  puzzles: { icon: '🧩', tone: '#f2c94c' },
+  racing: { icon: '🏎️', tone: '#ff6b4a' },
+  roguelike_roguelite: { icon: '🎲', tone: '#c46bff' },
+  rpg_jrpg: { icon: '🛡️', tone: '#5b8cff' },
+  shooters: { icon: '🎯', tone: '#ff5d5d' },
+  simulation_cozy: { icon: '🌾', tone: '#7bd16b' },
+  sports: { icon: '⚽', tone: '#5ac8fa' },
+  strategy_tactics: { icon: '♟️', tone: '#b0b8c4' },
+  visual_novels: { icon: '📖', tone: '#ff9f6b' },
+}
+
+const MAIN_ORDER = ['all_games', 'ports_homebrew', 'favorites', 'new_release', 'top_100']
+
+const meta = computed(() => collectionState.value.meta || {})
+const collectionMap = computed(() => {
+  const map = {}
+  for (const item of collectionState.value.items || []) map[item.id] = item
+  return map
+})
+
+function decorateSection(item) {
+  const visual = SECTION_VISUALS[item.id] || { icon: '📦', tone: '#6b7c93' }
+  return {
+    ...item,
+    ...visual,
+    count: item.id === 'favorites' ? favorites.value.length : item.count,
+  }
+}
+
+const mainSections = computed(() => {
+  const source = collectionState.value.items || []
+  const byId = {}
+  for (const item of source) byId[item.id] = item
+  const ordered = []
+  for (const id of MAIN_ORDER) {
+    if (byId[id]) {
+      ordered.push(decorateSection(byId[id]))
+      delete byId[id]
+    }
+  }
+  for (const item of source) {
+    if (byId[item.id] && item.group === 'main') ordered.push(decorateSection(item))
+  }
+  return ordered
+})
+
+const genreSections = computed(() =>
+  (collectionState.value.items || [])
+    .filter((item) => item.group === 'genre')
+    .map(decorateSection)
+)
+
+const activeMeta = computed(() => collectionMap.value[activeCollection.value] || null)
+
+const banner = computed(() => {
+  const id = activeCollection.value
+  const info = activeMeta.value || {}
+  const visual = SECTION_VISUALS[id] || { icon: '🎮', tone: '#4f8cff' }
+  const count = id === 'favorites' ? favorites.value.length : info.count
+  const chips = []
+  if (id === 'all_games') {
+    chips.push(`${info.count ?? collectionState.value.total_games ?? 0} 款游戏`)
+    if (collectionState.value.rated_games) chips.push(`${collectionState.value.rated_games} 款含 Metacritic 评分`)
+    const portCount = collectionMap.value.ports_homebrew && collectionMap.value.ports_homebrew.count
+    if (portCount) chips.push(`${portCount} 款移植游戏`)
+    return {
+      icon: '🎮',
+      tone: visual.tone,
+      kicker: '完整目录',
+      title: '全部游戏',
+      desc: '按评分、热度、发售年份与大小自由排序，找到下一款想玩的游戏。',
+      chips,
+    }
+  }
+  if (id === 'favorites') {
+    return {
+      icon: '⭐',
+      tone: visual.tone,
+      kicker: '我的收藏',
+      title: '我的收藏',
+      desc: '收藏的游戏保存在当前浏览器，点击封面右上角星标即可添加或取消。',
+      chips: [`${favorites.value.length} 款收藏`],
+    }
+  }
+  if (id === 'top_100') {
+    if (count) chips.push(`${count} 款游戏`)
+    if (info.top_score) chips.push(`★ Metacritic ${Math.round(info.top_score)}`)
+    return {
+      icon: '🏆',
+      tone: visual.tone,
+      kicker: 'Metacritic 高分精选',
+      title: 'Top 100 佳作',
+      desc: '榜单内的经典高分作品，按 Metacritic 排名依次展示。',
+      chips,
+    }
+  }
+  if (id === 'new_release') {
+    if (count) chips.push(`${count} 款游戏`)
+    return {
+      icon: '✨',
+      tone: visual.tone,
+      kicker: '新鲜上架',
+      title: '最新发布',
+      desc: '最近加入目录的新作，第一时间发现值得体验的游戏。',
+      chips,
+    }
+  }
+  if (id === 'ports_homebrew') {
+    if (count) chips.push(`${count} 款游戏`)
+    return {
+      icon: '🕹️',
+      tone: visual.tone,
+      kicker: 'PC 移植与同人作品',
+      title: '移植游戏',
+      desc: '来自 PC 的移植版与独立同人游戏，掌机上也能畅玩。',
+      chips,
+    }
+  }
+  if (count) chips.push(`${count} 款游戏`)
+  if (info.top_score) chips.push(`★ Metacritic ${Math.round(info.top_score)}`)
+  return {
+    icon: visual.icon,
+    tone: visual.tone,
+    kicker: '分类精选',
+    title: info.name || '分类精选',
+    desc: info.description || '按题材精选的游戏合集。',
+    chips,
+  }
+})
+
+const searchPlaceholder = computed(() => {
+  const name = activeMeta.value && activeMeta.value.name
+  if (activeCollection.value === 'favorites') return '在我的收藏中搜索标题 / 开发商 / 类型'
+  return name && activeCollection.value !== 'all_games'
+    ? `在「${name}」中搜索 标题 / 开发商 / 类型`
+    : '搜索 标题 / 开发商 / 类型，如：塞尔达 / Keeper'
+})
+
+const languageOptions = [
+  { label: '全部语言', value: '' },
+  { label: '中文', value: 'zh' },
+  { label: '英语', value: 'en' },
+  { label: '俄语', value: 'ru' },
+  { label: '日语', value: 'ja' },
+  { label: '韩语', value: 'ko' },
+]
+const sizeOptions = [
+  { label: '大小不限', value: '' },
+  { label: '小于 1 GB', value: '0-1' },
+  { label: '1 – 5 GB', value: '1-5' },
+  { label: '5 – 15 GB', value: '5-15' },
+  { label: '大于 15 GB', value: '15-' },
 ]
 const hasTaskOptions = [
-  { label: '全部', value: '' },
+  { label: '任务状态不限', value: '' },
   { label: '已有任务', value: 'true' },
-  { label: '无任务', value: 'false' },
+  { label: '未建任务', value: 'false' },
 ]
-const sortOptions = [
-  { label: '最近更新', value: 'updated' },
-  { label: '相关度', value: 'relevance' },
-  { label: '大小降序', value: 'size_desc' },
-  { label: '大小升序', value: 'size_asc' },
-]
-const pageSizeOptions = [24, 48, 96].map((value) => ({ label: `${value} 条/页`, value }))
+const pageSizeOptions = [24, 48, 96].map((value) => ({ label: `${value} 条`, value }))
+
+const CURATED_COLLECTIONS = new Set([
+  'new_release',
+  'top_100',
+  'ports_homebrew',
+  'action_adventure',
+  'arcade',
+  'horror',
+  'metroidvania',
+  'party_multiplayer',
+  'platformers',
+  'puzzles',
+  'racing',
+  'roguelike_roguelite',
+  'rpg_jrpg',
+  'shooters',
+  'simulation_cozy',
+  'sports',
+  'strategy_tactics',
+  'visual_novels',
+])
+
+const sortOptions = computed(() => {
+  const options = []
+  if (CURATED_COLLECTIONS.has(activeCollection.value)) {
+    options.push({
+      label: activeCollection.value === 'top_100' ? 'Metacritic 排名' : '榜单推荐顺序',
+      value: 'curated',
+    })
+  }
+  options.push(
+    { label: '综合热门', value: 'hot' },
+    { label: 'Metacritic 评分最高', value: 'rating_desc' },
+    { label: 'Metacritic 评分最低', value: 'rating_asc' },
+    { label: '发售年份最新', value: 'year_desc' },
+    { label: '名称 A–Z', value: 'name_asc' },
+    { label: '大小：从大到小', value: 'size_desc' },
+    { label: '大小：从小到大', value: 'size_asc' },
+    { label: '最近更新', value: 'updated' },
+    { label: '搜索相关度', value: 'relevance' }
+  )
+  return options
+})
+
+const hasActiveFilters = computed(
+  () =>
+    !!filters.q.trim() ||
+    !!filters.language ||
+    !!filters.sizeRange ||
+    !!filters.hasTask ||
+    filters.rated
+)
+
+function defaultSortFor(collectionId) {
+  return CURATED_COLLECTIONS.has(collectionId) ? 'curated' : 'hot'
+}
+
+function isCuratedSort(sort) {
+  return sort === 'curated' && CURATED_COLLECTIONS.has(activeCollection.value)
+}
+
+function loadFavorites() {
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0)
+  } catch {
+    return []
+  }
+}
+
+function saveFavorites() {
+  try {
+    window.localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites.value))
+  } catch {
+    // 忽略隐私模式下的存储失败
+  }
+}
+
+function isFavorite(id) {
+  return favorites.value.includes(id)
+}
+
+function toggleFavorite(game) {
+  if (!game || !game.id) return
+  if (isFavorite(game.id)) {
+    favorites.value = favorites.value.filter((value) => value !== game.id)
+    message.info('已取消收藏')
+    if (activeCollection.value === 'favorites' && !favorites.value.length) {
+      items.value = []
+      total.value = 0
+      totalPages.value = 0
+      page.value = 1
+    }
+  } else {
+    favorites.value = [...favorites.value, game.id]
+    message.success('已收藏')
+  }
+  saveFavorites()
+  if (activeCollection.value === 'favorites') {
+    if (page.value > 1 && items.value.length <= 1) page.value -= 1
+    load()
+  }
+}
+
+function scoreClass(score) {
+  if (score >= 75) return 'score-good'
+  if (score >= 50) return 'score-mid'
+  return 'score-low'
+}
+
+function yearOf(game) {
+  const matched = String(game.year || '').match(/\d{4}/)
+  return matched ? matched[0] : ''
+}
+
+function langBadge(game) {
+  const codes = Array.isArray(game.lang_codes) ? game.lang_codes : []
+  const hasZh = codes.includes('zh')
+  if (hasZh && codes.length >= 3) return '中文·多语'
+  if (hasZh) return '中文'
+  if (codes.includes('ja')) return '日文'
+  if (codes.includes('ko')) return '韩文'
+  if (codes.includes('ru') || game.lang_primary === 'ru') return 'RUS'
+  if (codes.includes('en') || game.lang_primary === 'en') return 'ENG'
+  if (codes.includes('es')) return 'ESP'
+  if (codes.includes('fr')) return 'FRA'
+  if (codes.includes('de')) return 'GER'
+  if (codes.includes('it')) return 'ITA'
+  if (codes.includes('pt')) return 'POR'
+  return ''
+}
+
+function langBadgeTone(game) {
+  const label = langBadge(game)
+  if (label.startsWith('中文')) return label.includes('多语') ? 'multi' : 'zh'
+  if (label === 'ENG') return 'en'
+  if (label === 'RUS') return 'ru'
+  if (label === '日文' || label === '韩文') return 'cjk'
+  return 'other'
+}
+
+function collectionName(id) {
+  const info = collectionMap.value[id]
+  if (info) return info.name
+  return id === 'ports_homebrew' ? '移植游戏' : id
+}
+
+function formatTime(ts) {
+  if (!ts) return ''
+  const date = new Date(ts * 1000)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function buildParams() {
+  const params = new URLSearchParams()
+  params.set('page', String(page.value))
+  params.set('page_size', String(filters.pageSize))
+  let sort = filters.sort || defaultSortFor(activeCollection.value)
+  if (sort === 'curated' && !isCuratedSort(sort)) sort = 'hot'
+  params.set('sort', sort)
+  if (filters.q.trim()) params.set('q', filters.q.trim())
+  if (filters.language) params.set('language', filters.language)
+  if (filters.hasTask) params.set('has_task', filters.hasTask)
+  if (filters.rated) params.set('rated', 'true')
+
+  const [minText, maxText] = String(filters.sizeRange || '').split('-')
+  const GIB = 1024 ** 3
+  if (minText) params.set('min_size', String(Math.round(Number(minText) * GIB)))
+  if (maxText) {
+    const maxBytes = Math.round(Number(maxText) * GIB) - 1
+    if (maxBytes > 0) params.set('max_size', String(maxBytes))
+  }
+
+  if (activeCollection.value === 'favorites') {
+    if (favorites.value.length) params.set('ids', favorites.value.join(','))
+  } else if (activeCollection.value !== 'all_games') {
+    params.set('collection', activeCollection.value)
+  }
+  return params
+}
 
 async function load() {
-  loading.value = true
   error.value = ''
+  if (activeCollection.value === 'favorites' && favorites.value.length === 0) {
+    items.value = []
+    total.value = 0
+    totalPages.value = 0
+    page.value = 1
+    loading.value = false
+    return
+  }
+  loading.value = true
   try {
-    const params = new URLSearchParams()
-    params.set('page', String(page.value))
-    params.set('page_size', String(filters.pageSize))
-    params.set('sort', filters.sort)
-    if (filters.q.trim()) params.set('q', filters.q.trim())
-    if (filters.genre.trim()) params.set('genre', filters.genre.trim())
-    if (filters.lang) params.set('lang', filters.lang)
-    if (filters.hasTask) params.set('has_task', filters.hasTask)
-    if (filters.minGb !== null && filters.minGb !== undefined && Number(filters.minGb) > 0) {
-      params.set('min_size', String(Math.round(Number(filters.minGb) * 1024 ** 3)))
-    }
-    if (filters.maxGb !== null && filters.maxGb !== undefined && Number(filters.maxGb) > 0) {
-      params.set('max_size', String(Math.round(Number(filters.maxGb) * 1024 ** 3)))
-    }
+    const params = buildParams()
     const data = await apiGet(`/api/catalog/games?${params.toString()}`)
     items.value = data.items || []
     total.value = data.total || 0
@@ -266,6 +731,42 @@ async function load() {
   }
 }
 
+async function loadCollections() {
+  try {
+    const data = await apiGet('/api/catalog/collections')
+    collectionState.value = data
+  } catch (cause) {
+    error.value = cause.message || String(cause)
+  }
+}
+
+async function refreshCollections() {
+  refreshingCollections.value = true
+  try {
+    const data = await apiPost('/api/catalog/collections/refresh')
+    if (data && data.collections) collectionState.value = data.collections
+    const summary = data && data.summary
+    if (summary && summary.ok) {
+      message.success(`榜单已更新，共匹配 ${summary.matched_total} 条`)
+    } else if (summary) {
+      message.warning('部分榜单刷新失败，已沿用本地缓存')
+    }
+    await load()
+  } catch (cause) {
+    message.error(cause.message || '刷新榜单失败')
+  } finally {
+    refreshingCollections.value = false
+  }
+}
+
+function switchCollection(id) {
+  if (activeCollection.value === id) return
+  activeCollection.value = id
+  filters.sort = defaultSortFor(id)
+  page.value = 1
+  load()
+}
+
 function search() {
   page.value = 1
   load()
@@ -273,12 +774,10 @@ function search() {
 
 function resetFilters() {
   filters.q = ''
-  filters.genre = ''
-  filters.lang = null
-  filters.minGb = null
-  filters.maxGb = null
+  filters.language = ''
+  filters.sizeRange = ''
   filters.hasTask = ''
-  filters.sort = 'updated'
+  filters.rated = false
   filters.pageSize = 24
   search()
 }
@@ -308,6 +807,12 @@ async function addTask(game) {
     game.has_task = true
     game.task_id = task.id
     game.task_state = task.state
+    const listItem = items.value.find((item) => item.id === game.id)
+    if (listItem) {
+      listItem.has_task = true
+      listItem.task_id = task.id
+      listItem.task_state = task.state
+    }
     if (detail.value && detail.value.game && detail.value.game.id === game.id) {
       detail.value.game.has_task = true
       detail.value.game.task_id = task.id
@@ -336,10 +841,22 @@ async function copy(text) {
   else message.warning('复制失败，请手动复制')
 }
 
+async function copyMagnet(game) {
+  const magnet = String(game.magnet || '').trim()
+  if (!magnet) {
+    message.warning('该条目没有可复制的磁力链接')
+    return
+  }
+  await copy(magnet)
+}
+
 watch(
-  () => [filters.lang, filters.hasTask, filters.sort, filters.pageSize],
+  () => [filters.language, filters.sizeRange, filters.hasTask, filters.rated, filters.sort, filters.pageSize],
   () => search()
 )
 
-onMounted(load)
+onMounted(async () => {
+  await loadCollections()
+  load()
+})
 </script>

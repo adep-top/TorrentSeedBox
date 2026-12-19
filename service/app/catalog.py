@@ -30,6 +30,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from concurrent.futures import ThreadPoolExecutor
+from .collections import (
+    COLLECTION_BY_ID,
+    COLLECTION_DEFS,
+    COLLECTIONS_BASE_URL_DEFAULT,
+    COLLECTIONS_TTL_SEC,
+    COLLECTION_FETCH_ATTEMPTS,
+    COLLECTION_FETCH_TIMEOUT_SEC,
+    COLLECTION_FETCH_WORKERS,
+    MAX_COLLECTION_BYTES,
+    PORTS_COLLECTION_ID,
+    REMOTE_COLLECTION_IDS,
+    collection_cache_rel,
+    derive_language_fields,
+    is_port_game,
+    match_collection_entries,
+    parse_collection_entries,
+)
 from .config import Settings
 from .db import connect, read_setting
 from .errors import ApiError
@@ -1266,6 +1284,7 @@ class CatalogService:
                     "VALUES (?, ?, ?, ?, ?)",
                     fts_rows,
                 )
+                self._apply_enrichment(conn)
                 conn.execute(
                     "INSERT INTO catalog_meta (id, catalog_version, built_at, item_count, "
                     "source_counts_json, content_hash) VALUES (1, ?, ?, ?, ?, ?) "
@@ -1290,7 +1309,12 @@ class CatalogService:
 
     # —— 目录查询 ——
 
-    def _game_view(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _game_view(
+        self,
+        row: sqlite3.Row,
+        *,
+        collections_list: list[str] | None = None,
+    ) -> dict[str, Any]:
         raw = json.loads(row["raw_json"] or "{}")
         if not isinstance(raw, dict):
             raw = {}
@@ -1344,6 +1368,14 @@ class CatalogService:
             "source_ids": source_ids if isinstance(source_ids, list) else [],
             "alt_topic_ids": alt_topic_ids if isinstance(alt_topic_ids, list) else [],
             "lang": row["lang"],
+            "title_id": row["title_id"] or raw.get("title_id", ""),
+            "lang_codes": [code for code in str(row["lang_codes"] or "").split(",") if code],
+            "lang_primary": row["lang_primary"] or "",
+            "is_port": bool(row["is_port"]),
+            "metacritic": row["metacritic"],
+            "collection_count": int(row["collection_count"] or 0),
+            "hot_score": float(row["hot_score"] or 0.0),
+            "collections": collections_list or [],
             "publishable": bool(row["btih"]),
             "has_task": row["task_id"] is not None,
             "task_id": row["task_id"],
@@ -1379,11 +1411,44 @@ class CatalogService:
         q = str(params.get("q") or "").strip()
         genre = str(params.get("genre") or "").strip()
         lang = str(params.get("lang") or "").strip()
+        language = str(params.get("language") or "").strip().lower()
+        if language and language not in ("zh", "en", "ru", "ja", "ko", "es", "fr", "de", "it", "pt"):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "language 须为 zh/en/ru/ja/ko/es/fr/de/it/pt")
+        collection_raw = str(params.get("collection") or "").strip()
+        collection: str | None = None
+        if collection_raw and collection_raw not in ("all", "all_games"):
+            if collection_raw not in COLLECTION_BY_ID:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "collection 非法")
+            collection = collection_raw
         sort_raw = str(params.get("sort") or "").strip().lower()
-        allowed_sorts = {"relevance", "size_desc", "size_asc", "updated"}
+        allowed_sorts = {
+            "relevance",
+            "size_desc",
+            "size_asc",
+            "updated",
+            "rating_desc",
+            "rating_asc",
+            "year_desc",
+            "name_asc",
+            "hot",
+            "curated",
+        }
         if sort_raw and sort_raw not in allowed_sorts:
-            raise ApiError(400, "TSB_INVALID_REQUEST", "sort 须为 relevance/size_desc/size_asc/updated")
-        sort = sort_raw or ("relevance" if q else "updated")
+            raise ApiError(
+                400,
+                "TSB_INVALID_REQUEST",
+                "sort 须为 relevance/size_desc/size_asc/updated/rating_desc/rating_asc/year_desc/name_asc/hot/curated",
+            )
+        if sort_raw:
+            sort = sort_raw
+        elif collection:
+            sort = "curated"
+        elif q:
+            sort = "relevance"
+        else:
+            sort = "updated"
+        if sort == "curated" and not collection:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "sort=curated 须同时指定 collection")
         page = self._int_param(params.get("page"), "page", default=1, minimum=1) or 1
         page_size = (
             self._int_param(
@@ -1403,6 +1468,29 @@ class CatalogService:
                 has_task = False
             else:
                 raise ApiError(400, "TSB_INVALID_REQUEST", "has_task 须为 true/false")
+        rated_raw = params.get("rated")
+        rated: bool | None = None
+        if rated_raw is not None and str(rated_raw).strip() != "":
+            lowered = str(rated_raw).strip().lower()
+            if lowered in ("true", "1", "yes"):
+                rated = True
+            elif lowered in ("false", "0", "no"):
+                rated = False
+            else:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "rated 须为 true/false")
+        ids_raw = params.get("ids")
+        ids: list[int] | None = None
+        if ids_raw is not None and str(ids_raw).strip() != "":
+            parts = [part.strip() for part in str(ids_raw).split(",") if part.strip()]
+            if len(parts) > 300:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "ids 最多 300 个")
+            try:
+                parsed_ids = [int(part) for part in parts]
+            except ValueError as cause:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "ids 须为逗号分隔的整数") from cause
+            if any(value <= 0 for value in parsed_ids):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "ids 须为正整数")
+            ids = sorted(set(parsed_ids)) or None
 
         join_parts = ["FROM games g"]
         args: list[Any] = []
@@ -1416,6 +1504,18 @@ class CatalogService:
         else:
             join_parts.append("LEFT JOIN (SELECT NULL AS id, NULL AS rank) f ON 1 = 0")
         join_parts.append("LEFT JOIN tasks t ON t.btih = g.btih")
+        if collection:
+            join_parts.append(
+                "INNER JOIN game_collections gc_filter ON gc_filter.game_id = g.id "
+                "AND gc_filter.collection_id = ?"
+            )
+            args.append(collection)
+        if sort == "curated":
+            join_parts.append(
+                "LEFT JOIN game_collections gc_order ON gc_order.game_id = g.id "
+                "AND gc_order.collection_id = ?"
+            )
+            args.append(collection)
         from_sql = " ".join(join_parts)
 
         where_clauses: list[str] = []
@@ -1440,6 +1540,9 @@ class CatalogService:
                 "(g.lang = ? COLLATE NOCASE OR g.interface_lang LIKE ? ESCAPE '\\')"
             )
             where_args.extend([lang, _like_escape(lang)])
+        if language:
+            where_clauses.append("instr(',' || g.lang_codes || ',', ',' || ? || ',') > 0")
+            where_args.append(language)
         if min_size is not None:
             where_clauses.append("g.size_bytes IS NOT NULL AND g.size_bytes >= ?")
             where_args.append(min_size)
@@ -1450,6 +1553,13 @@ class CatalogService:
             where_clauses.append("t.id IS NOT NULL")
         elif has_task is False:
             where_clauses.append("t.id IS NULL")
+        if rated is True:
+            where_clauses.append("g.metacritic IS NOT NULL")
+        elif rated is False:
+            where_clauses.append("g.metacritic IS NULL")
+        if ids:
+            where_clauses.append("g.id IN (" + ",".join("?" for _ in ids) + ")")
+            where_args.extend(ids)
         where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
         order_by = {
@@ -1462,6 +1572,15 @@ class CatalogService:
             "size_desc": "(g.size_bytes IS NULL) ASC, g.size_bytes DESC, g.id ASC",
             "size_asc": "(g.size_bytes IS NULL) ASC, g.size_bytes ASC, g.id ASC",
             "updated": "g.updated_at DESC, g.id ASC",
+            "rating_desc": "(g.metacritic IS NULL) ASC, g.metacritic DESC, g.hot_score DESC, g.id ASC",
+            "rating_asc": "(g.metacritic IS NULL) ASC, g.metacritic ASC, g.hot_score DESC, g.id ASC",
+            "year_desc": (
+                "(CAST(substr(g.year, 1, 4) AS INTEGER) = 0) ASC, "
+                "CAST(substr(g.year, 1, 4) AS INTEGER) DESC, g.hot_score DESC, g.id ASC"
+            ),
+            "name_asc": "g.title_clean COLLATE NOCASE ASC, g.id ASC",
+            "hot": "g.hot_score DESC, (g.metacritic IS NULL) ASC, g.metacritic DESC, g.id ASC",
+            "curated": "(gc_order.position IS NULL) ASC, gc_order.position ASC, g.id ASC",
         }[sort]
 
         all_args = [*args, *where_args]
@@ -1477,7 +1596,20 @@ class CatalogService:
                 f"{from_sql}{where_sql} ORDER BY {order_by} LIMIT ? OFFSET ?",
                 [*all_args, page_size, offset],
             ).fetchall()
-            items = [self._game_view(row) for row in rows]
+            members: dict[int, list[str]] = {}
+            row_ids = [int(row["id"]) for row in rows]
+            if row_ids:
+                placeholders = ",".join("?" for _ in row_ids)
+                for member in conn.execute(
+                    f"SELECT game_id, collection_id FROM game_collections "
+                    f"WHERE game_id IN ({placeholders}) ORDER BY collection_id",
+                    row_ids,
+                ).fetchall():
+                    members.setdefault(int(member["game_id"]), []).append(str(member["collection_id"]))
+            items = [
+                self._game_view(row, collections_list=members.get(int(row["id"]), []))
+                for row in rows
+            ]
         finally:
             conn.close()
         total_pages = math.ceil(total / page_size) if total > 0 else 0
@@ -1487,6 +1619,8 @@ class CatalogService:
             "page": page,
             "page_size": page_size,
             "total_pages": total_pages,
+            "sort": sort,
+            "collection": collection,
         }
 
     def get_game(self, game_id: int) -> dict[str, Any]:
@@ -1499,6 +1633,407 @@ class CatalogService:
             ).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_GAME_NOT_FOUND", "目录游戏不存在")
-            return self._game_view(row)
+            member_ids = [
+                str(member["collection_id"])
+                for member in conn.execute(
+                    "SELECT collection_id FROM game_collections WHERE game_id = ? "
+                    "ORDER BY collection_id",
+                    (game_id,),
+                ).fetchall()
+            ]
+            return self._game_view(row, collections_list=member_ids)
         finally:
             conn.close()
+
+    # —— 目录增强：精选合集 / 评分 / 热度 ——
+
+    def _enrich_base_fields(self, conn: sqlite3.Connection) -> None:
+        """重算每款游戏的 title_id / 语言标签 / 移植判定（聚合后或合集刷新时调用）。"""
+        rows = conn.execute(
+            "SELECT id, title, raw_json, image_format, genre, topic_id, interface_lang FROM games"
+        ).fetchall()
+        updates: list[tuple[Any, ...]] = []
+        for row in rows:
+            try:
+                raw = json.loads(row["raw_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            title_id = str(raw.get("title_id") or "").strip().lower()
+            lang_codes, lang_primary = derive_language_fields(raw, str(row["interface_lang"] or ""))
+            is_port = 1 if is_port_game(
+                str(row["title"] or ""),
+                str(row["image_format"] or ""),
+                str(row["genre"] or ""),
+                str(row["topic_id"] or ""),
+            ) else 0
+            updates.append((title_id, lang_codes, lang_primary, is_port, int(row["id"])))
+        conn.executemany(
+            "UPDATE games SET title_id = ?, lang_codes = ?, lang_primary = ?, is_port = ? WHERE id = ?",
+            updates,
+        )
+
+    def _apply_collections(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        """读取合集缓存匹配目录游戏，重建 game_collections 并重算评分/入选数/热度。"""
+        rows = conn.execute(
+            "SELECT id, title, title_clean, title_id, is_port, raw_json, year FROM games"
+        ).fetchall()
+        games_meta = [
+            {
+                "id": int(row["id"]),
+                "title": str(row["title"] or ""),
+                "title_clean": str(row["title_clean"] or ""),
+                "title_id": str(row["title_id"] or ""),
+            }
+            for row in rows
+        ]
+        members: dict[str, list[tuple[int, int, float | None]]] = {}
+        for collection_id in REMOTE_COLLECTION_IDS:
+            cache_path = self.settings.data_root / collection_cache_rel(collection_id)
+            if not cache_path.is_file():
+                members[collection_id] = []
+                continue
+            try:
+                entries = parse_collection_entries(cache_path.read_bytes())
+            except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                logger.warning("collection cache %s unreadable: %s", collection_id, exc)
+                members[collection_id] = []
+                continue
+            members[collection_id] = match_collection_entries(entries, games_meta)
+        port_members: list[tuple[int, int, float | None]] = []
+        port_position = 0
+        for row in rows:
+            if row["is_port"]:
+                port_members.append((int(row["id"]), port_position, None))
+                port_position += 1
+        members[PORTS_COLLECTION_ID] = port_members
+
+        conn.execute("DELETE FROM game_collections")
+        insert_rows: list[tuple[str, int, int]] = []
+        metacritic: dict[int, float] = {}
+        collection_count: dict[int, int] = {}
+        for collection_id, matched in members.items():
+            for game_id, position, score in matched:
+                insert_rows.append((collection_id, game_id, position))
+                collection_count[game_id] = collection_count.get(game_id, 0) + 1
+                if score is not None:
+                    previous = metacritic.get(game_id)
+                    if previous is None or score > previous:
+                        metacritic[game_id] = score
+        if insert_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO game_collections (collection_id, game_id, position) VALUES (?, ?, ?)",
+                insert_rows,
+            )
+
+        now = _now()
+        local_bonus: dict[int, float] = {}
+        btih_to_game = {
+            str(row["btih"]): int(row["id"])
+            for row in conn.execute("SELECT id, btih FROM games WHERE btih IS NOT NULL AND btih != ''")
+        }
+        for task in conn.execute("SELECT btih, state FROM tasks").fetchall():
+            game_id = btih_to_game.get(str(task["btih"]))
+            if game_id is None:
+                continue
+            state = str(task["state"] or "")
+            bonus = 200.0 if state in ("downloading", "seeding", "fetching_metadata", "checking") else 60.0
+            local_bonus[game_id] = max(local_bonus.get(game_id, 0.0), bonus)
+        for share in conn.execute(
+            "SELECT t.btih AS btih, COUNT(*) AS c FROM share_links s "
+            "JOIN tasks t ON t.id = s.task_id "
+            "WHERE s.enabled = 1 AND (s.expires_at IS NULL OR s.expires_at > ?) GROUP BY t.btih",
+            (now,),
+        ).fetchall():
+            game_id = btih_to_game.get(str(share["btih"]))
+            if game_id is None:
+                continue
+            local_bonus[game_id] = local_bonus.get(game_id, 0.0) + min(300.0, float(share["c"] or 0) * 120.0)
+
+        score_updates: list[tuple[Any, ...]] = []
+        for row in rows:
+            game_id = int(row["id"])
+            score = metacritic.get(game_id)
+            count = collection_count.get(game_id, 0)
+            year_text = str(row["year"] or "")
+            year_num = 0
+            try:
+                year_num = int(year_text[:4])
+            except ValueError:
+                year_num = 0
+            year_bonus = max(0, year_num - 2000) * 0.2 if year_num > 0 else 0.0
+            hot = count * 10.0 + (score or 0.0) * 0.5 + year_bonus + local_bonus.get(game_id, 0.0)
+            score_updates.append((score, count, round(hot, 3), game_id))
+        conn.executemany(
+            "UPDATE games SET metacritic = ?, collection_count = ?, hot_score = ? WHERE id = ?",
+            score_updates,
+        )
+        matched_total = sum(len(items) for items in members.values() if items)
+        return {
+            "matched_total": matched_total,
+            "collections": {cid: len(items) for cid, items in members.items()},
+        }
+
+    def _apply_enrichment(self, conn: sqlite3.Connection) -> None:
+        self._enrich_base_fields(conn)
+        self._apply_collections(conn)
+
+    def rebuild_collections(self) -> dict[str, Any]:
+        """用现有缓存重建合集成员/评分/热度（不联网）。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._enrich_base_fields(conn)
+                    summary = self._apply_collections(conn)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+            return summary
+
+    def _fetch_collection_bytes(self, url: str) -> bytes:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "TorrentSeedBox/0.1",
+                "Accept": "application/json, */*",
+            },
+            method="GET",
+        )
+        last_error: Exception | None = None
+        for attempt in range(COLLECTION_FETCH_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(request, timeout=COLLECTION_FETCH_TIMEOUT_SEC) as response:
+                    data = response.read(MAX_COLLECTION_BYTES + 1)
+                    if len(data) > MAX_COLLECTION_BYTES:
+                        raise CatalogFetchError("响应超过大小上限")
+                    return data
+            except Exception as exc:  # noqa: BLE001 - 网络异常统一重试
+                last_error = exc
+                if attempt + 1 < COLLECTION_FETCH_ATTEMPTS:
+                    time.sleep(0.6 * (attempt + 1))
+        raise CatalogFetchError(f"抓取失败：{last_error}")
+
+    def sync_collections(self, *, force: bool = False) -> dict[str, Any]:
+        """抓取全部合集缓存并重建成员；失败保留旧缓存，单合集异常隔离。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                base_url = str(
+                    read_setting(conn, "catalog.collections_base_url")
+                    or COLLECTIONS_BASE_URL_DEFAULT
+                ).strip()
+                if not base_url.endswith("/"):
+                    base_url += "/"
+                now = _now()
+                fetched: dict[str, tuple[list[Any] | None, str | None, int]] = {}
+                with ThreadPoolExecutor(max_workers=COLLECTION_FETCH_WORKERS) as pool:
+                    future_map = {
+                        pool.submit(
+                            self._fetch_collection_entries, f"{base_url}{collection_id}.json"
+                        ): collection_id
+                        for collection_id in REMOTE_COLLECTION_IDS
+                    }
+                    for future, collection_id in future_map.items():
+                        try:
+                            entries = future.result()
+                            fetched[collection_id] = (entries, None, len(entries))
+                        except Exception as exc:  # noqa: BLE001 - 单合集失败隔离
+                            fetched[collection_id] = (None, str(exc)[:300], 0)
+                results: list[dict[str, Any]] = []
+                for collection_id in REMOTE_COLLECTION_IDS:
+                    entries, error, entry_count = fetched[collection_id]
+                    cache_rel = collection_cache_rel(collection_id)
+                    cache_path = self.settings.data_root / cache_rel
+                    item: dict[str, Any] = {
+                        "id": collection_id,
+                        "ok": False,
+                        "entries": 0,
+                        "error": None,
+                    }
+                    if entries is not None:
+                        data = json.dumps(entries, ensure_ascii=False).encode("utf-8")
+                        self._write_cache(cache_rel, data)
+                        item["ok"] = True
+                        item["entries"] = entry_count
+                        conn.execute(
+                            "INSERT INTO collection_sync_meta (collection_id, fetched_at, entry_count, "
+                            "matched_count, last_status, last_error) VALUES (?, ?, ?, 0, 'ok', NULL) "
+                            "ON CONFLICT(collection_id) DO UPDATE SET fetched_at = excluded.fetched_at, "
+                            "entry_count = excluded.entry_count, last_status = 'ok', last_error = NULL",
+                            (collection_id, now, entry_count),
+                        )
+                    else:
+                        item["error"] = error
+                        logger.warning("collection %s refresh failed: %s", collection_id, error)
+                        if cache_path.is_file():
+                            item["ok"] = True
+                            item["cached"] = True
+                        conn.execute(
+                            "INSERT INTO collection_sync_meta (collection_id, fetched_at, entry_count, "
+                            "matched_count, last_status, last_error) VALUES (?, NULL, 0, 0, 'error', ?) "
+                            "ON CONFLICT(collection_id) DO UPDATE SET last_status = 'error', "
+                            "last_error = excluded.last_error",
+                            (collection_id, error),
+                        )
+                    results.append(item)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._enrich_base_fields(conn)
+                    summary = self._apply_collections(conn)
+                    for collection_id, matched_count in summary["collections"].items():
+                        if collection_id in REMOTE_COLLECTION_IDS:
+                            conn.execute(
+                                "UPDATE collection_sync_meta SET matched_count = ? WHERE collection_id = ?",
+                                (int(matched_count), collection_id),
+                            )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+            return {
+                "results": results,
+                "matched_total": summary["matched_total"],
+                "collections": summary["collections"],
+                "ok": all(item["ok"] for item in results),
+            }
+
+    def _fetch_collection_entries(self, url: str) -> list[dict[str, Any]]:
+        data = self._fetch_collection_bytes(url)
+        entries = parse_collection_entries(data)
+        if not entries:
+            raise CatalogFetchError("合集内容为空")
+        return entries
+
+    def refresh_collections_if_due(self) -> dict[str, Any] | None:
+        """合集缓存缺失或超过 TTL 时自动刷新（调度器调用）。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT collection_id, fetched_at, last_status FROM collection_sync_meta"
+                ).fetchall()
+                meta = {str(row["collection_id"]): row for row in rows}
+                games_count = int(conn.execute("SELECT COUNT(*) AS c FROM games").fetchone()["c"] or 0)
+                member_count = int(
+                    conn.execute("SELECT COUNT(*) AS c FROM game_collections").fetchone()["c"] or 0
+                )
+            finally:
+                conn.close()
+            if games_count == 0:
+                return None
+            now = time.time()
+            due = False
+            for collection_id in REMOTE_COLLECTION_IDS:
+                cache_path = self.settings.data_root / collection_cache_rel(collection_id)
+                row = meta.get(collection_id)
+                if not cache_path.is_file() or row is None or row["fetched_at"] is None:
+                    due = True
+                    break
+                if now - int(row["fetched_at"]) >= COLLECTIONS_TTL_SEC:
+                    due = True
+                    break
+            if not due and games_count > 0 and member_count == 0:
+                # 缓存齐全但成员表为空（例如上次聚合时缓存尚未就绪）：仅本地重建
+                return {"rebuilt": True, **self.rebuild_collections()}
+            if not due:
+                return None
+            return self.sync_collections()
+
+    def startup_collections(self) -> dict[str, Any]:
+        """启动时用现有缓存本地重建合集成员/评分/热度（不联网，联网刷新由调度器后台线程完成）。"""
+        try:
+            return {"rebuild": self.rebuild_collections()}
+        except Exception as exc:  # noqa: BLE001 - 启动增强失败不阻塞服务
+            logger.warning("startup collections rebuild failed: %s", exc)
+            return {"error": str(exc)}
+
+    def list_collections(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            total_games = int(conn.execute("SELECT COUNT(*) AS c FROM games").fetchone()["c"] or 0)
+            rated_games = int(
+                conn.execute("SELECT COUNT(*) AS c FROM games WHERE metacritic IS NOT NULL").fetchone()["c"]
+                or 0
+            )
+            port_count = int(
+                conn.execute("SELECT COUNT(*) AS c FROM games WHERE is_port = 1").fetchone()["c"] or 0
+            )
+            stats: dict[str, tuple[int, float | None]] = {}
+            for row in conn.execute(
+                "SELECT gc.collection_id AS cid, COUNT(*) AS c, MAX(g.metacritic) AS top_score "
+                "FROM game_collections gc JOIN games g ON g.id = gc.game_id GROUP BY gc.collection_id"
+            ).fetchall():
+                stats[str(row["cid"])] = (int(row["c"] or 0), row["top_score"])
+            sync_meta = {
+                str(row["collection_id"]): row
+                for row in conn.execute("SELECT * FROM collection_sync_meta").fetchall()
+            }
+        finally:
+            conn.close()
+        items: list[dict[str, Any]] = [
+            {
+                "id": "all_games",
+                "name": "全部游戏",
+                "description": "目录中的全部游戏",
+                "group": "main",
+                "count": total_games,
+                "rated_count": rated_games,
+                "top_score": None,
+            },
+            {
+                "id": "favorites",
+                "name": "我的收藏",
+                "description": "你收藏的游戏",
+                "group": "main",
+                "count": None,
+                "top_score": None,
+            },
+        ]
+        max_fetched_at: int | None = None
+        last_error: str | None = None
+        for definition in COLLECTION_DEFS:
+            collection_id = definition["id"]
+            if collection_id == PORTS_COLLECTION_ID:
+                count, top_score = port_count, None
+            else:
+                count, top_score = stats.get(collection_id, (0, None))
+                row = sync_meta.get(collection_id)
+                if row is not None and row["fetched_at"] is not None:
+                    fetched = int(row["fetched_at"])
+                    if max_fetched_at is None or fetched > max_fetched_at:
+                        max_fetched_at = fetched
+                if row is not None and row["last_status"] == "error" and row["last_error"]:
+                    last_error = str(row["last_error"])
+            items.append(
+                {
+                    "id": collection_id,
+                    "name": definition["name"],
+                    "description": definition["description"],
+                    "group": definition["group"],
+                    "count": count,
+                    "top_score": float(top_score) if top_score is not None else None,
+                    "fetched_at": (
+                        int(sync_meta[collection_id]["fetched_at"])
+                        if collection_id in sync_meta and sync_meta[collection_id]["fetched_at"] is not None
+                        else None
+                    ),
+                }
+            )
+        return {
+            "items": items,
+            "total_games": total_games,
+            "rated_games": rated_games,
+            "meta": {
+                "fetched_at": max_fetched_at,
+                "last_error": last_error,
+                "remote_collections": len(REMOTE_COLLECTION_IDS),
+            },
+        }

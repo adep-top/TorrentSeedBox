@@ -7,6 +7,7 @@ uvicorn 以工厂方式启动（`app.main:create_app --factory`）：`ADEP_GATEW
 from __future__ import annotations
 
 import asyncio
+import threading
 import json
 import logging
 import mimetypes
@@ -75,19 +76,46 @@ def _install_access_log_redactor() -> None:
         access_logger.addFilter(_RedactTokenFilter())
 
 
+_collections_refresh_lock = threading.Lock()
+_collections_refresh_thread: threading.Thread | None = None
+
+
+def _kick_collections_refresh(catalog_service: CatalogService) -> None:
+    """后台守护线程按 TTL 刷新合集合集（不阻塞事件循环，也不阻塞进程退出）。"""
+    global _collections_refresh_thread
+    with _collections_refresh_lock:
+        if _collections_refresh_thread is not None and _collections_refresh_thread.is_alive():
+            return
+
+        def _run() -> None:
+            try:
+                catalog_service.refresh_collections_if_due()
+            except Exception:  # noqa: BLE001
+                _catalog_scheduler_logger.exception("collections refresh failed")
+
+        thread = threading.Thread(target=_run, name="tsb-collections-refresh", daemon=True)
+        _collections_refresh_thread = thread
+        thread.start()
+
+
 async def _catalog_scheduler_loop(
     catalog_service: CatalogService, publish_service: PublishService
 ) -> None:
     """后台定时同步（启动时一次 + 每 60s 检查到期源），仅真实服务进程启用（单测注入 engine 时跳过）。"""
+    try:
+        await asyncio.to_thread(catalog_service.startup_collections)
+    except Exception:
+        _catalog_scheduler_logger.exception("collections startup failed")
     while True:
         try:
             _results, aggregate = await asyncio.to_thread(catalog_service.sync_due_sources)
+            _kick_collections_refresh(catalog_service)
             if aggregate and aggregate.get("changed"):
                 await asyncio.to_thread(publish_service.maybe_auto_publish)
         except asyncio.CancelledError:
             raise
         except Exception:
-            _scheduler_logger.exception("catalog scheduler tick failed")
+            _catalog_scheduler_logger.exception("catalog scheduler tick failed")
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
@@ -382,6 +410,17 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_list_games(request: Request) -> dict[str, Any]:
         service: CatalogService = request.app.state.catalog
         return service.list_games(dict(request.query_params))
+
+    @app.get("/api/catalog/collections")
+    def api_list_collections(request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        return service.list_collections()
+
+    @app.post("/api/catalog/collections/refresh")
+    def api_refresh_collections(request: Request) -> dict[str, Any]:
+        service: CatalogService = request.app.state.catalog
+        summary = service.sync_collections(force=True)
+        return {"summary": summary, "collections": service.list_collections()}
 
     @app.get("/api/catalog/games/{game_id}")
     def api_get_game(game_id: int, request: Request) -> dict[str, Any]:

@@ -24,7 +24,13 @@ def table_names(path: Path) -> set[str]:
 def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     applied = initialize_database(settings)
-    assert applied == ["001_init", "002_catalog", "003_share_limits", "004_seed_queue"]
+    assert applied == [
+        "001_init",
+        "002_catalog",
+        "003_share_limits",
+        "004_seed_queue",
+        "005_collections",
+    ]
     for directory in (
         settings.config_dir,
         settings.cache_dir,
@@ -45,6 +51,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "002_catalog",
             "003_share_limits",
             "004_seed_queue",
+            "005_collections",
         ]
         names = table_names(settings.db_path)
         assert {
@@ -59,11 +66,13 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "share_links",
             "schema_migrations",
             "published_topics",
+            "game_collections",
+            "collection_sync_meta",
         } <= names
         game_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()
         }
-        assert {"lang", "raw_json"} <= game_columns
+        assert {"lang", "raw_json", "title_id", "lang_codes", "is_port", "metacritic", "hot_score"} <= game_columns
         task_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
         }
