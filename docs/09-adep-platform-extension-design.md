@@ -180,7 +180,7 @@ export default {
 
 ### 4.4 反向隧道协议（核心）
 
-Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿透家用 NAT），TLS 由 Hub 边缘终结，握手阶段用节点密钥鉴权。单连接内多路复用多条逻辑流（WebSocket 二进制帧 + 自定义 `OPEN / DATA / END / RST / WINDOW`，或成熟 mux 库；每流独立流控窗口，避免大文件下载阻塞控制心跳）。
+Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿透家用 NAT），TLS 由 Hub 边缘终结，握手阶段用节点密钥鉴权。单连接内多路复用多条逻辑流：Phase 1 实现为 JSON 文本帧 `stream_open / stream_data（base64，单帧 ≤256 KiB）/ stream_end / stream_close`（Hub 生成 `h-<n>`、Agent 生成 `a-<n>` 流 ID），流类型 `build / http / tcp / logs / rpc / metrics / volumes`。**已知限制（D6，2026-12-19 验证并登记）**：Phase 1 未实现 per-stream `WINDOW`/credit 流控窗口，`write` 直接 `socket.send` 依赖 WSS 缓冲，慢接收端可能占用内存；已用真实 WSS 隧道验证 8 MiB 分片大流（128 KiB×64，间隔 40ms，总耗时 2.73s）期间控制心跳仍按 1s 正常确认（2 次、最大间隔 1001ms），大流不阻塞控制心跳；credit 窗口/背压在 Phase 2 补齐。
 
 | 流类型 | 方向 | 状态 | 用途 |
 | --- | --- | --- | --- |

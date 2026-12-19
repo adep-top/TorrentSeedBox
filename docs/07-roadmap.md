@@ -54,7 +54,7 @@
 4. **D3 真实 NAS 冒烟**：重建 `adep-agent:local`（含 A–R）；socket-proxy、容器、卷、IPv6 端口、日志、构建、卷删除回收全链路实测。（2026-12-19 NAS 实测已完成加入→上线→构建→部署→卷→IPv6 端口→日志→健康切换→stop/restart/delete→卷回收回收站；同日 TSB 真实项目 `torrentseedbox` 经 build API 构建 r4 并部署 Service `running`（classic builder）；**2026-12-19 决策（用户授权按推荐方案）**：Phase 1 保留 classic builder，不将 `docker.sock` 挂入 Agent（保持 socket-proxy 安全边界），buildx 已在 NAS 主机 D9 实测，Phase 2 再评估支持 HTTP/2 gRPC 的代理；D3 归 done，外部 IPv6 入站复测归 D10）
 5. **D9 NAS 构建依赖源实测**：apt/pip/npm 镜像与 libtorrent 可用性；失败切预构建基础镜像兜底。（2026-12-19 NAS 实测完成：基础镜像 `python:3.11-slim-bookworm` + 清华 pip 装 `libtorrent==2.1.3` + npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 冒烟 16s，见 13/12）
 
-**1a 收尾（1c 前，P1）**：D4 构建与全量门禁（nitro build、全量 test、覆盖率）；D5 PG 契约按 ADR-0038 冻结豁免并记录；D6 流控/背压记录；D10 IPv6 地址变化长期验证；D11 最小 CLI `adep services deploy/logs`（**done 2026-12-19**：adep `86ac8548` 新增 `adep services list/status/deploy/logs`，单测 23 passed + 真机 `deploy --wait`/`--image --wait` 通过；控制台面板后置 Phase 2，见下）。
+**1a 收尾（1c 前，P1）**：D4 构建与全量门禁（**done 2026-12-19**：构建退出 0，`.output/app/main.js` 11.75 MB + build-stamp；typecheck/lint/prettier/validate:docs/validate:arch/audit:gate/test:contracts 通过；全量 vitest 1141 passed / 1 failed（既有 `appexport/integration.test.ts` 1s 超时，HEAD 同样复现）/ 2 skipped，覆盖率 94.55/86.98/96.65/95.98，涉及文件逐文件达标，沙箱 broker/负载差异与日志见 13 D4 与 12）；D5 PG 契约按 ADR-0038 冻结豁免并记录；D6 流控/背压记录（**done 2026-12-19**：未实现 per-stream credit 窗口，已知限制记录于 09 §4.4 / 13 D6；`tunnel.bun-e2e.ts` 8 MiB 大流期间心跳 1s 正常确认，`max_gap_ms=1001`，`tunnel-e2e.test.ts` + `tunnel.test.ts` 18 passed）；D10 IPv6 地址变化长期验证；D11 最小 CLI `adep services deploy/logs`（**done 2026-12-19**：adep `86ac8548` 新增 `adep services list/status/deploy/logs`，单测 23 passed + 真机 `deploy --wait`/`--image --wait` 通过；控制台面板后置 Phase 2，见下）。
 
 ### 1b. 业务线：TorrentSeedBox Service（完整拆分 S1–S6）
 
@@ -72,7 +72,7 @@
 **业务线里程碑**：
 - **M1（真实下载/做种/重启恢复已验证，剩余公网 IPv6 外部客户端直连）**：S1 已完成联调；S4 最小（libtorrent 引擎/任务生命周期/fastresume/重启恢复）+ S5 最小（令牌/文件列表/Range/直连链接）+ 最小页面（`/` 独立 HTML：磁力输入、进度轮询、暂停/恢复/重校验/删除、创建/撤销分享；S2 未实现前不提供目录选择）+ 独立分享页扩展已落地并部署 `r4`；**2026-12-19 r12 真实小种子 `D12 Real Sample` 2,097,292 B 经 tracker 发现下载完成→自动做种、分享页 Range/完整下载 SHA-256 一致、Hub restart 后无 peer 仍由含元数据 fastresume 恢复 `seeding`**；单测 72 passed；**待验**：公网 IPv6 外部客户端直连 `curl -r` 206 与旧直连链接失效（D12/D10 剩余）；**不包含**多上游/聚合/发布/完整 SPA/分享密码与限速（后续 S2/S3/S5/S6 已完成）。
 - **M2（done，2026-12-19）**：S2 + S3 已落地并部署 `r6`；真机配置 `Gitea zh_hans` 源同步 7,387 条并发布 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json`（19.5 MB，公网 46.14s，ETag/304 与 SHA-256 校验一致）；单测 62 passed；**剩余**真实 TorrentShopNX 客户端拉取与 12h 周期同步实测登记 D13。
-- **M3（进行中，2026-12-19）**：S6 完整 SPA + 设置/WS 已落地并部署 `r8`；S5 增强（密码分享、单分享限速、`/assets/*` HEAD）已落地并部署 `r9`；S4 真实种子下载→做种与重启恢复、D13 定时调度自动同步已在 `r12` 真机验证；S4 做种并发上限 `bt.max_active_seeds` 强制与 `auto_paused` 排队在 `r13` 真机验证；S4 导入已有数据做种（显式磁力校验 / `seed_mode` / 目录名 infohash 匹配目录库）在 `r14` 真机验证（单测 77 passed）；D11 最小 CLI `adep services` 已完成（adep `86ac8548`）；当前生产 `adep/torrentseedbox:r14`（rev35，desiredRevision 36，box `/healthz` 200，NAS data/state 已清空）；剩余公网 IPv6 外部客户端直连（D12/D10）、D13 真实 TorrentShopNX 客户端、D14 真实 Hub OAuth 登录回跳、D4/D6/D10 与 1c 十条全过。
+- **M3（进行中，2026-12-19）**：S6 完整 SPA + 设置/WS 已落地并部署 `r8`；S5 增强（密码分享、单分享限速、`/assets/*` HEAD）已落地并部署 `r9`；S4 真实种子下载→做种与重启恢复、D13 定时调度自动同步已在 `r12` 真机验证；S4 做种并发上限 `bt.max_active_seeds` 强制与 `auto_paused` 排队在 `r13` 真机验证；S4 导入已有数据做种（显式磁力校验 / `seed_mode` / 目录名 infohash 匹配目录库）在 `r14` 真机验证（单测 77 passed）；D11 最小 CLI `adep services` 已完成（adep `86ac8548`）；D4 构建与全量门禁、D6 流控/背压验证已收口（2026-12-19，见 12/13），1c 第 10 条安全抽查已通过；当前生产 `adep/torrentseedbox:r15`（rev40 / desiredRevision41，box `/healthz` 200，NAS data/state 已清空）；剩余公网 IPv6 外部客户端直连（D12/D10）、D13 真实 TorrentShopNX 客户端、D14 真实 Hub OAuth 登录回跳、D10 与 1c 其余验收。
 
 ### 1c. 端到端验收（全部通过才算 Phase 1 完成）
 
@@ -85,7 +85,7 @@
 7. 经 TorrentShopNX 客户端填 `https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json` 能拉取目录并触发增量更新（首次 ~48 s，第二次 304）。（2026-12-19 HTTP 级已验证：公网整包 46.14s、`If-None-Match` 304、diff 结构与客户端源码对齐；真实客户端拉取登记 D13）
 8. BT 连通：外部经 `[NAS IPv6]:6881` TCP/UDP 直连可用（路由器动态放行已安装，TCP 外部探测已通过，UDP 待 Service 实测）；**出站做种可用**；**不包含 16881 中转验收**（实验项默认关闭）；IPv6 条件未就绪时 `ipv6_direct` 可关闭且其余验收通过；IPv4-only 用户限制已在文档明示。
 9. 断开 Hub（或停 Hub 容器）时 NAS 做种继续；恢复 Hub 后节点重连并对账；停掉 Agent 容器再启动，托管容器与做种恢复；NAS IPv6 地址变化后 Agent 上报、`ipv6_changed` 事件与分享直连地址刷新（动态防火墙脚本更新，不写死地址）。
-10. 安全抽查：Service 容器非 privileged、无 host network；Agent 容器未挂宿主机业务目录；secret/令牌未出现在日志与仓库；路由器只放行固定端口，默认拒绝其他入站；共享密钥不写日志/不入库明文。
+10. 安全抽查：Service 容器非 privileged、无 host network；Agent 容器未挂宿主机业务目录；secret/令牌未出现在日志与仓库；路由器只放行固定端口，默认拒绝其他入站；共享密钥不写日志/不入库明文。**2026-12-19 抽查通过（r15）**：Service user 10001:10001 / privileged=false / readOnlyRootfs=true / capDrop=ALL / capAdd=null / no-new-privileges / adep-net / ipc=private / 仅 `torrentseedbox-data` RW 卷，端口仅 `[::]:6881` tcp+udp 与 `[::]:18080`；Agent 不挂 `docker.sock`（仅 docker-socket-proxy 只读挂载），`readOnlyRootfs`+capDrop ALL；Hub/Service/Agent 日志、app-data、Agent token 日志、TSB SQLite 中共享密钥/令牌命中计数均为 0（仅计数不打印值）；路由器 forward/input policy drop 且仅放行 `@tsb_nas6` 的 18080/tcp、6881/tcp、6881/udp；仓库仅 README 第 87 行 `dev-secret-0123456789` 与单测 `secret-value-123456` 占位假值；详见 12「1c 第 10 条安全抽查」。
 
 ## Phase 2：分布式与生产化增强
 
