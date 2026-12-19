@@ -227,7 +227,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/system/stats` | 全局速率、累计上传、任务计数、磁盘剩余、监听端口与连接状态、IP 发布状态 |
-| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复下载/做种任务，超出部分自动排队）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
+| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复下载/做种任务，超出部分自动排队）、`bt.auto_public_trackers`、`bt.extra_trackers`（公共 tracker 列表：scheme 白名单 `http/https/udp/ws/wss`、最多 20 个、按去重键去重；更新后即时应用到现有任务句柄）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
 | GET | `/healthz` | 存活与引擎就绪（公开，仅返回最小信息） |
 | WS | `/api/ws` | 已实现：须经 Hub 网关签名头鉴权（未授权关闭 1008）；每 1 秒推送 `{type:"snapshot",ts,system,tasks,catalog:{meta,sources}}`；经 Hub 网关 WebSocket 升级与隧道承载 |
 

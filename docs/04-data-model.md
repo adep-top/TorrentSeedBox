@@ -193,6 +193,8 @@
 | bt.global_download_limit / global_upload_limit | `0` | 字节/秒，0 不限 |
 | bt.max_active_downloads / max_active_seeds | `3` / `0` | 活跃下载任务并发上限 / 活跃做种任务并发上限（0 不限）。**下载队列**：活跃下载（`fetching_metadata/downloading/checking`，不含 `notes=import:*` 导入做种任务）已达上限时，新建或手工恢复的任务入队 `state=queued`（引擎暂停，返回 201/200 不再 409），暂停/删除/下载完成进入做种/调高上限后按 `added_at, id` 顺序自动恢复；调低上限时较新的活跃任务自动暂停入队。**做种队列**：上限超出时按加入顺序保留较早任务，较新任务引擎暂停并标记 `auto_paused=1` 排队，槽位释放或上限调整时自动恢复；手工恢复被 409 `TSB_MAX_ACTIVE_SEEDS` 拒绝 |
 | bt.seed_after_download | `true` | 下载完成自动做种 |
+| bt.auto_public_trackers | `true` | 公共 tracker 追加开关：`true` 始终把 `bt.extra_trackers` 合并进任务（原 tracker 保持 tier 0，公共 tracker 放 tier 1，按规范化 URL 去重）；`false` 仅在磁力无 `tr=` 或 `bt.dht=false` 时追加 |
+| bt.extra_trackers | `["https://tracker.opentrackr.org:443/announce", …]`（默认 8 个） | 追加的公共 tracker 列表（`http/https/udp/ws/wss`，最多 20 个、单条 ≤512 字符）；运行时并入 `add_torrent_params.trackers`，不修改 `tasks.magnet`/目录库/发布导出；修改后热补加到现有句柄（每个 tracker 只加一次并 `force_reannounce(60)` 一次） |
 | bt.min_free_space_gb | `50` | 磁盘保护阈值；低于暂停新任务并提示，不自动删数据 |
 | catalog.sync_interval_hours | `12` | 自动同步间隔（各源可覆盖） |
 | catalog.default_lang | `zh_hans` | `lang=auto` 源与默认发布语言 |

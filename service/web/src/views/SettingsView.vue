@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h1 class="page-title">设置</h1>
-        <p class="page-sub">可热生效设置：全局限速、做种开关、磁盘阈值、并发上限、目录同步间隔与分享默认项</p>
+        <p class="page-sub">可热生效设置：全局限速、做种开关、公共 tracker、磁盘阈值、并发上限、目录同步间隔与分享默认项</p>
       </div>
       <div class="toolbar">
         <n-button secondary :loading="loading" @click="load">重新读取</n-button>
@@ -36,6 +36,19 @@
         <div class="form-row">
           <span class="form-label">最大活跃做种数（0 = 不限，超出自动暂停并排队等待槽位）</span>
           <n-input-number v-model:value="form.maxActiveSeeds" :min="0" :max="10000" :show-button="false" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">始终为磁力追加公共 tracker（关闭后仅在磁力无 tr= 或 DHT 关闭时追加）</span>
+          <n-switch v-model:value="form.autoPublicTrackers" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">公共 tracker 列表（每行一个，http/https/udp/ws/wss，最多 20 个；追加到新任务并热补加到现有任务）</span>
+          <n-input
+            v-model:value="form.extraTrackersText"
+            type="textarea"
+            :autosize="{ minRows: 5, maxRows: 12 }"
+            placeholder="https://tracker.example.org:443/announce"
+          />
         </div>
       </div>
     </div>
@@ -78,6 +91,8 @@ const form = reactive({
   seedAfter: true,
   maxActiveDownloads: 3,
   maxActiveSeeds: 0,
+  autoPublicTrackers: true,
+  extraTrackersText: '',
   syncIntervalHours: 12,
   shareDefaultExpireDays: 0,
   shareLimitKiB: 0,
@@ -90,6 +105,10 @@ function apply(settings) {
   form.seedAfter = Boolean(settings['bt.seed_after_download'])
   form.maxActiveDownloads = Number(settings['bt.max_active_downloads'] ?? 3)
   form.maxActiveSeeds = Number(settings['bt.max_active_seeds'] ?? 0)
+  form.autoPublicTrackers = settings['bt.auto_public_trackers'] !== false
+  form.extraTrackersText = Array.isArray(settings['bt.extra_trackers'])
+    ? settings['bt.extra_trackers'].join('\n')
+    : ''
   form.syncIntervalHours = Number(settings['catalog.sync_interval_hours'] ?? 12)
   form.shareDefaultExpireDays = Number(settings['share.default_expire_days'] ?? 0)
   form.shareLimitKiB = Math.round((settings['share.global_download_limit'] || 0) / 1024)
@@ -118,6 +137,11 @@ async function save() {
         'bt.seed_after_download': Boolean(form.seedAfter),
         'bt.max_active_downloads': Math.max(0, Math.round(Number(form.maxActiveDownloads || 0))),
         'bt.max_active_seeds': Math.max(0, Math.round(Number(form.maxActiveSeeds || 0))),
+        'bt.auto_public_trackers': Boolean(form.autoPublicTrackers),
+        'bt.extra_trackers': String(form.extraTrackersText || '')
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
         'catalog.sync_interval_hours': Math.max(1, Math.round(Number(form.syncIntervalHours || 12))),
         'share.default_expire_days': Math.max(0, Math.round(Number(form.shareDefaultExpireDays || 0))),
         'share.global_download_limit': Math.max(0, Math.round(Number(form.shareLimitKiB || 0) * 1024)),

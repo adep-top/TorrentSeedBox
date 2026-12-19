@@ -20,6 +20,13 @@ from typing import Any, Protocol
 
 from .config import Settings
 from .db import connect, read_setting
+from .trackers import (
+    DEFAULT_PUBLIC_TRACKERS,
+    append_trackers_to_magnet,
+    magnet_tracker_urls,
+    normalize_tracker_list,
+    tracker_key,
+)
 
 
 class EngineError(RuntimeError):
@@ -120,6 +127,11 @@ class LibtorrentEngine:
         self._handles: dict[str, Any] = {}
         self._state_dir = settings.state_dir
         self._kick_state: dict[str, float] = {}
+        self._magnets: dict[str, str] = {}
+        self._tracker_added: dict[str, set[str]] = {}
+        self._extra_trackers, self._auto_public_trackers, self._dht_enabled = (
+            self._load_tracker_config()
+        )
         self._stop_event = threading.Event()
         self._session = self._create_session()
         self._kicker = threading.Thread(
@@ -172,6 +184,140 @@ class LibtorrentEngine:
                 except Exception:
                     pass
 
+    def _load_tracker_config(self) -> tuple[list[str], bool, bool]:
+        """读取 bt.extra_trackers / bt.auto_public_trackers / bt.dht；缺省或异常回退默认。"""
+        extra = list(DEFAULT_PUBLIC_TRACKERS)
+        auto = True
+        dht = True
+        try:
+            conn = connect(self._settings.db_path)
+            try:
+                raw_extra = read_setting(conn, "bt.extra_trackers")
+                raw_auto = read_setting(conn, "bt.auto_public_trackers")
+                raw_dht = read_setting(conn, "bt.dht")
+            finally:
+                conn.close()
+            if isinstance(raw_extra, (list, tuple)):
+                try:
+                    extra = normalize_tracker_list(raw_extra)
+                except Exception:
+                    extra = list(DEFAULT_PUBLIC_TRACKERS)
+            if isinstance(raw_auto, bool):
+                auto = raw_auto
+            if isinstance(raw_dht, bool):
+                dht = raw_dht
+        except Exception:
+            pass
+        return extra, auto, dht
+
+    def _resolve_extra_trackers(self, magnet: str) -> list[str]:
+        """按设置决定本次追加的公共 tracker：auto=True 始终追加；否则仅在无 tr= 或 DHT 关闭时追加。"""
+        extra = list(getattr(self, "_extra_trackers", None) or [])
+        if not extra:
+            return []
+        if bool(getattr(self, "_auto_public_trackers", True)):
+            return extra
+        dht = bool(getattr(self, "_dht_enabled", True))
+        if not dht or not magnet_tracker_urls(magnet):
+            return extra
+        return []
+
+    @staticmethod
+    def _apply_trackers_to_params(params: Any, trackers: list[str]) -> bool:
+        """把 trackers 合并进 add_torrent_params（去重、tier=1）；返回是否已全部就位。"""
+        if not trackers:
+            return True
+        raw_existing = getattr(params, "trackers", None)
+        try:
+            existing = [str(item) for item in raw_existing] if raw_existing is not None else []
+        except Exception:
+            existing = []
+        seen = {tracker_key(url) for url in existing}
+        to_add = [url for url in trackers if tracker_key(url) not in seen]
+        if not to_add:
+            return True
+        merged = existing + to_add
+        try:
+            params.trackers = merged
+        except Exception:
+            return False
+        tiers = getattr(params, "tracker_tiers", None)
+        if tiers is not None:
+            try:
+                tier_list = [int(item) for item in tiers]
+                if len(tier_list) < len(existing):
+                    tier_list.extend([0] * (len(existing) - len(tier_list)))
+                else:
+                    tier_list = tier_list[: len(existing)]
+                tier_list.extend([1] * len(to_add))
+                params.tracker_tiers = tier_list
+            except Exception:
+                pass
+        return True
+
+    def _ensure_handle_trackers(self, handle: Any, btih: str) -> bool:
+        """对已存在的句柄补加尚未加入的公共 tracker（每个 tracker 只加一次，并强制首播一次）。"""
+        magnets = getattr(self, "_magnets", None)
+        added_map = getattr(self, "_tracker_added", None)
+        if magnets is None or added_map is None:
+            return False
+        magnet = magnets.get(btih)
+        if magnet is None:
+            return False
+        wanted = self._resolve_extra_trackers(magnet)
+        if not wanted:
+            return False
+        added = added_map.setdefault(btih, set())
+        missing = [url for url in wanted if tracker_key(url) not in added]
+        if not missing:
+            return False
+        method = getattr(handle, "add_tracker", None)
+        if not callable(method):
+            return False
+        changed = False
+        for url in missing:
+            try:
+                try:
+                    method(url, 1)
+                except TypeError:
+                    method(url)
+                added.add(tracker_key(url))
+                changed = True
+            except Exception:
+                continue
+        if changed:
+            reannounce = getattr(handle, "force_reannounce", None)
+            if callable(reannounce):
+                try:
+                    reannounce(60)
+                except TypeError:
+                    try:
+                        reannounce()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        return changed
+
+    def set_extra_trackers(self, extra_trackers: list[str], auto_public_trackers: bool) -> int:
+        """热更新公共 tracker 设置：更新内存配置并对现有句柄补加（返回补加的句柄数）。"""
+        try:
+            normalized = normalize_tracker_list(extra_trackers)
+        except Exception as cause:
+            raise EngineError(f"tracker 列表非法：{cause}") from cause
+        self._extra_trackers = normalized
+        self._auto_public_trackers = bool(auto_public_trackers)
+        changed = 0
+        with self._lock:
+            items = list(self._handles.items())
+        for btih, handle in items:
+            try:
+                if self._ensure_handle_trackers(handle, btih):
+                    changed += 1
+            except Exception:
+                continue
+        return changed
+
     def add(
         self,
         btih: str,
@@ -198,11 +344,24 @@ class LibtorrentEngine:
                         params = reader(resume_path.read_bytes())
                 except Exception:
                     params = None
+            params_from_magnet = False
             if params is None:
                 try:
                     params = lt.parse_magnet_uri(magnet)
                 except Exception as cause:
                     raise EngineError(f"解析磁力失败：{cause}") from cause
+                params_from_magnet = True
+            resolved_trackers = self._resolve_extra_trackers(magnet)
+            trackers_ready = self._apply_trackers_to_params(params, resolved_trackers)
+            if not trackers_ready and params_from_magnet and resolved_trackers:
+                # 绑定不支持直接赋值 trackers 时的降级：把 tr= 追加到 magnet 后重新解析。
+                augmented = append_trackers_to_magnet(magnet, resolved_trackers)
+                if augmented != magnet:
+                    try:
+                        params = lt.parse_magnet_uri(augmented)
+                        trackers_ready = True
+                    except Exception:
+                        pass
             try:
                 params.save_path = str(save_path)
             except Exception as cause:
@@ -236,6 +395,14 @@ class LibtorrentEngine:
                     pass
             self._apply_limits(handle, download_limit, upload_limit)
             self._handles[btih] = handle
+            magnets = getattr(self, "_magnets", None)
+            if magnets is not None:
+                magnets[btih] = magnet
+            tracker_added = getattr(self, "_tracker_added", None)
+            if tracker_added is not None:
+                tracker_added[btih] = (
+                    {tracker_key(url) for url in resolved_trackers} if trackers_ready else set()
+                )
             kick_state = getattr(self, "_kick_state", None)
             if kick_state is not None:
                 kick_state[btih] = time.monotonic() + _KICK_FIRST_DELAY
@@ -279,6 +446,10 @@ class LibtorrentEngine:
                 interval = _KICK_STALLED_INTERVAL
             else:
                 interval = _KICK_METADATA_INTERVAL
+            try:
+                self._ensure_handle_trackers(handle, btih)
+            except Exception:
+                pass
             self._force_dht_announce(handle)
             self._kick_state[btih] = current + interval
             kicked += 1
@@ -481,6 +652,12 @@ class LibtorrentEngine:
             kick_state = getattr(self, "_kick_state", None)
             if kick_state is not None:
                 kick_state.pop(btih, None)
+            magnets = getattr(self, "_magnets", None)
+            if magnets is not None:
+                magnets.pop(btih, None)
+            tracker_added = getattr(self, "_tracker_added", None)
+            if tracker_added is not None:
+                tracker_added.pop(btih, None)
             if handle is not None:
                 try:
                     self._session.remove_torrent(handle)
@@ -676,6 +853,8 @@ class FakeTorrentEngine:
         self.seed_modes: dict[str, bool] = {}
         self.global_download_limit = 0
         self.global_upload_limit = 0
+        self.extra_trackers = list(DEFAULT_PUBLIC_TRACKERS)
+        self.auto_public_trackers = True
 
     def add(
         self,
@@ -768,6 +947,13 @@ class FakeTorrentEngine:
     def set_global_limits(self, download_limit: int, upload_limit: int) -> None:
         self.global_download_limit = int(download_limit)
         self.global_upload_limit = int(upload_limit)
+
+    def set_extra_trackers(
+        self, extra_trackers: list[str], auto_public_trackers: bool = True
+    ) -> int:
+        self.extra_trackers = list(extra_trackers)
+        self.auto_public_trackers = bool(auto_public_trackers)
+        return 0
 
     def save_fastresume(self, btih: str) -> bool:
         return False

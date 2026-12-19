@@ -9,6 +9,7 @@ from .config import Settings
 from .db import connect, read_setting, write_settings
 from .engine import EngineError, TorrentEngine
 from .errors import ApiError
+from .trackers import DEFAULT_PUBLIC_TRACKERS, TrackerListError, normalize_tracker_list
 
 # key -> (kind, min, max)
 EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
@@ -16,6 +17,8 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "bt.global_upload_limit": ("int", 0, 10**12),
     "bt.min_free_space_gb": ("int", 0, 10**6),
     "bt.seed_after_download": ("bool", None, None),
+    "bt.auto_public_trackers": ("bool", None, None),
+    "bt.extra_trackers": ("str_list", None, None),
     "bt.max_active_downloads": ("int", 0, 1000),
     "bt.max_active_seeds": ("int", 0, 10000),
     "catalog.sync_interval_hours": ("int", 1, 720),
@@ -28,6 +31,8 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "bt.global_upload_limit": 0,
     "bt.min_free_space_gb": 50,
     "bt.seed_after_download": True,
+    "bt.auto_public_trackers": True,
+    "bt.extra_trackers": list(DEFAULT_PUBLIC_TRACKERS),
     "bt.max_active_downloads": 3,
     "bt.max_active_seeds": 0,
     "catalog.sync_interval_hours": 12,
@@ -57,6 +62,11 @@ class SettingsService:
             kind = EDITABLE_SETTINGS[key][0]
             if kind == "bool":
                 values[key] = bool(raw)
+            elif kind == "str_list":
+                if isinstance(raw, (list, tuple)):
+                    values[key] = [str(item).strip() for item in raw if str(item).strip()]
+                else:
+                    values[key] = list(SETTING_DEFAULTS[key])
             else:
                 try:
                     values[key] = int(raw)
@@ -89,6 +99,11 @@ class SettingsService:
                 if not isinstance(value, bool):
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为布尔值")
                 updates[key] = value
+            elif kind == "str_list":
+                try:
+                    updates[key] = normalize_tracker_list(value)
+                except TrackerListError as cause:
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
             else:
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为整数")
@@ -132,6 +147,21 @@ class SettingsService:
                             conn.close()
                         raise ApiError(
                             503, "TSB_ENGINE_ERROR", f"应用全局限速失败：{cause}"
+                        ) from cause
+            if (
+                "bt.extra_trackers" in updates
+                or "bt.auto_public_trackers" in updates
+            ):
+                applier = getattr(self.engine, "set_extra_trackers", None)
+                if callable(applier):
+                    try:
+                        applier(
+                            list(new_values["bt.extra_trackers"]),
+                            bool(new_values["bt.auto_public_trackers"]),
+                        )
+                    except EngineError as cause:
+                        raise ApiError(
+                            503, "TSB_ENGINE_ERROR", f"应用公共 tracker 设置失败：{cause}"
                         ) from cause
             if "bt.max_active_seeds" in updates and self.tasks is not None:
                 rebalancer = getattr(self.tasks, "rebalance_seeds", None)

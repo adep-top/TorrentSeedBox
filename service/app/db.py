@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .config import Settings
+from .trackers import DEFAULT_PUBLIC_TRACKERS
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
@@ -71,6 +72,8 @@ def default_settings(settings: Settings) -> dict[str, Any]:
         "bt.max_active_downloads": 3,
         "bt.max_active_seeds": 0,
         "bt.seed_after_download": True,
+        "bt.auto_public_trackers": True,
+        "bt.extra_trackers": list(DEFAULT_PUBLIC_TRACKERS),
         "bt.min_free_space_gb": 50,
         "catalog.sync_interval_hours": 12,
         "catalog.default_lang": "zh_hans",
