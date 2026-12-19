@@ -6,13 +6,16 @@
 - diff：`{"version":1,"generated_at":...,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`，
   `added_or_updated` 同时写入所有已发布语言的 key，墓碑记录历史已发布但当前不存在的 topic_id；
 - ETag 为发布字节 SHA-256 强 ETag（带引号）；支持 If-None-Match→304、If-Modified-Since、HEAD、Last-Modified、
-  `Cache-Control: no-cache`，不 gzip；内容未变不改 ETag/published_at；
+  `Cache-Control: no-cache`，支持 gzip（按 Accept-Encoding 协商，静态文件用同目录 `.gz` 预压缩缓存）与
+  基于客户端 `If-None-Match` 命中历史版本快照的增量 diff（仅返回相对该版本的变更条目，未知/过旧版本回落全量 diff）；
+  内容未变不改 ETag/published_at；
 - 默认公开 `/catalog/{lang}/...`；开启 `publish.access_token_enabled` 后仅 `/c/{token}/{lang}/...` 可访问，令牌错误/缺失 404。
 """
 
 from __future__ import annotations
 
 import email.utils
+import gzip
 import hashlib
 import hmac
 import json
@@ -99,6 +102,85 @@ def _etag_matches(header_value: str, etag: str) -> bool:
         if candidate.strip('"') == expected_unquoted:
             return True
     return False
+
+
+def _normalize_etag(value: str) -> str:
+    text = value.strip()
+    if text.startswith("W/") or text.startswith("w/"):
+        text = text[2:].strip()
+    return text.strip('"')
+
+
+def _etag_header_tokens(header_value: str | None) -> list[str]:
+    """解析 `If-None-Match` 中的各个 ETag 令牌为去引号/去弱前缀的规范值。"""
+    tokens: list[str] = []
+    if not header_value:
+        return tokens
+    for raw in header_value.split(","):
+        candidate = raw.strip()
+        if not candidate or candidate == "*":
+            continue
+        normalized = _normalize_etag(candidate)
+        if normalized:
+            tokens.append(normalized)
+    return tokens
+
+
+def _accepts_gzip(header_value: str | None) -> bool:
+    """按 Accept-Encoding 判断是否可返回 gzip（显式 gzip;q= 优先于 *）。"""
+    if not header_value:
+        return False
+    explicit: float | None = None
+    wildcard: float | None = None
+    for raw in header_value.split(","):
+        parts = [part.strip() for part in raw.split(";")]
+        token = parts[0].lower()
+        if token not in ("gzip", "*"):
+            continue
+        quality = 1.0
+        for param in parts[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    quality = float(param[2:].strip())
+                except ValueError:
+                    quality = 0.0
+        if token == "gzip":
+            explicit = quality
+        else:
+            wildcard = quality
+    if explicit is not None:
+        return explicit > 0
+    return wildcard is not None and wildcard > 0
+
+
+def _load_gzip_body(target: Path) -> bytes | None:
+    """读取静态文件的 gzip 表示：优先复用同目录 `.gz` 预压缩缓存，缺失/过期时生成并原子落盘。"""
+    gz_path = target.with_name(f"{target.name}.gz")
+    try:
+        stat = target.stat()
+        if gz_path.is_file():
+            gz_stat = gz_path.stat()
+            cached = gz_path.read_bytes()
+            # gzip 尾部 ISIZE 为原始大小（mod 2^32）：可识别回滚/替换后的陈旧缓存
+            if (
+                gz_stat.st_mtime_ns >= stat.st_mtime_ns
+                and len(cached) >= 18
+                and int.from_bytes(cached[-4:], "little") == stat.st_size % (1 << 32)
+            ):
+                return cached
+        compressed = gzip.compress(target.read_bytes(), compresslevel=6, mtime=0)
+        tmp = gz_path.with_name(f".tmp-{gz_path.name}-{uuid.uuid4().hex}")
+        try:
+            tmp.write_bytes(compressed)
+            os.replace(tmp, gz_path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return compressed
+    except OSError:
+        return None
 
 
 def _parse_http_date(value: str) -> int | None:
@@ -877,6 +959,76 @@ class PublishService:
 
     # —— 公开静态服务 ——
 
+    def _build_incremental_diff(
+        self, lang: str, row: sqlite3.Row, etag_tokens: list[str]
+    ) -> bytes | None:
+        """按客户端持有的历史 diff ETag 生成增量 diff；无法安全增量时返回 None 回落全量。
+
+        仅当当前已发布 diff 与最新版本快照一致（非回滚等异常态）、且客户端 ETag 命中保留中的
+        历史版本快照时生效：`added_or_updated` 只含相对该快照内容哈希有变化/新增的条目，
+        `deleted_topic_ids` 为该快照中有而当前没有的 topic。返回 JSON 与全量 diff 同构，
+        响应的 ETag 仍为当前已发布 diff ETag，客户端下次请求即可 304。
+        """
+        if not etag_tokens:
+            return None
+        conn = self._connect()
+        try:
+            releases = conn.execute(
+                "SELECT id, diff_etag, topics_json FROM catalog_releases "
+                "WHERE lang = ? ORDER BY id DESC",
+                (lang,),
+            ).fetchall()
+            if not releases:
+                return None
+            current = releases[0]
+            if _normalize_etag(str(current["diff_etag"])) != _normalize_etag(
+                str(row["diff_etag"])
+            ):
+                return None
+            baseline = None
+            for release in releases[1:]:
+                if _normalize_etag(str(release["diff_etag"])) in etag_tokens:
+                    baseline = release
+                    break
+            if baseline is None:
+                return None
+            try:
+                current_map = json.loads(current["topics_json"] or "{}")
+                baseline_map = json.loads(baseline["topics_json"] or "{}")
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(current_map, dict) or not isinstance(baseline_map, dict):
+                return None
+            changed = {
+                str(topic_id)
+                for topic_id, digest in current_map.items()
+                if baseline_map.get(topic_id) != digest
+            }
+            deleted = sorted(
+                str(topic_id) for topic_id in baseline_map if topic_id not in current_map
+            )
+            if not changed and not deleted:
+                return None
+            entries: list[dict[str, Any]] = []
+            cursor = conn.execute(
+                "SELECT exported_topic_id, raw_json FROM games "
+                "WHERE lang = ? AND btih IS NOT NULL AND btih != '' ORDER BY id ASC",
+                (lang,),
+            )
+            for game in cursor:
+                if str(game["exported_topic_id"]) in changed:
+                    entries.append(self._entry_from_row(game))
+            payload = {
+                "version": 1,
+                "deleted_topic_ids": deleted,
+                "added_or_updated": {client_lang_key(lang): entries},
+            }
+            return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return None
+        finally:
+            conn.close()
+
     def public_file(
         self,
         *,
@@ -886,6 +1038,7 @@ class PublishService:
         token_route: bool,
         method: str,
         headers: Mapping[str, str],
+        accept_encoding: str | None = None,
     ) -> tuple[int, dict[str, str], bytes | None, int | None]:
         """解析公开目录请求；返回 `(status, headers, body, content_length)`（304/HEAD 时 body 为 None）。"""
         lang_value = _validate_lang(lang, for_public=True)
@@ -925,11 +1078,13 @@ class PublishService:
             raise ApiError(404, "TSB_CATALOG_NOT_FOUND", "目录文件不存在")
         etag = str(row["diff_etag"] if is_diff else row["etag"])
         published_at = int(row["published_at"] or 0)
+        accept_gzip = _accepts_gzip(accept_encoding)
         base_headers = {
             "Content-Type": "application/json; charset=utf-8",
             "ETag": etag,
             "Last-Modified": email.utils.formatdate(published_at, usegmt=True),
             "Cache-Control": "no-cache",
+            "Vary": "Accept-Encoding",
         }
         if_none_match = headers.get("If-None-Match")
         if_none_match_value = str(if_none_match) if if_none_match is not None else ""
@@ -944,8 +1099,32 @@ class PublishService:
                     not_modified = True
         if not_modified:
             return 304, base_headers, None, None
-        size = target.stat().st_size
-        if str(method).upper() == "HEAD":
-            return 200, base_headers, None, size
+        head_only = str(method).upper() == "HEAD"
+        if is_diff and if_none_match_value:
+            incremental = self._build_incremental_diff(
+                lang_value, row, _etag_header_tokens(if_none_match_value)
+            )
+            if incremental is not None:
+                headers = dict(base_headers)
+                payload = incremental
+                if accept_gzip:
+                    payload = gzip.compress(incremental, compresslevel=6, mtime=0)
+                    headers["Content-Encoding"] = "gzip"
+                if head_only:
+                    return 200, headers, None, len(payload)
+                return 200, headers, payload, len(payload)
+        headers = dict(base_headers)
+        if head_only:
+            if accept_gzip:
+                compressed = _load_gzip_body(target)
+                if compressed is not None:
+                    headers["Content-Encoding"] = "gzip"
+                    return 200, headers, None, len(compressed)
+            return 200, headers, None, target.stat().st_size
+        if accept_gzip:
+            compressed = _load_gzip_body(target)
+            if compressed is not None:
+                headers["Content-Encoding"] = "gzip"
+                return 200, headers, compressed, len(compressed)
         body = target.read_bytes()
-        return 200, base_headers, body, len(body)
+        return 200, headers, body, len(body)

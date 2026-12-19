@@ -183,11 +183,12 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET / HEAD | `/catalog/{lang}/{FileName}_catalog.json` | 目录整包，如 `/catalog/zh_hans/ZH_Hans_catalog.json`；支持 `If-None-Match`→304；返回 `ETag`、`Last-Modified`、`Cache-Control: no-cache`、`Content-Type: application/json; charset=utf-8` |
-| GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 增量地址；`deleted_topic_ids` + `added_or_updated`（含所有已发布语言 key，当前全量）；同样 ETag/304 |
+| GET / HEAD | `/catalog/{lang}/catalog_diff.json` | 增量地址；`deleted_topic_ids` + `added_or_updated`（全量回落时含所有已发布语言 key；携带可命中历史版本的 `If-None-Match` 时仅返回相对该版本的变更条目）；同样 ETag/304、gzip |
 | GET / HEAD | `/c/{token}/{lang}/...` | 开启令牌前缀后的地址；令牌错误/缺失返回 404 |
 
-- 不返回管理敏感头；不做 gzip 压缩；`lang` 或文件名不存在返回 404 JSON；文件名仅允许该语言 `{FileName}_catalog.json` 与 `catalog_diff.json`，语言/文件名严格白名单拒绝路径穿越。
-- diff 为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`（不含时间戳，内容不变时字节/ETag 稳定；`added_or_updated` 同时含所有已发布语言的 key 全量）。
+- 不返回管理敏感头；支持 `Accept-Encoding: gzip`（静态文件复用同目录 `.gz` 预压缩缓存，动态增量 diff 实时压缩；响应带 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`，ETag 不因编码变化；`gzip;q=0` 不接受）；`lang` 或文件名不存在返回 404 JSON；文件名仅允许该语言 `{FileName}_catalog.json` 与 `catalog_diff.json`，语言/文件名严格白名单拒绝路径穿越。
+- diff 为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[...]}}`（不含时间戳，内容不变时字节/ETag 稳定；全量回落时 `added_or_updated` 含所有已发布语言 key 的当前全量）。
+- 增量 diff：`If-None-Match` 不匹配当前 ETag 但命中保留中的历史版本快照 ETag 时，`added_or_updated` 只返回相对该快照有变化/新增的条目（仅请求语言 key），`deleted_topic_ids` 为该快照中有而当前没有的 topic；响应 ETag 为当前已发布 diff ETag。无/未知/过旧 ETag（或回滚等当前发布与最新快照不一致状态）回落全量 diff。
 - 开启 `access_token_enabled` 后 `/catalog/...` 返回 404，仅 `/c/{token}/...` 可访问（关闭时 `/catalog` 公开；令牌错误/缺失/旧令牌返回 404，轮换立即生效）；`publish.enabled=false` 时所有公开目录 404。
 - 访问日志对 `/c/{token}`、`/s/{token}` 的令牌段脱敏为 `<redacted>`。
 - 经 Hub 访问：`https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json`（首次整包约 21.8 MB 约 48 s，之后 ETag/304 流量小）；IPv6 直连目录地址由 Hub 用 `X-Adep-Direct-Base` 拼出（如 `http://[IPv6]:18080/catalog/...`，不占阿里云带宽），Service 不持久化该地址。

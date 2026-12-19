@@ -140,7 +140,7 @@
 | catalog_tombstones | topic_id、deleted_at | 曾发布、当前不存在的 topic_id，用于 diff 的 `deleted_topic_ids`；重新出现则删除墓碑 |
 | published_topics | lang、topic_id | （迁移 002 内部表）每语言最近一次成功发布的 `exported_topic_id` 集合，用于计算墓碑删除；不作为对外接口 |
 
-- `published_catalogs` 以 `(lang)` 唯一索引保存每语言当前生效记录；`catalog_diff.json` 结构为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`（不含时间戳，内容不变时文件字节与 ETag 稳定）。
+- `published_catalogs` 以 `(lang)` 唯一索引保存每语言当前生效记录；`catalog_diff.json` 结构为 `{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`（不含时间戳，内容不变时文件字节与 ETag 稳定）；`catalog_releases` 保存每版 `topics_json`（topic_id→条目内容哈希前 16 位）与 `diff_etag`，用于按客户端 `If-None-Match` 命中历史版本生成增量 diff（保留近 `publish.keep_releases` 版，默认 5）。
 
 - 发布文件落在 `exports/{lang}/` 静态文件，公开请求直接读文件，不查库。
 

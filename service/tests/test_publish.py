@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,7 @@ def _put(client: TestClient, path: str, body: dict[str, Any]):
 
 def _get(client: TestClient, path: str, headers: dict[str, str] | None = None):
     merged = sign_headers(path=path)
+    merged.setdefault("Accept-Encoding", "identity")
     if headers:
         merged.update(headers)
     return client.get(path, headers=merged)
@@ -68,6 +70,7 @@ def _get(client: TestClient, path: str, headers: dict[str, str] | None = None):
 
 def _head(client: TestClient, path: str, headers: dict[str, str] | None = None):
     merged = sign_headers(method="HEAD", path=path)
+    merged.setdefault("Accept-Encoding", "identity")
     if headers:
         merged.update(headers)
     return client.head(path, headers=merged)
@@ -192,15 +195,13 @@ def test_publish_rebuild_files_etag_304_head_and_diff(
     assert ims_old.status_code == 200
 
     # HEAD：无 body，保留长度/ETag/Last-Modified
-    head = client.head("/catalog/zh_hans/ZH_Hans_catalog.json")
+    head = _head(client, "/catalog/zh_hans/ZH_Hans_catalog.json")
     assert head.status_code == 200
     assert head.content == b""
     assert head.headers["content-length"] == str(len(catalog_bytes))
     assert head.headers["etag"] == etag
     assert head.headers["content-type"] == "application/json; charset=utf-8"
-    head_304 = client.head(
-        "/catalog/zh_hans/ZH_Hans_catalog.json", headers={"If-None-Match": etag}
-    )
+    head_304 = _head(client, "/catalog/zh_hans/ZH_Hans_catalog.json", {"If-None-Match": etag})
     assert head_304.status_code == 304
     assert head_304.content == b""
 
@@ -220,7 +221,7 @@ def test_publish_rebuild_files_etag_304_head_and_diff(
         client, "/catalog/zh_hans/catalog_diff.json", {"If-None-Match": diff_etag}
     )
     assert diff_304.status_code == 304
-    diff_head = client.head("/catalog/zh_hans/catalog_diff.json")
+    diff_head = _head(client, "/catalog/zh_hans/catalog_diff.json")
     assert diff_head.status_code == 200
     assert diff_head.headers["content-length"] == str(len(diff_response.content))
     catalog_headers_304 = _get(
@@ -531,3 +532,134 @@ def test_access_log_redacts_publish_and_share_tokens() -> None:
     share_message = share_record.getMessage()
     assert "share-token-xyz" not in share_message
     assert "/s/<redacted>/file.bin?x=1" in share_message
+
+
+def test_publish_gzip_negotiation_and_incremental_diff(
+    client: TestClient, settings: Settings
+) -> None:
+    _write_catalog(
+        settings,
+        "local/main.json",
+        [
+            _entry("1001", "Game One", _btih(1)),
+            _entry("1002", "Game Two", _btih(2)),
+            _entry("1003", "Game Three", _btih(3)),
+        ],
+    )
+    _create_source(client, name="Main", url="local/main.json")
+    first = _post(client, "/api/catalog/sync").json()
+    first_summary = first["publish"]["languages"]["zh_hans"]
+    first_diff_etag = first_summary["diff_etag"]
+    diff_path = "/catalog/zh_hans/catalog_diff.json"
+    catalog_path = "/catalog/zh_hans/ZH_Hans_catalog.json"
+
+    # gzip 协商：显式 gzip 返回压缩表示且复用同目录 .gz 预压缩缓存
+    gz_catalog = _get(client, catalog_path, {"Accept-Encoding": "gzip"})
+    assert gz_catalog.status_code == 200
+    assert gz_catalog.headers["content-encoding"] == "gzip"
+    assert gz_catalog.headers["vary"] == "Accept-Encoding"
+    assert gz_catalog.headers["etag"] == first_summary["etag"]
+    assert [entry["topic_id"] for entry in gz_catalog.json()] == ["1001", "1002", "1003"]
+    gz_file = settings.exports_dir / "zh_hans" / "ZH_Hans_catalog.json.gz"
+    assert gz_file.is_file()
+    plain_catalog = _get(client, catalog_path)
+    gz_head = _head(client, catalog_path, {"Accept-Encoding": "gzip"})
+    assert gz_head.status_code == 200
+    assert gz_head.headers["content-encoding"] == "gzip"
+    assert int(gz_head.headers["content-length"]) < len(plain_catalog.content)
+    identity_head = _head(client, catalog_path)
+    assert "content-encoding" not in identity_head.headers
+    assert identity_head.headers["content-length"] == str(len(plain_catalog.content))
+    # q=0 不接受 gzip；* 通配可接受
+    rejected = _get(client, catalog_path, {"Accept-Encoding": "gzip;q=0, identity"})
+    assert "content-encoding" not in rejected.headers
+    wildcard = _get(client, catalog_path, {"Accept-Encoding": "*"})
+    assert wildcard.headers["content-encoding"] == "gzip"
+    assert [entry["topic_id"] for entry in wildcard.json()] == ["1001", "1002", "1003"]
+
+    gz_diff = _get(client, diff_path, {"Accept-Encoding": "gzip"})
+    assert gz_diff.headers["content-encoding"] == "gzip"
+    assert gz_diff.headers["etag"] == first_diff_etag
+    assert (settings.exports_dir / "zh_hans" / "catalog_diff.json.gz").is_file()
+    assert len(gz_diff.json()["added_or_updated"]["zh_hans"]) == 3
+
+    # 第二次发布：删 1001、改 1002、保留 1003、新增 1004
+    _write_catalog(
+        settings,
+        "local/main.json",
+        [
+            _entry("1002", "Game Two Patched", _btih(2)),
+            _entry("1003", "Game Three", _btih(3)),
+            _entry("1004", "Game Four", _btih(4)),
+        ],
+    )
+    second = _post(client, "/api/catalog/sync").json()
+    second_diff_etag = second["publish"]["languages"]["zh_hans"]["diff_etag"]
+    assert second_diff_etag != first_diff_etag
+
+    # 携带旧 diff ETag：命中保留的历史版本快照 → 只返回自该版本以来的增量
+    incremental = _get(client, diff_path, {"If-None-Match": first_diff_etag})
+    assert incremental.status_code == 200
+    assert incremental.headers["etag"] == second_diff_etag
+    payload = incremental.json()
+    assert payload["version"] == 1
+    assert payload["deleted_topic_ids"] == ["1001"]
+    entries = payload["added_or_updated"]["zh_hans"]
+    assert [entry["topic_id"] for entry in entries] == ["1002", "1004"]
+    assert entries[0]["title"] == "Game Two Patched"
+    assert len(incremental.content) < len(_get(client, diff_path).content)
+
+    # 增量同样支持 gzip
+    incremental_gz = _get(
+        client, diff_path, {"If-None-Match": first_diff_etag, "Accept-Encoding": "gzip"}
+    )
+    assert incremental_gz.status_code == 200
+    assert incremental_gz.headers["content-encoding"] == "gzip"
+    assert incremental_gz.headers["etag"] == second_diff_etag
+    assert incremental_gz.json() == payload
+    incremental_head = _head(client, diff_path, {"If-None-Match": first_diff_etag})
+    assert incremental_head.status_code == 200
+    assert int(incremental_head.headers["content-length"]) == len(incremental.content)
+
+    # 旧 ETag 已是历史后再次携带旧 ETag 仍可增量；无/未知 ETag 回落全量 diff
+    full = _get(client, diff_path, {"If-None-Match": '"unknown-etag"'})
+    assert full.status_code == 200
+    assert full.headers["etag"] == second_diff_etag
+    full_payload = full.json()
+    assert full_payload["deleted_topic_ids"] == ["1001"]
+    assert [entry["topic_id"] for entry in full_payload["added_or_updated"]["zh_hans"]] == [
+        "1002",
+        "1003",
+        "1004",
+    ]
+    # 携带当前 ETag → 304（即使同时接受 gzip）
+    up_to_date = _get(
+        client, diff_path, {"If-None-Match": second_diff_etag, "Accept-Encoding": "gzip"}
+    )
+    assert up_to_date.status_code == 304
+    assert up_to_date.headers["etag"] == second_diff_etag
+    assert up_to_date.content == b""
+
+    # 第三版发布后，前两版 ETag 均命中各自快照做增量
+    _write_catalog(
+        settings,
+        "local/main.json",
+        [
+            _entry("1002", "Game Two Patched", _btih(2)),
+            _entry("1004", "Game Four", _btih(4)),
+            _entry("1005", "Game Five", _btih(5)),
+        ],
+    )
+    third = _post(client, "/api/catalog/sync").json()
+    third_diff_etag = third["publish"]["languages"]["zh_hans"]["diff_etag"]
+    from_second = _get(client, diff_path, {"If-None-Match": second_diff_etag}).json()
+    assert from_second["deleted_topic_ids"] == ["1003"]
+    assert [entry["topic_id"] for entry in from_second["added_or_updated"]["zh_hans"]] == ["1005"]
+    from_first = _get(client, diff_path, {"If-None-Match": first_diff_etag}).json()
+    assert from_first["deleted_topic_ids"] == ["1001", "1003"]
+    assert [entry["topic_id"] for entry in from_first["added_or_updated"]["zh_hans"]] == [
+        "1002",
+        "1004",
+        "1005",
+    ]
+    assert third_diff_etag != second_diff_etag

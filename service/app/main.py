@@ -768,6 +768,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             token_route=token_route,
             method=request.method,
             headers=request.headers,
+            accept_encoding=request.headers.get("accept-encoding"),
         )
         if status_code == 304:
             return Response(status_code=304, headers=headers, media_type=None)

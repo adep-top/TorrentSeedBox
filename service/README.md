@@ -65,7 +65,7 @@ service/
 | `GET` | `/api/system/stats`、`/api/alerts...`、`/api/media/health` | 登录 | 系统统计与运行诊断 |
 | `GET/HEAD` | `/s/{token}`、`/s/{token}/{path...}` | 公开（可加密码） | 分享页与文件下载（支持 Range/206） |
 | `POST` | `/s/{token}/verify` | 公开 | 提交分享访问密码换取 Cookie |
-| `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开（可加令牌） | 目录整包与 `catalog_diff.json`（ETag/304） |
+| `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开（可加令牌） | 目录整包与 `catalog_diff.json`（ETag/304、gzip、按历史 ETag 增量） |
 | `WS` | `/api/ws` | 登录 | 每秒快照（`system` / `tasks` / `catalog` / `publish`） |
 
 ## 本地开发

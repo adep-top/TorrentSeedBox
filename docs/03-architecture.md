@@ -107,7 +107,7 @@
 
 1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；**分享页内下载链接一律用相对路径跟随当前访问地址**：经 `https://box.<域名>` 访问 → 链接解析回域名（IPv4，经 Hub 隧道转发）；经 `http://[IPv6]:18080` 直连访问 → 相对链接自然解析为 IPv6 直连。不再使用 `X-Adep-Direct-Base` 改写页面链接（2026-12-19 r20）；`direct_url` 仍由 Hub 按节点最新 IPv6 动态生成（API/直连入口展示），Service 不持久化它；`page_url` 是稳定的 `https://box.<域名>/s/{token}`。
 2. **默认文件下载走 IPv6 直连**：`GET http://[IPv6]:18080/s/{token}/{path}` 支持 `HEAD`、`Range`（206/416）、`If-Range`，响应头透传 `Accept-Ranges`、`Content-Length`、`Content-Range`、`Content-Disposition`；Service 按令牌/全局限速并统计流量，不经过阿里云。经 Hub 打开的分享页内下载链接为直连绝对地址；经直连 18080 打开的页面使用相对链接（避免写死已失效的 IPv6）。
-3. 目录源兼容经 Hub：`GET https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 与 `/catalog/zh_hans/catalog_diff.json`，透传 `ETag`、`Last-Modified`、`If-None-Match` → 304，不 gzip（首次整包 ~21.8 MB 约 48 s，304 后流量可忽略）；也可提供 IPv6 直连目录地址。
+3. 目录源兼容经 Hub：`GET https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 与 `/catalog/zh_hans/catalog_diff.json`，透传 `ETag`、`Last-Modified`、`If-None-Match` → 304，并支持 `Accept-Encoding: gzip`（静态文件用同目录 `.gz` 预压缩缓存，整包/diff 约 19.5 MB → 7.4 MB；304 后流量可忽略）；也可提供 IPv6 直连目录地址。Hub 公网出方向硬上限 3 Mbps（~0.4 MB/s），大包下载耗时主要受此约束。
 4. **Hub 大文件代理默认关闭**（`share.hub_proxy_enabled=false`）：Phase 0 实测阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），经云代理大文件不可用且产生流量成本；仅显式开启时供小文件/测试并独立限速。管理仍走 Hub。
 5. 带宽控制：Service 对 IPv6 直连分享按令牌/全局限速；BT TCP 中转独立限速（1024 kbps）与月预算（100 GB，见流程 4）；IP 直连流量不经过 Hub，不计入阿里云。
 
@@ -138,8 +138,9 @@
 - 文件名映射：`zh_hans → ZH_Hans_catalog.json`，`en → EN_catalog.json`，`ru → RU_catalog.json`，`es/fr/de/it → ES/FR/DE/IT_catalog.json`，`pt_br → PT_BR_catalog.json`；其他自定义语言 `{LANG}_catalog.json` 走 `CUSTOM` 槽位（回退 `ru`）。
 - 整包为 JSON 数组，字段与客户端 `Game::from_json` 对齐，原样透传上游值，不新增字段。
 - `topic_id` 唯一性：不同 infohash 撞号时后加入者用稳定前缀 `src{source_id}-{topic_id}` 并持久化映射。
-- diff 结构：`{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[全量...]}}`；`added_or_updated` 输出当前全量，墓碑记录历史已发布但当前不存在的 `topic_id`；diff 不含时间戳，内容未变时字节与 ETag 保持稳定。
-- ETag/304：整包与 diff 各自用发布字节 SHA-256 生成强 ETag，支持 `If-None-Match`→304、`HEAD`、`Last-Modified`、`Cache-Control: no-cache`；不 gzip。
+- diff 结构：`{"version":1,"deleted_topic_ids":[...],"added_or_updated":{"<langKey>":[...]}}`；全量 diff 的 `added_or_updated` 输出当前全量（含所有已发布语言 key），墓碑记录历史已发布但当前不存在的 `topic_id`；diff 不含时间戳，内容未变时字节与 ETag 保持稳定。
+- 增量 diff：客户端请求 diff 时携带历史 `If-None-Match`（客户端保存的 diff ETag），若该 ETag 命中 `catalog_releases` 中保留的历史版本快照（且当前发布与最新快照一致，非回滚等异常态），只返回相对该快照内容哈希有变化的条目（`added_or_updated` 仅请求语言 key 的变更/新增条目）与该快照中存在而当前已删除的 `deleted_topic_ids`；响应仍带当前已发布 diff ETag，客户端下次即可 304。无/未知/过旧 ETag 时回落全量 diff（并可使用 gzip）。
+- ETag/304：整包与 diff 各自用发布字节 SHA-256 生成强 ETag，支持 `If-None-Match`→304、`HEAD`、`Last-Modified`、`Cache-Control: no-cache`；gzip 与 identity 表示共用同一 ETag 并带 `Vary: Accept-Encoding`（按 `Accept-Encoding` 协商，`gzip;q=0` 视为不接受）。
 - 发布时机：聚合成功且导出内容哈希变化时自动原子替换（先写临时目录再 rename）；管理端可手动重建。
 - 访问控制：默认公开；可开启令牌前缀 `/c/{token}/{lang}/...`（默认关闭，公网暴露时开启并轮换）；`public_base_url` 默认 `https://box.<域名>`，也可展示 IPv6 直连 URL。
 
@@ -232,7 +233,7 @@ Hub 数据：
 | Hub 不可达/节点离线 | Agent 本地自治继续做种；重连按 revision 对账；页面标注 unreachable；管理操作排队或提示 |
 | 单节点单盘故障 | Volume 绑定节点；文档提示重要数据备份/快照；Phase 2 支持快照与迁移导出 |
 | 目录 JSON 体积大/上游不通 | 流式解析；本地缓存；失败保留旧数据；**Phase 0 实测 GitHub raw 及常见镜像不可用/极慢**，已配置 Gitea 镜像 `a/switch-game-collection` 为主源，并保留 `local_file`/多上游与主备切换 |
-| 客户端增量更新断链 | diff 全量 + 删除墓碑；ETag 未变 304 |
+| 客户端增量更新断链 | 客户端旧 ETag 命中历史版本快照时返回增量；未知/过旧 ETag 回落全量 diff + 删除墓碑；ETag 未变 304；gzip 将大包流量降约 2.6 倍 |
 | 导出 `topic_id` 冲突 | 稳定来源前缀并持久化 |
 | 冷门种子无元数据/无 peer | 展示状态与 peer 数；支持手动 tracker；可取消 |
 | 磁盘写满 | 50GB 阈值暂停新任务并提示；不自动删数据 |
