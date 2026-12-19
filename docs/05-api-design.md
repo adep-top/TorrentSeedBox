@@ -257,3 +257,11 @@ WebSocket 消息示例：
 - Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（**实验项，默认 `false`**；16881 已从默认 compose/1a/1c 移除，仅保留默认关闭的实验开关，不属 Phase 1 验收）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）。2026-12-19 审查结论：该中转缺少对等发现机制且固定单端口，无法作为 IPv4-only 用户的入站兜底；IPv4-only 用户接受仅出站做种。
 - 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。IPv4-only 用户无 HTTP 分享兜底。
 - 分享直连限速：IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` / 单令牌限速自行控制；Hub 仅统计上报的流量。
+
+## 五、运维增强接口（2026-12-19 r25/r26）
+
+- `POST /api/tasks` 新增可选字段：`priority`（0/1/2 或 low/normal/high）、`variant_id`（与 `game_id` 搭配，选择复古 schema v2 变体）、`selected_file`（种子内相对路径，用于 romset 单文件下载）；`PATCH /api/tasks/{id}` 新增 `priority`。任务对象新增 `priority`、`auto_paused_reason`（`seed_slot` / `seed_lifecycle` / `low_space` / `slow_metadata` / `download_slot`）、`selected_file`、`selection_applied`、`seeding_since`。
+- 系统与告警：`GET /api/system/stats` 增加 `min_free_space_gb`、`low_space`；`GET /api/system/alerts?limit=` 返回开关、Webhook 是否配置（不返回 URL）、活跃告警与最近事件；`POST /api/system/alerts/check` 立即评估并发送；`GET /api/system/media-health` 返回图片代理缓存与各主机冷却状态。
+- 发布版本化：`GET /api/publish/releases?lang=&limit=` 返回版本列表（`added_count`/`updated_count`/`deleted_count`、`active` 标记）；`POST /api/publish/releases/{release_id}/rollback` 回滚并返回最新发布状态。
+- 新增可热生效设置：`bt.slow_skip_hours`、`bt.seed_ratio_limit`、`bt.seed_time_limit_hours`、`publish.keep_releases`、`alert.enabled`、`alert.cooldown_minutes`。
+- `/healthz` 新增 `build: { ref, commit, time }`（来自镜像构建参数 `BUILD_REF`/`BUILD_COMMIT`/`BUILD_TIME`）。
