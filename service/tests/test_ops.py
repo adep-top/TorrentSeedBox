@@ -356,6 +356,10 @@ def test_publish_release_versioning_diff_and_rollback(client: TestClient, settin
     assert releases[0]["added_count"] == 2 and releases[0]["item_count"] == 2
     first_id = releases[0]["id"]
     first_sha = releases[0]["sha256"]
+    # 内容未变化重复重建不会产生重复版本
+    assert client.post("/api/publish/rebuild", headers=rebuild_headers).status_code == 200
+    again = client.get("/api/publish/releases", headers=sign_headers(path="/api/publish/releases")).json()["items"]
+    assert len(again) == 1
 
     # 第二轮：A 更新、B 删除、C 新增
     write_doc([entry("100", "Game A v2", 1), entry("102", "Game C", 3)])

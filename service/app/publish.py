@@ -592,7 +592,16 @@ class PublishService:
                         lang = plan["lang"]
                         existing = plan["existing"]
                         info = results.get(lang)
-                        if not info or not info.get("changed"):
+                        if not info:
+                            continue
+                        existing_release = conn.execute(
+                            "SELECT id FROM catalog_releases WHERE lang = ? ORDER BY id DESC LIMIT 1",
+                            (lang,),
+                        ).fetchone()
+                        # 内容未变化不重复生成版本；但首次升级（尚无任何历史版本）时把当前发布物补录为首个版本
+                        if not info.get("changed") and existing_release is not None:
+                            continue
+                        if not plan["catalog_file"].is_file():
                             continue
                         prev_map: dict[str, str] = {}
                         prev_row = conn.execute(
