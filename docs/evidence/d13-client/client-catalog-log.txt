@@ -1,0 +1,34 @@
+# Run 1: fresh client (empty data dir) -> automatic initial FULL catalog update
+main: initially loaded g_games count=0 (path=./data/switch_games_zh_hans.json)
+catalog_updater: catalog is empty, running initial full update
+catalog_updater: starting full catalog download from https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json
+catalog_updater: trying full catalog download from: https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json
+HttpClient: downloadToFileEx succeeded for https://box.adep.top/catalog/zh_hans/ZH_Hans_catalog.json bytes=19518624 etag="a2b5070d456ecc1d691605f693beaba1c457e0f0e7fdc42c17551a0d2b6d607c"
+GameData: SAX parsed from string, count=7387
+catalog_updater: parsed 7387 games from stream
+catalog_updater: updating new_release.json from https://fastly.jsdelivr.net/gh/Langegen/switch-game-collection@main/new_release.json
+catalog_updater: successfully updated new_release.json (1636 bytes)
+catalog_updater: port_recipes.json not updated from https://fastly.jsdelivr.net/gh/Langegen/switch-game-collection@main/port_recipes.json, status=403
+catalog_updater: port_recipes.json not updated from https://cdn.jsdelivr.net/gh/Langegen/switch-game-collection@main/port_recipes.json, status=404
+catalog_updater: port_recipes.json not updated from https://raw.githubusercontent.com/Langegen/switch-game-collection/refs/heads/main/port_recipes.json, status=0
+catalog_updater: port_recipes.json not updated from https://gitlab.com/i3sey/catalog-data/-/raw/main/port_recipes.json, status=404
+catalog_updater: port_recipes.json not updated from https://gitverse.ru/api/repos/i3sey/catalog-data/raw/branch/main/port_recipes.json, status=429
+
+# Run 2: diff due (last_catalog_diff_time=0) -> DIFF update applied
+main: initially loaded g_games count=7387 (path=./data/switch_games_zh_hans.json)
+catalog_updater: scheduled 4h diff update is due
+catalog_updater: starting diff update from https://box.adep.top/catalog/zh_hans/catalog_diff.json for lang zh_hans
+catalog_updater: trying diff download from: https://box.adep.top/catalog/zh_hans/catalog_diff.json
+HttpClient: downloadToFileEx succeeded for https://box.adep.top/catalog/zh_hans/catalog_diff.json bytes=19518692 etag="db0f962bef53174391f04f776786ee5d20458dcd9d5b49503c21bef05db82688"
+catalog_updater: applied diff successfully: added=0 updated=7387 deleted=0
+catalog_updater: new_release.json cache is already fresh
+
+# Run 3: diff due again with saved diff ETag -> 304 Not Modified
+main: initially loaded g_games count=7387 (path=./data/switch_games_zh_hans.json)
+catalog_updater: scheduled 4h diff update is due
+catalog_updater: starting diff update from https://box.adep.top/catalog/zh_hans/catalog_diff.json for lang zh_hans
+catalog_updater: checking diff with ETag: "db0f962bef53174391f04f776786ee5d20458dcd9d5b49503c21bef05db82688"
+catalog_updater: trying diff download from: https://box.adep.top/catalog/zh_hans/catalog_diff.json
+HttpClient: downloadToFileEx 304 Not Modified for https://box.adep.top/catalog/zh_hans/catalog_diff.json
+catalog_updater: diff HTTP 304 Not Modified - catalog is already up to date
+catalog_updater: new_release.json cache is already fresh
