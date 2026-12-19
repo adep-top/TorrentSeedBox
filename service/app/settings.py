@@ -137,4 +137,8 @@ class SettingsService:
                 rebalancer = getattr(self.tasks, "rebalance_seeds", None)
                 if callable(rebalancer):
                     rebalancer()
+            if "bt.max_active_downloads" in updates and self.tasks is not None:
+                rebalancer = getattr(self.tasks, "rebalance_downloads", None)
+                if callable(rebalancer):
+                    rebalancer()
         return {"settings": new_values}

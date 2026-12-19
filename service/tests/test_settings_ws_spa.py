@@ -92,7 +92,7 @@ def test_settings_get_update_validation_and_global_limits(
 
 
 def test_settings_disk_threshold_active_limit_and_share_defaults(
-    client: TestClient, settings: Settings
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
 ) -> None:
     # 磁盘阈值：设置极大阈值后新任务 507；已存在任务去重仍允许
     assert _put(client, "/api/settings", {"bt.min_free_space_gb": 1000000}).status_code == 200
@@ -109,15 +109,25 @@ def test_settings_disk_threshold_active_limit_and_share_defaults(
     assert task_without_seed.json()["task"]["seeding"] is False
     assert _put(client, "/api/settings", {"bt.seed_after_download": True}).status_code == 200
 
-    # 并发下载上限：达到上限后新 btih 409，重复 btih 仍返回 duplicate:true
+    # 并发下载上限：达到上限后新 btih 不再 409，而是入队等待（queued，引擎暂停）；
+    # 重复 btih 仍返回 duplicate:true；调高上限后队列按顺序自动恢复
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 1}).status_code == 200
     duplicate = _post(client, "/api/tasks", {"magnet": _magnet(2)})
     assert duplicate.status_code == 200
     assert duplicate.json()["duplicate"] is True
-    blocked_active = _post(client, "/api/tasks", {"magnet": _magnet(3)})
-    assert blocked_active.status_code == 409
-    assert blocked_active.json()["error"]["code"] == "TSB_MAX_ACTIVE_DOWNLOADS"
+    queued_active = _post(client, "/api/tasks", {"magnet": _magnet(3)})
+    assert queued_active.status_code == 201
+    queued_task = queued_active.json()["task"]
+    assert queued_task["state"] == "queued"
+    assert queued_task["queue_position"] == 1
+    assert queued_task["auto_paused"] is False
+    assert queued_task["started_at"] is None
+    assert engine.status(_btih(3)).state == "paused"
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 3}).status_code == 200
+    items = {item["btih"]: item for item in _get(client, "/api/tasks").json()["items"]}
+    assert items[_btih(3)]["state"] in ("fetching_metadata", "downloading")
+    assert items[_btih(3)]["queue_position"] is None
+    assert engine.status(_btih(3)).state != "paused"
 
     # share.default_expire_days 作为未传 expires_in_days 时的默认有效期
     assert _put(client, "/api/settings", {"share.default_expire_days": 7}).status_code == 200

@@ -119,6 +119,6 @@ export function taskStateType(state) {
   if (state === 'seeding') return 'success'
   if (state === 'error') return 'error'
   if (state === 'downloading' || state === 'fetching_metadata') return 'info'
-  if (state === 'paused') return 'warning'
+  if (state === 'paused' || state === 'queued') return 'warning'
   return 'default'
 }

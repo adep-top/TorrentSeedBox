@@ -160,9 +160,11 @@ queued ──▶ fetching_metadata ──▶ downloading ──▶ seeding
    └────────▶ checking ◀──────────── paused ◀────────┘
                   │                   │
                   ▼                   ▼
-               seeding             (resume) ──▶ downloading / seeding
+               seeding             (resume) ──▶ downloading / seeding（下载槽位满时回到 queued 排队）
   任意状态 ──▶ error（带原因）   删除 ──▶ 移除记录（可选删数据）
 ```
+
+- **下载排队（2026-12-19 r16）**：`queued` 也是「等待活跃下载槽位」的持久状态：`bt.max_active_downloads` 已满时新建/手工恢复的任务以 `queued` 落库并在引擎中暂停，不报 409；槽位释放（暂停/删除/下载完成进入做种/调高上限）时由 `_rebalance_downloads` 按 `added_at, id` 顺序恢复；调低上限时较新的活跃下载自动暂停入队。导入已有数据做种（`notes=import:*`）不占下载槽位。重启后 `queued` 仍以暂停态恢复到引擎，再按上限决定是否出队。
 
 - 映射 libtorrent 状态：`checking_files / downloading_metadata / downloading / finished / seeding / paused / queued` 归一化；`finished` 仅瞬时态。
 

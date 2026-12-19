@@ -196,13 +196,13 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/tasks` | 任务列表实时快照（状态、进度、速率、已上传、分享率、peers、seeds、大小、保存路径、分享摘要、`auto_paused` 等待做种槽位标记） |
-| POST | `/api/tasks` | `{game_id}` 或 `{magnet, title?}` 创建；重复 infohash 返回已有任务并标记 `duplicate: true` |
+| GET | `/api/tasks` | 任务列表实时快照（状态、进度、速率、已上传、分享率、peers、seeds、大小、保存路径、分享摘要、`auto_paused` 等待做种槽位标记、下载排队任务的 `queue_position`（1 起始，其他状态为 `null`）） |
+| POST | `/api/tasks` | `{game_id}` 或 `{magnet, title?}` 创建；重复 infohash 返回已有任务并标记 `duplicate: true`；活跃下载已达 `bt.max_active_downloads` 时不再 409，而是创建并进入下载队列（201，`task.state=queued`、`queue_position` 为排队位次，引擎暂停，槽位释放后按加入顺序自动恢复）；仅磁盘阈值 507 `TSB_LOW_DISK_SPACE` 仍拒绝 |
 | GET | `/api/tasks/{id}` | 详情（`task.files` 元数据文件列表：元数据就绪后返回，libtorrent 2.1 索引 API 并过滤 `.pad` 填充文件；S2 起关联 `game_id` 任务） |
-| POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验；做种上限已满时恢复已完成任务 409 `TSB_MAX_ACTIVE_SEEDS`；暂停/恢复会触发做种槽位重排 |
+| POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验；做种上限已满时恢复已完成任务 409 `TSB_MAX_ACTIVE_SEEDS`；下载任务的活跃下载槽位已满时恢复不报错而进入 `queued` 下载队列；暂停 / 删除 / 下载完成 / 修改并发上限都会触发下载与做种槽位重排（自动恢复排队任务） |
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
 | DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |
-| POST | `/api/tasks/import` | 导入 `data/` 下已有数据做种（r14 已实现）：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 相对数据根且须为 `data/` 下非空目录（越界/空目录/不存在 400 `TSB_IMPORT_PATH_INVALID`）；`magnet` 与 `game_id` 二选一，二者皆缺时要求目录名为 40 位 hex/32 位 base32 infohash 并据此匹配目录库 `games.btih`（未匹配用最小 btih magnet）；默认全量哈希校验本地数据后做种，`seed_mode=true` 跳过校验直接做种；重复 btih 返回已有任务 `duplicate:true`（200）；`notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`）；受磁盘阈值 507 与活跃下载上限 409 约束 |
+| POST | `/api/tasks/import` | 导入 `data/` 下已有数据做种（r14 已实现）：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 相对数据根且须为 `data/` 下非空目录（越界/空目录/不存在 400 `TSB_IMPORT_PATH_INVALID`）；`magnet` 与 `game_id` 二选一，二者皆缺时要求目录名为 40 位 hex/32 位 base32 infohash 并据此匹配目录库 `games.btih`（未匹配用最小 btih magnet）；默认全量哈希校验本地数据后做种，`seed_mode=true` 跳过校验直接做种；重复 btih 返回已有任务 `duplicate:true`（200）；`notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`）；受磁盘阈值 507 约束；导入做种任务（`notes=import:*`）不占用下载并发槽位 |
 
 ### 分享
 
@@ -227,7 +227,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/system/stats` | 全局速率、累计上传、任务计数、磁盘剩余、监听端口与连接状态、IP 发布状态 |
-| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复做种任务）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
+| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复下载/做种任务，超出部分自动排队）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
 | GET | `/healthz` | 存活与引擎就绪（公开，仅返回最小信息） |
 | WS | `/api/ws` | 已实现：须经 Hub 网关签名头鉴权（未授权关闭 1008）；每 1 秒推送 `{type:"snapshot",ts,system,tasks,catalog:{meta,sources}}`；经 Hub 网关 WebSocket 升级与隧道承载 |
 

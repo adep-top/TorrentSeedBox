@@ -92,6 +92,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 _KICK_FIRST_DELAY = 2.5      # 首次补发延迟（等会话的 DHT 启动完成，过早调用会被忽略）
 _KICK_METADATA_INTERVAL = 15.0  # 尚未拿到元数据时的补发间隔
 _KICK_STALLED_INTERVAL = 30.0   # 已拿元数据但无 peer 且未完成时的补发间隔
+_KICK_RESUME_DELAY = 0.5        # 从暂停/下载队列恢复后的首次补发延迟
 
 _DHT_BOOTSTRAP_NODES = ",".join(
     [
@@ -444,6 +445,10 @@ class LibtorrentEngine:
                     self._set_flag(handle, "auto_managed", "paused")
             except Exception:
                 self._set_flag(handle, "auto_managed", "paused")
+            # 从暂停/下载队列恢复的任务尽快补发一次 DHT announce（暂停期间 kicker 不理会）。
+            kick_state = getattr(self, "_kick_state", None)
+            if kick_state is not None:
+                kick_state[btih] = time.monotonic() + _KICK_RESUME_DELAY
 
     def recheck(self, btih: str) -> None:
         with self._lock:

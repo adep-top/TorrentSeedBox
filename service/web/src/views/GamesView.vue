@@ -298,7 +298,13 @@ async function addTask(game) {
   try {
     const result = await apiPost('/api/tasks', { game_id: game.id })
     const task = result.task
-    message.success(result.duplicate ? `任务已存在（#${task.id}）` : `已加入任务 #${task.id}`)
+    if (result.duplicate) {
+      message.success(`任务已存在（#${task.id}）`)
+    } else if (task.state === 'queued') {
+      message.success(`活跃下载已满，已加入排队 #${task.id}${task.queue_position ? `（第 ${task.queue_position} 位）` : ''}`)
+    } else {
+      message.success(`已加入任务 #${task.id}`)
+    }
     game.has_task = true
     game.task_id = task.id
     game.task_state = task.state

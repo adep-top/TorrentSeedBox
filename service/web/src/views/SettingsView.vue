@@ -30,7 +30,7 @@
           <n-switch v-model:value="form.seedAfter" />
         </div>
         <div class="form-row">
-          <span class="form-label">最大活跃下载任务数（0 = 不限）</span>
+          <span class="form-label">最大活跃下载任务数（0 = 不限，超出自动排队等待）</span>
           <n-input-number v-model:value="form.maxActiveDownloads" :min="0" :max="1000" :show-button="false" />
         </div>
         <div class="form-row">
@@ -58,7 +58,7 @@
       </div>
       <div class="actions-row" style="margin-top: 14px">
         <n-button type="primary" :loading="saving" @click="save">保存设置</n-button>
-        <span class="muted">限速与做种并发上限会立即应用到当前会话/任务槽位；做种开关与磁盘阈值对后续新任务生效；监听端口等需在部署配置中修改。</span>
+        <span class="muted">限速与下载/做种并发上限会立即应用到当前会话/任务槽位（调低时较新任务自动暂停排队，槽位释放或调高后按加入顺序恢复）；做种开关与磁盘阈值对后续新任务生效；监听端口等需在部署配置中修改。</span>
       </div>
     </div>
   </div>

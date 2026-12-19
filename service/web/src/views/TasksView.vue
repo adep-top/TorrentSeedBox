@@ -30,7 +30,10 @@
       </div>
       <div class="stat-card">
         <div class="stat-value">{{ tasks.length }}</div>
-        <div class="stat-label">任务总数 · 做种 {{ system.task_counts && system.task_counts.seeding ? system.task_counts.seeding : 0 }}</div>
+        <div class="stat-label">
+          任务总数 · 做种 {{ system.task_counts && system.task_counts.seeding ? system.task_counts.seeding : 0 }}
+          <template v-if="system.task_counts && system.task_counts.queued"> · 排队 {{ system.task_counts.queued }}</template>
+        </div>
       </div>
     </div>
 
@@ -62,6 +65,9 @@
         <div class="tag-row">
           <n-tag :type="taskStateType(task.state)" size="small" :bordered="false">
             {{ TASK_STATE_LABELS[task.state] || task.state }}
+          </n-tag>
+          <n-tag v-if="task.state === 'queued'" type="warning" size="small" :bordered="false">
+            等待下载槽位{{ task.queue_position ? ` #${task.queue_position}` : '' }}
           </n-tag>
           <n-tag v-if="task.auto_paused" type="warning" size="small" :bordered="false">
             等待做种槽位
@@ -97,7 +103,8 @@
       </div>
       <div v-if="task.error" class="error-text" style="margin-top: 6px">{{ task.error }}</div>
       <div class="actions-row">
-        <n-button v-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
+        <n-button v-if="task.state === 'queued'" size="small" secondary @click="action(task, 'pause')">取消排队</n-button>
+        <n-button v-else-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
         <n-button v-else size="small" secondary @click="action(task, 'pause')">暂停</n-button>
         <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
         <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
@@ -299,7 +306,13 @@ async function addMagnet() {
     if (title.value.trim()) body.title = title.value.trim()
     const result = await apiPost('/api/tasks', body)
     const task = result.task
-    message.success(result.duplicate ? `任务已存在（#${task.id}）` : `任务已创建（#${task.id}）`)
+    if (result.duplicate) {
+      message.success(`任务已存在（#${task.id}）`)
+    } else if (task.state === 'queued') {
+      message.success(`活跃下载已满，已加入排队（#${task.id}${task.queue_position ? `，第 ${task.queue_position} 位` : ''}）`)
+    } else {
+      message.success(`任务已创建（#${task.id}）`)
+    }
     magnet.value = ''
     title.value = ''
     await load()
