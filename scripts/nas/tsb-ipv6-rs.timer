@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic IPv6 RS on NAS wired port (keep SLAAC prefix fresh)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=120s
+AccuracySec=5s
+Unit=tsb-ipv6-rs.service
+
+[Install]
+WantedBy=timers.target

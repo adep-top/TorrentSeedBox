@@ -1,0 +1,8 @@
+[Unit]
+Description=TorrentSeedBox NAS IPv6 Router Solicitation (refresh RA / prefix)
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tsb-ipv6-rs.py
