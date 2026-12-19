@@ -27,6 +27,20 @@ _TITLE_MAX = 512
 _LIMIT_MAX = 10 * 1024 * 1024 * 1024
 
 
+def parse_btih_token(raw: str) -> str | None:
+    """解析 40 位 hex 或 32 位 base32 infohash 为 40 位小写 hex。"""
+    if not isinstance(raw, str):
+        return None
+    if len(raw) == 40 and _HEX40.match(raw):
+        return raw.lower()
+    if len(raw) == 32 and _BASE32.match(raw):
+        try:
+            return base64.b32decode(raw.upper()).hex()
+        except (binascii.Error, ValueError):
+            return None
+    return None
+
+
 def parse_btih(magnet: str) -> str | None:
     """从 magnet 提取并规范化 40 位小写 hex btih（支持 32 位 base32）。"""
     if not isinstance(magnet, str):
@@ -37,15 +51,7 @@ def parse_btih(magnet: str) -> str | None:
     match = _MAGNET_BTIH.search(trimmed)
     if match is None:
         return None
-    raw = match.group(1)
-    if len(raw) == 40 and _HEX40.match(raw):
-        return raw.lower()
-    if len(raw) == 32 and _BASE32.match(raw):
-        try:
-            return base64.b32decode(raw.upper()).hex()
-        except (binascii.Error, ValueError):
-            return None
-    return None
+    return parse_btih_token(match.group(1))
 
 
 def _now() -> int:
@@ -290,7 +296,9 @@ class TaskService:
 
     # —— 生命周期 ——
 
-    def _add_to_engine(self, row: Mapping[str, Any], *, paused: bool) -> None:
+    def _add_to_engine(
+        self, row: Mapping[str, Any], *, paused: bool, seed_mode: bool = False
+    ) -> None:
         directory = self.save_dir(row)
         directory.mkdir(parents=True, exist_ok=True)
         try:
@@ -301,11 +309,82 @@ class TaskService:
                 paused=paused,
                 download_limit=int(row["download_limit"] or 0),
                 upload_limit=int(row["upload_limit"] or 0),
+                seed_mode=seed_mode,
             )
         except EngineError as cause:
             raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
         except Exception as cause:  # 防御性：libtorrent 绑定异常
             raise ApiError(503, "TSB_ENGINE_ERROR", f"引擎操作失败：{cause}") from cause
+
+    def _check_new_task_limits(self, conn: sqlite3.Connection) -> None:
+        min_free_gb = read_setting(conn, "bt.min_free_space_gb")
+        try:
+            min_free_gb = int(min_free_gb) if min_free_gb is not None else 50
+        except (TypeError, ValueError):
+            min_free_gb = 50
+        if min_free_gb > 0:
+            usage = shutil.disk_usage(self.settings.data_root)
+            if usage.free < min_free_gb * 1024**3:
+                raise ApiError(
+                    507,
+                    "TSB_LOW_DISK_SPACE",
+                    f"数据卷剩余空间低于阈值（需 {min_free_gb} GB），已暂停新任务",
+                )
+        max_active = read_setting(conn, "bt.max_active_downloads")
+        try:
+            max_active = int(max_active) if max_active is not None else 3
+        except (TypeError, ValueError):
+            max_active = 3
+        if max_active > 0:
+            active_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks WHERE state IN "
+                "('queued', 'fetching_metadata', 'downloading', 'checking')"
+            ).fetchone()
+            if int(active_row["c"] or 0) >= max_active:
+                raise ApiError(
+                    409,
+                    "TSB_MAX_ACTIVE_DOWNLOADS",
+                    f"活跃下载任务已达上限（{max_active}），请先暂停或等待完成",
+                )
+
+    def _resolve_import_dir(self, raw_path: Any) -> tuple[Path, str]:
+        """导入目录解析：须为 data/ 下已存在且含数据文件的目录；返回 (绝对路径, 相对数据根 save_path)。"""
+        if not isinstance(raw_path, str) or raw_path.strip() == "":
+            raise ApiError(400, "TSB_INVALID_REQUEST", "path 须为非空字符串")
+        text = raw_path.strip()
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = self.settings.data_root / candidate
+        resolved = candidate.resolve(strict=False)
+        data_dir = self.settings.data_dir.resolve()
+        if resolved == data_dir or data_dir not in resolved.parents:
+            raise ApiError(
+                400,
+                "TSB_IMPORT_PATH_INVALID",
+                f"导入目录须为数据目录 data/ 下的子目录（path={text}）",
+            )
+        if not resolved.is_dir():
+            raise ApiError(
+                400,
+                "TSB_IMPORT_PATH_INVALID",
+                f"导入目录不存在或不是目录（path={text}）",
+            )
+        has_data_file = False
+        for item in resolved.rglob("*"):
+            name = item.name
+            if name == ".DS_Store" or name.startswith("._"):
+                continue
+            if item.is_file() and not item.is_symlink():
+                has_data_file = True
+                break
+        if not has_data_file:
+            raise ApiError(
+                400,
+                "TSB_IMPORT_PATH_INVALID",
+                f"导入目录为空（未发现已有数据文件）：{text}",
+            )
+        relative = resolved.relative_to(self.settings.data_root.resolve()).as_posix()
+        return resolved, relative
 
     def create_task(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         game_id = payload.get("game_id")
@@ -346,35 +425,7 @@ class TaskService:
                 fresh, snapshot = self._sync_and_rebalance(conn, existing)
                 return self._view(conn, fresh, snapshot), True
 
-            min_free_gb = read_setting(conn, "bt.min_free_space_gb")
-            try:
-                min_free_gb = int(min_free_gb) if min_free_gb is not None else 50
-            except (TypeError, ValueError):
-                min_free_gb = 50
-            if min_free_gb > 0:
-                usage = shutil.disk_usage(self.settings.data_root)
-                if usage.free < min_free_gb * 1024**3:
-                    raise ApiError(
-                        507,
-                        "TSB_LOW_DISK_SPACE",
-                        f"数据卷剩余空间低于阈值（需 {min_free_gb} GB），已暂停新任务",
-                    )
-            max_active = read_setting(conn, "bt.max_active_downloads")
-            try:
-                max_active = int(max_active) if max_active is not None else 3
-            except (TypeError, ValueError):
-                max_active = 3
-            if max_active > 0:
-                active_row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM tasks WHERE state IN "
-                    "('queued', 'fetching_metadata', 'downloading', 'checking')"
-                ).fetchone()
-                if int(active_row["c"] or 0) >= max_active:
-                    raise ApiError(
-                        409,
-                        "TSB_MAX_ACTIVE_DOWNLOADS",
-                        f"活跃下载任务已达上限（{max_active}），请先暂停或等待完成",
-                    )
+            self._check_new_task_limits(conn)
 
             now = _now()
             seeding = 1 if read_setting(conn, "bt.seed_after_download") else 0
@@ -400,6 +451,108 @@ class TaskService:
             snapshot = self._sync_row(conn, row)
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
             return self._view(conn, row, snapshot), False
+        finally:
+            conn.close()
+
+    def import_task(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """导入 data/ 下已有数据做种：`{path, magnet? | game_id?, title?, seed_mode?}`。
+
+        - `path` 为数据根相对路径（须位于 `data/` 下，非空目录）；
+        - 未给 `magnet`/`game_id` 时，按目录名（40 位 hex / 32 位 base32 infohash）推断 btih，
+          并尝试匹配目录库 `games` 取 magnet/标题/topic；
+        - 默认先做全量哈希校验（libtorrent 校验本地数据后进入 seeding）；
+          `seed_mode=true` 跳过校验直接做种；
+        - 重复 btih 按既有任务返回 `duplicate: true`；导入记录 `notes=import:<path>`。
+        """
+        game_id = payload.get("game_id")
+        magnet_input = payload.get("magnet")
+        title_input = payload.get("title")
+        seed_mode_input = payload.get("seed_mode", False)
+        if game_id is not None and magnet_input not in (None, ""):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 与 magnet 只能提供一个")
+        if title_input is not None and not isinstance(title_input, str):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "title 须为字符串")
+        if seed_mode_input is not None and not isinstance(seed_mode_input, bool):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "seed_mode 须为布尔值")
+        seed_mode = bool(seed_mode_input)
+        directory, relative = self._resolve_import_dir(payload.get("path"))
+
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            topic_id: str | None = None
+            title = (title_input or "").strip()[:_TITLE_MAX]
+            magnet_raw = ""
+            if game_id is not None:
+                if not isinstance(game_id, int) or isinstance(game_id, bool):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", "game_id 须为整数")
+                game = conn.execute(
+                    "SELECT id, topic_id, title, magnet FROM games WHERE id = ?", (game_id,)
+                ).fetchone()
+                if game is None:
+                    raise ApiError(404, "TSB_GAME_NOT_FOUND", "游戏不存在")
+                magnet_raw = str(game["magnet"] or "").strip()
+                topic_id = str(game["topic_id"]) if game["topic_id"] is not None else None
+                title = title or str(game["title"] or "").strip()[:_TITLE_MAX]
+            elif magnet_input:
+                magnet_raw = str(magnet_input).strip()
+            else:
+                inferred = parse_btih_token(directory.name)
+                if inferred is None:
+                    raise ApiError(
+                        400,
+                        "TSB_INVALID_REQUEST",
+                        "未提供 magnet/game_id，且导入目录名不是 infohash（40 位 hex 或 32 位 base32）",
+                    )
+                game = conn.execute(
+                    "SELECT id, topic_id, title, magnet FROM games "
+                    "WHERE btih = ? AND magnet IS NOT NULL AND magnet != '' LIMIT 1",
+                    (inferred,),
+                ).fetchone()
+                if game is not None:
+                    magnet_raw = str(game["magnet"] or "").strip()
+                    topic_id = str(game["topic_id"]) if game["topic_id"] is not None else None
+                    title = title or str(game["title"] or "").strip()[:_TITLE_MAX]
+                    if not magnet_raw:
+                        magnet_raw = f"magnet:?xt=urn:btih:{inferred}"
+                else:
+                    magnet_raw = f"magnet:?xt=urn:btih:{inferred}"
+            btih = parse_btih(magnet_raw)
+            if btih is None:
+                raise ApiError(400, "TSB_INVALID_MAGNET", "磁力链接非法或缺少 btih")
+
+            existing = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            if existing is not None:
+                fresh, snapshot = self._sync_and_rebalance(conn, existing)
+                return self._view(conn, fresh, snapshot), True
+
+            self._check_new_task_limits(conn)
+
+            now = _now()
+            seeding = 1 if read_setting(conn, "bt.seed_after_download") else 0
+            notes = f"import:{relative}" + (" (seed_mode)" if seed_mode else "")
+            conn.execute(
+                "INSERT INTO tasks (btih, topic_id, title, magnet, save_path, state, wanted, seeding, "
+                "added_at, updated_at, share_enabled, notes) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, 0, ?)",
+                (btih, topic_id, title or btih, magnet_raw, relative, seeding, now, now, notes),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            try:
+                self._add_to_engine(row, paused=False, seed_mode=seed_mode)
+            except ApiError as exc:
+                conn.execute(
+                    "UPDATE tasks SET state = 'error', error = ?, updated_at = ? WHERE id = ?",
+                    (exc.message, _now(), row["id"]),
+                )
+                raise
+            conn.execute(
+                "UPDATE tasks SET started_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
+            return self._view(conn, fresh, snapshot), False
         finally:
             conn.close()
 

@@ -153,7 +153,7 @@
 | topic_id | TEXT NULL | 关联目录条目（直接磁力创建为空） |
 | title | TEXT | 任务名（元数据就绪后用种子名，否则目录标题） |
 | magnet | TEXT | 原始磁力 |
-| save_path | TEXT | 相对数据根目录路径（默认 `data/<btih>/`，实际数据目录 `<data-root>/data/<btih>/`） |
+| save_path | TEXT | 相对数据根目录路径（默认 `data/<btih>/`，实际数据目录 `<data-root>/data/<btih>/`；导入任务为 `data/` 下已有子目录如 `data/imports/<name>/`） |
 | state | TEXT | `queued / fetching_metadata / downloading / seeding / paused / checking / error` |
 | wanted / seeding | INTEGER | 1 下载+做种 / 0 仅做种；是否允许做种 |
 | auto_paused | INTEGER | 迁移 004 新增：因 `bt.max_active_seeds` 做种槽位已满被自动暂停时为 1（等待槽位，可在释放后自动恢复）；用户手工暂停为 0 |
@@ -163,7 +163,7 @@
 | error | TEXT | 错误信息 |
 | added_at / started_at / completed_at / updated_at | INTEGER | 时间戳 |
 | share_enabled | INTEGER | 是否有有效分享链接 |
-| notes | TEXT | 备注（如导入来源） |
+| notes | TEXT | 备注（导入来源：`import:<save_path>`，`seed_mode` 时追加 ` (seed_mode)`） |
 
 - 同一 `btih` 只允许一条未删除任务；实时速率/进度存内存快照，约 15 秒回写一次。
 

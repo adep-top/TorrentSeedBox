@@ -347,7 +347,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 4. Service Bridge（项目 DB、realtime、secrets、日志、`service.invoke`）、指标面板与告警。
 5. 计费/配额（节点资源、卷、中转流量限速与预算）、独立 `adep-hub-relay` 包。
 6. 镜像分发增强：跨节点 save/load 或外部/自建 registry、rootless BuildKit/独立 buildkitd、构建出网白名单。
-7. 导入已有数据做种完整实现；分享限速/密码/并发增强；安全加固（按 Service 生成/轮换密钥、审计、隔离选项）。
+7. 导入已有数据做种增强（批量目录扫描/导入进度；单任务 `POST /api/tasks/import` 已在 Phase 1 后段 r14 实现）；分享限速/密码/并发增强；安全加固（按 Service 生成/轮换密钥、审计、隔离选项）。
 
 ### Phase 3：平台化与生态
 

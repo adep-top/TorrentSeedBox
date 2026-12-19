@@ -306,3 +306,170 @@ def test_landing_page_has_minimal_app_ui(client: TestClient) -> None:
     assert 'id="shares"' in response.text
     assert "/api/tasks" in response.text
     assert "/assets/" not in response.text
+
+
+IMPORT_PATH = "/api/tasks/import"
+
+
+def _make_import_dir(settings: Settings, relative: str, filename: str = "payload.bin") -> Path:
+    target = settings.data_root / relative
+    target.mkdir(parents=True, exist_ok=True)
+    (target / filename).write_bytes(b"existing-data")
+    return target
+
+
+def test_import_task_with_magnet_seed_mode_and_duplicate(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    imported_dir = _make_import_dir(settings, "data/imports/sample")
+    response = client.post(
+        IMPORT_PATH,
+        json={
+            "path": "data/imports/sample",
+            "magnet": MAGNET,
+            "title": "Imported",
+            "seed_mode": True,
+        },
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert response.status_code == 201, response.text
+    task = response.json()["task"]
+    assert task["btih"] == BTIH
+    assert task["title"] == "Imported"
+    assert task["save_path"] == "data/imports/sample"
+    assert task["notes"] == "import:data/imports/sample (seed_mode)"
+    assert task["state"] == "seeding"
+    assert task["progress"] == 1.0
+    assert engine.seed_modes[BTIH] is True
+    assert engine.added == [BTIH]
+    assert imported_dir.is_dir()
+    assert (imported_dir / "payload.bin").read_bytes() == b"existing-data"
+
+    again = client.post(
+        IMPORT_PATH,
+        json={"path": "data/imports/sample", "magnet": MAGNET},
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert again.status_code == 200
+    assert again.json()["duplicate"] is True
+    assert again.json()["task"]["id"] == task["id"]
+    assert len(_list_tasks(client)) == 1
+
+    delete_path = f"/api/tasks/{task['id']}?delete_data=true"
+    removed = client.delete(delete_path, headers=_signed("DELETE", delete_path))
+    assert removed.status_code == 200
+    assert removed.json()["data_deleted"] is True
+    assert not imported_dir.exists()
+
+
+def test_import_task_infers_btih_matches_catalog_and_game_id(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    catalog_magnet = f"magnet:?xt=urn:btih:{BTIH}&dn=Catalog+Game&tr=http://tracker.test/announce"
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO catalog_sources (name, type, url, created_at, updated_at) "
+            "VALUES ('test', 'json_url', 'https://example.test/catalog.json', 1, 1)"
+        )
+        source_id = conn.execute(
+            "SELECT id FROM catalog_sources WHERE name = 'test'"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO games (topic_id, exported_topic_id, source_id, title, btih, magnet, "
+            "first_seen_at, updated_at) VALUES ('t9', 't9', ?, 'Catalog Game', ?, ?, 1, 1)",
+            (source_id, BTIH, catalog_magnet),
+        )
+        game2_btih = "d" * 40
+        game2_magnet = f"magnet:?xt=urn:btih:{game2_btih}&dn=Game+Two"
+        conn.execute(
+            "INSERT INTO games (topic_id, exported_topic_id, source_id, title, btih, magnet, "
+            "first_seen_at, updated_at) VALUES ('t10', 't10', ?, 'Game Two', ?, ?, 1, 1)",
+            (source_id, game2_btih, game2_magnet),
+        )
+        game2_id = conn.execute(
+            "SELECT id FROM games WHERE topic_id = 't10'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    # 未提供 magnet/game_id：目录名即 btih，匹配目录库取 magnet/title/topic；默认全量校验
+    _make_import_dir(settings, f"data/{BTIH}", "game.nsp")
+    inferred = client.post(
+        IMPORT_PATH,
+        json={"path": f"data/{BTIH}"},
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert inferred.status_code == 201, inferred.text
+    task = inferred.json()["task"]
+    assert task["btih"] == BTIH
+    assert task["title"] == "Catalog Game"
+    assert task["topic_id"] == "t9"
+    assert task["magnet"] == catalog_magnet
+    assert task["save_path"] == f"data/{BTIH}"
+    assert task["state"] == "fetching_metadata"
+    assert task["notes"] == f"import:data/{BTIH}"
+    assert engine.seed_modes[BTIH] is False
+
+    # 目录库无匹配：使用最小 btih magnet，标题回退 btih
+    unmatched_btih = "c" * 40
+    _make_import_dir(settings, f"data/{unmatched_btih}", "x.bin")
+    unmatched = client.post(
+        IMPORT_PATH,
+        json={"path": f"data/{unmatched_btih}"},
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert unmatched.status_code == 201, unmatched.text
+    view = unmatched.json()["task"]
+    assert view["magnet"] == f"magnet:?xt=urn:btih:{unmatched_btih}"
+    assert view["title"] == unmatched_btih
+    assert view["topic_id"] is None
+
+    # 手动指定任务：任意目录名 + game_id
+    _make_import_dir(settings, "data/imports/manual", "manual.bin")
+    manual = client.post(
+        IMPORT_PATH,
+        json={"path": "data/imports/manual", "game_id": int(game2_id)},
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert manual.status_code == 201, manual.text
+    manual_task = manual.json()["task"]
+    assert manual_task["btih"] == game2_btih
+    assert manual_task["title"] == "Game Two"
+    assert manual_task["topic_id"] == "t10"
+    assert manual_task["magnet"] == game2_magnet
+    assert manual_task["save_path"] == "data/imports/manual"
+
+
+def test_import_task_validation_errors(client: TestClient, settings: Settings) -> None:
+    _make_import_dir(settings, "data/imports/ok")
+    (settings.data_dir / "empty").mkdir(parents=True)
+    dot_only = settings.data_dir / "dotonly"
+    dot_only.mkdir()
+    (dot_only / ".DS_Store").write_bytes(b"x")
+    cases = [
+        ({}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": ""}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": 123}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data/imports/ok", "magnet": MAGNET, "game_id": 1}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data/imports/ok", "magnet": MAGNET, "seed_mode": "yes"}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data/imports/ok", "magnet": MAGNET, "title": 5}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data/imports/ok", "game_id": "1"}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "data/."}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "config"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "config/app.db"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "../escape"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "/etc"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "data/imports/missing"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "data/empty"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "data/dotonly"}, 400, "TSB_IMPORT_PATH_INVALID"),
+        ({"path": "data/imports/ok"}, 400, "TSB_INVALID_REQUEST"),
+        ({"path": "data/imports/ok", "magnet": "not-a-magnet"}, 400, "TSB_INVALID_MAGNET"),
+        ({"path": "data/imports/ok", "game_id": 999}, 404, "TSB_GAME_NOT_FOUND"),
+    ]
+    for body, status, code in cases:
+        response = client.post(IMPORT_PATH, json=body, headers=_signed("POST", IMPORT_PATH))
+        assert response.status_code == status, (body, response.status_code, response.text)
+        assert response.json()["error"]["code"] == code, (body, response.text)
+    assert _list_tasks(client) == []

@@ -140,7 +140,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：任务导入、密码尝试速率限制、设置中的监听端口热改等（见 07/13）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）+ S4 导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`，r14）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：密码尝试速率限制（Phase 2）、批量目录扫描导入、设置中的监听端口热改等（见 07/13）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -202,7 +202,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验；做种上限已满时恢复已完成任务 409 `TSB_MAX_ACTIVE_SEEDS`；暂停/恢复会触发做种槽位重排 |
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
 | DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |
-| POST | `/api/tasks/import` | 导入已完成数据：`{path, magnet?}`；默认校验后做种（Phase 1 后段/Phase 2） |
+| POST | `/api/tasks/import` | 导入 `data/` 下已有数据做种（r14 已实现）：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 相对数据根且须为 `data/` 下非空目录（越界/空目录/不存在 400 `TSB_IMPORT_PATH_INVALID`）；`magnet` 与 `game_id` 二选一，二者皆缺时要求目录名为 40 位 hex/32 位 base32 infohash 并据此匹配目录库 `games.btih`（未匹配用最小 btih magnet）；默认全量哈希校验本地数据后做种，`seed_mode=true` 跳过校验直接做种；重复 btih 返回已有任务 `duplicate:true`（200）；`notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`）；受磁盘阈值 507 与活跃下载上限 409 约束 |
 
 ### 分享
 

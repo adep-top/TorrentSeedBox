@@ -1,18 +1,18 @@
 # TorrentSeedBox Service
 
-当前进度：**S1 骨架与网关签名、M1 最小切片、M2（S2 目录聚合 + S3 目录发布 + D13 定时调度）、S6 完整 Vue 3 SPA、S5 增强（访问密码 + 单分享限速 + 静态资源 HEAD）、S4/D12 真实小种子下载→做种与重启恢复（libtorrent 2.1 元数据 fastresume）、S4 做种并发上限（`bt.max_active_seeds` 强制 + `auto_paused` 排队）均已实现并真机联调（2026-12-19，生产镜像 `r13`）**。已实现 FastAPI、配置、SQLite 迁移（001+002+003+004）、网关签名校验、`/api/me`、`/healthz`、libtorrent 任务引擎、分享（令牌/密码/Cookie/限速/Range）、目录同步/聚合/发布、可热生效设置、`/api/ws`、SPA 静态托管（GET/HEAD）；生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r13`，Release rev33 / desiredRevision34，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布目录。真实种子 `D12 Real Sample` 经 tracker 下载→做种、分享 Range/完整下载与重启恢复已验证，D13 定时调度自动同步已验证，r13 做种并发上限在真机双种子实测通过（测试后 NAS `data/` 与 `state/` 清空）；待验证：公网 IPv6 外部客户端直连下载（D12/D10 剩余）、真实 TorrentShopNX 客户端拉取（D13 剩余）、真实 Hub OAuth 浏览器登录回跳（D14）；见 `../docs/07-roadmap.md` 与 `../docs/13-verification-debt.md`。
+当前进度：**S1 骨架与网关签名、M1 最小切片、M2（S2 目录聚合 + S3 目录发布 + D13 定时调度）、S6 完整 Vue 3 SPA、S5 增强（访问密码 + 单分享限速 + 静态资源 HEAD）、S4/D12 真实小种子下载→做种与重启恢复（libtorrent 2.1 元数据 fastresume）、S4 做种并发上限（`bt.max_active_seeds` 强制 + `auto_paused` 排队）、S4 导入已有数据做种（`POST /api/tasks/import`：默认校验/`seed_mode` 快速做种/目录名 infohash 匹配目录库）均已实现并真机联调（2026-12-19，生产镜像 `r14`）**。已实现 FastAPI、配置、SQLite 迁移（001+002+003+004）、网关签名校验、`/api/me`、`/healthz`、libtorrent 任务引擎、分享（令牌/密码/Cookie/限速/Range）、目录同步/聚合/发布、可热生效设置、`/api/ws`、SPA 静态托管（GET/HEAD）；生产部署：Hub 项目 `torrentseedbox` → Service `torrentseedbox`（`adep/torrentseedbox:r14`，Release rev33 / desiredRevision34，Volume `/vol1/adep/volumes/torrentseedbox-data`，宿主 18080 直连，`https://box.adep.top` 网关）；已配置 `Gitea zh_hans` 真实源（7,387 条）并发布目录。真实种子 `D12 Real Sample` 经 tracker 下载→做种、分享 Range/完整下载与重启恢复已验证，D13 定时调度自动同步已验证，r13 做种并发上限在真机双种子实测通过，r14 导入已有数据做种（`POST /api/tasks/import`：显式磁力默认校验 / `seed_mode` / 目录名 infohash 匹配目录库）真机三场景 `seeding` 且分享 200/206 SHA-256 一致（测试后 NAS `data/` 与 `state/` 清空、`games` 7,387 行恢复）；待验证：公网 IPv6 外部客户端直连下载（D12/D10 剩余）、真实 TorrentShopNX 客户端拉取（D13 剩余）、真实 Hub OAuth 浏览器登录回跳（D14）；见 `../docs/07-roadmap.md` 与 `../docs/13-verification-debt.md`。
 
 ## 目录
 
 - `app/config.py`：环境变量 + `<data-root>/config/config.toml` 配置加载；`ADEP_GATEWAY_SECRET` 缺失/为空启动 fail loud。
 - `app/auth.py`：Hub 网关签名（`/api/*`，HMAC-SHA256 + 时间窗）与直连基地址短签名（`X-Adep-Direct-*`，失败静默忽略）。
 - `app/db.py` + `app/migrations/001_init.sql`、`002_catalog.sql`、`003_share_limits.sql`、`004_seed_queue.sql`：SQLite（WAL）初始化与迁移；业务表见 `../docs/04-data-model.md`（002 新增 games.lang/raw_json、catalog_meta.content_hash、published_catalogs(lang) 唯一索引、published_topics；003 新增 share_links.download_limit；004 新增 tasks.auto_paused）。
-- `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表（兼容 2.1 索引 API 并过滤 `.pad`）、fastresume（`save_resume_data` 告警流 + `save_info_dict` 含元数据）、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
+- `app/engine.py`：libtorrent 2.x 会话适配（`LibtorrentEngine`：magnet、状态/文件列表（兼容 2.1 索引 API 并过滤 `.pad`）、fastresume（`save_resume_data` 告警流 + `save_info_dict` 含元数据）、`seed_mode`（导入已有数据跳过校验直接做种）、限速、暂停/恢复/重校验/移除）；`FakeTorrentEngine` 单测注入；`UnavailableEngine` 未安装兜底（添加任务 503 fail loud）。
 - `app/settings.py`：`/api/settings` 可热生效设置（全局下载/上传限速、磁盘阈值、做种开关、活跃下载上限、活跃做种上限 `bt.max_active_seeds`、同步间隔、分享默认有效期/全局限速）校验读写与引擎全局限速热应用；修改 `bt.max_active_seeds` 时触发任务服务重排做种槽位（超出自动暂停 `auto_paused=1`、释放自动恢复）。
 - `web/`：Vue 3 + Vite + Naive UI 前端源码（六页面 + WebSocket 实时 + 移动端适配；`bunfig.toml` npmmirror；本地 `bun install && bun run build` 产出 `dist/`，Dockerfile 两阶段自动构建到 `/app/static`）。
 - `app/catalog.py`：目录上游源 CRUD/校验（`json_url`/`local_file`、镜像、条件请求、headers 掩码）、抓取/解析/坏条与重复计数、同源/跨源去重合并与稳定 `exported_topic_id`、事务重建 `games`+FTS5、搜索/筛选/分页/详情；`sync_due_sources` 供后台调度。
 - `app/publish.py`：按语言流式导出整包与 diff（临时文件原子替换、强 ETag/304/HEAD/IMS、墓碑增删、内容未变不改 ETag）、发布配置/预览/令牌轮换、公开 `/catalog` 与 `/c/{token}` 服务（语言/文件名白名单拒绝穿越）。
-- `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 支持、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、进入 `seeding` 时保存 fastresume、做种并发上限重排/`auto_paused` 排队与自动恢复、手工恢复超额 409 `TSB_MAX_ACTIVE_SEEDS`、`system_stats`；视图含 `auto_paused`）。
+- `app/tasks.py`：任务编排（magnet 40 hex/32 base32 解析、`game_id` 支持、btih 去重、`data/<btih>/`、状态回写、PATCH 限速/标题/做种开关、删除可选删数据、重启恢复、进入 `seeding` 时保存 fastresume、做种并发上限重排/`auto_paused` 排队与自动恢复、手工恢复超额 409 `TSB_MAX_ACTIVE_SEEDS`、导入已有数据 `POST /api/tasks/import`（`path` 限 `data/` 下已有非空目录；`magnet`/`game_id` 或目录名 infohash 匹配目录库；默认校验/`seed_mode`；`notes=import:<path>`）、`system_stats`；视图含 `auto_paused`、`notes`）。
 - `app/shares.py`：分享链接（创建/撤销/过期/限次/可选访问密码 PBKDF2-HMAC-SHA256 加盐 hash/单分享限速 `download_limit`）、Cookie 名 `tsb_s_<hash>` 与 `HMAC(gateway_secret, token+password_hash)` 校验、有效限速合成（全局与单分享取较小非零值）、文件列表（引擎元数据/目录扫描回退）、路径安全校验、Range/206/416/HEAD/If-Range、下载次数与流量统计、动态 `direct_url`（`X-Adep-Direct-Base` 短签名）。
 - `app/web/share.py`：`/` 最小管理页（内联 JS/CSS，磁力输入、2s 轮询进度、暂停/恢复/重校验/删除、创建/撤销分享；不依赖 SPA `/assets/*`）、`render_share_password_form` 密码验证入口页（不泄露标题/文件/链接）与 `/s/{token}` 独立分享页（进度、文件列表与直连/相对下载链接）。
 - `app/main.py`：FastAPI 应用工厂 `create_app(settings, engine=None)` 与 `app = create_app()`（uvicorn 入口）；生命周期初始化数据库、构造引擎/目录/发布/设置服务、恢复任务、启动后台定时同步调度（真实进程，60s tick，启动即检查到期源），退出时保存 fastresume；`/api/settings`、`/api/ws`（网关签名鉴权，1s snapshot）、`POST /s/{token}/verify`（密码验证，form/JSON，成功种 Path=/s/{token} 的 HttpOnly Cookie）、`/assets/*` 静态托管（GET/HEAD，长缓存 immutable）与 SPA 路由；分享下载按全局限速节流；安装访问日志令牌脱敏过滤器（`/c/{token}`、`/s/{token}` → `<redacted>`）。
@@ -44,6 +44,7 @@ public_base_url = "https://box.adep.top"
 | GET | `/api/me` | Hub 网关签名 | 返回网关注入身份 `{authenticated,user_id,email,service,permissions}` |
 | GET | `/api/tasks` | Hub 网关签名 | 任务实时快照列表（状态/进度/速率/上传/分享率/peers/seeds/大小/分享摘要） |
 | POST | `/api/tasks` | Hub 网关签名 | `{game_id}` 或 `{magnet, title?}` 创建；重复 btih 返回 200 `{task, duplicate:true}`；非法磁力 400 `TSB_INVALID_MAGNET`；引擎不可用 503 `TSB_ENGINE_ERROR` |
+| POST | `/api/tasks/import` | Hub 网关签名 | 导入 `data/` 下已有数据做种：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 须为相对数据根且位于 `data/` 下非空目录（否则 400 `TSB_IMPORT_PATH_INVALID`）；未给 `magnet`/`game_id` 时目录名须为 40 hex/32 base32 infohash 并匹配目录库 `games.btih`；默认全量校验后做种，`seed_mode=true` 跳过校验；重复 btih 200 `duplicate:true`；`notes=import:<path>`（seed_mode 追加 ` (seed_mode)`）；受 507/409 限制 |
 | GET | `/api/tasks/{id}` | Hub 网关签名 | 详情（含 `files` 元数据文件列表） |
 | PATCH | `/api/tasks/{id}` | Hub 网关签名 | 修改 `download_limit` / `upload_limit`（≥0 整数）、`seeding`（bool）、`title` |
 | POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | Hub 网关签名 | 暂停 / 恢复 / 重新校验；暂停/恢复触发做种槽位重排；做种上限满时恢复已完成任务 409 `TSB_MAX_ACTIVE_SEEDS` |
@@ -81,7 +82,7 @@ public_base_url = "https://box.adep.top"
 
 ```bash
 cd service
-python -m pytest   # 2026-12-19：73 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源；WebSocket/设置/SPA 后端测试与做种并发上限见 test_settings_ws_spa.py；分享密码/单分享限速见 test_shares.py；libtorrent 2.1 文件列表/fastresume 见 test_engine.py）
+python -m pytest   # 2026-12-19：77 passed（本地无需安装 libtorrent；测试使用 FakeTorrentEngine；catalog 测试含本机回环 HTTP 源；WebSocket/设置/SPA 后端测试与做种并发上限见 test_settings_ws_spa.py；分享密码/单分享限速见 test_shares.py；libtorrent 2.1 文件列表/fastresume/seed_mode 见 test_engine.py；任务导入见 test_tasks.py）
 # 或：uv venv && uv pip install -e '.[dev]' && .venv/bin/pytest
 ADEP_GATEWAY_SECRET=dev-secret-0123456789 TSB_DATA_ROOT=/tmp/tsb-dev \
   uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --workers 1

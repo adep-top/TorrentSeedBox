@@ -82,7 +82,7 @@
 | `service/web/` | Vue 3 + Vite + Naive UI SPA（`/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`、WebSocket 实时状态、移动端适配）；Dockerfile 两阶段 `oven/bun:1.3.14-alpine` 构建到 `/app/static` |
 | `app/catalog.py` | 多上游目录源 CRUD/校验、`json_url` 主备镜像抓取与条件请求、`local_file` 根内读取、解析规范化（btih/size/title_clean/坏条计数）、同源/跨源去重合并与冲突前缀、原子重建 `games`+FTS5、搜索/筛选/分页/详情 |
 | `app/publish.py` | 按语言流式发布整包与 diff（原子替换、ETag/304/HEAD/IMS、墓碑）、`/c/{token}` 访问令牌、发布配置与预览、公开目录文件服务与路径/文件名白名单 |
-| 计划中（S4/S5 增强） | 分享密码、分享限速真实大文件调优、导入已有数据、真实种子互传验收（D12）等 |
+| 进行中（S4/S5 增强） | 分享密码/单分享限速/导入已有数据做种（默认校验 + `seed_mode`，r14）已实现（2026-12-19）；剩余真实种子公网 IPv6 互传验收（D12/D10）、密码尝试速率限制（Phase 2）等 |
 
 ## 核心流程
 
@@ -149,7 +149,7 @@
 2. 写入 `tasks`（`queued`），保存路径 `data/<btih>/`（位于 Volume 内）。
 3. 调 libtorrent `add_torrent` → `fetching_metadata` → 元数据就绪 `downloading` → 完成后同一句柄继续上传进入 `seeding`（自动做种）。
 4. 用户暂停 → `paused`；恢复回到下载/做种；删除停止并移除，可选删数据目录。
-5. 导入已下载数据：按 `seed_mode` 快速做种或先全量校验（默认校验，可配）；Phase 1 后段/Phase 2 实现。
+5. 导入已下载数据（2026-12-19 r14 实现）：`POST /api/tasks/import` 指定 `data/` 下已有目录与 `magnet`/`game_id`（或目录名为 40 hex/32 base32 infohash 时匹配目录库 `games.btih`），默认先全量哈希校验，`seed_mode=true` 跳过校验快速做种；导入目录直接作为任务 `save_path`，`notes` 记录来源；批量目录扫描增强留 Phase 2。
 
 ### 8. 任务状态机
 

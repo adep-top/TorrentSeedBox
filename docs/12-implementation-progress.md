@@ -169,7 +169,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - **重启恢复**：Hub `POST .../restart` 重启 Service（容器内临时 seeder/tracker 进程随容器重启消失，无 peer 可用）→ `GET /api/tasks/{id}` 在 1.33s 即返回 `state=seeding progress=1.0 downloaded_bytes=2,097,292 files=2`（元数据来自含 `info` 的 fastresume，本地数据校验通过进入做种；`completed_at` 保持）；重启后分享页与文件下载 200，NAS 磁盘 `payload.bin` SHA-256 仍为 `c1b153e6…`；状态目录重新写入 7,060 B fastresume。
   - 清理：`DELETE /api/tasks/{id}?delete_data=true` → 数据目录/分享移除，`/api/tasks` 与 `/api/shares` 均空；容器内 `_seed_source`、`state/*`、临时脚本/日志/旧测试空目录已删除；Gitea 源与发布文件未受影响。
 - **D13 定时同步调度真机验证（2026-12-19，r12）**：源 `Gitea zh_hans`（id=1）通过 `PUT /api/catalog/sources/1` 临时设 `sync_interval_hours=1`（原为 null 继承全局 12h）；当时距上次同步 0.91h，观察 120s 未触发（符合未到期预期）；随后在容器内将 SQLite `catalog_sources.last_synced_at` 回拨 7200s 模拟到期（内部状态注入，仅测试调度），**无需人工调用同步 API**，下一个 60s 调度 tick 在 12.9s 后自动完成同步：`last_synced_at` 更新为 1797634874、`last_status=ok`、`last_count=7387`、`last_error=None`，源 ETag 保持 `"52485f4c…"`；已发布 `ZH_Hans_catalog.json` 条目 7,387、ETag `"a2b5070d…"` 与 `published_at` 均未变化（内容未变不重写/不刷新发布）；随后恢复源 `sync_interval_hours=null`。未等待完整 12h 墙钟周期。
-- **未验证/剩余**：① 公网 IPv6 外部客户端直连 `curl -r` 206（当前 Mac 无公网 IPv6 源、Hub 无 IPv6 出网，仅 NAS 本机 `[::1]:18080` 与 Hub 路径验证；归 D10/D12）；② 真实 TorrentShopNX 客户端填 URL 拉取与增量应用仍未跑（按客户端源码口径 HTTP + 调度器已验证；归 D13）；③ 导入已有数据做种仍未实现（`bt.max_active_seeds` 强制已在 r13 完成，见下节「S4 做种并发上限」）；④ 重启验证为 Hub `restart`（容器重建）；Agent 容器停止/启动场景按 Agent 设计容器保持运行，未单独复测。
+- **未验证/剩余**：① 公网 IPv6 外部客户端直连 `curl -r` 206（当前 Mac 无公网 IPv6 源、Hub 无 IPv6 出网，仅 NAS 本机 `[::1]:18080` 与 Hub 路径验证；归 D10/D12）；② 真实 TorrentShopNX 客户端填 URL 拉取与增量应用仍未跑（按客户端源码口径 HTTP + 调度器已验证；归 D13）；③ 导入已有数据做种已在 r14 实现（见下节「S4 导入已有数据做种」）；④ 重启验证为 Hub `restart`（容器重建）；Agent 容器停止/启动场景按 Agent 设计容器保持运行，未单独复测。
 
 ### S4 做种并发上限：`bt.max_active_seeds` 强制与 `auto_paused` 排队（2026-12-19；r13）
 
@@ -185,7 +185,25 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 设 `bt.max_active_seeds=1` 并创建 `SeedLimit A`/`SeedLimit B` 两个任务：完成后按加入顺序 A 保持 `seeding`（`auto_paused=False`），B 自动 `paused`（`auto_paused=True`）；`POST /api/tasks/{B}/resume` → 409 `TSB_MAX_ACTIVE_SEEDS`。
   - `PUT /api/settings {"bt.max_active_seeds":2}` → B 自动恢复 `seeding`（两任务均 `auto_paused=False`）；再调低为 1 → B 再次自动 `paused`（`auto_paused=True`）；`DELETE /api/tasks/{A}?delete_data=true` → B 自动接替 `seeding`。
   - 清理：恢复 `bt.max_active_seeds=0`；删除两个任务（`delete_data=true`），`/api/tasks` 与 `/api/shares` 均空；容器 `/var/lib/torrentseedbox/state` 为空、`data` 为空（同时移除此前遗留的空目录 `fffffffffffffffffffffffffffffffffffffffa`）；`/tmp/tsb_seedtest*` 已删除。
-- **边界**：`bt.max_active_seeds` 只限制活跃做种的任务数，不改 `seeding`（是否允许做种）开关语义；任务导入仍后置 Phase 1 后段/Phase 2。
+- **边界**：`bt.max_active_seeds` 只限制活跃做种的任务数，不改 `seeding`（是否允许做种）开关语义；任务导入已在 r14 实现（见下节「S4 导入已有数据做种」）。
+
+### S4 导入已有数据做种：`POST /api/tasks/import`（2026-12-19；r14）
+
+- **代码**：
+  - `app/engine.py`：`TorrentEngine.add(..., seed_mode=False)`；`LibtorrentEngine.add` 在 `seed_mode=true` 时给 `add_torrent_params.flags` 置 `lt.torrent_flags.seed_mode`（跳过已有数据校验直接做种），不支持时报 `EngineError`；`FakeTorrentEngine` 记录 `seed_modes` 并模拟 `seeding`。
+  - `app/tasks.py`：`parse_btih_token`（40 位 hex/32 位 base32 归一化）；`_resolve_import_dir` 校验 `path`（相对数据根或绝对路径）严格位于 `data/` 下、存在且含非空数据文件（忽略 `.DS_Store`/`._*`），返回相对数据根 `save_path`；`import_task` 支持 `{path, magnet? | game_id?, title?, seed_mode?}`，未给 `magnet`/`game_id` 时按目录名 infohash 推断并匹配 `games.btih` 取 magnet/标题/topic（无匹配用最小 `magnet:?xt=urn:btih:<btih>`），重复 btih 返回已有任务 `duplicate:true`，新任务写入 `notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`），直接以导入目录为 `save_path`（不移动/复制数据），复用 `_check_new_task_limits`（磁盘阈值 507/活跃下载上限 409）；`_add_to_engine` 透传 `seed_mode`。
+  - `app/main.py`：`POST /api/tasks/import`（新任务 201、重复 200，返回 `{task, duplicate}`）。
+  - `web/src/views/TasksView.vue`：工具栏「导入已有数据」弹窗（目录/磁力/标题/快速做种开关）与任务「导入」标签。
+- **单测**：`cd service && rm -rf .pytest-tmp && mkdir -p .pytest-tmp && TMPDIR="$PWD/.pytest-tmp" python3 -m pytest` → **77 passed**（新增 `test_import_task_with_magnet_seed_mode_and_duplicate`、`test_import_task_infers_btih_matches_catalog_and_game_id`、`test_import_task_validation_errors`、`test_add_sets_seed_mode_flag_when_requested`）。
+- **构建与部署**：`r14` 经 Hub build API 构建成功（`sha256:421e4c8f9f343bef28df6eae61ac150b842d39538316f38a8e7071364a1a2bca`，build `cf6cc4ba-f690-4ec8-9dd7-421e454f6b67`，源码归档 798,720 B）；`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r14 --wait --timeout 60 --poll-ms 1000` 声明 `rev 35 adep/torrentseedbox:r14` 并部署，1.04s 达 `running`；`https://box.adep.top/healthz` 200；当前生产 `desiredRevision=36`、current/latest rev35 r14。
+- **真机验证（2026-12-19，生产容器 `adep-torrentseedbox`，经 `https://box.adep.top` API）**：
+  - 临时 tracker（16969）+ 三个单种子 seeder（16882–16884，A 64 KiB / B 48 KiB / C 32 KiB，`allow_multiple_connections_per_ip=True`）与 `data/` 下已有数据目录（`data/imports/verifyA/seed_A.bin`、`data/imports/verifyB/seed_B.bin`、`data/<btihC>/seed_C.bin`）；因 TSB 会话默认同 IP 仅保留一条 peer 连接，A/B/C 逐项导入、验证并删除后再进行下一项。
+  - A 显式 `magnet` 默认校验（未设 `seed_mode`）：201 `fetching_metadata` → 元数据就绪并校验本地数据 → `seeding` 1.0 / 65536 B、`files=[seed_A.bin 65536]`、`notes=import:data/imports/verifyA`；分享完整 200（SHA-256 一致）与 Range `bytes=0-1023` 206 `bytes 0-1023/65536`；重复导入 200 `duplicate:true`；`path=config` 400 `TSB_IMPORT_PATH_INVALID`、缺元数据且目录名非 infohash 400 `TSB_INVALID_REQUEST`。
+  - B `seed_mode=true`：`notes=import:data/imports/verifyB (seed_mode)` → `seeding` 1.0 / 49152 B、`files=[seed_B.bin 49152]`，分享完整 200 与 Range 206 SHA-256 一致。
+  - C 仅 `path=data/<btihC>`：目录名推断 btih 并命中临时 `games` 行，自动使用目录库标题 `Import Catalog Sample`/topic `tsb-import-test`/catalog magnet → `seeding` 1.0 / 32768 B，分享完整 200 与 Range 206 SHA-256 一致。
+  - 清理：任务均以 `delete_data=true` 删除（导入目录随之移除）、分享联动删除；删除临时 `games`/`games_fts` 行并核对 `games` 恢复 7,387；停止 seeder 并删除 `/tmp/tsb_importtest*`；最终 `/api/tasks`、`/api/shares` 为空，`bt.max_active_seeds=0`，容器 `data/`、`state/` 为空、`/tmp` 无 `tsb*` 残留。
+  - **测试边界**：临时 seeder 与 TSB 同处一个容器 IP，libtorrent 默认 `allow_multiple_connections_per_ip=false` 导致同 IP 多 peer 并发会排队；验收改为单任务顺序验证，属测试环境限制而非引擎缺陷。
+  - **界面**：`bun run build` 本地通过并随 `r14` 镜像构建；`/app/static` 含「导入已有数据」弹窗文案。
 
 ### D11 最小 CLI：`adep services list/status/deploy/logs`（2026-12-19；done）
 
@@ -197,9 +215,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **单测**：`pnpm exec vitest run packages/cli/src/__tests__/services.test.ts packages/cli/src/__tests__/command-surface.test.ts` → **23 passed**（`services.test.ts` 8 项覆盖 list/status/--release 解析/--image 克隆声明/参数互斥与非法整数/--wait 成功与 failed/stopped/超时/logs 增量与非法参数/命令树注册；command-surface 15 项含顶层分组登记）。`pnpm exec oxlint --deny-warnings` 改动文件 0 警告 0 错误；`pnpm run typecheck` 通过；`pnpm run validate:docs` 0 错误；`pnpm run validate:arch` 23 门 0 违规。adep CLI 全目录测试 78 files passed / 8 files failed（30 tests，均为 `app-doctor`/`app-offline-build`/`app-toolchain`/`app-open`/xtool 模板相关既有环境失败，与本次改动文件无关）。
 - **真机生产验证（2026-12-19，`https://adep.top`，使用本机已有 CLI bearer 凭据；不打印令牌）**：
   - 只读：`bun packages/cli/src/index.ts services list -p torrentseedbox` → Service `torrentseedbox` `running`、desiredRevision=29、currentRelease=release rev27 `adep/torrentseedbox:r12`、placement `labels:["arch=amd64"]`；`services status` 输出 current/latest 均 rev27 r12；`services logs --tail 3` 返回最近 3 条容器 stdout（healthz 200 访问日志）。
-  - 部署：`services deploy torrentseedbox -p torrentseedbox --wait --timeout 60 --poll-ms 1000` → 11.4s 达 `status=running`（期望版本 29→30）；`services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r12 --wait --timeout 60 --poll-ms 1000` → 克隆最新 Release 声明 `rev 31 adep/torrentseedbox:r12` 并部署，1.04s 达 `status=running`；前后 `https://box.adep.top/healthz` 均 200 `{"status":"ok","service":"torrentseedbox","version":"0.1.0"}`。当前生产 Service `desiredRevision=32`、current/latest `rev 31 adep/torrentseedbox:r12`（镜像未变，仅 Release 记录推进）；随后 r13 发布后生产为 `desiredRevision=34`、current/latest rev33 `adep/torrentseedbox:r13`（见上节「S4 做种并发上限」）。
+  - 部署：`services deploy torrentseedbox -p torrentseedbox --wait --timeout 60 --poll-ms 1000` → 11.4s 达 `status=running`（期望版本 29→30）；`services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r12 --wait --timeout 60 --poll-ms 1000` → 克隆最新 Release 声明 `rev 31 adep/torrentseedbox:r12` 并部署，1.04s 达 `status=running`；前后 `https://box.adep.top/healthz` 均 200 `{"status":"ok","service":"torrentseedbox","version":"0.1.0"}`。当前生产 Service `desiredRevision=36`、current/latest `rev 35 adep/torrentseedbox:r14`（D11 CLI 验证 deploy/redeclare 时镜像仍为 r12、期望版本推进到 32；随后 r13 发布为 rev33、r14 发布为 rev35；r14 导入已有数据真机测试后 box `/healthz` 200、任务/分享为空、NAS `data/` 与 `state/` 为空）。
 - **边界/剩余**：CLI 最小面不含构建子命令；构建仍经脚本/`adep api POST /api/v1/projects/:projectId/builds` 上传源码 tar，成功后调用 `adep services deploy <name> --image <ref> --wait` 串起部署。控制台「工作节点/服务/存储卷/构建」面板后置 Phase 2（07 Phase 2 第 9 项）。
-- **注**：验证期间生产 Service 被 deploy/redeclare 各一次（镜像均 r12），box 健康检查前后 200；无测试数据写入 NAS 卷。随后 r13 已部署为当前生产镜像（见上节）。
+- **注**：验证期间生产 Service 被 deploy/redeclare 各一次（镜像均 r12），box 健康检查前后 200；无测试数据写入 NAS 卷。随后 r13/r14 已依次部署为当前生产镜像（见上节）。
 
 ## 单元记录原文（自 07-roadmap v2 迁入）
 

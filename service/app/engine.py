@@ -64,6 +64,7 @@ class TorrentEngine(Protocol):
         download_limit: int = 0,
         upload_limit: int = 0,
         restore_fastresume: bool = True,
+        seed_mode: bool = False,
     ) -> None: ...
 
     def status(self, btih: str) -> TorrentSnapshot | None: ...
@@ -156,6 +157,7 @@ class LibtorrentEngine:
         download_limit: int = 0,
         upload_limit: int = 0,
         restore_fastresume: bool = True,
+        seed_mode: bool = False,
     ) -> None:
         with self._lock:
             if btih in self._handles:
@@ -180,6 +182,15 @@ class LibtorrentEngine:
                 params.save_path = str(save_path)
             except Exception as cause:
                 raise EngineError(f"设置保存路径失败：{cause}") from cause
+            if seed_mode:
+                # seed_mode：跳过已有数据哈希校验，直接按完整数据做种（导入已有数据快速做种）。
+                seed_flag = getattr(getattr(lt, "torrent_flags", None), "seed_mode", None)
+                if seed_flag is None:
+                    raise EngineError("当前 libtorrent 不支持 seed_mode")
+                try:
+                    params.flags = int(getattr(params, "flags", 0) or 0) | int(seed_flag)
+                except Exception as cause:
+                    raise EngineError(f"设置 seed_mode 失败：{cause}") from cause
             try:
                 handle = self._session.add_torrent(params)
             except Exception as cause:
@@ -551,6 +562,7 @@ class FakeTorrentEngine:
         self._snapshots: dict[str, TorrentSnapshot] = {}
         self.added: list[str] = []
         self.removed: list[str] = []
+        self.seed_modes: dict[str, bool] = {}
         self.global_download_limit = 0
         self.global_upload_limit = 0
 
@@ -564,17 +576,21 @@ class FakeTorrentEngine:
         download_limit: int = 0,
         upload_limit: int = 0,
         restore_fastresume: bool = True,
+        seed_mode: bool = False,
     ) -> None:
         with self._lock:
             save_path.mkdir(parents=True, exist_ok=True)
+            self.seed_modes[btih] = bool(seed_mode)
             if btih in self._snapshots:
                 if paused:
                     self._snapshots[btih].state = "paused"
                 return
             snapshot = TorrentSnapshot(
                 btih=btih,
-                state="paused" if paused else "fetching_metadata",
+                state="seeding" if seed_mode and not paused else ("paused" if paused else "fetching_metadata"),
                 name=btih,
+                has_metadata=bool(seed_mode),
+                progress=1.0 if seed_mode and not paused else 0.0,
             )
             self._snapshots[btih] = snapshot
             self.added.append(btih)

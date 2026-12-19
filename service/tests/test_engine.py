@@ -174,3 +174,70 @@ def test_save_fastresume_failed_alert_and_missing_handle(tmp_path: Any) -> None:
     assert engine.save_fastresume(btih) is False
     assert not (tmp_path / f"{btih}.fastresume").exists()
     assert engine.save_fastresume("d" * 40) is False
+
+
+class _SeedFlags:
+    seed_mode = 8
+    paused = 1
+
+
+class _SeedParams:
+    def __init__(self) -> None:
+        self.save_path: str | None = None
+        self.flags = 2
+
+
+class _SeedLt:
+    torrent_flags = _SeedFlags
+
+    @staticmethod
+    def parse_magnet_uri(_magnet: str) -> _SeedParams:
+        return _SeedParams()
+
+
+class _SeedHandle:
+    def __init__(self) -> None:
+        self.paused = False
+        self.unset_flags_called: list[int] = []
+        self.download_limit = -1
+        self.upload_limit = -1
+
+    def pause(self) -> None:
+        self.paused = True
+
+    def unset_flags(self, flag: int) -> None:
+        self.unset_flags_called.append(flag)
+
+    def set_download_limit(self, value: int) -> None:
+        self.download_limit = value
+
+    def set_upload_limit(self, value: int) -> None:
+        self.upload_limit = value
+
+
+class _SeedSession:
+    def __init__(self) -> None:
+        self.params: _SeedParams | None = None
+
+    def add_torrent(self, params: _SeedParams) -> _SeedHandle:
+        self.params = params
+        return _SeedHandle()
+
+
+def test_add_sets_seed_mode_flag_when_requested(tmp_path: Any) -> None:
+    import threading
+
+    btih = "a" * 40
+    engine = object.__new__(LibtorrentEngine)
+    engine._lock = threading.RLock()
+    engine._handles = {}
+    engine._lt = _SeedLt
+    engine._session = _SeedSession()
+    engine._state_dir = tmp_path
+    save_path = tmp_path / "data" / btih
+    engine.add(btih, f"magnet:?xt=urn:btih:{btih}", save_path, seed_mode=True)
+    params = engine._session.params
+    assert params is not None
+    assert params.flags == 2 | 8
+    assert params.save_path == str(save_path)
+    assert btih in engine._handles

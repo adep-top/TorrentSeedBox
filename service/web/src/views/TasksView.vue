@@ -6,6 +6,7 @@
         <p class="page-sub">下载 / 做种任务实时状态（WebSocket 每秒刷新，断线自动回退轮询）</p>
       </div>
       <div class="toolbar">
+        <n-button size="small" type="primary" secondary @click="openImport">导入已有数据</n-button>
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -65,6 +66,9 @@
           <n-tag v-if="task.auto_paused" type="warning" size="small" :bordered="false">
             等待做种槽位
           </n-tag>
+          <n-tag v-if="task.notes && String(task.notes).startsWith('import:')" type="default" size="small" :bordered="false">
+            导入
+          </n-tag>
           <n-tag v-if="task.active_share_count > 0" type="info" size="small" :bordered="false">
             分享 {{ task.active_share_count }}
           </n-tag>
@@ -102,6 +106,34 @@
         <span class="muted mono">{{ task.btih }}</span>
       </div>
     </div>
+
+    <n-modal v-model:show="importShow" preset="card" title="导入已有数据做种" style="width: 560px; max-width: 94vw">
+      <p class="muted" style="margin-top: 0">
+        数据目录须位于数据卷 <code>data/</code> 下（相对数据根，如 <code>data/imports/MyGame</code>）。未填磁力时按目录名 infohash（40 位 hex / 32 位 base32）匹配目录库；也可手动填写磁力或游戏。
+      </p>
+      <div class="form-grid">
+        <div class="form-row full">
+          <span class="form-label">已有数据目录（相对数据根）</span>
+          <n-input v-model:value="importForm.path" placeholder="data/imports/MyGame" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">磁力链接（可选，留空按目录名 infohash 匹配）</span>
+          <n-input v-model:value="importForm.magnet" type="textarea" :rows="2" placeholder="magnet:?xt=urn:btih:..." />
+        </div>
+        <div class="form-row">
+          <span class="form-label">标题（可选）</span>
+          <n-input v-model:value="importForm.title" placeholder="留空则用目录库标题或种子名" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">快速做种（跳过哈希校验）</span>
+          <n-switch v-model:value="importForm.seedMode" />
+        </div>
+      </div>
+      <div class="actions-row" style="margin-top: 16px">
+        <n-button type="primary" :loading="importing" @click="submitImport">导入并做种</n-button>
+        <n-button @click="importShow = false">取消</n-button>
+      </div>
+    </n-modal>
 
     <n-modal v-model:show="limitShow" preset="card" title="任务限速与做种" style="width: 480px; max-width: 94vw">
       <div class="form-grid">
@@ -221,6 +253,10 @@ const adding = ref(false)
 const magnet = ref('')
 const title = ref('')
 
+const importShow = ref(false)
+const importing = ref(false)
+const importForm = reactive({ path: '', magnet: '', title: '', seedMode: false })
+
 const limitShow = ref(false)
 const limitTarget = ref(null)
 const savingLimits = ref(false)
@@ -271,6 +307,37 @@ async function addMagnet() {
     message.error(cause.message || '添加任务失败')
   } finally {
     adding.value = false
+  }
+}
+
+function openImport() {
+  importForm.path = ''
+  importForm.magnet = ''
+  importForm.title = ''
+  importForm.seedMode = false
+  importShow.value = true
+}
+
+async function submitImport() {
+  if (!importForm.path.trim()) {
+    message.warning('请填写已有数据目录')
+    return
+  }
+  importing.value = true
+  try {
+    const body = { path: importForm.path.trim() }
+    if (importForm.magnet.trim()) body.magnet = importForm.magnet.trim()
+    if (importForm.title.trim()) body.title = importForm.title.trim()
+    if (importForm.seedMode) body.seed_mode = true
+    const result = await apiPost('/api/tasks/import', body)
+    const task = result.task
+    message.success(result.duplicate ? `任务已存在（#${task.id}）` : `已导入并开始做种（#${task.id}）`)
+    importShow.value = false
+    await load(true)
+  } catch (cause) {
+    message.error(cause.message || '导入失败')
+  } finally {
+    importing.value = false
   }
 }
 

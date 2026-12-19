@@ -243,6 +243,16 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             content={"task": task, "duplicate": duplicate},
         )
 
+    @app.post("/api/tasks/import", status_code=201)
+    async def api_import_task(request: Request) -> JSONResponse:
+        service: TaskService = request.app.state.tasks
+        payload = await _json_body(request)
+        task, duplicate = service.import_task(payload)
+        return JSONResponse(
+            status_code=200 if duplicate else 201,
+            content={"task": task, "duplicate": duplicate},
+        )
+
     @app.get("/api/tasks/{task_id}")
     def api_get_task(task_id: int, request: Request) -> dict[str, Any]:
         service: TaskService = request.app.state.tasks
