@@ -209,6 +209,9 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 └── scripts/                  # 可选运维脚本（IPv6 动态放行巡检等，与核心服务无依赖）
 ```
 
+> 文档里出现的 IP / IPv6 前缀 / MAC / 主机名都是 RFC 5737、RFC 3849 保留段的**示例占位值**，
+> 自己部署时换成你的实际地址；占位值与角色的对照见 [docs/14-doc-placeholder-values.md](docs/14-doc-placeholder-values.md)。
+
 ## 与 TorrentShopNX 的关系
 
 - 独立仓库、独立进程，不修改 TorrentShopNX 源码。
