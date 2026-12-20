@@ -4,8 +4,8 @@
 
 ## 仓库与反馈入口
 
-- 代码托管在 GitHub：[yunqiangwu/TorrentSeedBox](https://github.com/yunqiangwu/TorrentSeedBox)，Issue 与 Pull Request 都在这里提交。
-- 版本发布见 [Releases](https://github.com/yunqiangwu/TorrentSeedBox/releases)。当前是 `0.x` 版本线，1.0 之前环境变量、API 字段与数据库结构仍可能调整，变更会在 Release 说明里标注。
+- 代码托管在 GitHub：[adep-top/TorrentSeedBox](https://github.com/adep-top/TorrentSeedBox)，Issue 与 Pull Request 都在这里提交。
+- 版本发布见 [Releases](https://github.com/adep-top/TorrentSeedBox/releases)。当前是 `0.x` 版本线，1.0 之前环境变量、API 字段与数据库结构仍可能调整，变更会在 Release 说明里标注。
 
 ## 提交 Issue
 

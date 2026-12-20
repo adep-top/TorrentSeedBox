@@ -1,8 +1,8 @@
 # TorrentSeedBox · 云驿柯站
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/yunqiangwu/TorrentSeedBox?sort=semver)](https://github.com/yunqiangwu/TorrentSeedBox/releases)
-[![Stars](https://img.shields.io/github/stars/yunqiangwu/TorrentSeedBox)](https://github.com/yunqiangwu/TorrentSeedBox/stargazers)
+[![Release](https://img.shields.io/github/v/release/adep-top/TorrentSeedBox?sort=semver)](https://github.com/adep-top/TorrentSeedBox/releases)
+[![Stars](https://img.shields.io/github/stars/adep-top/TorrentSeedBox)](https://github.com/adep-top/TorrentSeedBox/stargazers)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](service/pyproject.toml)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 
