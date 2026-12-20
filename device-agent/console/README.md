@@ -186,6 +186,14 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 第一个有子目录的就用它，返回体里的 `root` 就是实际使用的路径。取素材全程走网络，
 `POST /api/asset/pull` 拉 11 个文件（4.0 MB）实测 2.2 s，不需要 USB「管理相册」。
 
+## 一键成片（v28）
+
+`POST /api/oneclick {ip, day?}`：挑相册最新一天（或指定 `YYYY/MM/DD`）→ 全量拉回素材库 → 自动拼 1080×1920 竖版
+mp4 → 返回 `{group, pulled, video{name,bytes,inputs,mode}, url, seconds}`，前端直接播 + 下载。
+
+真机实测：11 个文件 / 4,039,507 B → 704,314 B 成片，全过程 **22.1 s**（含网络拉取与 ffmpeg 合成）。
+「相册素材」面板上就是那颗「⚡ 一键成片」按钮。
+
 ## 启动游戏（v28，applet 伴生）
 
 sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），真正能开的是相册里跑着的

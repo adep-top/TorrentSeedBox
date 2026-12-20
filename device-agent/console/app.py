@@ -502,6 +502,50 @@ def asset_pull(ip, path, tag):
             "bytes": sum(g["size"] for g in got)}, None
 
 
+def oneclick(ip, day=None, tag=None):
+    """一键成片：挑相册最新（或指定）一天 → 全量拉回本地 → 自动拼竖版 mp4。"""
+    t0 = time.time()
+    album, err = dev_album(ip)
+    if err or not album:
+        return None, err or "读不到相册"
+    dirs = album.get("dirs") or []
+    if not dirs:
+        return None, "相册里还没有任何素材目录"
+    pick = None
+    if day:
+        for d in dirs:
+            if d["name"] == day or d["path"].endswith(day):
+                pick = d
+                break
+        if not pick:
+            return None, "相册里没有 %s 这天的素材" % day
+    else:
+        pick = dirs[0]
+    tag = tag or ("相册-" + pick["name"].replace("/", ""))
+    pulled, perr = asset_pull(ip, pick["path"], tag)
+    if perr:
+        return None, perr
+    group = pulled["group"]
+    log("一键成片：%s → %s（%d 个文件 / %d B）"
+        % (pick["path"], group, len(pulled["files"]), pulled["bytes"]))
+    if not pulled["files"]:
+        return None, "这一天没有可用的素材文件"
+    comp, cerr = asset_compose(group)
+    if cerr:
+        return {"group": group, "pulled": {"files": len(pulled["files"]), "bytes": pulled["bytes"]},
+                "error": "拉取成功但合成失败：" + cerr}
+    rel = os.path.relpath(comp["file"], assets_root())
+    return {
+        "group": group,
+        "source": pick["path"],
+        "pulled": {"files": len(pulled["files"]), "bytes": pulled["bytes"]},
+        "video": {"name": comp["name"], "bytes": comp["bytes"], "inputs": comp.get("inputs"),
+                  "mode": comp.get("mode")},
+        "url": "/api/asset/file?path=" + quote(rel),
+        "seconds": round(time.time() - t0, 1),
+    }, None
+
+
 def asset_groups():
     root = assets_root()
     out = []
@@ -1111,6 +1155,22 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = self._body()
+        if p.path == "/api/oneclick":
+            ip = (body.get("ip") or "").strip()
+            day = (body.get("day") or "").strip() or None
+            tag = (body.get("tag") or "").strip() or None
+            if not ip:
+                self._json({"error": "需要 ip"}, 400)
+                return
+            log("[%s] 一键成片%s" % (ip, ("（" + day + "）") if day else ""))
+            out, err = oneclick(ip, day, tag)
+            if err:
+                log("[%s] 一键成片失败：%s" % (ip, err))
+                self._json({"error": err}, 400)
+                return
+            self._json(out)
+            return
+
         if p.path == "/api/asset/pull":
             ip = (body.get("ip") or "").strip()
             path = (body.get("path") or "").strip()

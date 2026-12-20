@@ -118,8 +118,10 @@
       <button onclick="albLoad(true)">刷新</button>
       <button class="ghost" onclick="albExport()">导出该目录为 zip</button>
       <button class="ghost" onclick="albPull()">收集到素材库</button>
-      <span class="muted" id="albInfo">截图和录像都在 /Nintendo/Album</span>
+      <button onclick="oneClick()">⚡ 一键成片</button>
+      <span class="muted" id="albInfo">截图和录像在 emuMMC 的 Album 里</span>
     </div>
+    <div id="oneOut" style="margin:10px 0"></div>
     <table>
       <thead><tr><th>文件</th><th>类型</th><th>大小</th><th></th></tr></thead>
       <tbody id="albList"><tr><td colspan="4" class="empty">选一台在线设备后点「刷新」</td></tr></tbody>
@@ -475,6 +477,25 @@ async function albExport() {
 
 
 // ---------------------------------------------------------------- 素材库
+// 一键成片：相册最新一天（或下拉选中的那天）→ 拉回本地 → 拼 1080x1920 → 直接播放/下载
+async function oneClick() {
+  const ip = albIp();
+  const out = $('#oneOut');
+  if (!ip) { out.innerHTML = '<span class="muted">先选一台设备</span>'; return; }
+  const day = ($('#albDir').value || '').split('/').slice(-3).join('/');
+  out.innerHTML = '<span class="muted">正在抓取素材并合成，几十秒内别关页面…</span>';
+  const r = await api('/api/oneclick', { ip, day }, 900000);
+  if (r.error) { out.innerHTML = `<b style="color:#ff6b6b">${esc(r.error)}</b>`; return; }
+  if (r.error === undefined && r.url) {
+    const v = r.video || {};
+    out.innerHTML = `<div style="margin-bottom:6px">✅ <b>${esc(v.name || '成片')}</b>　${v.inputs || 0} 段　${fmt(v.bytes || 0)}　用时 ${r.seconds}s</div>`
+      + `<video src="${r.url}" controls playsinline style="width:100%;max-width:420px;border-radius:10px;background:#000"></video>`
+      + `<div style="margin-top:8px"><a class="button" href="${r.url}" download>下载到本地</a></div>`;
+  } else {
+    out.innerHTML = `<b style="color:#ffb454">${esc(r.error || '合成失败')}</b>`;
+  }
+}
+
 async function albPull() {
   const ip = albIp(), path = ($('#albDir') || {}).value || '';
   if (!ip || !path) return;
