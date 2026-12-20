@@ -288,6 +288,15 @@ def launch_queue(ip):
     return out
 
 
+def foreground(ip, timeout=10):
+    """PING 里的 fg=<TitleID>：全 0 表示没有前台应用（桌面/相册）。"""
+    txt = talk(ip, "PING", timeout=timeout) or ""
+    for tok in txt.split():
+        if tok.startswith("fg="):
+            return tok[3:].upper()
+    return ""
+
+
 def last_launch(ip):
     """bridge 最近一次启动尝试的结果（失败时能直接看到返回码）。"""
     txt = dev_read_text(ip, "/switch/agent/last_launch.txt", timeout=10).strip()
@@ -905,6 +914,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "缺少 ip"}, 400)
                 return
             self._json(dev_power(ip))
+            return
+
+        if p.path == "/api/fg":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            self._json({"fg": foreground(ip)})
             return
 
         if p.path == "/api/launch":

@@ -195,6 +195,11 @@ sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），
 | --- | --- |
 | `GET /api/launch?ip=` | 返回 `{queue:[{tid,name}], bridge:{alive,tick,launched,reason}}`；`alive` 靠 `bridge.beat` 心跳 1.2 s 内是否变化判断 |
 | `POST /api/launch {ip,tid,name,action}` | `action=now` 覆盖队列（立刻开这款）、`append` 追加到队尾、`clear` 清空 |
+| `GET /api/fg?ip=` | 返回 `{fg:TitleID}`，全 0 = 没有前台应用（桌面/相册）；用来核对「启动是不是真的成功」 |
+
+点「▶ 启动」后前端会轮询 `/api/fg` 最多 12 s：前台变成目标 TitleID 才算 ✅；
+一直不变就提示「已发出请求但没切过去，游戏本体可能不完整」——因为 `appletRequestLaunchApplication`
+返回 `0x0` 只代表系统受理，不代表游戏能跑。
 
 界面：「已安装应用」每行有「▶ 启动 / +队列」，上方「检查驾驶舱」显示 bridge 是否在前台、已启动几次、队列内容。
 

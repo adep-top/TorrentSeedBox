@@ -43,3 +43,17 @@ make            # 产出 tseed-bridge.nro
 ```
 
 探针版本在 `../probe/tlaunch/`（就是它第一次证明了 `appletRequestLaunchApplication` 可用）。
+
+## 启动「成功」但游戏报「发生错误」怎么判
+
+`appletRequestLaunchApplication` 返回 `0x0` 只代表**系统受理了启动请求**，不代表游戏真的能跑起来。
+2026-12-21 真机案例：Boomerang Fu 返回 `0x0`，随后系统自己弹「发生错误」——原因是该游戏内容不完整
+（桌面图标带「未下载」标记，手动进游戏同样报错）。
+
+判据要两条一起看：
+
+1. bridge 的 `last_launch.txt` 里 `rc=0x0`
+2. 2–6 s 内 `PING` 的 `fg=` 有没有变成目标 TitleID
+
+`fg` 没变 + `rc=0x0` ⇒ 启动请求被受理但游戏起不来，**问题在游戏内容本身**（本体不完整/更新包不匹配），
+不是 bridge。控制台点「▶ 启动」后会自动做这两步核对并给出结论。

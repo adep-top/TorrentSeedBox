@@ -577,8 +577,22 @@ async function launchGame(tid, name, mode) {
   const r = await api('/api/launch', { ip, tid, name, action: mode }, 30000);
   if (r.error) { alert(r.error); return; }
   if (mode === 'now' && r.ok) {
-    $('#launchInfo').textContent = `已下指令：启动「${name}」…（Switch 上是 tseed-bridge 前台就会立刻开）`;
-    setTimeout(() => refreshLaunch(true), 4000);
+    $('#launchInfo').textContent = `已下指令：启动「${name}」，2 秒后核对前台…`;
+    // 真的起来了没有：看 PING 的前台 TitleID 会不会变成这一款
+    const tidU = tid.toUpperCase();
+    for (let i = 0; i < 6; i++) {
+      await new Promise(res => setTimeout(res, 2000));
+      const f = await api(`/api/fg?ip=${encodeURIComponent(ip)}`, null, 15000).catch(() => ({}));
+      if (f && f.fg === tidU) {
+        $('#launchInfo').textContent = `✅「${name}」已经在 Switch 前台跑起来了`;
+        return;
+      }
+      if (f && f.fg && f.fg !== tidU && i >= 1) break;
+    }
+    const last = await refreshLaunch(true);
+    const rr = last && last.last ? ` 返回码 rc=${last.last.rc}` : '';
+    $('#launchInfo').textContent = `⚠️ 已发出启动请求，但 Switch 前台没切过去（${name}）${rr}。`
+      + '多半是这款游戏本体不完整/没下载完（桌面图标上会有「未下载」标记），需要重装本体。';
   } else {
     refreshLaunch(true);
   }
