@@ -359,6 +359,119 @@ def album_export(ip, path):
     return out_path, count, total, None
 
 
+ASSETS_DEFAULT = os.path.expanduser("~/Movies/tseed-assets")
+IMG_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
+VID_EXT = {".mp4", ".mov", ".webm", ".mkv"}
+
+
+def safe_name(x):
+    x = re.sub(r"[\\/:*?\"<>|\s]+", "_", (x or "").strip())
+    return x.strip("._") or "untitled"
+
+
+def assets_root():
+    root = CFG.get("assets") or ASSETS_DEFAULT
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def asset_pull(ip, path, tag):
+    """把设备相册里某个目录的文件拉到本地素材库，按 <tag>/<tag>-<时间>-NN.<ext> 命名。"""
+    entries, err = dev_ls(ip, path)
+    if err:
+        return None, err
+    files = [e for e in entries if not e["dir"]]
+    if not files:
+        return None, "这个目录里没有文件"
+    root = assets_root()
+    group = safe_name(tag or time.strftime("album-%Y%m%d"))
+    out_dir = os.path.join(root, group)
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    got = []
+    for i, e in enumerate(files, 1):
+        ext = os.path.splitext(e["name"])[1].lower() or ".bin"
+        name = "%s-%s-%02d%s" % (group, stamp, i, ext)
+        dst = os.path.join(out_dir, name)
+        with open(dst, "wb") as fh:
+            n, e2 = dev_get_to_file(ip, path.rstrip("/") + "/" + e["name"], fh)
+        if e2:
+            log("素材拉取中断 %s: %s" % (e["name"], e2))
+            break
+        got.append({"name": name, "size": n})
+    return {"group": group, "dir": out_dir, "files": got,
+            "bytes": sum(g["size"] for g in got)}, None
+
+
+def asset_groups():
+    root = assets_root()
+    out = []
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        items = []
+        for fn in sorted(os.listdir(d)):
+            fp = os.path.join(d, fn)
+            if os.path.isfile(fp):
+                items.append({"name": fn, "size": os.path.getsize(fp),
+                              "mtime": int(os.path.getmtime(fp))})
+        if items:
+            out.append({"group": name, "dir": d, "count": len(items),
+                        "bytes": sum(x["size"] for x in items), "files": items})
+    return {"root": root, "groups": out}
+
+
+def asset_compose(group, mode="auto"):
+    """把一组素材拼成 1080x1920 竖版 mp4：图片走轮播（每张 2s），视频走拼接。"""
+    root = assets_root()
+    d = os.path.join(root, safe_name(group))
+    if not os.path.isdir(d):
+        return None, "没有这个素材组"
+    files = [f for f in sorted(os.listdir(d)) if os.path.isfile(os.path.join(d, f))]
+    imgs = [f for f in files if os.path.splitext(f)[1].lower() in IMG_EXT]
+    vids = [f for f in files if os.path.splitext(f)[1].lower() in VID_EXT]
+    if mode == "auto":
+        mode = "slideshow" if (imgs and not vids) else ("concat" if vids else "")
+    if not mode:
+        return None, "这组里既没有图片也没有视频"
+    out_dir = os.path.join(root, "_out")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, "%s-%s.mp4" % (safe_name(group), time.strftime("%Y%m%d-%H%M%S")))
+    if mode == "slideshow":
+        seq = imgs or []
+        if not seq:
+            return None, "没有图片可以拼"
+        lst = os.path.join(out_dir, "list-%s.txt" % safe_name(group))
+        with open(lst, "w") as fh:
+            for f in seq:
+                fh.write("file '%s'\nduration 2\n" % os.path.join(d, f).replace("'", "'\\''"))
+            fh.write("file '%s'\n" % os.path.join(d, seq[-1]).replace("'", "'\\''"))
+        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+               "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,"
+                      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", out]
+    else:
+        seq = vids or []
+        if not seq:
+            return None, "没有视频可以拼"
+        lst = os.path.join(out_dir, "list-%s.txt" % safe_name(group))
+        with open(lst, "w") as fh:
+            for f in seq:
+                fh.write("file '%s'\n" % os.path.join(d, f).replace("'", "'\\''"))
+        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+               "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,"
+                      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+               "-c:a", "aac", "-movflags", "+faststart", out]
+    log("合成 %s (%s, %d 个文件)" % (group, mode, len(seq)))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0 or not os.path.exists(out):
+        return None, (r.stderr or "")[-500:]
+    return {"ok": True, "file": out, "mode": mode, "inputs": len(seq),
+            "bytes": os.path.getsize(out), "name": os.path.basename(out)}, None
+
+
 def tid_name_map():
     """TitleID -> 可读名字，来自 --library 扫描结果。"""
     m = {}
@@ -648,6 +761,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json(dev_power(ip))
             return
 
+        if p.path == "/api/assets":
+            self._json(asset_groups())
+            return
+
+        if p.path == "/api/asset/file":
+            q = parse_qs(p.query)
+            rel = unquote((q.get("path") or [""])[0])
+            root = os.path.abspath(assets_root())
+            fn = os.path.abspath(os.path.join(root, rel)) if rel else ""
+            if not fn.startswith(root + os.sep) or not os.path.isfile(fn):
+                self._json({"error": "没有这个文件"}, 404)
+                return
+            data = open(fn, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4" if fn.endswith(".mp4") else "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % quote(os.path.basename(fn)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if p.path == "/api/album":
             q = parse_qs(p.query)
             ip = (q.get("ip") or [""])[0]
@@ -804,6 +938,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = self._body()
+        if p.path == "/api/asset/pull":
+            ip = (body.get("ip") or "").strip()
+            path = (body.get("path") or "").strip()
+            tag = (body.get("tag") or "").strip()
+            if not ip or not path:
+                self._json({"error": "需要 ip 和 path"}, 400)
+                return
+            log("[%s] 收集素材 %s → %s" % (ip, path, tag or "auto"))
+            data, err = asset_pull(ip, path, tag)
+            self._json({"error": err, **(data or {})}, 200 if not err else 409)
+            return
+
+        if p.path == "/api/asset/compose":
+            group = (body.get("group") or "").strip()
+            if not group:
+                self._json({"error": "需要 group"}, 400)
+                return
+            data, err = asset_compose(group, (body.get("mode") or "auto").strip())
+            self._json({"error": err, **(data or {})}, 200 if not err else 409)
+            return
+
         if p.path == "/api/fs/delete":
             ip = (body.get("ip") or "").strip()
             path = (body.get("path") or "").strip()
@@ -928,12 +1083,15 @@ def main():
     ap.add_argument("--public-host", default=CFG["public_host"],
                     help="Switch 能访问到的本机地址（写进下载 URL）")
     ap.add_argument("--keep-file", action="store_true", help="安装后不删 Switch 上的临时 nsp")
+    ap.add_argument("--assets", default=ASSETS_DEFAULT, help="素材库目录（默认 ~/Movies/tseed-assets）")
     args = ap.parse_args()
 
     CFG["library"] = os.path.abspath(os.path.expanduser(args.library))
     CFG["content_port"] = args.content_port
     CFG["public_host"] = args.public_host
     CFG["keep_file"] = args.keep_file
+    CFG["assets"] = os.path.abspath(os.path.expanduser(args.assets))
+    os.makedirs(CFG["assets"], exist_ok=True)
     os.makedirs(CFG["library"], exist_ok=True)
 
     load_devices()

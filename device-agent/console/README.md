@@ -74,6 +74,23 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 
 顺带把设备文件面板补上「新建文件夹」「改名（也能当移动用）」——对应设备端 v22 的 `MKDIR` / `MV`。
 
+## 素材库（P7 第二步）
+
+「相册素材」面板多了一个「收集到素材库」：选中某天的目录 → 起个名字（建议游戏名）→
+设备上的文件被拉进素材库，改名成 `<名字>-<时间>-编号.<ext>`，一组一个文件夹。
+
+「素材库」面板列出所有组，每组一个「拼竖版视频」按钮：
+
+- 纯图片 → 轮播 mp4（每张 2 秒，无音轨）
+- 有视频 → 视频按顺序拼接
+- 两种情况都统一转成 **1080×1920 竖版**（等比缩放 + 黑边填充），h264 / yuv420p / +faststart，
+  手机直接能播、能发。
+- 依赖本机 `ffmpeg`（这次实测 9.0.2）；素材库默认 `~/Movies/tseed-assets`，可用
+  `--assets` 或 `POST /api/config {"assets": ...}` 改。
+
+实测：相册那张 86,163 B 的 jpg 收集进来后拼片，产出 4.0 s、1080×1920、h264、25,796 B 的 mp4，
+`ffprobe` 参数都对。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -99,6 +116,10 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 | GET | `/api/album/zip?name=` | 下载上面打好的 zip |
 | POST | `/api/fs/mkdir` | `{"ip","path"}` → 设备 `MKDIR` |
 | POST | `/api/fs/rename` | `{"ip","src","dst"}` → 设备 `MV`，改名和移动同一个接口 |
+| GET | `/api/assets` | 素材库分组列表（文件数、字节数） |
+| GET | `/api/asset/file?path=` | 下载素材或合成好的 mp4（只能访问素材库内） |
+| POST | `/api/asset/pull` | `{"ip","path","tag"}` 把相册目录收进素材库 |
+| POST | `/api/asset/compose` | `{"group","mode"}` 拼 1080×1920 竖版 mp4（`auto`/`slideshow`/`concat`） |
 
 设备表持久化在同目录 `devices.json`。
 
@@ -108,6 +129,8 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
   表现是 POST 一律 `not found`；挪回 `do_POST` 后又因为插在 `body = self._body()` 之前，
   一调用就 `UnboundLocalError`，连接被掐断（curl 报 `空回复`）。写新路由时先确认自己在哪个方法里、
   `body` 有没有解析出来。
+- **素材库默认路径别放 `/Volumes/data` 根**：该卷根目录对当前进程不可写（`PermissionError`），
+  换成 `~/Movies/tseed-assets` 正常。
 - **设备的 `DEL` 删不掉目录**：对空目录回 `DEL rc=0x00000202`，只能删文件。所以「删除文件夹」
   在控制台先不做，避免给出一个必然失败的按钮。
 
