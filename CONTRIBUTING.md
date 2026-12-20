@@ -2,6 +2,11 @@
 
 感谢你愿意改进 TorrentSeedBox！提交 Issue 或 Pull Request 前，请先阅读以下约定。
 
+## 仓库与反馈入口
+
+- 代码托管在 GitHub：[yunqiangwu/TorrentSeedBox](https://github.com/yunqiangwu/TorrentSeedBox)，Issue 与 Pull Request 都在这里提交。
+- 版本发布见 [Releases](https://github.com/yunqiangwu/TorrentSeedBox/releases)。当前是 `0.x` 版本线，1.0 之前环境变量、API 字段与数据库结构仍可能调整，变更会在 Release 说明里标注。
+
 ## 提交 Issue
 
 - **缺陷反馈**：说明复现步骤、期望结果、实际结果，附上运行环境（操作系统/架构、是否 Docker、Python 版本、`/healthz` 返回的构建信息）与相关日志（注意隐去域名、密码、分享 token 等敏感信息）。

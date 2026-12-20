@@ -12,6 +12,8 @@
 
 项目是**独立服务**，不修改 TorrentShopNX 源码，既不依赖 adep 平台也可以独立部署；同时也原生支持部署到 adep 平台（网关签名鉴权 + Agent 托管）。
 
+![云驿柯站 Web 管理端预览](preview.webp)
+
 ## 🚀 一键部署到 adep（推荐）
 
 **[👉 点这里，把这套游戏盒子部署成你自己的实例](https://adep.top/dashboard?importRepo=https%3A%2F%2Fgit.a.jajabjbj.top%3A6602%2Fa%2FTorrentSeedBox)**
