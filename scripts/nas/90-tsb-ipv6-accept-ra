@@ -4,7 +4,8 @@
 # accept_ra=0) and send an immediate Router Solicitation.
 # Install: /etc/NetworkManager/dispatcher.d/90-tsb-ipv6-accept-ra (root:root 0755)
 
-IFACE=eth0
+# 改成你自己的网卡名（ip -br link 可查）；此处只是默认值
+IFACE="${TSB_IFACE:-eth0}"
 
 if [ "$1" = "$IFACE" ] && [ "$2" = "up" ]; then
     (

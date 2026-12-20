@@ -15,12 +15,13 @@ RA。）
 路由器随即回应 RA，内核据此刷新地址生命周期、学习新前缀（SLAAC +
 ipv6.token=::234 自动生成 <新前缀>::234）并淘汰旧前缀地址。
 """
+import os
 import pathlib
 import socket
 import struct
 import sys
 
-IFACE = "eth0"
+IFACE = os.environ.get("TSB_IFACE", "eth0")  # 改成你自己的有线网卡名
 SYS = pathlib.Path("/proc/sys/net/ipv6/conf") / IFACE
 
 
