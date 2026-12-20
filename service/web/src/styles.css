@@ -129,6 +129,36 @@ a:hover {
   text-decoration: none;
 }
 
+.repo-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 5px;
+  padding-left: 7px;
+  border-left: 1px solid var(--border);
+  color: #f0c674;
+  font-variant-numeric: tabular-nums;
+}
+
+.repo-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 230px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.repo-tip strong {
+  color: #f0c674;
+  font-size: 12px;
+}
+
+.repo-tip span {
+  color: #ccd6e0;
+  font-weight: 400;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
