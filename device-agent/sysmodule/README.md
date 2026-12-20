@@ -53,3 +53,19 @@ cd /tmp/sysv14 && make -f Makefile.sysmodule TARGET=syA \
 
 `sys_main.c` 与 `Makefile.sysmodule`、`tseed-sys-a.json` 需放在 `source/` 与工程根目录；
 `make` 产出 `syA.nso`，再与 `main.npdm` 手写 PFS0 打包为 `exefs.nsp`。
+
+## ⚠️ 打包 nsp 的致命细节（2026-12-21 踩过）
+
+PFS0 的条目是 **24 字节/条**：`u64 offset | u64 size | u32 nameoff | u32 0`，
+header 的第三个字段必须是**真实的字符串表长度**（不是 0）。
+
+写成 20 字节条目或 stsize=0 时，Atmosphère 的 loader 会**静默跳过整个模块**继续开机：
+没有蓝屏、没有崩溃报告、桌面一切正常，但进程不存在，TCP 8099 一律 `Connection refused`。
+这种失败最容易被误判成"代码写崩了"。
+
+一律用 `pack_nsp.py` 打包，打完用 hactool 验一遍：
+
+```bash
+python3 pack_nsp.py main.nso <已知可用的模板.nsp> out.nsp
+hactool -t pfs0 out.nsp    # 必须能打印 Title ID 与两个文件
+```
