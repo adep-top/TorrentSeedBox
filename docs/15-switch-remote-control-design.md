@@ -151,6 +151,8 @@
 
 - 本文件是 **P6 之后的需求与设计来源**，改动要先改这里再改代码（见 `AGENTS.md` 的文档同步规则）。
 - 设备端实现细节、踩坑记录继续放 `device-agent/README.md` 与 `device-agent/console/README.md`。
+- **面向新用户的安装与使用教程**在 [`../device-agent/GUIDE.md`](../device-agent/GUIDE.md)：
+  前置条件、SD 卡部署、启动控制台、添加设备、各面板日常操作、边界与 FAQ；设计结论与真机证据仍以本文件为准。
 - 平台侧（做种盒子）需求仍以 `docs/01-requirements.md` 为准，两者互不覆盖。
 
 
