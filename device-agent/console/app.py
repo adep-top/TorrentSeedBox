@@ -155,6 +155,103 @@ def info(ip, timeout=6.0):
     return d
 
 
+# ---------------------------------------------------------------- 设备文件系统
+# 全部走 v21 已有命令：LS / GET / PUT / DEL，不依赖新固件。
+
+
+def dev_ls(ip, path, timeout=20):
+    """列目录，返回 (entries, err)。条目形如 {'name','dir','size'}。"""
+    txt = talk(ip, "LS %s" % path, timeout=timeout) or ""
+    if not txt.startswith("OK"):
+        return None, (txt.strip() or "no response")
+    out = []
+    for line in txt.splitlines():
+        if not line or line in ("OK", "END"):
+            continue
+        if len(line) < 3 or line[1] != " ":
+            continue
+        kind, rest = line[0], line[2:]
+        name, _, size = rest.rpartition(" ")
+        if not name:
+            name, size = rest, "0"
+        out.append({"name": name, "dir": kind == "D", "size": int(size) if size.isdigit() else 0})
+    out.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    return out, None
+
+
+def dev_open_get(ip, path, timeout=30):
+    """发 GET 并解析 'OK <size>' 头，返回 (socket, size, err) —— 调用方负责关闭。"""
+    try:
+        s = socket.create_connection((ip, PORT), timeout=10)
+    except OSError as e:
+        return None, 0, "连接失败: %s" % e
+    s.settimeout(timeout)
+    try:
+        s.sendall(("GET %s\n" % path).encode())
+        buf = b""
+        while b"\n" not in buf:
+            d = s.recv(4096)
+            if not d:
+                s.close()
+                return None, 0, "设备没有回应"
+            buf += d
+            if len(buf) > 8192:
+                break
+        head, _, rest = buf.partition(b"\n")
+        if not head.startswith(b"OK"):
+            s.close()
+            return None, 0, head.decode("utf-8", "replace")
+        parts = head.split()
+        size = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+        return (s, rest, size), size, None
+    except OSError as e:
+        try:
+            s.close()
+        except OSError:
+            pass
+        return None, 0, "读取失败: %s" % e
+
+
+def dev_put(ip, path, rfile, size, timeout=600):
+    """把 HTTP 请求体直接灌到设备上，返回 (ok, msg)。"""
+    try:
+        s = socket.create_connection((ip, PORT), timeout=10)
+    except OSError as e:
+        return False, "连接失败: %s" % e
+    s.settimeout(timeout)
+    try:
+        s.sendall(("PUT %s %d\n" % (path, size)).encode())
+        left = size
+        while left > 0:
+            chunk = rfile.read(min(65536, left))
+            if not chunk:
+                return False, "请求体提前结束（还差 %d B）" % left
+            s.sendall(chunk)
+            left -= len(chunk)
+        buf = b""
+        while True:
+            try:
+                d = s.recv(4096)
+            except socket.timeout:
+                break
+            if not d:
+                break
+            buf += d
+        txt = buf.decode("utf-8", "replace").strip()
+        return txt.startswith("OK"), txt or "no response"
+    except OSError as e:
+        return False, "写入失败: %s" % e
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def dev_del(ip, path, timeout=30):
+    return (talk(ip, "DEL %s" % path, timeout=timeout) or "").strip()
+
+
 # ---------------------------------------------------------------- 游戏库
 
 
@@ -393,6 +490,49 @@ class Handler(BaseHTTPRequestHandler):
             self._json(scan_library(force=p.query == "refresh"))
             return
 
+        if p.path == "/api/fs":
+            ip = (p.query and dict(x.split("=", 1) for x in p.query.split("&") if "=" in x).get("ip") or "")
+            path = unquote(dict(x.split("=", 1) for x in p.query.split("&") if "=" in x).get("path") or "/")
+            ip = unquote(ip)
+            entries, err = dev_ls(ip, path)
+            if err:
+                self._json({"error": err, "path": path}, 409)
+            else:
+                self._json({"path": path, "entries": entries})
+            return
+
+        if p.path == "/api/fs/download":
+            q = dict(x.split("=", 1) for x in p.query.split("&") if "=" in x)
+            ip = unquote(q.get("ip") or "")
+            path = unquote(q.get("path") or "")
+            got, size, err = dev_open_get(ip, path)
+            if err:
+                self._json({"error": err}, 409)
+                return
+            sock, rest, total = got
+            name = os.path.basename(path.rstrip("/")) or "file"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % quote(name))
+            self.end_headers()
+            try:
+                if rest:
+                    self.wfile.write(rest)
+                while True:
+                    d = sock.recv(65536)
+                    if not d:
+                        break
+                    self.wfile.write(d)
+            except OSError as e:
+                log("下载中断 %s: %s" % (path, e))
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return
+
         if p.path == "/api/jobs":
             with LOCK:
                 self._json(sorted(JOBS.values(), key=lambda j: -j["id"])[:40])
@@ -403,6 +543,32 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(EVENTS[-200:])
             return
 
+        if p.path == "/api/fs/delete":
+            ip = (body.get("ip") or "").strip()
+            path = (body.get("path") or "").strip()
+            confirm = (body.get("confirm") or "").strip()
+            if not ip or not path:
+                self._json({"error": "需要 ip 和 path"}, 400)
+                return
+            if confirm != path:   # 危险操作：请求体必须原样带上路径
+                self._json({"error": "危险操作，confirm 必须等于要删除的路径"}, 400)
+                return
+            reply = dev_del(ip, path)
+            ok = reply.startswith("DEL rc=0x00000000")
+            log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
+            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/reboot":
+            ip = (body.get("ip") or "").strip()
+            if not ip:
+                self._json({"error": "需要 ip"}, 400)
+                return
+            txt = talk(ip, "REBOOT", timeout=10) or ""
+            log("[%s] 重启：%s" % (ip, txt.strip() or "已发出"))
+            self._json({"ok": txt.startswith("REBOOT"), "msg": txt.strip()})
+            return
+
         if p.path == "/api/config":
             self._json(CFG)
             return
@@ -411,6 +577,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urlparse(self.path)
+
+        if p.path == "/api/fs/upload":
+            q = dict(x.split("=", 1) for x in p.query.split("&") if "=" in x)
+            ip = unquote(q.get("ip") or "")
+            path = unquote(q.get("path") or "")
+            size = int(self.headers.get("Content-Length") or 0)
+            if not ip or not path or size <= 0:
+                self._json({"error": "需要 ip、path 和文件内容"}, 400)
+                return
+            log("[%s] 上传 %s（%d B）" % (ip, path, size))
+            ok, msg = dev_put(ip, path, self.rfile, size)
+            log("[%s] 上传%s：%s" % (ip, "成功" if ok else "失败", msg))
+            self._json({"ok": ok, "msg": msg}, 200 if ok else 409)
+            return
+
         body = self._body()
 
         if p.path == "/api/devices":
@@ -446,6 +627,32 @@ class Handler(BaseHTTPRequestHandler):
             JOB["size"] = size
             threading.Thread(target=run_job, args=(JOB,), daemon=True).start()
             self._json({"ok": True, "id": JOB["id"]})
+            return
+
+        if p.path == "/api/fs/delete":
+            ip = (body.get("ip") or "").strip()
+            path = (body.get("path") or "").strip()
+            confirm = (body.get("confirm") or "").strip()
+            if not ip or not path:
+                self._json({"error": "需要 ip 和 path"}, 400)
+                return
+            if confirm != path:   # 危险操作：请求体必须原样带上路径
+                self._json({"error": "危险操作，confirm 必须等于要删除的路径"}, 400)
+                return
+            reply = dev_del(ip, path)
+            ok = reply.startswith("DEL rc=0x00000000")
+            log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
+            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/reboot":
+            ip = (body.get("ip") or "").strip()
+            if not ip:
+                self._json({"error": "需要 ip"}, 400)
+                return
+            txt = talk(ip, "REBOOT", timeout=10) or ""
+            log("[%s] 重启：%s" % (ip, txt.strip() or "已发出"))
+            self._json({"ok": txt.startswith("REBOOT"), "msg": txt.strip()})
             return
 
         if p.path == "/api/config":

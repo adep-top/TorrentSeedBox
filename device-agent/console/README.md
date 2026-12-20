@@ -32,6 +32,22 @@ python3 device-agent/console/app.py \
 - **任务**：进度条 + 状态 + 耗时。进度来自设备 `PING` 里的 `dl=done/total`，边下边涨。
 - **控制台日志**：服务端事件流水。
 
+## 设备文件（P6）
+
+页面中部「设备文件」面板：选设备 → 输路径（或点 `/switch/agent`、`相册`、`SD 根` 快捷按钮）→ 打开。
+目录可点进去；文件一行两个动作：**下载**（浏览器直接存盘）、**删除**（弹确认）。
+「上传文件到当前目录」选本地文件后直接写进设备当前目录。
+
+底层只用 v21 已有命令，不依赖新固件：
+
+| 命令 | 用途 |
+| --- | --- |
+| `LS <path>` | 返回 `OK` + 每行 `F name size` / `D name 0` + `END` |
+| `GET <path>` | 返回 `OK <size>` 头 + 裸字节，控制台边收边转发给浏览器 |
+| `PUT <path> <size>` | 命令行之后紧跟 size 字节，设备回 `OK <...>` |
+| `DEL <path>` | 回 `DEL rc=0x00000000` 表示成功 |
+| `REBOOT` | 回 `REBOOTING` 后重启 |
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -44,6 +60,11 @@ python3 device-agent/console/app.py \
 | POST | `/api/push` | 推送 `{"ip":"...","url":"http://...","name":"...","remote":"/switch/agent/push.nsp"}` |
 | GET | `/api/jobs` | 任务列表（含 `state` / `done` / `total` / `result`） |
 | GET | `/api/events` | 最近日志行 |
+| GET | `/api/fs?ip=&path=` | 列设备目录，返回 `{path, entries:[{name,dir,size}]}` |
+| GET | `/api/fs/download?ip=&path=` | 把设备文件流式转发给浏览器（`Content-Disposition` 附件） |
+| POST | `/api/fs/upload?ip=&path=` | 请求体就是文件内容，直接写入设备 |
+| POST | `/api/fs/delete` | `{"ip","path","confirm"}`，`confirm` 必须等于 `path` 才执行 |
+| POST | `/api/reboot` | `{"ip"}`，等价于发 `REBOOT` |
 
 设备表持久化在同目录 `devices.json`。
 
@@ -61,9 +82,16 @@ python3 device-agent/console/app.py \
 5. **中文路径**：库文件名带中文/空格/方括号，URL 一律 `quote()`，设备端按原样 GET 即可。
 6. **内容服务端口冲突不致命**：8088 被占时控制台直接起不来（`Address already in use`）；
    8898 被占时只提示「已在运行」，复用旧实例。
-7. 重启控制台前记得 `pkill -9 -f "console/app.py"`；`pkill` 不带 `-9` 有时杀不掉监听线程。
+7. **上传走原始请求体**：前端把 `File` 直接当 `body`，后端在 `_body()`（JSON 解析）之前拦截，
+   否则二进制会被当 JSON 解析掉。
+8. **列表里的文件名可能含空格**：设备端格式是 `F <name> <size>`，控制台按最后一列切分，
+   不要按第一个空格切。
+9. 重启控制台前记得 `pkill -9 -f "console/app.py"`；`pkill` 不带 `-9` 有时杀不掉监听线程。
 
 ## 已验证
 
 - 推送 121 KB DLC（Boomerang Fu Fresh Flavors）：1 s 完成，`install rc=0 id=0x010081A00EE63001 type=0x82 contents=1`，临时文件自动清理。
 - 推送 248 MB 本体（sxs-vivitter）：70 s 端到端，进度条 18%→99% 实时跳动，`install rc=0 id=0x01007EE01D93A000 type=0x80 contents=4`。
+- 推送 26.8 MB 本体（Cult of the Lamb，设备息屏离线后自动续上）：`install rc=0 id=0x01002E7016C46000 type=0x80 contents=3`。
+- 设备文件：`/switch/agent` 与 SD 根列目录正常；下载 `config.ini`（49 B）内容正确；
+  上传 19 B 文本 → `OK rc=0x00000000`；删除带错误 `confirm` 被拒、正确 `confirm` 删除成功。

@@ -89,6 +89,27 @@
   </section>
 
   <section>
+    <h2>设备文件</h2>
+    <div class="row" style="margin-bottom:10px">
+      <select id="fsDev" style="max-width:180px"></select>
+      <input id="fsPath" value="/" style="flex:1;max-width:none" placeholder="/switch/agent">
+      <button onclick="fsGo()">打开</button>
+      <button class="ghost" onclick="fsQuick('/switch/agent')">/switch/agent</button>
+      <button class="ghost" onclick="fsQuick('/Nintendo/Album')">相册</button>
+      <button class="ghost" onclick="fsQuick('/')">SD 根</button>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <input type="file" id="fsFile" style="display:none" onchange="fsUpload(this)">
+      <button class="ghost" onclick="document.getElementById('fsFile').click()">上传文件到当前目录</button>
+      <span class="muted" id="fsInfo"></span>
+    </div>
+    <table>
+      <thead><tr><th>名称</th><th>大小</th><th></th></tr></thead>
+      <tbody id="fsList"><tr><td colspan="3" class="empty">选一台在线设备后点「打开」</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>任务</h2>
     <table>
       <thead><tr><th>#</th><th>设备</th><th>文件</th><th>进度</th><th>状态</th><th>耗时</th></tr></thead>
@@ -151,11 +172,20 @@ async function loadDevs() {
       <td>${st} <span class="muted">${esc(d.ver||'')}</span></td>
       <td>${free}</td>
       <td>${up}</td>
-      <td><button class="ghost" onclick="delDev('${d.ip}')">移除</button></td>
+      <td style="white-space:nowrap">
+        <button class="ghost" onclick="rebootDev('${d.ip}')">重启</button>
+        <button class="ghost" onclick="delDev('${d.ip}')">移除</button>
+      </td>
     </tr>`;
   }).join('');
   // 库表格里的“推送到”下拉要跟着设备刷新
   renderLib();
+  const sel = $('#fsDev');
+  if (sel) {
+    const old = sel.value;
+    sel.innerHTML = DEVICES.map(d => `<option value="${d.ip}">${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('');
+    if (old) sel.value = old;
+  }
 }
 
 async function addDev() {
@@ -245,6 +275,71 @@ function jobRow(j, now) {
     <td>${label}</td>
     <td>${secs}s</td>
   </tr>`;
+}
+
+// ---------------------------------------------------------------- 设备文件
+async function rebootDev(ip) {
+  if (!confirm('确定重启 ' + ip + ' 上的 Switch 吗？')) return;
+  const r = await api('/api/reboot', { ip }, 20000);
+  alert(r.error || '重启指令已发出，等十几秒再刷新设备状态');
+  loadDevs();
+}
+
+function fsIp() { return ($('#fsDev') || {}).value || ''; }
+function fsCur() { return $('#fsPath').value.trim() || '/'; }
+function fsQuick(path) { $('#fsPath').value = path; fsGo(); }
+
+async function fsGo() {
+  const ip = fsIp(), path = fsCur();
+  const tb = $('#fsList');
+  if (!ip) { tb.innerHTML = '<tr><td colspan="3" class="empty">先在上面添加并选中一台设备</td></tr>'; return; }
+  tb.innerHTML = '<tr><td colspan="3" class="empty">读取中…</td></tr>';
+  const d = await api(`/api/fs?ip=${encodeURIComponent(ip)}&path=${encodeURIComponent(path)}`, null, 40000);
+  if (d.error) { tb.innerHTML = `<tr><td colspan="3" class="empty">${esc(d.error)}</td></tr>`; return; }
+  const rows = [];
+  if (path !== '/') {
+    const up = path.replace(/\/[^\/]+\/?$/, '') || '/';
+    rows.push(`<tr><td><a href="#" onclick="fsQuick('${up}');return false">.. 上一级</a></td><td></td><td></td></tr>`);
+  }
+  for (const e of d.entries) {
+    const full = (path.endsWith('/') ? path : path + '/') + e.name;
+    const q = encodeURIComponent(full);
+    if (e.dir) {
+      rows.push(`<tr><td><a href="#" onclick="fsQuick('${full.replace(/'/g, "\\'")}');return false">📁 ${esc(e.name)}</a></td><td>-</td><td></td></tr>`);
+    } else {
+      rows.push(`<tr>
+        <td class="name">${esc(e.name)}</td>
+        <td>${fmt(e.size)}</td>
+        <td style="white-space:nowrap">
+          <a class="muted" href="/api/fs/download?ip=${encodeURIComponent(ip)}&path=${q}">下载</a>
+          &nbsp;<a class="muted" href="#" onclick="fsDel('${full.replace(/'/g, "\\'")}');return false">删除</a>
+        </td></tr>`);
+    }
+  }
+  $('#fsInfo').textContent = `${d.entries.length} 项`;
+  tb.innerHTML = rows.join('') || '<tr><td colspan="3" class="empty">空目录</td></tr>';
+}
+
+async function fsUpload(input) {
+  const ip = fsIp();
+  const file = input.files && input.files[0];
+  if (!ip || !file) return;
+  const path = (fsCur().replace(/\/$/, '') || '') + '/' + file.name;
+  $('#fsInfo').textContent = `上传 ${file.name}（${fmt(file.size)}）…`;
+  const r = await fetch(`/api/fs/upload?ip=${encodeURIComponent(ip)}&path=${encodeURIComponent(path)}`, {
+    method: 'POST', body: file, signal: AbortSignal.timeout(600000),
+  }).then(x => x.json()).catch(e => ({ error: String(e) }));
+  input.value = '';
+  alert(r.error || r.msg || (r.ok ? '上传完成' : '上传失败'));
+  fsGo();
+}
+
+async function fsDel(path) {
+  const ip = fsIp();
+  if (!confirm('确定删除 ' + path + ' 吗？这个操作不可恢复。')) return;
+  const r = await api('/api/fs/delete', { ip, path, confirm: path }, 40000);
+  alert(r.error || r.msg || '已删除');
+  fsGo();
 }
 
 async function loadJobs() {
