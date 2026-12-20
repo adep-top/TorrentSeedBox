@@ -19,6 +19,7 @@
 
 #define QUEUE_PATH "sdmc:/switch/agent/queue.txt"
 #define LOG_PATH   "sdmc:/switch/bridge.log"
+#define LAST_PATH  "sdmc:/switch/agent/last_launch.txt"  // 最近一次启动尝试的结果，Web 端直接展示
 #define BEAT_PATH  "sdmc:/switch/agent/bridge.beat"  // 心跳：每 2 s 刷一次，Web 端据此判断「驾驶舱是否在前台」
 
 static FILE* g_log = NULL;
@@ -98,7 +99,7 @@ static void queuePop(void) {
 
 int main(int argc, char** argv) {
     fsdevMountSdmc();
-    g_log = fopen(LOG_PATH, "w");
+    g_log = fopen(LOG_PATH, "a");  // 追加：每次开 bridge 都留痕，不覆盖上一次的失败原因
 
     consoleInit(NULL);
     PadState pad;
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
         setsysExit();
     }
 
-    logf_("=== tseed-bridge start ===");
+    logf_("=== tseed-bridge start (appletType=%d) ===", (int)appletGetAppletType());
     logf_("firmware %d.%d.%d appletType=%d", fw.major, fw.minor, fw.micro, (int)appletGetAppletType());
 
     char lastName[128] = "-";
@@ -135,11 +136,29 @@ int main(int argc, char** argv) {
             snprintf(lastRc, sizeof lastRc, "0x%x", rc);
             lastTid = tid;
             snprintf(lastName, sizeof lastName, "%s", name[0] ? name : "-");
+            FILE* lf = fopen(LAST_PATH, "w");
+            if (lf) {
+                fprintf(lf, "%016llx %s rc=0x%x %s\n", (unsigned long long)tid, name[0] ? name : "-", rc,
+                        R_SUCCEEDED(rc) ? "ok" : "fail");
+                fclose(lf);
+            }
             if (R_SUCCEEDED(rc)) {
                 launched++;
-                logf_("  ok, applet should be replaced by the game now");
-                // 系统会接管，继续跑也无害
+                logf_("  ok rc=0x%x, 系统应已把本 applet 换成游戏", rc);
             } else {
+                // 失败就留在前台，把错误码显示出来，方便 Web 端和肉眼同时看到
+                consoleClear();
+                printf("\x1b[1;1H");
+                printf("启动失败：%s\n\n", name[0] ? name : "-");
+                printf("TitleID : %016llx\n", (unsigned long long)tid);
+                printf("返回码  : 0x%x\n\n", rc);
+                printf("可能原因：\n");
+                printf("  1) 这款游戏需要更新包/本体完整（v0 + 大版本更新有时起不来）\n");
+                printf("  2) 该游戏已经在前台运行\n");
+                printf("  3) 系统用户/权限状态不满足\n\n");
+                printf("按 + 退出；退出后重新打开可再试一次。\n");
+                consoleUpdate(NULL);
+                svcSleepThread(6000000000ULL);
                 logf_("  failed rc=0x%x", rc);
             }
         }

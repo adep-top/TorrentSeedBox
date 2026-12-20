@@ -562,7 +562,12 @@ async function refreshLaunch(quiet) {
   const q = d.queue || [];
   const st = b.alive ? '🟢 在线（在前台待命）' : '⚪ 不在前台';
   const qs = q.length ? q.map(x => (x.name || x.tid)).join(' → ') : '空';
-  box.textContent = `驾驶舱：${st}　已启动 ${b.launched || 0} 次　队列：${qs}` + (b.reason ? `　（${b.reason}）` : '');
+  let last = '';
+  if (d.last) {
+    const ok = d.last.state === 'ok';
+    last = `　最近一次：${ok ? '✅' : '❌'} ${d.last.name || d.last.tid} rc=${d.last.rc || '?'}`;
+  }
+  box.textContent = `驾驶舱：${st}　已启动 ${b.launched || 0} 次　队列：${qs}${last}` + (b.reason ? `　（${b.reason}）` : '');
   return d;
 }
 

@@ -288,6 +288,25 @@ def launch_queue(ip):
     return out
 
 
+def last_launch(ip):
+    """bridge 最近一次启动尝试的结果（失败时能直接看到返回码）。"""
+    txt = dev_read_text(ip, "/switch/agent/last_launch.txt", timeout=10).strip()
+    if not txt:
+        return None
+    parts = txt.split()
+    d = {"raw": txt}
+    if len(parts) >= 1:
+        d["tid"] = parts[0].upper()
+    if len(parts) >= 2:
+        d["name"] = parts[1]
+    for x in parts:
+        if x.startswith("rc="):
+            d["rc"] = x[3:]
+        if x in ("ok", "fail"):
+            d["state"] = x
+    return d
+
+
 def bridge_status(ip):
     """tseed-bridge 是否在前台：心跳计数在 1.2 s 内变过就算活着。"""
     def beat():
@@ -894,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
             if not ip:
                 self._json({"error": "缺少 ip"}, 400)
                 return
-            self._json({"queue": launch_queue(ip), "bridge": bridge_status(ip)})
+            self._json({"queue": launch_queue(ip), "bridge": bridge_status(ip), "last": last_launch(ip)})
             return
 
         if p.path == "/api/assets":
