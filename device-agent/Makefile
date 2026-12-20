@@ -53,7 +53,8 @@ CXXFLAGS :=  $(CFLAGS) -std=gnu++20 -fexceptions -Wno-deprecated -Wno-unused-par
 LDFLAGS  :=  -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) \
              -Wl,-Map,$(notdir $*.map)
 
-LIBS    :=  -lz -lzstd -lnx -lm
+# libcurl 走 portlibs 里的 switch-curl，它链的是 mbedtls，所以三个 mbedtls 静态库要一起带上。
+LIBS    :=  -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lzstd -lnx -lm
 
 LIBDIRS +=  $(PORTLIBS) $(LIBNX)
 

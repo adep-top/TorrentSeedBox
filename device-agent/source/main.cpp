@@ -3,11 +3,13 @@
 //
 // 目标：把 Web 端下发的 NSP 装进 Switch，出现在主页。无 UI，靠 log.txt / result.txt 判读。
 // 安装核心复用 TorrentShopNX 的 installer（placeholder → 写 → register → cnmt → ns），
-// 这条链路已在该固件上验证可用。
+// 这条链路已在 23.0.1 上真机验证：装完 home 出图标、能进游戏、退出不崩。
 //
 // 配置：sdmc:/switch/agent/config.ini
-//   nsp=/switch/agent/test.nsp     本地已存在的 NSP（第一版用文件源跑通安装闭环）
+//   url=http://host:port/x.nsp   远端 NSP（HTTP Range，边下边装）——优先
+//   nsp=/switch/agent/test.nsp   本地已存在的 NSP（第二优先）
 //   storage=sd | nand
+// 两者都没写时，自动取 sdmc:/switch/agent/ 下第一个 .nsp。
 // =============================================================================
 
 #include <switch.h>
@@ -16,12 +18,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <string>
 #include <atomic>
 #include <chrono>
 #include <thread>
 
+#include <curl/curl.h>
+
 #include "datasource/file_data_source.h"
+#include "http_data_source.h"
 #include "installer/hybrid_nsp_installer.h"
 #include "utils/log.h"
 
@@ -110,55 +116,94 @@ static std::string findFirstNsp(const char* dir, std::string& err) {
     return found;
 }
 
+// 给安装器一个“源文件名”提示（上游用它判断扩展名 / 显示）。
+static std::string baseName(const std::string& pathOrUrl) {
+    std::string s = pathOrUrl;
+    size_t q = s.find_first_of("?#");
+    if (q != std::string::npos) s = s.substr(0, q);
+    size_t slash = s.find_last_of('/');
+    return (slash == std::string::npos) ? s : s.substr(slash + 1);
+}
+
 int main(int argc, char** argv) {
     // 结束后不退出，见 parkForever() 的说明。
 
     consoleInit(NULL);
     util::logInit();
 
-    std::printf("TorrentSeedBox Agent 0.1\n");
+    std::printf("TorrentSeedBox Agent 0.2\n");
     util::logLine("agent: start");
 
     std::string nsp = cfgGet(kCfgPath, "nsp");
+    std::string url = cfgGet(kCfgPath, "url");
     std::string storage = cfgGet(kCfgPath, "storage");
-    if (argc > 1 && argv[1] && argv[1][0]) nsp = argv[1];
 
-    if (nsp.empty()) {
+    // 命令行给了参数就当作“源”看待：http(s) 走网络，其余当本地路径。
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        std::string a = argv[1];
+        if (a.rfind("http://", 0) == 0 || a.rfind("https://", 0) == 0) {
+            url = a;
+            nsp.clear();
+        } else {
+            nsp = a;
+            url.clear();
+        }
+    }
+
+    if (url.empty() && nsp.empty()) {
         std::string err;
         nsp = findFirstNsp("sdmc:/switch/agent", err);
         if (!nsp.empty()) util::logLine("agent: auto-picked " + nsp);
     }
 
     std::printf("config: %s\n", kCfgPath);
+    std::printf("url   : %s\n", url.empty() ? "(unset)" : url.c_str());
     std::printf("nsp   : %s\n", nsp.empty() ? "(unset)" : nsp.c_str());
-    util::logLine("agent: nsp=" + nsp);
+    util::logLine("agent: url=" + (url.empty() ? std::string("(none)") : url));
+    util::logLine("agent: nsp=" + (nsp.empty() ? std::string("(none)") : nsp));
 
-    if (nsp.empty()) {
-        std::printf("没有配置 nsp=，退出\n");
-        util::logLine("agent: no nsp configured");
+    if (url.empty() && nsp.empty()) {
+        std::printf("没有配置 url= / nsp=，退出\n");
+        util::logLine("agent: no source configured");
         writeResult("result=no_config");
         util::logClose();
         parkForever();
     }
 
-    datasource::FileDataSource src(nsp);
-    if (!src.open("", 0)) {
-        std::printf("打开 NSP 失败\n");
-        util::logLine("agent: open source failed: " + nsp);
-        writeResult("result=open_source_failed");
+    const bool useHttp = !url.empty();
+    const std::string sourceDesc = useHttp ? url : nsp;
+
+    std::unique_ptr<datasource::IDataSource> src;
+    if (useHttp) {
+        // libcurl 要 socket；这一步不成就别往下走，否则 curl 里只会看到一堆莫名 EIO。
+        Result sret = socketInitializeDefault();
+        if (R_FAILED(sret)) {
+            util::logLine("agent: socketInitializeDefault failed rc=" + std::to_string(sret));
+        } else {
+            util::logLine("agent: socket ready");
+        }
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        src.reset(new datasource::HttpDataSource(url));
+        util::logLine("agent: source=http");
+    } else {
+        src.reset(new datasource::FileDataSource(nsp));
+        util::logLine("agent: source=file");
+    }
+
+    if (!src->open("", 0)) {
+        std::printf("打开数据源失败\n");
+        util::logLine("agent: open source failed: " + sourceDesc);
+        writeResult("result=open_source_failed\nsource=" + sourceDesc);
         util::logClose();
         parkForever();
     }
 
-    const uint64_t total = src.totalSize();
+    const uint64_t total = src->totalSize();
     std::printf("size  : %llu bytes\n\n", (unsigned long long)total);
+    util::logLine("agent: total=" + std::to_string(total));
 
     installer::HybridNspInstaller inst;
-    {
-        size_t slash = nsp.find_last_of('/');
-        std::string name = (slash == std::string::npos) ? nsp : nsp.substr(slash + 1);
-        inst.setSourceFileNameHint(name);
-    }
+    inst.setSourceFileNameHint(baseName(sourceDesc));
 
     installer::InstallConfig cfg;
     cfg.buffer_size = 32 * 1024 * 1024;
@@ -173,16 +218,17 @@ int main(int argc, char** argv) {
         cfg.storage = NcmStorageId_SdCard;
     }
 
-    if (!inst.start(&src, cfg)) {
+    if (!inst.start(src.get(), cfg)) {
         std::printf("安装启动失败: %s\n", inst.errorMessage().c_str());
         util::logLine("agent: start failed: " + inst.errorMessage());
         writeResult("result=start_failed error=" + inst.errorMessage());
-        src.close();
+        src->close();
         util::logClose();
         parkForever();
     }
 
     installer::InstallState last = installer::InstallState::Idle;
+    auto t0 = std::chrono::steady_clock::now();
     while (!inst.isFinished()) {
         installer::InstallState st = inst.state();
         if (st != last) {
@@ -192,25 +238,34 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
+    const double secs = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double mibps = (secs > 0) ? (static_cast<double>(inst.bytesInstalled()) / 1048576.0) / secs : 0.0;
 
     const bool ok = (inst.state() == installer::InstallState::Completed);
     std::printf("\n[%s] %s\n", stateName(inst.state()), inst.statusText().c_str());
     std::printf("installed=%llu / total=%llu\n",
                 (unsigned long long)inst.bytesInstalled(),
                 (unsigned long long)inst.totalBytes());
+    std::printf("elapsed=%.1fs  avg=%.2f MiB/s\n", secs, mibps);
     if (!ok) std::printf("error: %s\n", inst.errorMessage().c_str());
+    util::logLine("agent: elapsed_secs=" + std::to_string(static_cast<int>(secs)) +
+                  " avg_mibps=" + std::to_string(mibps));
     util::logLine(std::string("agent: done result=") + (ok ? "ok" : "failed"));
 
-    char res[1024];
+    char res[2048];
     std::snprintf(res, sizeof(res),
-                  "result=%s\nnsp=%s size=%llu\ninstalled=%llu total=%llu%s%s",
-                  ok ? "ok" : "failed", nsp.c_str(), (unsigned long long)total,
+                  "result=%s\nsource=%s\nsize=%llu\ninstalled=%llu total=%llu\nelapsed=%.1fs avg=%.2fMiB/s%s%s",
+                  ok ? "ok" : "failed", sourceDesc.c_str(),
+                  (unsigned long long)total,
                   (unsigned long long)inst.bytesInstalled(),
                   (unsigned long long)inst.totalBytes(),
+                  secs, mibps,
                   ok ? "" : "\nerror=", ok ? "" : inst.errorMessage().c_str());
     writeResult(res);
 
-    src.close();
+    src->close();
+    if (useHttp) curl_global_cleanup();
     fsdevCommitDevice("sdmc");
     util::logClose();
 
