@@ -36,7 +36,7 @@ static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
-static const char* LOG_PATH = "/switch/agent/sys20.log";
+static const char* LOG_PATH = "/switch/agent/sys21.log";
 
 static int  g_sock = -1;
 static struct sockaddr_in g_peer;
@@ -335,6 +335,10 @@ static bool httpDownload(const char* url, const char* path, s64 off, char* msg, 
         line = nl + 2;
     }
     logf_("dl: status=%d clen=%ld total=%ld", status, (long)clen, (long)total); flushQ();
+    if (status == 200 && off > 0) {
+        logf_("dl: server ignored Range (200), restarting at 0"); flushQ();
+        off = 0;
+    }
     if (status != 200 && status != 206) { snprintf(msg, msgl, "http %d", status); close(s); free(hb); free(buf); return false; }
     if (status == 206 && total <= 0) total = off + (clen > 0 ? clen : 0);
     if (clen < 0 && total > 0) clen = total - off;
@@ -386,7 +390,7 @@ extern int tseed_install_nsp(const char* path, char* out, int outsz);
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char r[256]; int n = snprintf(r, sizeof(r),
-            "PONG v20 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
+            "PONG v21 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
@@ -410,14 +414,44 @@ static void dispatch(int c, const char* cmd) {
             sendAll(c, r, k);
         } else sendAll(c, "ERR args\n", 10);
         free(path);
+    } else if (!strncmp(cmd, "INFO", 4)) {
+        u64 total = 0, freeb = 0;
+        FsFileSystem sdi;
+        if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sdi))) {
+            s64 tv = 0, fv = 0;
+            fsFsGetTotalSpace(&sdi, "/", &tv);
+            fsFsGetFreeSpace(&sdi, "/", &fv);
+            total = (u64)tv; freeb = (u64)fv;
+            fsFsClose(&sdi);
+        }
+        u32 ip = 0; nifmGetCurrentIpAddress(&ip);
+        char r[320]; int n = snprintf(r, sizeof(r),
+            "INFO v=21 ip=%u.%u.%u.%u sd_total=%llu sd_free=%llu up_s=%llu dl=%llu/%llu dst=%d\n",
+            (unsigned)(ip & 0xFF), (unsigned)((ip >> 8) & 0xFF), (unsigned)((ip >> 16) & 0xFF), (unsigned)((ip >> 24) & 0xFF),
+            (unsigned long long)total, (unsigned long long)freeb,
+            (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL),
+            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
+        sendAll(c, r, n);
     } else if (!strncmp(cmd, "PUSH ", 5)) {
         char* url = malloc(640); char* path = malloc(512);
         int k = (url && path) ? sscanf(cmd + 5, "%639s %511s", url, path) : 0;
         if (k >= 1) {
             if (k < 2) snprintf(path, 512, "/switch/agent/push.nsp");
-            logf_("push: dl %s -> %s", url, path); flushQ();
+            s64 off0 = 0;
+            {
+                FsFileSystem sd0; FsFile tf;
+                if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sd0))) {
+                    if (R_SUCCEEDED(fsFsOpenFile(&sd0, path, FsOpenMode_Read, &tf))) {
+                        s64 sz = 0;
+                        if (R_SUCCEEDED(fsFileGetSize(&tf, &sz)) && sz > 0) off0 = sz;
+                        fsFileClose(&tf);
+                    }
+                    fsFsClose(&sd0);
+                }
+            }
+            logf_("push: dl %s -> %s resume_from=%lld", url, path, (long long)off0); flushQ();
             char dm[128] = "?";
-            bool dlok = httpDownload(url, path, 0, dm, sizeof(dm));
+            bool dlok = httpDownload(url, path, off0, dm, sizeof(dm));
             if (!dlok) {
                 char r[224]; int n = snprintf(r, sizeof(r), "ERR push dl %s\n", dm);
                 sendAll(c, r, n);
@@ -577,7 +611,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v20 boot ====");
+    logf_("==== tseed-sys v21 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

@@ -112,3 +112,25 @@ PUSH <http-url> [/switch/agent/x.nsp]  # 下载到卡 + 立刻安装
 
 踩坑补充：`GET /switch/agent/sysNN.log` 偶发读不出来（"job: GET" 之后无数据），
 但同一版本 `GET exefs.nsp` 正常，日志以 UDP 9999 双写的那一份为准。
+
+## v21：断点续传 + `INFO`（2026-12-21）
+
+- `PUSH` 现在**自动续传**：目标文件已存在且有长度时，从该长度发 `Range:` 继续，不再从头下。
+  服务器若忽略 Range 回 `200`，模块会自己把 offset 归零重来（不会写花文件）。
+- `INFO` 给控制台用：`INFO v=21 ip=10.0.99.229 sd_total=… sd_free=… up_s=… dl=…/… dst=…`
+- `fsFsGetTotalSpace` / `fsFsGetFreeSpace` 的参数顺序是 `(fs, path, s64* out)`，
+  写成 `(fs, out, path)` 编译直接报错 —— 别照抄网上老例子的顺序。
+
+真机证据（拳击特工 661,409,555 B，先 PUT 40 MB 头部做出断点）：
+
+```
+push: dl …/boxing.nsp -> /switch/agent/resume.nsp resume_from=41943040
+dl: status=206 clen=619466515 total=661409555
+push: install rc=0 id=0x0100B410138C0000 v0 type=0x80 contents=3
+```
+
+服务端日志对得上：`GET /boxing.nsp -> 206 bytes=41943040-661409554/661409555`，
+只传了 619 MB，省掉 40 MB，安装照常成功。
+
+`INFO` 实测：`sd_total=996512038912 sd_free=35953049600`（这台机器免费空间只剩 36 GB，
+所以 661 MB 的临时包装完必须删）。
