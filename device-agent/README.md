@@ -2,6 +2,9 @@
 
 Switch 上跑的无 UI 安装器：把下发的 NSP 装进系统，出现在主页。
 
+> 第一次部署使用先看 [**GUIDE.md**](GUIDE.md)（小白上手指南）；本文与 `sysmodule/`、`console/`、
+> `bridge/` 的 README 偏实现、协议与踩坑记录。
+
 ## 为什么基于 TorrentShopNX
 
 安装链路上真正难的部分（placeholder → 写数据 → `ncmContentStorageRegister` →

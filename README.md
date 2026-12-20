@@ -52,7 +52,11 @@
 | 游戏内自动截图/录屏 | ❌ | 系统只把这套接口给 qlaunch；素材要走手柄录制键 + 相册回收 |
 | 开机后的「选择用户」锁屏 | ❌ | 那一步在 sysmodule 之前 |
 
-详情见 [`device-agent/README.md`](device-agent/README.md)、
+> **新用户入门**：按 [`device-agent/GUIDE.md`](device-agent/GUIDE.md) 的步骤部署即可
+> （前置条件 → SD 卡摆文件 → 启动电脑控制台 → 添加设备 → 日常远程管理），面向第一次使用的用户。
+
+详情见 [`device-agent/GUIDE.md`](device-agent/GUIDE.md)（小白上手指南）、
+[`device-agent/README.md`](device-agent/README.md)、
 [`device-agent/sysmodule/README.md`](device-agent/sysmodule/README.md)、
 [`docs/15-switch-remote-control-design.md`](docs/15-switch-remote-control-design.md)。
 
