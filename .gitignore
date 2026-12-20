@@ -35,3 +35,9 @@ service/state/
 
 # 内部工具与交接记录（不随开源仓库发布）
 .workbuddy-ai/
+# 设备端构建产物与运行时状态（真机产物请走 Release / 控制台推送，不进仓库）
+device-agent/**/*.nsp
+device-agent/**/*.nro
+device-agent/console/devices.json
+device-agent/console/config.json
+device-agent/**/*.log

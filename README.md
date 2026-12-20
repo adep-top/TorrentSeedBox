@@ -33,6 +33,31 @@
 - **Web 管理端**：Vue 3 SPA（目录 / 发布游戏 / 任务 / 分享 / 上游源 / 目录发布 / 设置），WebSocket 实时快照与可热生效设置。
 - **双鉴权模式**：独立部署内置管理员密码 + 会话 Cookie 登录；部署到 adep 平台时自动切换为 Hub 网关注入的 HMAC 身份签名。
 
+## 🎮 Switch 远程控制台（新）
+
+同一个仓库里还有一套**把 Switch 变成可远程管理的机器**的设备端工具链（`device-agent/`），
+装在破解过的 Switch 上之后，用浏览器就能管这台机器——装游戏、传文件、改卡上的东西、
+回收相册素材、一键出竖版成片；不用再把手柄拿起来。
+
+| 能力 | 状态 | 怎么实现 |
+| --- | --- | --- |
+| HTTP 边下边装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
+| 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
+| 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`） |
+| 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
+| 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
+| 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |
+| 一键成片：拉素材 → 拼 1080×1920 → 下载 | ✅ | ffmpeg 混剪（图片轮播 + 视频拼接 + 模糊背景铺满） |
+| 重启后不睡死（保持联网可管） | ✅ | 开机自愈：读 `awake.flag` 后关闭自动休眠 |
+| 游戏内自动截图/录屏 | ❌ | 系统只把这套接口给 qlaunch；素材要走手柄录制键 + 相册回收 |
+| 开机后的「选择用户」锁屏 | ❌ | 那一步在 sysmodule 之前 |
+
+详情见 [`device-agent/README.md`](device-agent/README.md)、
+[`device-agent/sysmodule/README.md`](device-agent/sysmodule/README.md)、
+[`docs/15-switch-remote-control-design.md`](docs/15-switch-remote-control-design.md)。
+
+> 真机产物（`*.nsp` / `*.nro`）不进仓库，走控制台的推送安装或 Release 下载。
+
 ## 架构概览
 
 ```text
