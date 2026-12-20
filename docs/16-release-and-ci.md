@@ -1,0 +1,127 @@
+# 16 CI 与 Release 发布流水线
+
+> 本文记录仓库的 GitHub Actions 流水线、Release 资产清单与发版流程。
+> 平台侧（做种盒子）的部署基线见 [`06-deployment.md`](06-deployment.md)；
+> Switch 设备端能力与真机结论见 [`15-switch-remote-control-design.md`](15-switch-remote-control-design.md)。
+
+## 1. 两条流水线概览
+
+| 工作流 | 文件 | 触发 | 作用 |
+| --- | --- | --- | --- |
+| **CI** | `.github/workflows/ci.yml` | 推送到 `main`、向 `main` 提 PR | 后端 pytest 把关 + 前端生产构建 |
+| **Release** | `.github/workflows/release.yml` | 推送 `v*` tag；或 `workflow_dispatch` 手动指定 tag | 后端测试把关 → 创建 GitHub Release → 挂载设备端资产（若存在） |
+
+### 1.1 CI 作业
+
+| Job | 环境 | 步骤 | 阻断条件 |
+| --- | --- | --- | --- |
+| `backend` | Ubuntu + Python 3.11 | 装 `.[dev]` 依赖 → `ruff check app`（现状扫描，**非阻断**）→ `pytest -q` | 测试失败即阻断 |
+| `frontend` | Ubuntu + Bun 1.3.14 | `bun install` → `bun run build` | 构建失败即阻断 |
+
+- 后端单测注入 `FakeTorrentEngine`，不依赖真实 libtorrent 会话；libtorrent 仅在真实运行时装。
+- **ruff 当前为非阻断**：历史代码尚存一批风格类告警（typing 导入、可折叠 if 等），
+  未纳入本次清理；待单独一次提交把基线清掉后，再把 lint 改成阻断项。
+
+### 1.2 Release 作业
+
+1. 拉取全量历史，装后端依赖并跑 `pytest -q`（发版前把关）。
+2. 调 `tools/package_device_assets.sh` 打包设备端资产；**CI 环境没有设备端二进制时该步跳过**（`continue-on-error`），不阻断发版。
+3. `softprops/action-gh-release@v2` 创建/更新 Release：自动生成变更说明，
+   挂载 `device-agent/dist/*`；`fail_on_unmatched_files: false`，资产缺失不报错。
+
+## 2. Release 资产清单
+
+| 资产 | 来源（本地） | 部署位置 / 用途 | 进源码仓库 |
+| --- | --- | --- | --- |
+| `tseed-sysmodule.nsp` | `device-agent/sysmodule/` 下真机验证过的 sysmodule 产物 | 常驻后台服务；部署为 `atmosphere/contents/010000000000bda2/exefs.nsp` | 否 |
+| `tseed-bridge.nro` | `device-agent/bridge/` 下真机验证过的伴生程序 | applet 伴生；部署为 `/switch/tseed-bridge.nro` | 否 |
+| `SHA256SUMS.txt` | 打包脚本生成 | 上述两个二进制的 sha256 校验和 | 否 |
+| `manifest.json` | 打包脚本生成 | 资产来源、版本、大小、哈希与打包 commit | 否 |
+| 源码归档（tarball/zip） | GitHub 自动生成 | 平台侧服务源码 | — |
+
+> 设备端二进制不进 git（`.gitignore` 覆盖 `device-agent/**/*.nsp`、`*.nro`、`device-agent/dist/`），
+> 原因见 §4。
+
+## 3. 版本号与发版流程
+
+### 3.1 版本号
+
+遵循 SemVer：`vMAJOR.MINOR.PATCH`（如 `v0.2.0`）。0.x 阶段环境变量、API 字段与数据库结构仍可能调整，
+破坏性变更要在 Release 说明里标注。版本号当前散落在 `service/pyproject.toml` 与 `service/web/package.json`，
+发版时两处一并对齐。
+
+### 3.2 方式一：本地脚本发版（推荐，可挂设备端资产）
+
+前置：`gh auth login`（账号有 contents 写权限）；设备端产物已放到打包脚本默认源路径。
+
+```bash
+# 1. 打包设备端资产到 device-agent/dist/（可先单独跑核对）
+bash tools/package_device_assets.sh
+
+# 2. 打 tag、创建 Release 并上传资产（本地测试把关 + 打包 + gh release create）
+bash tools/publish_release.sh v0.2.0
+
+# 3. 确认无误后把 tag 推送到两个远端（会再触发 release.yml 跑测试把关）
+bash tools/publish_release.sh v0.2.0 --push
+```
+
+脚本行为：
+
+- 有 `service/.venv` 时先跑后端 pytest；`--skip-test` 可跳过本地测试（CI 仍会把关）。
+- tag 已存在则复用，不覆盖。
+- 可用 `--notes <FILE>` 指定 Release 说明，否则用 `--generate-notes` 自动生成。
+- 源产物路径可用环境变量覆盖：`SYS_SRC` / `BRIDGE_SRC`。
+
+### 3.3 方式二：直接推 tag
+
+```bash
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
+git push github v0.2.0
+```
+
+tag 推送触发 `release.yml`：跑测试 → 建 Release。此路径 CI 环境无设备端二进制，
+**设备端资产需事后补传**：
+
+```bash
+bash tools/package_device_assets.sh
+gh release upload v0.2.0 device-agent/dist/* --clobber
+```
+
+### 3.4 核对资产完整性
+
+```bash
+cd device-agent/dist
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+`manifest.json` 记录了每个资产的来源文件、版本、大小与 sha256，用于核对 Release 资产与本地产物一致。
+
+## 4. 为什么设备端二进制不进仓库
+
+- sysmodule / bridge 由 devkitPro（devkitA64 + libnx）工具链在 chroot 环境交叉编译，
+  还依赖上游 TorrentShopNX 源码树与 borealis 头文件，GitHub Actions 难以复现该构建链。
+- `.nsp` / `.nro` 是真机二进制，体积与更新频率都不适合进 git；按惯例走 Release 分发。
+- 源码与构建脚本在 `device-agent/`，产物通过 Release 或控制台推送安装；
+  构建方法见 `device-agent/sysmodule/README.md`、`device-agent/bridge/README.md` 与
+  `device-agent/tools/build_in_chroot.sh`。
+
+## 5. 设备端产物口径（如实记录）
+
+当前随 Release 打包的设备端产物版本（见 `manifest.json`）：
+
+| 资产 | 产物版本 | 说明 |
+| --- | --- | --- |
+| `tseed-sysmodule.nsp` | v26 | 对应 `sysmodule/source/main.c` 的 PING 版本串；含文件/应用管理/电源/NAND 相册读取等命令 |
+| `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准 |
+
+> **已知分叉**：`docs/15` 与控制台文档记录的 v27（AWAKE 保活、TREE 目录树、前台 TitleID 核对）、
+> v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，
+> 磁盘上对应产物为真机验证版。把这部分源码补齐并重新真机验证属单独任务，不在 CI/CD 改动范围内。
+> 发版前请以 `manifest.json` 的实际版本为准，勿按文档最新能力推断随附产物版本。
+
+## 6. 与 adep Hub 部署链路的关系
+
+- GitHub Actions 只负责**开源仓库的测试把关与 Release 分发**。
+- 生产镜像构建、adep Hub 上的 Service 部署走既有 Hub 构建 API / Agent 托管链路（见 `06-deployment.md`），
+  不由本仓库的 GA 工作流触发；两条链路互不依赖。

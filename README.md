@@ -148,6 +148,12 @@ cd service
 # 输出 pbkdf2_sha256$...，写入 TSB_ADMIN_PASSWORD_HASH 或 config.toml [auth].admin_password_hash
 ```
 
+## CI 与发版
+
+- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：推送到 `main` 或提 PR 时跑后端 pytest 与前端生产构建。
+- **Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：打 `v*` tag 后跑测试把关并创建 Release；设备端二进制（`.nsp` / `.nro`）不进仓库，由本地脚本打包后随 Release 分发。
+- 发版流程、资产清单与校验和核对见 [`docs/16-release-and-ci.md`](docs/16-release-and-ci.md)。
+
 ## 配置
 
 配置来源优先级：环境变量 > `<TSB_DATA_ROOT>/config/config.toml` > 默认值。所有密钥仅从环境变量/配置文件读取，不写入日志与数据库。

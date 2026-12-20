@@ -1,0 +1,57 @@
+name: Release
+
+# 打版本 tag 后创建 GitHub Release：先跑后端测试把关，再挂上设备端资产（若存在）。
+#
+# 设备端二进制（*.nsp / *.nro）不进源码仓库，CI 环境里通常没有源产物；
+# 此时 release.yml 仍会创建 Release 并由 GitHub 自动附带源码归档，
+# 设备端资产由本地 `tools/publish_release.sh`（或 `gh release upload`）补传。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag（如 v0.2.0）"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Backend test gate
+        working-directory: service
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip
+          pip install -e '.[dev]'
+          .venv/bin/python -m pytest -q
+
+      - name: Package device assets (optional, skipped when absent)
+        run: bash tools/package_device_assets.sh
+        continue-on-error: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            device-agent/dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: false
