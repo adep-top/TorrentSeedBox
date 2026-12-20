@@ -1,6 +1,6 @@
-# TorrentSeedBox
+# TorrentSeedBox · 云驿柯站
 
-面向 [TorrentShopNX](https://github.com/Langegen/TorrentShopNX) 游戏目录的**自托管下载加速 / 做种盒子**。
+**云驿柯站**（TorrentSeedBox）是面向 [TorrentShopNX](https://github.com/Langegen/TorrentShopNX) 游戏目录的**自托管下载加速 / 做种盒子**。
 
 加载 TorrentShopNX 兼容的游戏目录（magnet 链接），在 Web 界面选择游戏创建下载任务；下载中与下载完成后自动做种，为其他磁力/种子下载加速；管理已下载数据，并为完成的游戏生成可分享的 HTTP 下载链接；还可以把聚合后的目录重新发布为 TorrentShopNX 客户端可直接使用的目录源。
 
