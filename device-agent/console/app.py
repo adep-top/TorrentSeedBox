@@ -360,6 +360,11 @@ def album_export(ip, path):
 
 
 ASSETS_DEFAULT = os.path.expanduser("~/Movies/tseed-assets")
+# 竖版 1080x1920：背景是放大模糊铺满，前景等比缩到宽度居中，避免黑边一条横带
+VERTICAL_VF = ("[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+               "crop=1080:1920,gblur=sigma=24[bg];"
+               "[0:v]scale=1080:-2[fg];"
+               "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p")
 IMG_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
 VID_EXT = {".mp4", ".mov", ".webm", ".mkv"}
 
@@ -422,6 +427,55 @@ def asset_groups():
     return {"root": root, "groups": out}
 
 
+def _norm_seg(src, dst, is_image, secs=2):
+    """把任意素材转成统一规格的片段：1080x1920 / 30fps / yuv420p / 48k 立体声。"""
+    vf = VERTICAL_VF
+    if is_image:
+        cmd = ["ffmpeg", "-y", "-loop", "1", "-t", str(secs), "-i", src,
+               "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+               "-filter_complex", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+               "-c:a", "aac", "-b:a", "128k", "-shortest", dst]
+    else:
+        cmd = ["ffmpeg", "-y", "-i", src, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+               "-map", "0:v:0", "-map", "0:a:0?", "-map", "1:a:0",
+               "-filter_complex", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+               "-c:a", "aac", "-b:a", "128k", "-shortest", dst]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    return r.returncode == 0 and os.path.exists(dst), (r.stderr or "")[-300:]
+
+
+def asset_compose_mix(group, d, imgs, vids):
+    """混剪：按文件名时间顺序把视频和图片（各 2 s）串成一条竖版片子。"""
+    root = assets_root()
+    out_dir = os.path.join(root, "_out")
+    work = os.path.join(out_dir, "seg-" + safe_name(group))
+    os.makedirs(work, exist_ok=True)
+    for f in os.listdir(work):
+        os.remove(os.path.join(work, f))
+    seq = sorted([(f, False) for f in vids] + [(f, True) for f in imgs])
+    segs = []
+    for i, (f, is_img) in enumerate(seq):
+        seg = os.path.join(work, "seg%02d.mp4" % i)
+        ok, err = _norm_seg(os.path.join(d, f), seg, is_img)
+        if not ok:
+            return None, "转码失败 %s：%s" % (f, err)
+        segs.append(seg)
+    lst = os.path.join(work, "list.txt")
+    with open(lst, "w") as fh:
+        for seg in segs:
+            fh.write("file '%s'\n" % seg)
+    out = os.path.join(out_dir, "%s-mix-%s.mp4" % (safe_name(group), time.strftime("%Y%m%d-%H%M%S")))
+    cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out]
+    log("混剪 %s：%d 段（%d 视频 / %d 图片）" % (group, len(segs), len(vids), len(imgs)))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0 or not os.path.exists(out):
+        return None, (r.stderr or "")[-500:]
+    return {"ok": True, "file": out, "mode": "mix", "inputs": len(segs),
+            "bytes": os.path.getsize(out), "name": os.path.basename(out)}, None
+
+
 def asset_compose(group, mode="auto"):
     """把一组素材拼成 1080x1920 竖版 mp4：图片走轮播（每张 2s），视频走拼接。"""
     root = assets_root()
@@ -432,9 +486,18 @@ def asset_compose(group, mode="auto"):
     imgs = [f for f in files if os.path.splitext(f)[1].lower() in IMG_EXT]
     vids = [f for f in files if os.path.splitext(f)[1].lower() in VID_EXT]
     if mode == "auto":
-        mode = "slideshow" if (imgs and not vids) else ("concat" if vids else "")
+        if imgs and vids:
+            mode = "mix"
+        elif imgs:
+            mode = "slideshow"
+        elif vids:
+            mode = "concat"
+        else:
+            mode = ""
     if not mode:
         return None, "这组里既没有图片也没有视频"
+    if mode == "mix":
+        return asset_compose_mix(group, d, imgs, vids)
     out_dir = os.path.join(root, "_out")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, "%s-%s.mp4" % (safe_name(group), time.strftime("%Y%m%d-%H%M%S")))
@@ -448,8 +511,7 @@ def asset_compose(group, mode="auto"):
                 fh.write("file '%s'\nduration 2\n" % os.path.join(d, f).replace("'", "'\\''"))
             fh.write("file '%s'\n" % os.path.join(d, seq[-1]).replace("'", "'\\''"))
         cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
-               "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,"
-                      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p",
+               "-filter_complex", VERTICAL_VF, "-an",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", out]
     else:
         seq = vids or []
@@ -460,8 +522,7 @@ def asset_compose(group, mode="auto"):
             for f in seq:
                 fh.write("file '%s'\n" % os.path.join(d, f).replace("'", "'\\''"))
         cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
-               "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,"
-                      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p",
+               "-filter_complex", VERTICAL_VF,
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                "-c:a", "aac", "-movflags", "+faststart", out]
     log("合成 %s (%s, %d 个文件)" % (group, mode, len(seq)))

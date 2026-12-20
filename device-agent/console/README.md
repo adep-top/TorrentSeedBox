@@ -119,7 +119,7 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 | GET | `/api/assets` | 素材库分组列表（文件数、字节数） |
 | GET | `/api/asset/file?path=` | 下载素材或合成好的 mp4（只能访问素材库内） |
 | POST | `/api/asset/pull` | `{"ip","path","tag"}` 把相册目录收进素材库 |
-| POST | `/api/asset/compose` | `{"group","mode"}` 拼 1080×1920 竖版 mp4（`auto`/`slideshow`/`concat`） |
+| POST | `/api/asset/compose` | `{"group","mode"}` 拼 1080×1920 竖版 mp4（`auto`/`mix`/`slideshow`/`concat`） |
 
 设备表持久化在同目录 `devices.json`。
 
@@ -161,3 +161,18 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 - 推送 26.8 MB 本体（Cult of the Lamb，设备息屏离线后自动续上）：`install rc=0 id=0x01002E7016C46000 type=0x80 contents=3`。
 - 设备文件：`/switch/agent` 与 SD 根列目录正常；下载 `config.ini`（49 B）内容正确；
   上传 19 B 文本 → `OK rc=0x00000000`；删除带错误 `confirm` 被拒、正确 `confirm` 删除成功。
+
+
+## 混剪（`mix`）：图片 + 视频按时间串成一条
+
+`auto` 模式现在按组里的素材类型自己选：**既有图片又有视频 → `mix`**，只有图片 → `slideshow`，
+只有视频 → `concat`（也可以显式传 `mode=mix`）。
+
+- 顺序：按文件名排序（Switch 的时间戳命名天然就是拍摄顺序），视频和图片混在同一时间线上。
+- 归一化：每段先转成 1080×1920 / 30 fps / yuv420p / 48 kHz 立体声，图片 `-loop 1 -t 2`，
+  视频保留原声、没有音轨就补静音，这样 concat 不会因为参数不一致错位。
+- 竖屏构图：横屏素材不塞黑边，改成「放大模糊背景铺满 + 前景等比居中」（`VERTICAL_VF`），
+  否则一条竖屏片子里内容只有中间一条细横带。
+- 落盘：中间片段和 `list.txt` 在 `_out/seg-<组名>/`，成片 `_out/<组名>-mix-<时间戳>.mp4`。
+
+真素材实测（1 段 5 s 视频 + 8 张截图）：20.9 s / 1080×1920 / 30 fps / 602,097 B，合成耗时 5.2 s。

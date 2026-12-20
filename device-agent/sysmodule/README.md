@@ -176,3 +176,23 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 
 所以「自动截屏/自动录屏」在本架构里没有干净路径，只有 SysDVR 式抓帧（要 hook 显示链路，
 工程量单独立项）。素材流水线改成「系统自己截图/录 30 s → 我们负责批量搬运 + 代码合成」。
+
+
+## v26：读 NAND 相册（2026-12-21 真机验证）
+
+为了找用户新录的素材，v26 把 `cmdLs`/`cmdGet` 抽成 `lsOn`/`getOn(c, FsFileSystem*, …)`，
+并新增两条走 **BIS user 分区**（`fsOpenBisFileSystem(..., FsBisPartitionId_User, "")`）的命令：
+
+| 命令 | 返回 | 真机结论 |
+| --- | --- | --- |
+| `LSN <path>` | 与 `LS` 同格式（目录列表） | ✅ 能列 NAND：根下有 `Album`，但**空目录** |
+| `GETN <path> [off want]` | 与 `GET <path> [off want]` 同格式 | ✅ 通，但 NAND 上 `/Nintendo/Album` 回 `0x202`（不存在） |
+
+`PING` 的 `ver=` 同步改成 `v26`，方便确认卡上是哪一版。
+
+**这条线给出的结论**：素材不在 NAND 的 `Album` 里，也不在 SD 的 `/Nintendo/Album` 里
+（SD 只有 2020 年的旧图）。真素材在 USB「管理相册」里以 `Album/TorrentShopNX` 子目录暴露，
+说明相册的落盘位置与 `LS` 扫的层级不一致，远程纯网络搬运需要继续查挂载点。
+
+产物：`sym-v26.nsp`（199,318 B，sha1 `1fcec9cb0bbe45d21036a6b0a6bbca2bce6b333c`；
+包内 nsp 封装版部署到卡上为 199,215 B），源码 `source/main.c`。

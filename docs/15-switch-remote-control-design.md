@@ -196,3 +196,29 @@
 | 素材/成片下载 | `GET /api/asset/file`（限素材库内） | ✅ |
 
 口径仍是「代码合成、不用文生视频模型」：ffmpeg 出片，参数固定 1080×1920 / h264 / yuv420p / faststart。
+
+
+### P7 真素材长链路（2026-12-21，v26 + 混剪）
+
+用户在 Switch 里录了 1 段 5 s 视频 + 8 张截图，用来把「相册 → 素材库 → 成片」整条链路压到真数据上跑。
+结论：**链路通，但素材搬运的网络侧走不通，必须走 USB MTP**。
+
+| 环节 | 结果 |
+| --- | --- |
+| SD 卡 `sdmc:/Nintendo/Album` | 只列出 `2020/10/17` 一张 86 KB 旧图，新素材不在 |
+| v26 新增 `LSN`/`GETN` 读 NAND（BIS user 分区，`FsBisPartitionId_User`） | NAND 根有 `Album` 但**空**；`/Nintendo/Album` 回 `0x202` 不存在 |
+| USB「管理相册」MTP（Switch 连 GPD） | `此电脑\Nintendo Switch\Album\TorrentShopNX` 下 9 个文件全在 ✅ |
+| 搬运到 Mac | 9 个文件经 CDN 短链下载，按字节数还原原始文件名 ✅ |
+| 代码混剪（`mix` 模式） | 9 段 → 20.9 s / 1080×1920 / 30 fps / 602,097 B，耗时 5.2 s ✅ |
+
+**为什么网络侧看不到**：新素材落在 `Album/TorrentShopNX` 子目录（应用自建的相册子目录），
+而 v26 的 `LS`/`LSN` 只扫到 `Album` 这一层；SD 与 NAND 两个分区都没有 2026 年的条目。
+这条结论说明：**远程取素材目前依赖「设备上点开 USB 管理相册 + 主机侧复制」这一步人工动作**，
+不是纯网络闭环。要做成无人化，得先定位这套相册的真实挂载点（后续单独查）。
+
+**混剪规格**：每个素材先归一化成 1080×1920 / 30 fps / yuv420p / 48 kHz 立体声片段
+（图片 `-loop 1 -t 2`，视频保留原音轨、无音轨补静音），竖屏处理用「放大模糊背景 + 居中前景」，
+最后 concat 重编码 + `+faststart`。按文件名的 Switch 时间戳顺序串联，段间硬切。
+
+产物：`device-agent/sysmodule/sym-v26.nsp`（构建产物 199,318 B，sha1 `1fcec9cb0bbe45d21036a6b0a6bbca2bce6b333c`；
+卡上部署的是它的 nsp 封装版 199,215 B），源码 `source/main.c` sha1 `7e3faaa048fad15d2972b2976956751c640ce61b`。
