@@ -106,6 +106,29 @@ a:hover {
   justify-content: flex-end;
 }
 
+.repo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: #c9d4df;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.repo-link:hover {
+  color: #fff;
+  border-color: #4f8cff;
+  background: rgba(79, 140, 255, 0.14);
+  text-decoration: none;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -576,6 +599,13 @@ code {
   .top-stats .pill {
     font-size: 11px;
     padding: 2px 7px;
+  }
+  .repo-link {
+    padding: 5px;
+    gap: 0;
+  }
+  .repo-link-text {
+    display: none;
   }
 }
 
