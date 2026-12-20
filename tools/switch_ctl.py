@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""tseed-agent 远程控制台（TCP 8099）
+
+用法：
+  switch_ctl.py ping
+  switch_ctl.py ls  /switch/agent
+  switch_ctl.py get /switch/agent/sys14.log            # 打印文本，或 -o 存文件
+  switch_ctl.py get /atmosphere/contents/010000000000bda2/exefs.nsp -o /tmp/e.nsp
+  switch_ctl.py put /switch/agent/x.nsp  /tmp/x.nsp
+  switch_ctl.py cpy /switch/agent/x.nsp  /atmosphere/contents/010000000000bda2/exefs.nsp
+  switch_ctl.py del /switch/agent/x.nsp
+  switch_ctl.py reboot
+  switch_ctl.py deploy /tmp/syX.nsp      # 上传 → 校验 sha1 → 写入 contents → 重启
+
+环境变量 TSEED_HOST（默认 10.0.99.229）、TSEED_PORT（默认 8099）。
+"""
+import argparse
+import hashlib
+import os
+import socket
+import sys
+import time
+
+HOST = os.environ.get("TSEED_HOST", "10.0.99.229")
+PORT = int(os.environ.get("TSEED_PORT", "8099"))
+CONTENT_DIR = "/atmosphere/contents/010000000000bda2"
+
+
+def _conn(timeout):
+    s = socket.socket()
+    s.settimeout(timeout)
+    s.connect((HOST, PORT))
+    return s
+
+
+def _read_all(s, timeout):
+    s.settimeout(timeout)
+    buf = b""
+    while True:
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        buf += d
+    return buf
+
+
+def raw(cmd, timeout=20):
+    s = _conn(timeout)
+    s.sendall(cmd.encode() + b"\n")
+    try:
+        return _read_all(s, timeout)
+    finally:
+        s.close()
+
+
+def ping():
+    return raw("PING", 6).decode(errors="replace").strip()
+
+
+def put(path, data, timeout=60):
+    s = _conn(timeout)
+    s.sendall(("PUT %s %d\n" % (path, len(data))).encode())
+    sent = 0
+    while sent < len(data):
+        sent += s.send(data[sent:sent + 16384])
+    try:
+        return _read_all(s, timeout)
+    finally:
+        s.close()
+
+
+def get(path, timeout=60):
+    s = _conn(timeout)
+    s.sendall(("GET %s\n" % path).encode())
+    buf = b""
+    total = None
+    s.settimeout(timeout)
+    while True:
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        buf += d
+        if total is None and b"\n" in buf:
+            hdr = buf.split(b"\n", 1)[0]
+            if not hdr.startswith(b"OK"):
+                s.close()
+                return None, hdr
+            total = int(hdr.split()[2])
+            buf = buf.split(b"\n", 1)[1]
+        if total is not None and len(buf) >= total:
+            break
+    s.close()
+    if total is None:
+        return None, buf
+    return buf[:total], b"OK %d" % total
+
+
+def wait_version(token, deadline=90):
+    t0 = time.time()
+    while time.time() - t0 < deadline:
+        try:
+            p = ping()
+            if token in p:
+                return p
+        except OSError:
+            pass
+        time.sleep(4)
+    return None
+
+
+def deploy(local, restart=True):
+    data = open(local, "rb").read()
+    want = hashlib.sha1(data).hexdigest()
+    print("本地 : %d B  sha1 %s" % (len(data), want))
+    stage = "/switch/agent/%s" % os.path.basename(local)
+    print("上传 :", put(stage, data).decode(errors="replace").strip())
+    back, hdr = get(stage)
+    if not back or hashlib.sha1(back).hexdigest() != want:
+        print("暂存校验失败，中止")
+        return False
+    print("暂存校验 OK")
+    print("安装 :", put(CONTENT_DIR + "/exefs.nsp", data).decode(errors="replace").strip())
+    back, hdr = get(CONTENT_DIR + "/exefs.nsp")
+    if not back or hashlib.sha1(back).hexdigest() != want:
+        print("安装校验失败，未重启（旧版仍在运行）")
+        return False
+    print("安装校验 OK")
+    if restart:
+        print("重启 :", raw("REBOOT", 10).decode(errors="replace").strip())
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd")
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("-o", "--out")
+    a = ap.parse_args()
+
+    if a.cmd == "ping":
+        print(ping())
+    elif a.cmd == "ls":
+        print(raw("LS " + a.args[0], 30).decode(errors="replace"))
+    elif a.cmd == "get":
+        data, hdr = get(a.args[0])
+        if data is None:
+            print("失败:", hdr.decode(errors="replace"))
+            return 1
+        if a.out:
+            open(a.out, "wb").write(data)
+            print("%s ← %d B sha1 %s" % (a.out, len(data), hashlib.sha1(data).hexdigest()))
+        else:
+            sys.stdout.write(data.decode(errors="replace"))
+    elif a.cmd == "put":
+        data = open(a.args[1], "rb").read()
+        print(put(a.args[0], data).decode(errors="replace").strip())
+    elif a.cmd == "cpy":
+        print(raw("CPY %s %s" % (a.args[0], a.args[1]), 120).decode(errors="replace").strip())
+    elif a.cmd == "del":
+        print(raw("DEL " + a.args[0], 20).decode(errors="replace").strip())
+    elif a.cmd == "reboot":
+        print(raw("REBOOT", 10).decode(errors="replace").strip())
+    elif a.cmd == "deploy":
+        ok = deploy(a.args[0])
+        if ok:
+            p = wait_version("v", 120)
+            print("回来后 :", p or "未在 120s 内上线，请检查")
+        return 0 if ok else 1
+    else:
+        ap.error("未知命令")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

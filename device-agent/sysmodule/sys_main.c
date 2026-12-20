@@ -1,0 +1,416 @@
+// tseed-sys v14 —— 常驻底座 + 静态栈线程 + 接受线程保活 + 远程读写
+#include <switch.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+#define HEAP_SIZE (4 * 1024 * 1024)
+#define QSIZE (48 * 1024)
+#define TCP_PORT 8099
+#define STACK_WRITER 0x8000
+#define STACK_TCP 0x8000
+#define STACK_WORKER 0x20000
+#define QDEPTH 4
+
+u32 __nx_applet_type = AppletType_None;
+u32 __nx_fs_num_sessions = 8;
+
+void __libnx_initheap(void) {
+    static u8 inner_heap[HEAP_SIZE];
+    extern void* fake_heap_start;
+    extern void* fake_heap_end;
+    fake_heap_start = inner_heap; fake_heap_end = inner_heap + sizeof(inner_heap);
+}
+
+static u8 g_stack_writer[STACK_WRITER] __attribute__((aligned(0x1000)));
+static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
+static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
+
+static const u16 PEER_PORT = 9999;
+static const char* LOG_PATH = "/switch/agent/sys14.log";
+
+static int  g_sock = -1;
+static struct sockaddr_in g_peer;
+static char g_peer_ip[64] = "192.168.2.1";
+static bool g_send_ok = false;
+static u32  g_reopen = 0, g_sent = 0, g_tcp_conns = 0, g_lines = 0, g_worker_ok = 0;
+static char g_q[QSIZE]; static size_t g_ql = 0;
+static Mutex g_mtx, g_qmtx;
+
+static char g_wq[24 * 1024]; static size_t g_wql = 0;
+static Result g_wrc = 0; static bool g_w_sd = false, g_w_ok = false;
+static char g_lastcmd[96] = "-";
+
+static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
+static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
+
+static bool udpSend(const char* buf, size_t len) {
+    if (g_sock < 0) { g_send_ok = false; return false; }
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off; if (n > 1000) n = 1000;
+        ssize_t r = sendto(g_sock, buf + off, n, 0, (struct sockaddr*)&g_peer, sizeof(g_peer));
+        if (r <= 0) { g_send_ok = false; return false; }
+        off += (size_t)r;
+    }
+    g_send_ok = true; g_sent++; return true;
+}
+static void flushQ(void) { if (!g_ql) return; if (udpSend(g_q, g_ql)) g_ql = 0; }
+
+static void logf_(const char* fmt, ...) {
+    char line[512]; va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    line[n] = '\n'; line[n + 1] = 0; size_t len = (size_t)n + 1;
+    svcOutputDebugString(line, len);
+    mutexLock(&g_mtx);
+    if (g_wql + len < sizeof(g_wq)) { memcpy(g_wq + g_wql, line, len); g_wql += len; }
+    mutexUnlock(&g_mtx);
+    if (!udpSend(line, len)) {
+        mutexLock(&g_mtx);
+        if (g_ql + len < sizeof(g_q)) { memcpy(g_q + g_ql, line, len); g_ql += len; }
+        mutexUnlock(&g_mtx);
+    }
+}
+
+static void setPeer(const char* ip) {
+    if (!ip || !ip[0] || !strcmp(ip, "0.0.0.0")) return;
+    mutexLock(&g_mtx);
+    snprintf(g_peer_ip, sizeof(g_peer_ip), "%s", ip);
+    memset(&g_peer, 0, sizeof(g_peer));
+    g_peer.sin_family = AF_INET; g_peer.sin_port = htons(PEER_PORT);
+    inet_pton(AF_INET, ip, &g_peer.sin_addr);
+    mutexUnlock(&g_mtx);
+}
+
+static void writerThread(void* arg) {
+    (void)arg; svcSleepThread(60ULL * 1000000000ULL);
+    FsFileSystem sd;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    g_wrc = rc; if (R_FAILED(rc)) return;
+    g_w_sd = true;
+    fsFsCreateFile(&sd, LOG_PATH, 0, 0);
+    logf_("writer: sd ok"); flushQ();
+    while (true) {
+        char* buf = malloc(4096);
+        if (!buf) { svcSleepThread(3000ULL * 1000000ULL); continue; }
+        size_t n;
+        mutexLock(&g_mtx);
+        n = g_wql < 4096 ? g_wql : 4096;
+        memcpy(buf, g_wq, n); memmove(g_wq, g_wq + n, g_wql - n); g_wql -= n;
+        mutexUnlock(&g_mtx);
+        if (!n) { free(buf); svcSleepThread(2000ULL * 1000000ULL); continue; }
+        FsFile f; rc = fsFsOpenFile(&sd, LOG_PATH, FsOpenMode_Write, &f);
+        if (R_SUCCEEDED(rc)) {
+            s64 size = 0; rc = fsFileGetSize(&f, &size);
+            if (R_SUCCEEDED(rc)) rc = fsFileWrite(&f, size, buf, n, 0);
+            if (R_SUCCEEDED(rc)) rc = fsFileFlush(&f);
+            fsFileClose(&f);
+        }
+        g_wrc = rc; g_w_ok = R_SUCCEEDED(rc);
+        if (g_w_ok) g_lines++;
+        free(buf);
+    }
+}
+
+static int recvLine(int c, char* out, int max) {
+    int i = 0;
+    while (i < max - 1) {
+        char ch; int r = recv(c, &ch, 1, 0);
+        if (r <= 0) return -1;
+        if (ch == '\n') break;
+        if (ch != '\r') out[i++] = ch;
+    }
+    out[i] = 0; return i;
+}
+static void sendAll(int c, const char* p, long n) {
+    long off = 0;
+    while (off < n) { int r = send(c, p + off, (size_t)(n - off), 0); if (r <= 0) return; off += r; }
+}
+static void setRecvTimeout(int c, int sec) {
+    struct timeval tv; tv.tv_sec = sec; tv.tv_usec = 0;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+static void rebootNow(void) {
+#ifdef HAVE_BPC
+    bpcInitialize(); bpcRebootSystem();
+#else
+    spsmInitialize(); spsmShutdown(true);
+#endif
+    svcSleepThread(2000000000ULL);
+}
+
+static bool putFile(FsFileSystem* sd, int c, const char* path, long size, char* msg, size_t msgl) {
+    FsFile f;
+    Result rc = fsFsCreateFile(sd, path, 0, 0);
+    logf_("put: create 0x%08x", rc);
+    rc = fsFsOpenFile(sd, path, FsOpenMode_Write, &f);
+    if (R_FAILED(rc)) { snprintf(msg, msgl, "open 0x%08x", rc); logf_("put: %s", msg); flushQ(); return false; }
+    logf_("put: opened, want %ld", size); flushQ();
+    fsFileSetSize(&f, (s64)size);
+    char* buf = malloc(32768);
+    if (!buf) { fsFileClose(&f); snprintf(msg, msgl, "nomem"); return false; }
+    long off = 0; int mark = 0;
+    while (off < size) {
+        int want = (size - off) > 32768 ? 32768 : (int)(size - off);
+        int got = recv(c, buf, want, 0);
+        if (got <= 0) { snprintf(msg, msgl, "recv @%ld", off); logf_("put: recv fail @%ld", off); flushQ(); free(buf); fsFileClose(&f); return false; }
+        rc = fsFileWrite(&f, off, buf, got, 0);
+        if (R_FAILED(rc)) { snprintf(msg, msgl, "write 0x%08x @%ld", rc, off); logf_("put: %s", msg); flushQ(); free(buf); fsFileClose(&f); return false; }
+        off += got;
+        if (off * 100 / size >= mark + 25) { mark = (int)(off * 100 / size); logf_("put: %d%% %ld/%ld", mark, off, size); flushQ(); }
+    }
+    logf_("put: written, flush"); flushQ();
+    rc = fsFileFlush(&f);
+    logf_("put: flush 0x%08x", rc);
+    fsFileClose(&f); free(buf);
+    snprintf(msg, msgl, "rc=0x%08x", rc);
+    logf_("put: done %s size=%ld", msg, size); flushQ();
+    return R_SUCCEEDED(rc);
+}
+
+static void cmdGet(int c, const char* path, s64 off, s64 want) {
+    FsFileSystem sd; FsFile f;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) { char m[64]; int n = snprintf(m, sizeof(m), "ERR sd 0x%08x\n", rc); sendAll(c, m, n); return; }
+    rc = fsFsOpenFile(&sd, path, FsOpenMode_Read, &f);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); sendAll(c, m, n); return; }
+    s64 fsz = 0; fsFileGetSize(&f, &fsz);
+    if (off < 0) off = 0;
+    if (off > fsz) off = fsz;
+    if (want <= 0 || off + want > fsz) want = fsz - off;
+    char hdr[80]; int hn = snprintf(hdr, sizeof(hdr), "OK %ld %ld\n", (long)off, (long)want);
+    sendAll(c, hdr, hn);
+    char* buf = malloc(16384); s64 done = 0;
+    while (buf && done < want) {
+        long n = (want - done) > 16384 ? 16384 : (long)(want - done);
+        u64 rd = 0;
+        if (R_FAILED(fsFileRead(&f, off + done, buf, n, 0, &rd)) || rd == 0) break;
+        sendAll(c, buf, (long)rd); done += (s64)rd;
+    }
+    free(buf); fsFileClose(&f);
+}
+
+static void cmdLs(int c, const char* path) {
+    FsFileSystem sd; FsDir d;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) { sendAll(c, "ERR sd\n", 7); return; }
+    rc = fsFsOpenDirectory(&sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); sendAll(c, m, n); return; }
+    sendAll(c, "OK\n", 3);
+    char* line = malloc(512);
+    FsDirectoryEntry* ent = malloc(sizeof(FsDirectoryEntry));
+    s64 nr = 0;
+    while (line && ent && R_SUCCEEDED(fsDirRead(&d, &nr, 1, ent))) {
+        if (nr <= 0) break;
+        int n = snprintf(line, 512, "%s%s %ld\n", ent->type == FsDirEntryType_Dir ? "D " : "F ", ent->name, (long)ent->file_size);
+        sendAll(c, line, n);
+    }
+    free(ent); free(line);
+    fsDirClose(&d);
+    sendAll(c, "END\n", 4);
+}
+
+static void cmdCopy(int c, const char* src, const char* dst) {
+    FsFileSystem sd; FsFile fs, fd;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) { sendAll(c, "ERR sd\n", 7); return; }
+    rc = fsFsOpenFile(&sd, src, FsOpenMode_Read, &fs);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); sendAll(c, m, n); return; }
+    s64 total = 0; fsFileGetSize(&fs, &total);
+    logf_("cpy: src=%s total=%ld", src, (long)total); flushQ();
+    fsFsCreateFile(&sd, dst, 0, 0);
+    rc = fsFsOpenFile(&sd, dst, FsOpenMode_Write, &fd);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); sendAll(c, m, n); return; }
+    rc = fsFileSetSize(&fd, total);
+    logf_("cpy: setsize %ld rc=0x%08x", (long)total, rc); flushQ();
+    char* buf = malloc(32768);
+    s64 off = 0; bool ok = true; Result rr = 0, wr = 0;
+    while (buf && off < total) {
+        long n = (total - off) > 32768 ? 32768 : (long)(total - off);
+        u64 rd = 0;
+        rr = fsFileRead(&fs, off, buf, n, 0, &rd);
+        if (R_FAILED(rr) || rd == 0) { ok = false; logf_("cpy: read 0x%08x rd=%ld @%ld", rr, (long)rd, (long)off); break; }
+        wr = fsFileWrite(&fd, off, buf, rd, 0);
+        if (R_FAILED(wr)) { ok = false; logf_("cpy: write 0x%08x rd=%ld @%ld", wr, (long)rd, (long)off); break; }
+        off += (s64)rd;
+    }
+    logf_("cpy: written %ld/%ld, flushing", (long)off, (long)total); flushQ();
+    rc = fsFileFlush(&fd);
+    logf_("cpy: flush 0x%08x", rc); flushQ();
+    fsFileClose(&fd); fsFileClose(&fs); free(buf);
+    char m[160]; int n = snprintf(m, sizeof(m), ok ? "OK %ld\n" : "ERR copy @%ld rr=0x%08x wr=0x%08x\n", (long)off, rr, wr);
+    sendAll(c, m, n);
+}
+
+static void dispatch(int c, const char* cmd) {
+    if (!strncmp(cmd, "PING", 4)) {
+        char r[256]; int n = snprintf(r, sizeof(r),
+            "PONG v14 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d\n",
+            (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok);
+        sendAll(c, r, n);
+    } else if (!strncmp(cmd, "REBOOT", 6)) {
+        sendAll(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
+    } else if (!strncmp(cmd, "PUT ", 4)) {
+        char* path = malloc(512); long size = 0;
+        if (path && sscanf(cmd + 4, "%511s %ld", path, &size) == 2 && size > 0) {
+            FsFileSystem sd; char msg[128] = "?"; bool ok = false;
+            Result rc = fsOpenSdCardFileSystem(&sd);
+            if (R_FAILED(rc)) snprintf(msg, sizeof(msg), "sd 0x%08x", rc);
+            else ok = putFile(&sd, c, path, size, msg, sizeof(msg));
+            char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK %s\n" : "ERR %s\n", msg);
+            sendAll(c, r, n);
+        } else sendAll(c, "ERR args\n", 9);
+        free(path);
+    } else if (!strncmp(cmd, "GET ", 4) || !strncmp(cmd, "LOG ", 4)) {
+        char* path = malloc(512); long o = 0, w = 0;
+        int k = sscanf(cmd + 4, "%511s %ld %ld", path, &o, &w);
+        if (path && k >= 1) cmdGet(c, path, k >= 2 ? o : 0, k >= 3 ? w : 0);
+        else sendAll(c, "ERR args\n", 9);
+        free(path);
+    } else if (!strncmp(cmd, "CPY ", 4)) {
+        char* a = malloc(512); char* b = malloc(512);
+        if (a && b && sscanf(cmd + 4, "%511s %511s", a, b) == 2) cmdCopy(c, a, b);
+        else sendAll(c, "ERR args\n", 9);
+        free(a); free(b);
+    } else if (!strncmp(cmd, "LS ", 3)) {
+        char* path = malloc(512);
+        if (path && sscanf(cmd + 3, "%511s", path) == 1) cmdLs(c, path);
+        else sendAll(c, "ERR args\n", 9);
+        free(path);
+    } else if (!strncmp(cmd, "DEL ", 4)) {
+        char* path = malloc(512); FsFileSystem sd;
+        if (path && sscanf(cmd + 4, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
+            Result rc = fsFsDeleteFile(&sd, path);
+            char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); sendAll(c, r, n);
+        } else sendAll(c, "ERR args\n", 9);
+        free(path);
+    } else sendAll(c, "ERR cmd\n", 8);
+}
+
+static void workerThread(void* arg) {
+    (void)arg;
+    while (true) {
+        int c = -1; char* cmd = NULL;
+        mutexLock(&g_qmtx);
+        if (g_job_n > 0) { c = g_job_fd[g_job_head]; cmd = g_job_cmd[g_job_head]; g_job_head = (g_job_head + 1) % QDEPTH; g_job_n--; }
+        mutexUnlock(&g_qmtx);
+        if (c < 0) { svcSleepThread(100ULL * 1000000ULL); continue; }
+        setRecvTimeout(c, 30);
+        snprintf(g_lastcmd, sizeof(g_lastcmd), "%s", cmd);
+        logf_("job: %s", cmd); flushQ();
+        dispatch(c, cmd);
+        g_worker_ok++;
+        free(cmd);
+        svcSleepThread(100ULL * 1000000ULL);
+        shutdown(c, SHUT_RDWR); close(c);
+    }
+}
+
+static void tcpThread(void* arg) {
+    (void)arg; svcSleepThread(5ULL * 1000000000ULL);
+    while (true) {
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        if (l < 0) { svcSleepThread(3000000000ULL); continue; }
+        int yes = 1; setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in a; memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET; a.sin_port = htons(TCP_PORT); a.sin_addr.s_addr = INADDR_ANY;
+        if (bind(l, (struct sockaddr*)&a, sizeof(a)) < 0 || listen(l, 4) < 0) {
+            close(l); svcSleepThread(5000000000ULL); continue;
+        }
+        logf_("tcp: listen %d ok", TCP_PORT); flushQ();
+        int errs = 0;
+        while (true) {
+            struct sockaddr_in ca; socklen_t cl = sizeof(ca);
+            int c = accept(l, (struct sockaddr*)&ca, &cl);
+            if (c < 0) { if (++errs > 5) break; svcSleepThread(1000000000ULL); continue; }
+            errs = 0; g_tcp_conns++;
+            char ip[64] = {0};
+            inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof(ip));
+            setPeer(ip);
+            setRecvTimeout(c, 3);
+            char cmd[512];
+            if (recvLine(c, cmd, sizeof(cmd)) <= 0) { close(c); continue; }
+            if (!strncmp(cmd, "PING", 4) || !strncmp(cmd, "REBOOT", 6)) {
+                dispatch(c, cmd);
+                svcSleepThread(100ULL * 1000000ULL);
+                shutdown(c, SHUT_RDWR); close(c);
+                continue;
+            }
+            bool queued = false;
+            mutexLock(&g_qmtx);
+            if (g_job_n < QDEPTH) {
+                char* cp = malloc(strlen(cmd) + 1);
+                if (cp) {
+                    strcpy(cp, cmd);
+                    g_job_fd[g_job_tail] = c; g_job_cmd[g_job_tail] = cp;
+                    g_job_tail = (g_job_tail + 1) % QDEPTH; g_job_n++;
+                    queued = true;
+                }
+            }
+            mutexUnlock(&g_qmtx);
+            if (!queued) { sendAll(c, "BUSY\n", 5); shutdown(c, SHUT_RDWR); close(c); }
+        }
+        close(l);
+    }
+}
+
+static void netHeal(void) {
+    g_reopen++;
+    if (g_sock >= 0) { close(g_sock); g_sock = -1; }
+    g_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_sock < 0) { socketExit(); socketInitializeDefault(); g_sock = socket(AF_INET, SOCK_DGRAM, 0); }
+    logf_("netHeal #%u socket=%d peer=%s", g_reopen, g_sock, g_peer_ip);
+    flushQ();
+}
+
+int main(int argc, char** argv) {
+    (void)argc; (void)argv;
+    mutexInit(&g_mtx); mutexInit(&g_qmtx);
+    setPeer("192.168.2.1");
+    Result rc_sm = smInitialize();
+    Result rc_fs = fsInitialize();
+    Result rc_nifm = nifmInitialize(NifmServiceType_System);
+    Result rc_bsd = 1;
+    for (int i = 0; i < 90; i++) {
+        rc_bsd = socketInitializeDefault();
+        if (R_SUCCEEDED(rc_bsd)) { g_sock = socket(AF_INET, SOCK_DGRAM, 0); if (g_sock >= 0) break; }
+        svcSleepThread(2000000000ULL);
+    }
+    Result rc_ncm = ncmInitialize();
+    Result rc_time = timeInitialize();
+    logf_("==== tseed-sys v14 boot ====");
+    logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
+    logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
+    flushQ();
+
+    Thread tw, tt, tk;
+    if (R_SUCCEEDED(threadCreate(&tw, writerThread, NULL, g_stack_writer, sizeof(g_stack_writer), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tw)))
+        logf_("writer thread ok"); else logf_("writer thread FAILED");
+    if (R_SUCCEEDED(threadCreate(&tk, workerThread, NULL, g_stack_worker, sizeof(g_stack_worker), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tk)))
+        logf_("worker thread ok"); else logf_("worker thread FAILED");
+    if (R_SUCCEEDED(threadCreate(&tt, tcpThread, NULL, g_stack_tcp, sizeof(g_stack_tcp), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tt)))
+        logf_("tcp thread ok"); else logf_("tcp thread FAILED");
+    flushQ();
+
+    u32 tick = 0, last_heal = 0;
+    while (true) {
+        if (!g_send_ok && (tick - last_heal) >= 6) { netHeal(); last_heal = tick; }
+        flushQ();
+        if ((tick % 12) == 0) {
+            logf_("tick %06u up=%d wsd=%d wok=%d lines=%u wrc=0x%08x reopen=%u tcp=%u jobs=%u ql=%u last=%s",
+                  tick, (int)g_send_ok, (int)g_w_sd, (int)g_w_ok, g_lines, g_wrc, g_reopen, g_tcp_conns, g_worker_ok, (unsigned)g_ql, g_lastcmd);
+            flushQ();
+        }
+        tick++;
+        svcSleepThread(5000000000ULL);
+    }
+    return 0;
+}
