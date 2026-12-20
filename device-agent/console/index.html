@@ -511,7 +511,7 @@ async function assetCompose(group) {
   const rel = d.file.split('/').slice(-2).join('/');
   const url = '/api/asset/file?path=' + encodeURIComponent(rel);
   $('#assetOut').innerHTML = `
-    <p>拼好了：${d.mode === 'slideshow' ? '图片轮播' : '视频拼接'} · ${d.inputs} 个素材 · ${fmt(d.bytes)}
+    <p>拼好了：${({slideshow:'图片轮播',concat:'视频拼接',mix:'图片+视频混剪'})[d.mode] || d.mode} · ${d.inputs} 个素材 · ${fmt(d.bytes)}
       · <a href="${url}">下载 mp4</a></p>
     <video src="${url}" controls style="max-width:420px;border-radius:8px"></video>`;
 }
