@@ -220,19 +220,21 @@ function renderLib() {
 
 async function pushFile(i) {
   const f = LIB[i];
-  const ip = SEL[f.url];
-  if (!ip) { alert('没有在线的 Switch'); return; }
-  const btn = event && event.target; if (btn) { btn.disabled = true; btn.textContent = '…'; }
-  const r = await api('/api/push', { ip, url: f.url, name: f.name });
-  if (r.error) { alert(r.error); }
-  loadJobs();
-  setTimeout(loadLib, 300);
+  const ip = SEL[f.url] || (DEVICES[0] || {}).ip;   // 没手动选过就用列表第一台
+  if (!ip) { alert('还没有添加设备'); return; }
+  const me = window.event && window.event.target;
+  if (me) { me.disabled = true; me.textContent = '推送中…'; }
+  const r = await api('/api/push', { ip, url: f.url, name: f.name }, 60000);
+  if (me) { me.disabled = false; me.textContent = '推送安装'; }
+  if (r.error) { alert(r.error); return; }
+  await loadJobs();
+  renderLib();
 }
 
 function jobRow(j, now) {
   const pct = j.total ? Math.min(100, Math.round(j.done * 100 / j.total)) : 0;
   const secs = Math.round(((j.t1 || now/1000) - j.t0));
-  const label = { queued:'排队', running:'进行中', ok:'<span class="ok">完成</span>',
+  const label = { queued:'排队', waiting:'等待设备上线', running:'进行中', ok:'<span class="ok">完成</span>',
                   fail:'<span class="bad">失败</span>' }[j.state] || j.state;
   return `<tr>
     <td>#${j.id}</td>

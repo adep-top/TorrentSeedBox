@@ -249,11 +249,27 @@ def monitor(JOB):
 
 def run_job(JOB):
     ip, url, remote = JOB["ip"], JOB["url"], JOB["remote"]
+    # 设备可能正息屏/刚掉 Wi-Fi：先挂着等它回来，而不是直接失败
+    deadline = time.time() + CFG.get("wait_device_s", 1800)
+    while not ping(ip, timeout=2.5, tries=1):
+        with LOCK:
+            JOB["state"] = "waiting"
+            JOB["msg"] = "等待设备上线"
+        if time.time() > deadline:
+            with LOCK:
+                JOB["state"] = "fail"
+                JOB["result"] = "设备一直没上线"
+                JOB["t1"] = time.time()
+            log("[%s] 等不到设备上线，放弃 %s" % (ip, JOB["name"]))
+            return
+        time.sleep(8)
+
     st0 = ping(ip, timeout=4.0) or {}
     JOB["_base"] = (st0.get("dl_done", 0), st0.get("dl_total", 0))
     threading.Thread(target=monitor, args=(JOB,), daemon=True).start()
     with LOCK:
         JOB["state"] = "running"
+        JOB["msg"] = ""
     log("[%s] 开始推送 %s -> %s" % (ip, JOB["name"], remote))
 
     txt = talk(ip, "PUSH %s %s" % (url, remote), timeout=3600)
@@ -399,9 +415,7 @@ class Handler(BaseHTTPRequestHandler):
             if not ip or not url:
                 self._json({"error": "需要 ip 和 url"}, 400)
                 return
-            if not ping(ip, timeout=3.0, tries=4):
-                self._json({"error": "设备 %s 的 8099 没有响应（sysmodule 未运行或不在同一网络）" % ip}, 409)
-                return
+            # 不在这里硬拦：设备可能正在息屏，任务会先挂在「等待设备上线」
             JOB = new_job(ip, url, remote, name)
             threading.Thread(target=run_job, args=(JOB,), daemon=True).start()
             self._json({"ok": True, "id": JOB["id"]})
