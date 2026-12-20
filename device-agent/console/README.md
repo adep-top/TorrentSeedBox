@@ -48,6 +48,19 @@ python3 device-agent/console/app.py \
 | `DEL <path>` | 回 `DEL rc=0x00000000` 表示成功 |
 | `REBOOT` | 回 `REBOOTING` 后重启 |
 
+## 已安装应用（P6 第二步，需设备端 v22+）
+
+「已安装应用」面板：选设备 → 读取应用列表 → 每行给出名称 / TitleID / 本体版本 / 更新版本 /
+DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电量与剩余空间（`PWR`）。
+
+- 名称不是从设备取的：设备端 `ns` 读接口返回 `0xe401`（见 sysmodule README），
+  所以控制台用 `--library` 扫出来的文件名里的 TitleID 反查，库里没有的显示
+  「（库里没有这个 TitleID）」，可按 TitleID 自行核对。
+- 卸载是两段确认，服务端再要求 `confirm` 与 TitleID 完全一致；设备端按
+  「本体 = 本体 + 更新、DLC = 单个 id」执行，存档不动。
+- 实测：179 条应用 0.2 s 返回；删 `010081A00EE63001` 回
+  `metas=1 contents=2`，本体与更新保留，重推 121 KB DLC 后恢复。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -65,6 +78,9 @@ python3 device-agent/console/app.py \
 | POST | `/api/fs/upload?ip=&path=` | 请求体就是文件内容，直接写入设备 |
 | POST | `/api/fs/delete` | `{"ip","path","confirm"}`，`confirm` 必须等于 `path` 才执行 |
 | POST | `/api/reboot` | `{"ip"}`，等价于发 `REBOOT` |
+| GET | `/api/apps?ip=` | 已安装应用，返回 `{apps:[{tid,name,app,patch,dlc,storage}],count}` |
+| GET | `/api/power?ip=` | 电量/充电/剩余空间，`raw` 里是设备原始回包 |
+| POST | `/api/app/uninstall` | `{"ip","tid","confirm"}`，`confirm` 必须等于 TitleID |
 
 设备表持久化在同目录 `devices.json`。
 
@@ -91,6 +107,8 @@ python3 device-agent/console/app.py \
 ## 已验证
 
 - 推送 121 KB DLC（Boomerang Fu Fresh Flavors）：1 s 完成，`install rc=0 id=0x010081A00EE63001 type=0x82 contents=1`，临时文件自动清理。
+- 应用列表 `/api/apps`：179 条（含系统组件），0.2 s；`/api/power` 电量 100%、`sd_free` 正常。
+- 卸载 `/api/app/uninstall`：错 `confirm` → 400；对 `confirm` → 设备回 `metas=1 contents=2`，列表里 DLC 数 1→0，本体仍在。
 - 推送 248 MB 本体（sxs-vivitter）：70 s 端到端，进度条 18%→99% 实时跳动，`install rc=0 id=0x01007EE01D93A000 type=0x80 contents=4`。
 - 推送 26.8 MB 本体（Cult of the Lamb，设备息屏离线后自动续上）：`install rc=0 id=0x01002E7016C46000 type=0x80 contents=3`。
 - 设备文件：`/switch/agent` 与 SD 根列目录正常；下载 `config.ini`（49 B）内容正确；

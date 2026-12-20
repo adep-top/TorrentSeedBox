@@ -26,7 +26,7 @@
 | 下载任意文件到本机 | `fs` 分块读 + `GET` | ✅（大文件慢，见 §5） |
 | 上传/覆盖文件 | `fs` 写（`PUT`） | ✅ |
 | 删除文件/空目录 | `fs`（`DEL`） | ✅ |
-| 新建目录、移动/重命名 | `fs`（`MKDIR` / `MOVE`） | 🟡 |
+| 新建目录、移动/重命名 | `fs`（`MKDIR` / `MV`） | ✅ v22 实测 `rc=0` |
 | 看剩余空间 | `fsFsGetTotalSpace/FreeSpace`（`INFO`） | ✅ |
 | 相册浏览（`/Nintendo/Album` 按日期子目录） | 同 `LS` | ✅ |
 | 相册下载 / 删除 / 批量导出 | 同 `GET` / `DEL` | ✅ |
@@ -37,10 +37,10 @@
 | 功能 | 设备端手段 | 状态 |
 | --- | --- | --- |
 | 安装 nsp（本体/DLC/更新） | `ncm` + `ns`（P3 已跑通） | ✅ |
-| 已安装应用列表（名字、TitleID、版本、大小） | `ns ListApplicationRecord` + `ncm` 元数据 | 🟡 |
-| 卸载应用（含 DLC/更新、可选保不保留存档） | `ncm` 删内容 + `ns` 删应用记录 | 🟡（高危，见 §7） |
-| 重启 / 关机 / 睡眠 | `spsm` / `spm` | ✅（重启已有），关机睡眠 🟡 |
-| 电量、充电状态、温度 | `psm` | 🟡 |
+| 已安装应用列表（TitleID、版本、类型、位置） | **`ncm` 元数据**（`ns` 读接口 `0xe401` 不可用） | ✅ v24 实测 697+2 条 <0.2 s；名字靠控制台按 TitleID 反查 |
+| 卸载应用（本体+更新；DLC 单独） | `ncm` 删内容 + `ncm` 删元数据 | ✅ v25 实测 `metas=1 contents=2`，本体不受影响；`ns` 删记录 `0xe401` 可忽略 |
+| 重启 / 关机 / 睡眠 | `spsm` | 重启 ✅ / 关机 ✅（`PWR OFF`）/ 睡眠 ❌（无服务级接口，只能靠系统自动休眠） |
+| 电量、充电状态、温度 | `psm` / `ts` | 电量、充电 ✅（v22 `PWR`）；温度 `ts=` 初始化成功但读数仍为哨兵值，待查 |
 | 当前前台应用是谁 | `ns` / `pm` 查询 | 🟡 |
 | 安装历史、失败原因 | 控制台侧任务表 | ✅ |
 
@@ -61,9 +61,9 @@
 
 | 功能 | 方案 | 状态 |
 | --- | --- | --- |
-| 截屏（PNG/JPEG 落 SD） | `caps:su` 服务的 CaptureScreenshot（libnx `capsu`） | 🔴 需探针（服务名与权限要真机试） |
-| 连拍（定时 N 张） | 循环调用截屏命令 | 🟡 |
-| 短录屏 | 方案 A：循环截屏成 JPEG 序列，控制台侧用 ffmpeg 合成（符合「代码合成视频」偏好，帧率 2–5 fps，适合做延时/过程记录）<br>方案 B：SysDVR 式实时抓帧（要 hook 显示链路，工程量大，单独立项）<br>方案 C：让系统自己录（长按截图键 30 s）落到 `/Nintendo/Album/*.mp4`，控制台只负责搬运——触发动作仍需人手 | 🔴 A 可试，B 缓做，C 兜底 |
+| 截屏（PNG/JPEG 落 SD） | `appletSaveCurrentScreenshot` / `caps:su` | ❌ **v22 实测不可行**：`0x1159` + `0x66cce`，后台 sysmodule 没有 applet 图层、`caps:su` 也不授权 |
+| 连拍（定时 N 张） | 依赖上面的截屏 | ❌ 随截屏一起否掉 |
+| 短录屏 | ~~方案 A：循环截屏 + ffmpeg 合成~~（截屏不可行，前提没了）<br>方案 B：SysDVR 式实时抓帧（要 hook 显示链路，工程量大，单独立项）<br>**方案 C（当前主路线）**：系统自己截屏/录 30 s 落 `/Nintendo/Album`，控制台负责批量搬运 + 代码合成 | B 缓做，C 立刻可用 |
 | 素材回传 | 小文件走 `GET`；大文件走新增的 `PULL <path> <url>`（设备主动 POST 到控制台），绕开 `GET` 慢的问题 | 🟡 |
 
 ### 2.5 自动化与素材流水线
@@ -152,3 +152,18 @@
 - 本文件是 **P6 之后的需求与设计来源**，改动要先改这里再改代码（见 `AGENTS.md` 的文档同步规则）。
 - 设备端实现细节、踩坑记录继续放 `device-agent/README.md` 与 `device-agent/console/README.md`。
 - 平台侧（做种盒子）需求仍以 `docs/01-requirements.md` 为准，两者互不覆盖。
+
+
+## 9. v22–v25 探针与实装结果（2026-12-21 真机）
+
+| 版本 | 内容 | 真机证据 |
+| --- | --- | --- |
+| v22 | `PWR` / `APP LIST`（ns 版）/ `APP NAME` / `APP DEL` / `SHOT` / `MKDIR` / `MV` | `PWR battery=100 charger=2`；`APP LIST` 回 `rc=0xe401`（ns 不可用）；`SHOT applet=0x1159 capssu_init=0x66cce` |
+| v23 | `APP LIST` 改走 `ncm`，加 `APP NAME` 单独探针 | `0xe401` 反复确认，`ncm` 版能列但只看到 96 条（缓冲不够） |
+| v24 | 列表缓冲 96 → 1024，加 `# <storage> wr/tot` 汇总行 | SD 697 条 + NAND 2 条，0.19 s，五款自装游戏全部在列 |
+| v25 | 卸载 id 语义收敛：本体 `[tid, tid+0x7FF]`、DLC 精确单 id | 删 DLC `010081A00EE63001` → `metas=1 contents=2`，本体与更新保留（v22 版本会误删同基座 3 个 DLC） |
+
+**能力定性的变化（相对 §2）**：文件与存储、应用管理、电源基本全部✅；**截屏/录屏整组否掉**，
+素材流水线从「程序自动采集」调整为「系统采集 + 程序搬运与合成」，见 §2.4 与 §6 的 P7。
+
+产物：`device-agent/sysmodule/sym-v25.nsp`（198,511 B，sha1 `c5fafffc87c1cba5f465de25e2a82dbfaff449ef`）。

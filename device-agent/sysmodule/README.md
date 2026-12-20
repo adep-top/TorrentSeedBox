@@ -10,7 +10,7 @@
 - 产物：`main` + `main.npdm` 打成 PFS0 的 `exefs.nsp`，约 136 KB
 - 用 `tools/switch_ctl.py deploy <nsp>` 远程推送，无需拔卡、无需 FTP
 
-## 远程命令（TCP 8099，换行结尾）
+## 远程命令（TCP 8099，换行结尾，v25）
 
 | 命令 | 说明 |
 |---|---|
@@ -134,3 +134,45 @@ push: install rc=0 id=0x0100B410138C0000 v0 type=0x80 contents=3
 
 `INFO` 实测：`sd_total=996512038912 sd_free=35953049600`（这台机器免费空间只剩 36 GB，
 所以 661 MB 的临时包装完必须删）。
+
+
+## v22–v25：应用管理 / 电源 / 文件补全（2026-12-21，全部真机验证）
+
+新增文件 `source/tseed_manage.cpp`，v22 起编进固件：
+
+| 命令 | 返回 | 真机结论 |
+| --- | --- | --- |
+| `PWR` | `PWR psm=… battery=100 raw=… charger=2 chg_en=1 pcb_mc=… sd_total=… sd_free=… ip=…` | ✅ 可用（充电器类型 2 = USB） |
+| `PWR OFF` | `SHUTTING DOWN` 后 `spsmShutdown(false)` | ✅ 关机可用 |
+| `APP LIST` | `OK` + 每行 `A <titleid> v=<ver> st=<sd\|nand> type=<80\|81\|82>` + `END` | ✅ 697 条 SD + 2 条 NAND，<0.2 s |
+| `APP NAME <tid>` | `NAME <tid> rc=… v=<display> name=<…>` | ❌ `ns control data` 一律 `0xe401` |
+| `APP DEL <tid>` | `APP DEL tid=… metas=N contents=M sd_rc=… nand_rc=… left=… ns_rc=…` | ✅ 删内容 + 删元数据都成功（`ns_rc` 恒 `0xe401`，不影响） |
+| `SHOT` | `SHOT applet_rc=0x… capssu_init=0x… capssu_rc=0x…` | ❌ 见下 |
+| `MKDIR <path>` | `MKDIR rc=0x00000000` | ✅ |
+| `MV <src> <dst>` | `MV rc=0x…`（自动判断文件/目录） | ✅ |
+
+### 三个必须记住的结论
+
+1. **`ns` 的读接口在 sysmodule 里不可用**：`nsListApplicationRecord` 与
+   `nsGetApplicationControlData` 都返回 `0x0000e401`。安装时用的 `ns:am2` 命令 16
+   （push application record）反而是通的，所以别把「装得上」当成「查得到」。
+   → 应用列表改走 `ncmContentMetaDatabaseListApplication`（不依赖 ns）；
+   名字由控制台拿游戏库的 TitleID 反查，设备端不再取 NACP。
+2. **列表缓冲要给够**：`LIST` 只填调用方给的数组，第一次用 96 条只看到 96 个，
+   误以为游戏没装上。改成 `static NcmApplicationContentMetaKey keys[1024]` 后才看到 697 条。
+3. **卸载的 id 语义**：`ncm` 里本体是 `tid`，更新是 `tid+0x800`，DLC 是另外的 id 段。
+   v22 用 `[tid, tid+0xFFF]` 一把梭，把回旋镖 3 个 DLC 一起删了；
+   v25 改成「本体（低 12 位为 0）删 `[tid, tid+0x7FF]`，DLC 精确匹配单 id」。
+   真机复测：删 DLC `010081A00EE63001` → `metas=1 contents=2`，本体与更新原样保留。
+
+### 截屏：结论是「纯 sysmodule 做不到」
+
+```
+SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
+```
+
+- `appletSaveCurrentScreenshot` → `0x1159`（applet 上下文/图层不存在）
+- `capssuInitialize()` → `0x66cce`（`caps:su` 不给后台 sysmodule 开）
+
+所以「自动截屏/自动录屏」在本架构里没有干净路径，只有 SysDVR 式抓帧（要 hook 显示链路，
+工程量单独立项）。素材流水线改成「系统自己截图/录 30 s → 我们负责批量搬运 + 代码合成」。

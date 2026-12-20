@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -255,6 +255,81 @@ def dev_del(ip, path, timeout=30):
 # ---------------------------------------------------------------- 游戏库
 
 
+# ---------------------------------------------------------------- 应用管理（v22+）
+# APP LIST 走 ncm 内容数据库，不依赖 ns（ns 的列表/control data 接口在 sysmodule
+# 里返回 0xe401，已用 v22 探针确认）。名称用游戏库里的 TitleID 反查。
+
+
+def tid_name_map():
+    """TitleID -> 可读名字，来自 --library 扫描结果。"""
+    m = {}
+    for f in scan_library():
+        base = os.path.basename(f["rel"])
+        hit = re.search(r"([0-9A-Fa-f]{16})", base)
+        if not hit:
+            continue
+        tid = hit.group(1).upper()
+        if tid in m:
+            continue
+        nm = base[:hit.start()]
+        nm = re.sub(r"\.(nsp|xci)$", "", nm, flags=re.I)
+        nm = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", nm).strip(" .-_[]")
+        if nm:
+            m[tid] = nm
+    return m
+
+
+def dev_apps(ip, timeout=90):
+    """返回 (apps, err)。apps 项：tid/name/app/patch/dlc/storage。"""
+    txt = talk(ip, "APP LIST", timeout=timeout) or ""
+    if "OK" not in txt:
+        return None, (txt.strip() or "no response")
+    groups = {}
+    for line in txt.splitlines():
+        if not line.startswith("A "):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            tid = parts[1].upper()
+            ver = int(parts[2].split("=", 1)[1])
+            storage = parts[3].split("=", 1)[1]
+            mt = parts[4].split("=", 1)[1]
+        except (IndexError, ValueError):
+            continue
+        g = groups.setdefault(tid, {"tid": tid, "app": None, "patch": None,
+                                    "dlc": 0, "storage": storage})
+        if mt == "80":
+            g["app"] = ver
+        elif mt == "81":
+            g["patch"] = ver
+        elif mt == "82":
+            g["dlc"] += 1
+    names = tid_name_map()
+    out = []
+    for tid, g in groups.items():
+        if tid.startswith("010000000000"):   # 系统组件，不列给用户
+            continue
+        g["name"] = names.get(tid, "")
+        out.append(g)
+    out.sort(key=lambda g: (g["name"] or "~", g["tid"]))
+    return out, None
+
+
+def dev_power(ip, timeout=20):
+    txt = talk(ip, "PWR", timeout=timeout) or ""
+    d = {"raw": txt.strip()}
+    for k in ("battery", "charger", "pcb_mc", "soc_mc", "sd_free", "ip"):
+        m = re.search(r"\b%s=(-?\d+|\d+\.\d+|[\d.]+)\b" % k, txt)
+        if m:
+            try:
+                d[k] = float(m.group(1))
+            except ValueError:
+                d[k] = m.group(1)
+    return d
+
+
 def scan_library(force=False):
     now = time.time()
     with LOCK:
@@ -455,6 +530,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if p.path == "/api/apps":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            apps, err = dev_apps(ip)
+            self._json({"error": err, "apps": apps or [], "count": len(apps or [])})
+            return
+
+        if p.path == "/api/power":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            self._json(dev_power(ip))
+            return
+
         if p.path == "/api/devices":
             out = []
             for ip, meta in list(DEVICES.items()):
@@ -643,6 +737,22 @@ class Handler(BaseHTTPRequestHandler):
             ok = reply.startswith("DEL rc=0x00000000")
             log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
             self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/app/uninstall":
+            ip = (body.get("ip") or "").strip()
+            tid = (body.get("tid") or "").strip().upper()
+            cf = (body.get("confirm") or "").strip().upper()
+            if not ip or not tid:
+                self._json({"error": "需要 ip 和 tid"}, 400)
+                return
+            if cf != tid:
+                self._json({"error": "confirm 必须等于 TitleID（%s）" % tid}, 400)
+                return
+            log("[%s] 卸载应用 %s" % (ip, tid))
+            r = talk(ip, "APP DEL %s" % tid, timeout=180) or ""
+            log("[%s] 卸载返回：%s" % (ip, r.strip()))
+            self._json({"result": r.strip()})
             return
 
         if p.path == "/api/reboot":

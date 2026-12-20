@@ -110,6 +110,19 @@
   </section>
 
   <section>
+    <h2>已安装应用</h2>
+    <div class="row" style="margin-bottom:10px">
+      <select id="appDev" style="max-width:180px"></select>
+      <button onclick="loadApps(true)">读取应用列表</button>
+      <span class="muted" id="appInfo">设备上装了什么，这里能看能卸</span>
+    </div>
+    <table>
+      <thead><tr><th>名称</th><th>TitleID</th><th>本体</th><th>更新</th><th>DLC</th><th>位置</th><th></th></tr></thead>
+      <tbody id="appList"><tr><td colspan="7" class="empty">选一台在线设备后点「读取应用列表」</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>任务</h2>
     <table>
       <thead><tr><th>#</th><th>设备</th><th>文件</th><th>进度</th><th>状态</th><th>耗时</th></tr></thead>
@@ -180,8 +193,9 @@ async function loadDevs() {
   }).join('');
   // 库表格里的“推送到”下拉要跟着设备刷新
   renderLib();
-  const sel = $('#fsDev');
-  if (sel) {
+  for (const id of ['#fsDev', '#appDev']) {
+    const sel = $(id);
+    if (!sel) continue;
     const old = sel.value;
     sel.innerHTML = DEVICES.map(d => `<option value="${d.ip}">${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('');
     if (old) sel.value = old;
@@ -340,6 +354,49 @@ async function fsDel(path) {
   const r = await api('/api/fs/delete', { ip, path, confirm: path }, 40000);
   alert(r.error || r.msg || '已删除');
   fsGo();
+}
+
+
+// ---------------------------------------------------------------- 已安装应用
+function appIp() { return ($('#appDev') || {}).value || ''; }
+
+async function loadApps(hit) {
+  const ip = appIp();
+  const tb = $('#appList');
+  if (!ip) { tb.innerHTML = '<tr><td colspan="7" class="empty">先在上面添加并选中一台设备</td></tr>'; return; }
+  if (!hit) return;
+  tb.innerHTML = '<tr><td colspan="7" class="empty">读取中（设备上应用多时会慢几秒）…</td></tr>';
+  $('#appInfo').textContent = '读取中…';
+  const [d, pw] = await Promise.all([
+    api(`/api/apps?ip=${encodeURIComponent(ip)}`, null, 120000),
+    api(`/api/power?ip=${encodeURIComponent(ip)}`, null, 20000).catch(() => ({})),
+  ]);
+  if (d.error) { tb.innerHTML = `<tr><td colspan="7" class="empty">${esc(d.error)}</td></tr>`; $('#appInfo').textContent = '读取失败'; return; }
+  const power = pw && !pw.error
+    ? `电量 ${pw.battery >= 0 ? pw.battery + '%' : '?'}${pw.charger > 0 ? '（充电中）' : ''} · 剩余 ${fmt(pw.sd_free)}`
+    : '';
+  $('#appInfo').textContent = `${d.count} 个应用${power ? ' · ' + power : ''}`;
+  tb.innerHTML = d.apps.length ? d.apps.map(a => `
+    <tr>
+      <td class="name">${esc(a.name || '（库里没有这个 TitleID）')}</td>
+      <td class="muted">${a.tid}</td>
+      <td>${a.app === null ? '-' : 'v' + a.app}</td>
+      <td>${a.patch === null ? '-' : 'v' + a.patch}</td>
+      <td>${a.dlc || '-'}</td>
+      <td class="muted">${esc(a.storage)}</td>
+      <td><button class="ghost" onclick="uninstall('${a.tid}','${esc(a.name || a.tid)}')">卸载</button></td>
+    </tr>`).join('') : '<tr><td colspan="7" class="empty">设备上没有非系统应用</td></tr>';
+}
+
+async function uninstall(tid, name) {
+  const ip = appIp();
+  if (!ip) return;
+  if (!confirm(`确定从 ${ip} 卸载「${name}」吗？\n\n这会把本体、更新和全部 DLC 一起删掉，存档保留。`)) return;
+  if (!confirm(`再确认一次：卸载 ${tid}。\n卸载后图标会消失，需要的话得重新推送安装。`)) return;
+  $('#appInfo').textContent = '卸载中…';
+  const r = await api('/api/app/uninstall', { ip, tid, confirm: tid }, 200000);
+  alert(r.error || ('卸载结果：\n' + (r.result || '')));
+  loadApps(true);
 }
 
 async function loadJobs() {

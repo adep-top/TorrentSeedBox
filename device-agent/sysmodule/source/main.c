@@ -36,7 +36,7 @@ static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
-static const char* LOG_PATH = "/switch/agent/sys21.log";
+static const char* LOG_PATH = "/switch/agent/sys25.log";
 
 static int  g_sock = -1;
 static struct sockaddr_in g_peer;
@@ -137,7 +137,7 @@ static int recvLine(int c, char* out, int max) {
     }
     out[i] = 0; return i;
 }
-static void sendAll(int c, const char* p, long n) {
+void tseed_send(int c, const char* p, long n) {
     long off = 0;
     while (off < n) { int r = send(c, p + off, (size_t)(n - off), 0); if (r <= 0) return; off += r; }
 }
@@ -186,21 +186,21 @@ static bool putFile(FsFileSystem* sd, int c, const char* path, long size, char* 
 static void cmdGet(int c, const char* path, s64 off, s64 want) {
     FsFileSystem sd; FsFile f;
     Result rc = fsOpenSdCardFileSystem(&sd);
-    if (R_FAILED(rc)) { char m[64]; int n = snprintf(m, sizeof(m), "ERR sd 0x%08x\n", rc); sendAll(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[64]; int n = snprintf(m, sizeof(m), "ERR sd 0x%08x\n", rc); tseed_send(c, m, n); return; }
     rc = fsFsOpenFile(&sd, path, FsOpenMode_Read, &f);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); sendAll(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); tseed_send(c, m, n); return; }
     s64 fsz = 0; fsFileGetSize(&f, &fsz);
     if (off < 0) off = 0;
     if (off > fsz) off = fsz;
     if (want <= 0 || off + want > fsz) want = fsz - off;
     char hdr[80]; int hn = snprintf(hdr, sizeof(hdr), "OK %ld %ld\n", (long)off, (long)want);
-    sendAll(c, hdr, hn);
+    tseed_send(c, hdr, hn);
     char* buf = malloc(16384); s64 done = 0;
     while (buf && done < want) {
         long n = (want - done) > 16384 ? 16384 : (long)(want - done);
         u64 rd = 0;
         if (R_FAILED(fsFileRead(&f, off + done, buf, n, 0, &rd)) || rd == 0) break;
-        sendAll(c, buf, (long)rd); done += (s64)rd;
+        tseed_send(c, buf, (long)rd); done += (s64)rd;
     }
     free(buf); fsFileClose(&f);
 }
@@ -208,34 +208,34 @@ static void cmdGet(int c, const char* path, s64 off, s64 want) {
 static void cmdLs(int c, const char* path) {
     FsFileSystem sd; FsDir d;
     Result rc = fsOpenSdCardFileSystem(&sd);
-    if (R_FAILED(rc)) { sendAll(c, "ERR sd\n", 7); return; }
+    if (R_FAILED(rc)) { tseed_send(c, "ERR sd\n", 7); return; }
     rc = fsFsOpenDirectory(&sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); sendAll(c, m, n); return; }
-    sendAll(c, "OK\n", 3);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); tseed_send(c, m, n); return; }
+    tseed_send(c, "OK\n", 3);
     char* line = malloc(512);
     FsDirectoryEntry* ent = malloc(sizeof(FsDirectoryEntry));
     s64 nr = 0;
     while (line && ent && R_SUCCEEDED(fsDirRead(&d, &nr, 1, ent))) {
         if (nr <= 0) break;
         int n = snprintf(line, 512, "%s%s %ld\n", ent->type == FsDirEntryType_Dir ? "D " : "F ", ent->name, (long)ent->file_size);
-        sendAll(c, line, n);
+        tseed_send(c, line, n);
     }
     free(ent); free(line);
     fsDirClose(&d);
-    sendAll(c, "END\n", 4);
+    tseed_send(c, "END\n", 4);
 }
 
 static void cmdCopy(int c, const char* src, const char* dst) {
     FsFileSystem sd; FsFile fs, fd;
     Result rc = fsOpenSdCardFileSystem(&sd);
-    if (R_FAILED(rc)) { sendAll(c, "ERR sd\n", 7); return; }
+    if (R_FAILED(rc)) { tseed_send(c, "ERR sd\n", 7); return; }
     rc = fsFsOpenFile(&sd, src, FsOpenMode_Read, &fs);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); sendAll(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); tseed_send(c, m, n); return; }
     s64 total = 0; fsFileGetSize(&fs, &total);
     logf_("cpy: src=%s total=%ld", src, (long)total); flushQ();
     fsFsCreateFile(&sd, dst, 0, 0);
     rc = fsFsOpenFile(&sd, dst, FsOpenMode_Write, &fd);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); sendAll(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); tseed_send(c, m, n); return; }
     rc = fsFileSetSize(&fd, total);
     logf_("cpy: setsize %ld rc=0x%08x", (long)total, rc); flushQ();
     char* buf = malloc(32768);
@@ -254,7 +254,7 @@ static void cmdCopy(int c, const char* src, const char* dst) {
     logf_("cpy: flush 0x%08x", rc); flushQ();
     fsFileClose(&fd); fsFileClose(&fs); free(buf);
     char m[160]; int n = snprintf(m, sizeof(m), ok ? "OK %ld\n" : "ERR copy @%ld rr=0x%08x wr=0x%08x\n", (long)off, rr, wr);
-    sendAll(c, m, n);
+    tseed_send(c, m, n);
 }
 
 
@@ -386,15 +386,20 @@ void tseed_log_cb(const char* s) { logf_("%s", s); flushQ(); }
 
 extern int tseed_probe_nsp(const char* path, char* out, int outsz);
 extern int tseed_install_nsp(const char* path, char* out, int outsz);
+extern int tseed_app_list(int c);
+extern int tseed_app_uninstall(int c, u64 tid);
+extern int tseed_app_name(int c, u64 tid);
+extern int tseed_power(char* out, int outsz);
+extern int tseed_shot(int c);
 
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char r[256]; int n = snprintf(r, sizeof(r),
-            "PONG v21 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
+            "PONG v25 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
-        sendAll(c, r, n);
+        tseed_send(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
         int k = (url && path) ? sscanf(cmd + 3, "%639s %511s %ld", url, path, &o) : 0;
@@ -402,8 +407,8 @@ static void dispatch(int c, const char* cmd) {
             char m[128] = "?";
             bool ok = httpDownload(url, path, (s64)o, m, sizeof(m));
             char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK dl %s\n" : "ERR dl %s\n", m);
-            sendAll(c, r, n);
-        } else sendAll(c, "ERR args\n", 10);
+            tseed_send(c, r, n);
+        } else tseed_send(c, "ERR args\n", 10);
         free(url); free(path);
     } else if (!strncmp(cmd, "NSPI ", 5)) {
         char* path = malloc(512);
@@ -411,8 +416,8 @@ static void dispatch(int c, const char* cmd) {
             char m[256] = "?";
             int n = tseed_probe_nsp(path, m, sizeof(m));
             char r[320]; int k = snprintf(r, sizeof(r), "NSPI rc=%d %s\n", n, m);
-            sendAll(c, r, k);
-        } else sendAll(c, "ERR args\n", 10);
+            tseed_send(c, r, k);
+        } else tseed_send(c, "ERR args\n", 10);
         free(path);
     } else if (!strncmp(cmd, "INFO", 4)) {
         u64 total = 0, freeb = 0;
@@ -426,12 +431,12 @@ static void dispatch(int c, const char* cmd) {
         }
         u32 ip = 0; nifmGetCurrentIpAddress(&ip);
         char r[320]; int n = snprintf(r, sizeof(r),
-            "INFO v=21 ip=%u.%u.%u.%u sd_total=%llu sd_free=%llu up_s=%llu dl=%llu/%llu dst=%d\n",
+            "INFO v=25 ip=%u.%u.%u.%u sd_total=%llu sd_free=%llu up_s=%llu dl=%llu/%llu dst=%d\n",
             (unsigned)(ip & 0xFF), (unsigned)((ip >> 8) & 0xFF), (unsigned)((ip >> 16) & 0xFF), (unsigned)((ip >> 24) & 0xFF),
             (unsigned long long)total, (unsigned long long)freeb,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
-        sendAll(c, r, n);
+        tseed_send(c, r, n);
     } else if (!strncmp(cmd, "PUSH ", 5)) {
         char* url = malloc(640); char* path = malloc(512);
         int k = (url && path) ? sscanf(cmd + 5, "%639s %511s", url, path) : 0;
@@ -454,16 +459,16 @@ static void dispatch(int c, const char* cmd) {
             bool dlok = httpDownload(url, path, off0, dm, sizeof(dm));
             if (!dlok) {
                 char r[224]; int n = snprintf(r, sizeof(r), "ERR push dl %s\n", dm);
-                sendAll(c, r, n);
+                tseed_send(c, r, n);
                 logf_("push: dl failed %s", dm); flushQ();
             } else {
                 char im[192] = "?";
                 int ir = tseed_install_nsp(path, im, sizeof(im));
                 char r[352]; int n = snprintf(r, sizeof(r), "PUSH dl=%s install rc=%d %s\n", dm, ir, im);
-                sendAll(c, r, n);
+                tseed_send(c, r, n);
                 logf_("push: install rc=%d %s", ir, im); flushQ();
             }
-        } else sendAll(c, "ERR args\n", 10);
+        } else tseed_send(c, "ERR args\n", 10);
         free(url); free(path);
     } else if (!strncmp(cmd, "INSTALL ", 8)) {
         char* path = malloc(512);
@@ -472,12 +477,12 @@ static void dispatch(int c, const char* cmd) {
             logf_("install: started %s", path); flushQ();
             int n = tseed_install_nsp(path, m, sizeof(m));
             char r[288]; int k = snprintf(r, sizeof(r), "INSTALL rc=%d %s\n", n, m);
-            sendAll(c, r, k);
+            tseed_send(c, r, k);
             logf_("install: done rc=%d %s", n, m); flushQ();
-        } else sendAll(c, "ERR args\n", 10);
+        } else tseed_send(c, "ERR args\n", 10);
         free(path);
     } else if (!strncmp(cmd, "REBOOT", 6)) {
-        sendAll(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
+        tseed_send(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
     } else if (!strncmp(cmd, "PUT ", 4)) {
         char* path = malloc(512); long size = 0;
         if (path && sscanf(cmd + 4, "%511s %ld", path, &size) == 2 && size > 0) {
@@ -486,33 +491,76 @@ static void dispatch(int c, const char* cmd) {
             if (R_FAILED(rc)) snprintf(msg, sizeof(msg), "sd 0x%08x", rc);
             else ok = putFile(&sd, c, path, size, msg, sizeof(msg));
             char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK %s\n" : "ERR %s\n", msg);
-            sendAll(c, r, n);
-        } else sendAll(c, "ERR args\n", 9);
+            tseed_send(c, r, n);
+        } else tseed_send(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "GET ", 4) || !strncmp(cmd, "LOG ", 4)) {
         char* path = malloc(512); long o = 0, w = 0;
         int k = sscanf(cmd + 4, "%511s %ld %ld", path, &o, &w);
         if (path && k >= 1) cmdGet(c, path, k >= 2 ? o : 0, k >= 3 ? w : 0);
-        else sendAll(c, "ERR args\n", 9);
+        else tseed_send(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "CPY ", 4)) {
         char* a = malloc(512); char* b = malloc(512);
         if (a && b && sscanf(cmd + 4, "%511s %511s", a, b) == 2) cmdCopy(c, a, b);
-        else sendAll(c, "ERR args\n", 9);
+        else tseed_send(c, "ERR args\n", 9);
         free(a); free(b);
     } else if (!strncmp(cmd, "LS ", 3)) {
         char* path = malloc(512);
         if (path && sscanf(cmd + 3, "%511s", path) == 1) cmdLs(c, path);
-        else sendAll(c, "ERR args\n", 9);
+        else tseed_send(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "DEL ", 4)) {
         char* path = malloc(512); FsFileSystem sd;
         if (path && sscanf(cmd + 4, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
             Result rc = fsFsDeleteFile(&sd, path);
-            char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); sendAll(c, r, n);
-        } else sendAll(c, "ERR args\n", 9);
+            char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); tseed_send(c, r, n);
+        } else tseed_send(c, "ERR args\n", 9);
         free(path);
-    } else sendAll(c, "ERR cmd\n", 8);
+    } else if (!strncmp(cmd, "PWR", 3)) {
+        if (!strncmp(cmd + 3, " OFF", 4)) {
+            tseed_send(c, "SHUTTING DOWN\n", 14);
+            svcSleepThread(300000000ULL);
+            if (R_SUCCEEDED(spsmInitialize())) spsmShutdown(false);
+        } else {
+            char pw[512]; tseed_power(pw, sizeof(pw)); tseed_send(c, pw, (long)strlen(pw));
+        }
+    } else if (!strncmp(cmd, "APP LIST", 8)) {
+        tseed_app_list(c);
+    } else if (!strncmp(cmd, "APP NAME ", 9)) {
+        char* ht = malloc(32); u64 tid = 0;
+        if (ht && sscanf(cmd + 9, "%31s", ht) == 1) {
+            tid = strtoull(ht, NULL, 16);
+            tseed_app_name(c, tid);
+        } else tseed_send(c, "ERR args\n", 9);
+        free(ht);
+    } else if (!strncmp(cmd, "APP DEL ", 8)) {
+        char* hextid = malloc(32); u64 tid = 0;
+        if (hextid && sscanf(cmd + 8, "%31s", hextid) == 1) {
+            tid = strtoull(hextid, NULL, 16);
+            logf_("appdel: tid=%016llx", (unsigned long long)tid); flushQ();
+            tseed_app_uninstall(c, tid);
+        } else tseed_send(c, "ERR args\n", 9);
+        free(hextid);
+    } else if (!strncmp(cmd, "SHOT", 4)) {
+        tseed_shot(c);
+    } else if (!strncmp(cmd, "MKDIR ", 6)) {
+        char* path = malloc(512); FsFileSystem sd;
+        if (path && sscanf(cmd + 6, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
+            Result rc = fsFsCreateDirectory(&sd, path);
+            char r[96]; int n = snprintf(r, sizeof(r), "MKDIR rc=0x%08x\n", rc); tseed_send(c, r, n);
+        } else tseed_send(c, "ERR args\n", 9);
+        free(path);
+    } else if (!strncmp(cmd, "MV ", 3)) {
+        char* ma = malloc(512); char* mb = malloc(512); FsFileSystem sd;
+        if (ma && mb && sscanf(cmd + 3, "%511s %511s", ma, mb) == 2 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
+            FsDirEntryType t; Result rc;
+            if (R_SUCCEEDED(fsFsGetEntryType(&sd, ma, &t)) && t == FsDirEntryType_Dir) rc = fsFsRenameDirectory(&sd, ma, mb);
+            else rc = fsFsRenameFile(&sd, ma, mb);
+            char r[96]; int n = snprintf(r, sizeof(r), "MV rc=0x%08x\n", rc); tseed_send(c, r, n);
+        } else tseed_send(c, "ERR args\n", 9);
+        free(ma); free(mb);
+    } else tseed_send(c, "ERR cmd\n", 8);
 }
 
 static void workerThread(void* arg) {
@@ -580,7 +628,7 @@ static void tcpThread(void* arg) {
                 }
             }
             mutexUnlock(&g_qmtx);
-            if (!queued) { sendAll(c, "BUSY\n", 5); shutdown(c, SHUT_RDWR); close(c); }
+            if (!queued) { tseed_send(c, "BUSY\n", 5); shutdown(c, SHUT_RDWR); close(c); }
         }
         close(l);
     }
@@ -611,7 +659,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v21 boot ====");
+    logf_("==== tseed-sys v25 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
