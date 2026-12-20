@@ -101,11 +101,27 @@
     <div class="row" style="margin-bottom:10px">
       <input type="file" id="fsFile" style="display:none" onchange="fsUpload(this)">
       <button class="ghost" onclick="document.getElementById('fsFile').click()">上传文件到当前目录</button>
+      <button class="ghost" onclick="fsMkdir()">新建文件夹</button>
       <span class="muted" id="fsInfo"></span>
     </div>
     <table>
       <thead><tr><th>名称</th><th>大小</th><th></th></tr></thead>
       <tbody id="fsList"><tr><td colspan="3" class="empty">选一台在线设备后点「打开」</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>相册素材</h2>
+    <div class="row" style="margin-bottom:10px">
+      <select id="albDev" style="max-width:180px"></select>
+      <select id="albDir" style="max-width:260px" onchange="albFiles()"></select>
+      <button onclick="albLoad(true)">刷新</button>
+      <button class="ghost" onclick="albExport()">导出该目录为 zip</button>
+      <span class="muted" id="albInfo">截图和录像都在 /Nintendo/Album</span>
+    </div>
+    <table>
+      <thead><tr><th>文件</th><th>类型</th><th>大小</th><th></th></tr></thead>
+      <tbody id="albList"><tr><td colspan="4" class="empty">选一台在线设备后点「刷新」</td></tr></tbody>
     </table>
   </section>
 
@@ -319,13 +335,15 @@ async function fsGo() {
     const full = (path.endsWith('/') ? path : path + '/') + e.name;
     const q = encodeURIComponent(full);
     if (e.dir) {
-      rows.push(`<tr><td><a href="#" onclick="fsQuick('${full.replace(/'/g, "\\'")}');return false">📁 ${esc(e.name)}</a></td><td>-</td><td></td></tr>`);
+      rows.push(`<tr><td><a href="#" onclick="fsQuick('${full.replace(/'/g, "\\'")}');return false">📁 ${esc(e.name)}</a></td><td>-</td>
+        <td><a class="muted" href="#" onclick="fsRename('${full.replace(/'/g, "\\'")}',true);return false">改名</a></td></tr>`);
     } else {
       rows.push(`<tr>
         <td class="name">${esc(e.name)}</td>
         <td>${fmt(e.size)}</td>
         <td style="white-space:nowrap">
           <a class="muted" href="/api/fs/download?ip=${encodeURIComponent(ip)}&path=${q}">下载</a>
+          &nbsp;<a class="muted" href="#" onclick="fsRename('${full.replace(/'/g, "\\'")}',false);return false">改名</a>
           &nbsp;<a class="muted" href="#" onclick="fsDel('${full.replace(/'/g, "\\'")}');return false">删除</a>
         </td></tr>`);
     }
@@ -348,12 +366,94 @@ async function fsUpload(input) {
   fsGo();
 }
 
+async function fsMkdir() {
+  const ip = fsIp();
+  if (!ip) return;
+  const name = prompt('新文件夹名字（建在当前目录下）：');
+  if (!name) return;
+  const path = fsCur().replace(/\/$/, '') + '/' + name.trim();
+  const r = await api('/api/fs/mkdir', { ip, path }, 40000);
+  alert(r.ok ? '已创建 ' + path : (r.error || r.msg || '创建失败'));
+  fsGo();
+}
+
+async function fsRename(path, isDir) {
+  const ip = fsIp();
+  if (!ip) return;
+  const base = path.replace(/\/$/, '');
+  const name = base.split('/').pop();
+  const newName = prompt('改名 / 移动到（可以是别的路径）', base);
+  if (!newName || newName === base) return;
+  const r = await api('/api/fs/rename', { ip, src: base, dst: newName.trim() }, 60000);
+  alert(r.ok ? '已完成' : (r.error || r.msg || '失败'));
+  fsGo();
+}
+
+
 async function fsDel(path) {
   const ip = fsIp();
   if (!confirm('确定删除 ' + path + ' 吗？这个操作不可恢复。')) return;
   const r = await api('/api/fs/delete', { ip, path, confirm: path }, 40000);
   alert(r.error || r.msg || '已删除');
   fsGo();
+}
+
+
+// ---------------------------------------------------------------- 相册素材
+function albIp() { return ($('#albDev') || {}).value || ''; }
+
+async function albLoad(hit) {
+  const ip = albIp();
+  const tb = $('#albList');
+  if (!ip) { tb.innerHTML = '<tr><td colspan="4" class="empty">先在上面添加并选中一台设备</td></tr>'; return; }
+  if (!hit) return;
+  tb.innerHTML = '<tr><td colspan="4" class="empty">读取相册目录…</td></tr>';
+  const d = await api(`/api/album?ip=${encodeURIComponent(ip)}`, null, 120000);
+  if (d.error) { tb.innerHTML = `<tr><td colspan="4" class="empty">${esc(d.error)}</td></tr>`; return; }
+  const sel = $('#albDir');
+  const cur = sel.value || '';
+  sel.innerHTML = d.dirs.map(x => `<option value="${esc(x.path)}">${esc(x.name)}（${x.count} 个 / ${fmt(x.bytes)}）</option>`).join('');
+  if (cur && d.dirs.some(x => x.path === cur)) sel.value = cur;
+  $('#albInfo').textContent = `${d.dirs.length} 个日期目录，共 ${fmt(d.dirs.reduce((a, b) => a + b.bytes, 0))}`;
+  albFiles(d);
+}
+
+async function albFiles(pre) {
+  const ip = albIp(), path = ($('#albDir') || {}).value || '';
+  const tb = $('#albList');
+  if (!ip || !path) return;
+  let files;
+  if (pre && pre.root) {
+    files = path === pre.root ? pre.files : ((pre.dirs.find(x => x.path === path) || {}).files || null);
+  }
+  if (!files) {
+    tb.innerHTML = '<tr><td colspan="4" class="empty">读取中…</td></tr>';
+    const d = await api(`/api/fs?ip=${encodeURIComponent(ip)}&path=${encodeURIComponent(path)}`, null, 60000);
+    if (d.error) { tb.innerHTML = `<tr><td colspan="4" class="empty">${esc(d.error)}</td></tr>`; return; }
+    files = d.entries.filter(e => !e.dir);
+  }
+  if (!files.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">这个目录里没有文件</td></tr>'; return; }
+  tb.innerHTML = files.map(e => {
+    const full = path.replace(/\/$/, '') + '/' + e.name;
+    const ext = (e.name.split('.').pop() || '').toLowerCase();
+    const kind = ['mp4', 'webm'].includes(ext) ? '视频' : (['jpg', 'jpeg', 'png', 'gif'].includes(ext) ? '图片' : ext || '-');
+    return `<tr>
+      <td class="name">${esc(e.name)}</td>
+      <td class="muted">${kind}</td>
+      <td>${fmt(e.size)}</td>
+      <td><a class="muted" href="/api/fs/download?ip=${encodeURIComponent(ip)}&path=${encodeURIComponent(full)}">下载</a></td>
+    </tr>`;
+  }).join('');
+}
+
+async function albExport() {
+  const ip = albIp(), path = ($('#albDir') || {}).value || '';
+  if (!ip || !path) return;
+  if (!confirm(`把 ${path} 整个打包下载？\n视频多的话会慢，期间别关页面。`)) return;
+  $('#albInfo').textContent = '打包中…（大视频可能要几分钟）';
+  const d = await api(`/api/album/export?ip=${encodeURIComponent(ip)}&path=${encodeURIComponent(path)}`, null, 900000);
+  if (d.error) { $('#albInfo').textContent = '打包失败：' + d.error; return; }
+  $('#albInfo').innerHTML = `打好了：${d.count} 个文件，${fmt(d.bytes)} · <a href="${d.url}">下载 zip</a>`;
 }
 
 

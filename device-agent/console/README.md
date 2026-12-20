@@ -61,6 +61,19 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 - 实测：179 条应用 0.2 s 返回；删 `010081A00EE63001` 回
   `metas=1 contents=2`，本体与更新保留，重推 121 KB DLC 后恢复。
 
+## 相册素材（P7 第一步）
+
+「相册素材」面板：选设备 → 刷新 → 下拉框列出 `/Nintendo/Album/<年>/<月>/<日>` 里**真正有文件**的目录
+（带条目数和体积）→ 表格列出当天图片/视频，可单个下载，也可「导出该目录为 zip」整包下载。
+
+- 相册是三层目录（年/月/日），`dev_album()` 会往下钻到有文件的层，最多 3 层。
+- 导出走服务端打 zip（`ZIP_STORED`，不压缩，jpeg/mp4 压了也没用），落在 `/tmp/tseed_exports/`，
+  下载走 `/api/album/zip?name=`；视频多时这一步会慢，前端给了 15 分钟超时。
+- 实测：`/Nintendo/Album/2020/10/17` 一张 86,163 B 的 jpg，导出 zip 86163 B，`unzip -l` 名字与大小都对。
+- 空目录导出会直接报「这个目录里没有文件」，不会给个空 zip。
+
+顺带把设备文件面板补上「新建文件夹」「改名（也能当移动用）」——对应设备端 v22 的 `MKDIR` / `MV`。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -81,10 +94,22 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 | GET | `/api/apps?ip=` | 已安装应用，返回 `{apps:[{tid,name,app,patch,dlc,storage}],count}` |
 | GET | `/api/power?ip=` | 电量/充电/剩余空间，`raw` 里是设备原始回包 |
 | POST | `/api/app/uninstall` | `{"ip","tid","confirm"}`，`confirm` 必须等于 TitleID |
+| GET | `/api/album?ip=` | 相册里有文件的目录（年月日、条目数、字节数） |
+| GET | `/api/album/export?ip=&path=` | 把一个相册目录打成 zip，返回下载地址 |
+| GET | `/api/album/zip?name=` | 下载上面打好的 zip |
+| POST | `/api/fs/mkdir` | `{"ip","path"}` → 设备 `MKDIR` |
+| POST | `/api/fs/rename` | `{"ip","src","dst"}` → 设备 `MV`，改名和移动同一个接口 |
 
 设备表持久化在同目录 `devices.json`。
 
 ## 实现要点 / 踩过的坑
+
+- **`/api/fs/delete`、`/api/reboot`、新加的 mkdir/rename 一度全被插进了 `do_GET` 里**，
+  表现是 POST 一律 `not found`；挪回 `do_POST` 后又因为插在 `body = self._body()` 之前，
+  一调用就 `UnboundLocalError`，连接被掐断（curl 报 `空回复`）。写新路由时先确认自己在哪个方法里、
+  `body` 有没有解析出来。
+- **设备的 `DEL` 删不掉目录**：对空目录回 `DEL rc=0x00000202`，只能删文件。所以「删除文件夹」
+  在控制台先不做，避免给出一个必然失败的按钮。
 
 1. **进度条会显示上一次任务的残留值**：设备端 `PING` 里的 `dl=` 是全局状态，装完后一直停在上次的数值。
    所以任务开始时先 PING 一次记基线，之后只有数值变了（或 `dst=1` 明确在下载）才更新进度；结束时用

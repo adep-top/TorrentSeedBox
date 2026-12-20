@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -258,6 +259,104 @@ def dev_del(ip, path, timeout=30):
 # ---------------------------------------------------------------- 应用管理（v22+）
 # APP LIST 走 ncm 内容数据库，不依赖 ns（ns 的列表/control data 接口在 sysmodule
 # 里返回 0xe401，已用 v22 探针确认）。名称用游戏库里的 TitleID 反查。
+
+
+ALBUM_ROOT = "/Nintendo/Album"
+EXPORT_DIR = os.path.join("/tmp", "tseed_exports")
+MEDIA_EXT = {".jpg": "图片", ".jpeg": "图片", ".png": "图片", ".mp4": "视频", ".gif": "图片"}
+
+
+def dev_simple(ip, cmd, timeout=40):
+    return (talk(ip, cmd, timeout=timeout) or "").strip()
+
+
+def dev_get_to_file(ip, path, out, timeout=900):
+    """把设备上的一个文件整段读出来写进 out（用来打 zip），返回 (字节数, err)。"""
+    got, size, err = dev_open_get(ip, path, timeout=timeout)
+    if err:
+        return 0, err
+    sock, rest, total = got
+    n = 0
+    try:
+        if rest:
+            out.write(rest)
+            n += len(rest)
+        while n < total:
+            d = sock.recv(262144)
+            if not d:
+                break
+            out.write(d)
+            n += len(d)
+    except OSError as e:
+        return n, str(e)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return n, None
+
+
+def dev_album(ip):
+    """相册是 /Album/<年>/<月>/<日>/，这里递归到「装着文件的目录」为止（最多 3 层）。"""
+    dirs, files = [], []
+    out = []
+
+    def walk(path, label, depth):
+        entries, err = dev_ls(ip, path)
+        if err:
+            return
+        fs = [e for e in entries if not e["dir"]]
+        subs = [e for e in entries if e["dir"]]
+        if fs:
+            out.append({"name": label, "path": path, "count": len(fs),
+                        "bytes": sum(e["size"] for e in fs), "err": None})
+            return
+        if depth >= 3:
+            return
+        for d in subs:
+            walk(path + "/" + d["name"], label + "/" + d["name"], depth + 1)
+
+    root, err = dev_ls(ip, ALBUM_ROOT)
+    if err:
+        return None, err
+    for e in root:
+        if e["dir"]:
+            walk(ALBUM_ROOT + "/" + e["name"], e["name"], 1)
+        else:
+            files.append(dict(e, path=ALBUM_ROOT + "/" + e["name"]))
+    out.sort(key=lambda d: d["name"], reverse=True)   # 年月日，新的在前
+    return {"root": ALBUM_ROOT, "dirs": out, "files": files}, None
+
+
+def album_export(ip, path):
+    """把相册里某个目录（或根目录）整个打成 zip，返回 (zip 路径, 文件数, 字节数)。"""
+    entries, err = dev_ls(ip, path)
+    if err:
+        return None, 0, 0, err
+    if not [e for e in entries if not e["dir"]]:
+        return None, 0, 0, "这个目录里没有文件"
+    os.makedirs(EXPORT_DIR, exist_ok=True)
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", path.strip("/").replace("/", "_")) or "album"
+    out_path = os.path.join(EXPORT_DIR, "%s.zip" % safe)
+    count = 0
+    total = 0
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for e in entries:
+            if e["dir"]:
+                continue
+            full = path.rstrip("/") + "/" + e["name"]
+            info = zipfile.ZipInfo(e["name"], time.localtime()[:6])
+            info.file_size = e["size"]
+            info.compress_type = zipfile.ZIP_STORED
+            with zf.open(info, "w") as fh:
+                n, e2 = dev_get_to_file(ip, full, fh)
+            if e2:
+                log("导出中断 %s: %s" % (full, e2))
+                break
+            count += 1
+            total += n
+    return out_path, count, total, None
 
 
 def tid_name_map():
@@ -549,6 +648,50 @@ class Handler(BaseHTTPRequestHandler):
             self._json(dev_power(ip))
             return
 
+        if p.path == "/api/album":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            data, err = dev_album(ip)
+            self._json({"error": err, **(data or {})})
+            return
+
+        if p.path == "/api/album/export":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            path = unquote((q.get("path") or [""])[0]) or ALBUM_ROOT
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            log("[%s] 导出相册 %s" % (ip, path))
+            fn, cnt, total, err = album_export(ip, path)
+            if err:
+                self._json({"error": err}, 409)
+                return
+            name = os.path.basename(fn)
+            log("[%s] 导出完成 %s 个文件 %d B → %s" % (ip, cnt, total, fn))
+            self._json({"ok": True, "file": fn, "name": name, "count": cnt, "bytes": total,
+                        "url": "/api/album/zip?name=" + quote(name)})
+            return
+
+        if p.path == "/api/album/zip":
+            q = parse_qs(p.query)
+            name = os.path.basename(unquote((q.get("name") or [""])[0]))
+            fn = os.path.join(EXPORT_DIR, name)
+            if not name.endswith(".zip") or not os.path.exists(fn):
+                self._json({"error": "没有这个导出包"}, 404)
+                return
+            data = open(fn, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % quote(name))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if p.path == "/api/devices":
             out = []
             for ip, meta in list(DEVICES.items()):
@@ -637,32 +780,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(EVENTS[-200:])
             return
 
-        if p.path == "/api/fs/delete":
-            ip = (body.get("ip") or "").strip()
-            path = (body.get("path") or "").strip()
-            confirm = (body.get("confirm") or "").strip()
-            if not ip or not path:
-                self._json({"error": "需要 ip 和 path"}, 400)
-                return
-            if confirm != path:   # 危险操作：请求体必须原样带上路径
-                self._json({"error": "危险操作，confirm 必须等于要删除的路径"}, 400)
-                return
-            reply = dev_del(ip, path)
-            ok = reply.startswith("DEL rc=0x00000000")
-            log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
-            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
-            return
-
-        if p.path == "/api/reboot":
-            ip = (body.get("ip") or "").strip()
-            if not ip:
-                self._json({"error": "需要 ip"}, 400)
-                return
-            txt = talk(ip, "REBOOT", timeout=10) or ""
-            log("[%s] 重启：%s" % (ip, txt.strip() or "已发出"))
-            self._json({"ok": txt.startswith("REBOOT"), "msg": txt.strip()})
-            return
-
         if p.path == "/api/config":
             self._json(CFG)
             return
@@ -687,6 +804,57 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = self._body()
+        if p.path == "/api/fs/delete":
+            ip = (body.get("ip") or "").strip()
+            path = (body.get("path") or "").strip()
+            confirm = (body.get("confirm") or "").strip()
+            if not ip or not path:
+                self._json({"error": "需要 ip 和 path"}, 400)
+                return
+            if confirm != path:   # 危险操作：请求体必须原样带上路径
+                self._json({"error": "危险操作，confirm 必须等于要删除的路径"}, 400)
+                return
+            reply = dev_del(ip, path)
+            ok = reply.startswith("DEL rc=0x00000000")
+            log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
+            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/fs/mkdir":
+            ip = (body.get("ip") or "").strip()
+            path = (body.get("path") or "").strip()
+            if not ip or not path:
+                self._json({"error": "需要 ip 和 path"}, 400)
+                return
+            reply = dev_simple(ip, "MKDIR " + path)
+            ok = "rc=0x00000000" in reply
+            log("[%s] 新建目录 %s → %s" % (ip, path, reply or "无回应"))
+            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/fs/rename":
+            ip = (body.get("ip") or "").strip()
+            src = (body.get("src") or "").strip()
+            dst = (body.get("dst") or "").strip()
+            if not (ip and src and dst):
+                self._json({"error": "需要 ip、src、dst"}, 400)
+                return
+            reply = dev_simple(ip, "MV %s %s" % (src, dst))
+            ok = "rc=0x00000000" in reply
+            log("[%s] 移动/改名 %s → %s ：%s" % (ip, src, dst, reply or "无回应"))
+            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
+            return
+
+        if p.path == "/api/reboot":
+            ip = (body.get("ip") or "").strip()
+            if not ip:
+                self._json({"error": "需要 ip"}, 400)
+                return
+            txt = talk(ip, "REBOOT", timeout=10) or ""
+            log("[%s] 重启：%s" % (ip, txt.strip() or "已发出"))
+            self._json({"ok": txt.startswith("REBOOT"), "msg": txt.strip()})
+            return
+
 
         if p.path == "/api/devices":
             ip = (body.get("ip") or "").strip()
@@ -723,22 +891,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "id": JOB["id"]})
             return
 
-        if p.path == "/api/fs/delete":
-            ip = (body.get("ip") or "").strip()
-            path = (body.get("path") or "").strip()
-            confirm = (body.get("confirm") or "").strip()
-            if not ip or not path:
-                self._json({"error": "需要 ip 和 path"}, 400)
-                return
-            if confirm != path:   # 危险操作：请求体必须原样带上路径
-                self._json({"error": "危险操作，confirm 必须等于要删除的路径"}, 400)
-                return
-            reply = dev_del(ip, path)
-            ok = reply.startswith("DEL rc=0x00000000")
-            log("[%s] 删除 %s → %s" % (ip, path, reply or "无回应"))
-            self._json({"ok": ok, "msg": reply}, 200 if ok else 409)
-            return
-
         if p.path == "/api/app/uninstall":
             ip = (body.get("ip") or "").strip()
             tid = (body.get("tid") or "").strip().upper()
@@ -753,16 +905,6 @@ class Handler(BaseHTTPRequestHandler):
             r = talk(ip, "APP DEL %s" % tid, timeout=180) or ""
             log("[%s] 卸载返回：%s" % (ip, r.strip()))
             self._json({"result": r.strip()})
-            return
-
-        if p.path == "/api/reboot":
-            ip = (body.get("ip") or "").strip()
-            if not ip:
-                self._json({"error": "需要 ip"}, 400)
-                return
-            txt = talk(ip, "REBOOT", timeout=10) or ""
-            log("[%s] 重启：%s" % (ip, txt.strip() or "已发出"))
-            self._json({"ok": txt.startswith("REBOOT"), "msg": txt.strip()})
             return
 
         if p.path == "/api/config":
