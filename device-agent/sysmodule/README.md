@@ -69,3 +69,46 @@ header 的第三个字段必须是**真实的字符串表长度**（不是 0）�
 python3 pack_nsp.py main.nso <已知可用的模板.nsp> out.nsp
 hactool -t pfs0 out.nsp    # 必须能打印 Title ID 与两个文件
 ```
+
+## v18–v20：安装链路搬进 sysmodule（P3 打通，2026-12-21）
+
+真机结论：**不再需要相册/hbmenu/任何 nro**，sysmodule 直接完成
+「NSP 文件 → NCM 内容写入 → CNMT 注册 → ns 推送」。两条命令：
+
+```
+INSTALL /switch/agent/xxx.nsp          # 装卡上现成的 NSP
+PUSH <http-url> [/switch/agent/x.nsp]  # 下载到卡 + 立刻安装
+```
+
+实测：
+
+| 用例 | 大小 | 结果 | 耗时 |
+|---|---|---|---|
+| `INSTALL vivitter.nsp` | 248 MB | `rc=0 id=0x01007EE01D93A000 v0 type=0x80 contents=4`，`nsPushApplicationRecord rc=0` | 18.3 s ≈ 13.5 MiB/s |
+| `PUSH boxing.nsp`（拳击特工，卡上从未存在） | 661 MB | `rc=0 id=0x0100B410138C0000 v0 type=0x80 contents=3` | 201.7 s（下载 661 MB + 安装） |
+
+关键事实（都是真机验证过的，不是推断）：
+
+1. **C++/STL 在 sysmodule 里可用**。`std::string`/`std::vector` 正常，`-fno-rtti -fno-exceptions`
+   不影响这套代码。`Makefile.sysmodule` 的 `SOURCES := source` 会自动编译同目录 `*.cpp`。
+2. **`ncm` 服务权限没问题**：`ncmInitialize` / `ncmOpenContentStorage` /
+   `ncmOpenContentMetaDatabase` 全部返回 0，`createPlaceHolder` → `writePlaceHolder`
+   (512 KB 一块) → `flush` → `register` 全程通过。
+3. **`ns` 权限也没问题**：`nsPushApplicationRecord`（cmd 16，`ContentStorageRecord` 24 字节）
+   返回 0，主页图标立刻出现。**`es` 也拿到了**（`smGetService("es")` + cmd 1 导票，
+   即便失败也只记日志不影响安装）。
+4. **CNMT 不要自己解密 NCA**。走 Awoo 的路：所有 NCA 先 register，然后
+   `ncmContentStorageGetPath` 拿路径 → `fsOpenFileSystemWithId(FsFileSystemType_ContentMeta)`
+   → 目录里找 `*.cnmt` → 读出来的就是明文（实测 304 字节）。
+5. **`required_system_version` 要清零**：vivitter 的 CNMT 写的是 `0x48010000`（固件 12.x 要求），
+   Awoo 同样清零，否则低版本固件直接拒绝启动。
+6. **上游 `InstallConfig.buffer_size` 64 MB 那套不用搬**：sysmodule 里 1 MB 读缓冲 + 512 KB
+   写块就够，堆还是 4 MB。
+7. **C++ 的 `goto` 会踩跨初始化跳转**：把整段流程塞进 lambda，用 `return` 退出，
+   清理放 lambda 外面。
+8. **远程重启偶尔失效**：v17 上发过重启指令之后进程没真正重启（`up_s` 一直涨），
+   大概率卡在 `bpcRebootSystem`。v19/v20 上又正常。远程更新时以 `PONG` 的
+   `boot=` / `up_s=` 变化为准，超时就让用户在主页手动重启，不要反复发命令。
+
+踩坑补充：`GET /switch/agent/sysNN.log` 偶发读不出来（"job: GET" 之后无数据），
+但同一版本 `GET exefs.nsp` 正常，日志以 UDP 9999 双写的那一份为准。

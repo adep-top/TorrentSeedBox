@@ -36,7 +36,7 @@ static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
-static const char* LOG_PATH = "/switch/agent/sys17.log";
+static const char* LOG_PATH = "/switch/agent/sys20.log";
 
 static int  g_sock = -1;
 static struct sockaddr_in g_peer;
@@ -69,6 +69,7 @@ static bool udpSend(const char* buf, size_t len) {
 }
 static void flushQ(void) { if (!g_ql) return; if (udpSend(g_q, g_ql)) g_ql = 0; }
 
+void tseed_log_cb(const char* s);
 static void logf_(const char* fmt, ...) {
     char line[512]; va_list ap; va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line) - 2, fmt, ap); va_end(ap);
@@ -377,10 +378,15 @@ static bool httpDownload(const char* url, const char* path, s64 off, char* msg, 
     return false;
 }
 
+void tseed_log_cb(const char* s) { logf_("%s", s); flushQ(); }
+
+extern int tseed_probe_nsp(const char* path, char* out, int outsz);
+extern int tseed_install_nsp(const char* path, char* out, int outsz);
+
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char r[256]; int n = snprintf(r, sizeof(r),
-            "PONG v17 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
+            "PONG v20 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
@@ -395,6 +401,47 @@ static void dispatch(int c, const char* cmd) {
             sendAll(c, r, n);
         } else sendAll(c, "ERR args\n", 10);
         free(url); free(path);
+    } else if (!strncmp(cmd, "NSPI ", 5)) {
+        char* path = malloc(512);
+        if (path && sscanf(cmd + 5, "%511s", path) == 1) {
+            char m[256] = "?";
+            int n = tseed_probe_nsp(path, m, sizeof(m));
+            char r[320]; int k = snprintf(r, sizeof(r), "NSPI rc=%d %s\n", n, m);
+            sendAll(c, r, k);
+        } else sendAll(c, "ERR args\n", 10);
+        free(path);
+    } else if (!strncmp(cmd, "PUSH ", 5)) {
+        char* url = malloc(640); char* path = malloc(512);
+        int k = (url && path) ? sscanf(cmd + 5, "%639s %511s", url, path) : 0;
+        if (k >= 1) {
+            if (k < 2) snprintf(path, 512, "/switch/agent/push.nsp");
+            logf_("push: dl %s -> %s", url, path); flushQ();
+            char dm[128] = "?";
+            bool dlok = httpDownload(url, path, 0, dm, sizeof(dm));
+            if (!dlok) {
+                char r[224]; int n = snprintf(r, sizeof(r), "ERR push dl %s\n", dm);
+                sendAll(c, r, n);
+                logf_("push: dl failed %s", dm); flushQ();
+            } else {
+                char im[192] = "?";
+                int ir = tseed_install_nsp(path, im, sizeof(im));
+                char r[352]; int n = snprintf(r, sizeof(r), "PUSH dl=%s install rc=%d %s\n", dm, ir, im);
+                sendAll(c, r, n);
+                logf_("push: install rc=%d %s", ir, im); flushQ();
+            }
+        } else sendAll(c, "ERR args\n", 10);
+        free(url); free(path);
+    } else if (!strncmp(cmd, "INSTALL ", 8)) {
+        char* path = malloc(512);
+        if (path && sscanf(cmd + 8, "%511s", path) == 1) {
+            char m[192] = "?";
+            logf_("install: started %s", path); flushQ();
+            int n = tseed_install_nsp(path, m, sizeof(m));
+            char r[288]; int k = snprintf(r, sizeof(r), "INSTALL rc=%d %s\n", n, m);
+            sendAll(c, r, k);
+            logf_("install: done rc=%d %s", n, m); flushQ();
+        } else sendAll(c, "ERR args\n", 10);
+        free(path);
     } else if (!strncmp(cmd, "REBOOT", 6)) {
         sendAll(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
     } else if (!strncmp(cmd, "PUT ", 4)) {
@@ -530,7 +577,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v17 boot ====");
+    logf_("==== tseed-sys v20 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
