@@ -183,6 +183,11 @@ def main():
         print(raw("CPY %s %s" % (a.args[0], a.args[1]), 120).decode(errors="replace").strip())
     elif a.cmd == "del":
         print(raw("DEL " + a.args[0], 20).decode(errors="replace").strip())
+    elif a.cmd == "dl":
+        cmd = "DL %s %s" % (a.args[0], a.args[1])
+        if len(a.args) > 2:
+            cmd += " " + a.args[2]
+        print(raw(cmd, 1800).decode(errors="replace").strip())
     elif a.cmd == "reboot":
         print(raw("REBOOT", 10).decode(errors="replace").strip())
     elif a.cmd == "deploy":

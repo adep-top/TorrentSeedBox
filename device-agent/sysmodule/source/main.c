@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <netdb.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -35,7 +36,7 @@ static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
-static const char* LOG_PATH = "/switch/agent/sys16.log";
+static const char* LOG_PATH = "/switch/agent/sys17.log";
 
 static int  g_sock = -1;
 static struct sockaddr_in g_peer;
@@ -50,6 +51,7 @@ static Result g_wrc = 0; static bool g_w_sd = false, g_w_ok = false;
 static char g_lastcmd[96] = "-";
 static u64 g_t0 = 0;
 static int g_udperr = 0;
+static volatile u64 g_dl_done = 0, g_dl_total = 0; static volatile int g_dl_state = 0;
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
 static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
@@ -254,13 +256,145 @@ static void cmdCopy(int c, const char* src, const char* dst) {
     sendAll(c, m, n);
 }
 
+
+/* ---------------- DL: 最小 HTTP/1.1 客户端（无 TLS） ---------------- */
+
+static void urlSplit(const char* url, char* host, size_t hl, int* port, char* path, size_t pl) {
+    const char* p = url;
+    if (!strncmp(p, "http://", 7)) p += 7;
+    const char* slash = strchr(p, '/');
+    size_t hn = slash ? (size_t)(slash - p) : strlen(p);
+    if (hn >= hl) hn = hl - 1;
+    memcpy(host, p, hn); host[hn] = 0;
+    *port = 80;
+    char* colon = strchr(host, ':');
+    if (colon) { *colon = 0; *port = atoi(colon + 1); }
+    if (slash) snprintf(path, pl, "%s", slash); else snprintf(path, pl, "/");
+}
+
+static int httpConnect(const char* host, int port) {
+    struct sockaddr_in a; memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET; a.sin_port = htons((u16)port);
+    a.sin_addr.s_addr = inet_addr(host);
+    if (a.sin_addr.s_addr == INADDR_NONE) {
+        struct hostent* he = gethostbyname(host);
+        if (!he || !he->h_addr_list[0]) return -1;
+        memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    if (connect(s, (struct sockaddr*)&a, sizeof(a)) < 0) { close(s); return -1; }
+    struct timeval tv; tv.tv_sec = 15; tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return s;
+}
+
+/* 下载 url 到 path；off>0 时用 Range 续传。msg 回填结果概要。 */
+static bool httpDownload(const char* url, const char* path, s64 off, char* msg, size_t msgl) {
+    char host[128], rpath[512]; int port = 80;
+    urlSplit(url, host, sizeof(host), &port, rpath, sizeof(rpath));
+    logf_("dl: %s:%d%s off=%ld", host, port, rpath, (long)off); flushQ();
+
+    int s = httpConnect(host, port);
+    if (s < 0) { snprintf(msg, msgl, "connect errno=%d", errno); return false; }
+
+    char req[768];
+    int n = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s\r\nRange: bytes=%ld-\r\nConnection: close\r\nUser-Agent: tseed/1\r\n\r\n",
+        rpath, host, (long)off);
+    if (send(s, req, n, 0) != n) { snprintf(msg, msgl, "send errno=%d", errno); close(s); return false; }
+
+    char* hb = malloc(8192);
+    char* buf = malloc(65536);
+    if (!hb || !buf) { snprintf(msg, msgl, "nomem"); close(s); free(hb); free(buf); return false; }
+
+    /* 读响应头 */
+    size_t hl = 0; int hdr_end = -1;
+    while (hl < 8191) {
+        int r = recv(s, hb + hl, (int)(8191 - hl), 0);
+        if (r <= 0) break;
+        hl += (size_t)r;
+        hb[hl] = 0;
+        char* e = strstr(hb, "\r\n\r\n");
+        if (e) { hdr_end = (int)(e - hb) + 4; break; }
+    }
+    if (hdr_end < 0) { snprintf(msg, msgl, "no header (%u B)", (unsigned)hl); close(s); free(hb); free(buf); return false; }
+
+    int status = 0;
+    if (!strncmp(hb, "HTTP/1.", 7)) status = atoi(hb + 9);
+    s64 clen = -1, total = -1;
+    for (char* line = hb; line < hb + hdr_end; ) {
+        char* nl = strstr(line, "\r\n");
+        if (!nl) break;
+        if (!strncasecmp(line, "Content-Length:", 15)) clen = atoll(line + 15);
+        if (!strncasecmp(line, "Content-Range:", 14)) {
+            char* sl = strchr(line, '/');
+            if (sl) total = atoll(sl + 1);
+        }
+        line = nl + 2;
+    }
+    logf_("dl: status=%d clen=%ld total=%ld", status, (long)clen, (long)total); flushQ();
+    if (status != 200 && status != 206) { snprintf(msg, msgl, "http %d", status); close(s); free(hb); free(buf); return false; }
+    if (status == 206 && total <= 0) total = off + (clen > 0 ? clen : 0);
+    if (clen < 0 && total > 0) clen = total - off;
+    if (clen < 0) { snprintf(msg, msgl, "no length"); close(s); free(hb); free(buf); return false; }
+
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd"); close(s); free(hb); free(buf); return false; }
+    fsFsCreateFile(&sd, path, 0, 0);
+    FsFile f;
+    Result rc = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
+    if (R_FAILED(rc)) { snprintf(msg, msgl, "open 0x%08x", rc); fsFsClose(&sd); close(s); free(hb); free(buf); return false; }
+    rc = fsFileSetSize(&f, off + clen);
+    if (R_FAILED(rc)) { snprintf(msg, msgl, "setsize 0x%08x", rc); fsFileClose(&f); fsFsClose(&sd); close(s); free(hb); free(buf); return false; }
+
+    g_dl_done = 0; g_dl_total = (u64)clen; g_dl_state = 1;
+
+    s64 got = 0; int mark = -1; bool ok = true;
+    /* 头部之后可能已经带了一部分正文 */
+    int pre = (int)hl - hdr_end;
+    while (true) {
+        int avail = pre > 0 ? pre : recv(s, buf, 65536, 0);
+        char* src = pre > 0 ? hb + hdr_end : buf;
+        if (avail <= 0) break;
+        if (got + avail > clen) avail = (int)(clen - got);
+        if (avail > 0) {
+            rc = fsFileWrite(&f, off + got, src, avail, 0);
+            if (R_FAILED(rc)) { snprintf(msg, msgl, "write 0x%08x @%ld", rc, (long)(off + got)); ok = false; break; }
+            got += avail;
+            g_dl_done = (u64)got;
+            int pct = (int)(got * 100 / clen);
+            if (pct >= mark + 10) { mark = pct; logf_("dl: %d%% %ld/%ld", pct, (long)got, (long)clen); flushQ(); }
+        }
+        pre = 0;
+        if (got >= clen) break;
+    }
+    fsFileFlush(&f); fsFileClose(&f); fsFsClose(&sd); close(s); free(hb); free(buf);
+    g_dl_state = ok && got == clen ? 2 : 3;
+    logf_("dl: done %ld/%ld state=%d", (long)got, (long)clen, g_dl_state); flushQ();
+    if (ok && got == clen) { snprintf(msg, msgl, "%ld %ld", (long)got, (long)(off + clen)); return true; }
+    if (ok) { snprintf(msg, msgl, "short %ld/%ld", (long)got, (long)clen); return false; }
+    return false;
+}
+
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char r[256]; int n = snprintf(r, sizeof(r),
-            "PONG v16 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x\n",
+            "PONG v17 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
-            (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF));
+            (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
+            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
         sendAll(c, r, n);
+    } else if (!strncmp(cmd, "DL ", 3)) {
+        char* url = malloc(640); char* path = malloc(512); long o = 0;
+        int k = (url && path) ? sscanf(cmd + 3, "%639s %511s %ld", url, path, &o) : 0;
+        if (k >= 2) {
+            char m[128] = "?";
+            bool ok = httpDownload(url, path, (s64)o, m, sizeof(m));
+            char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK dl %s\n" : "ERR dl %s\n", m);
+            sendAll(c, r, n);
+        } else sendAll(c, "ERR args\n", 10);
+        free(url); free(path);
     } else if (!strncmp(cmd, "REBOOT", 6)) {
         sendAll(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
     } else if (!strncmp(cmd, "PUT ", 4)) {
@@ -396,7 +530,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v16 boot ====");
+    logf_("==== tseed-sys v17 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
