@@ -202,14 +202,27 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 
 | 命令 | 返回 | 真机结论 |
 | --- | --- | --- |
-| `AWAKE ON/OFF` | `AWAKE set_rc=0x… disabled=0/1` | ❌ `spsm` 命令 2/3 一律回 `0xf601`（psm 模块拒绝入参），待换 `applet` 路径再验 |
+| `AWAKE ON/OFF` | `AWAKE set_rc=0x… disabled=0/1` | ✅ **能生效**：`spsm` 命令 2 用 u8/u32/u64 入参都回 `0x0`；只有「查询」用的命令 3 回 `0xf601`（这版没有该查询命令），所以显示 `disabled=0` 是假象 |
 | `TREE <path> [depth]` | 每目录一行 `D <path> files=n dirs=m` + `TREE END lines=n` | ✅ 靠它定位到相册真实位置（见 `docs/15`） |
-| `RUN <tid>` | `RUN tid=… rc=0x… pid=… via=sd\|nand` | ❌ 两种存储都回 `0x408`，后台启动应用这条路还没通 |
+| `RUN <tid>` | `RUN tid=… rc=0x… pid=… via=sd\|nand` | ❌ 后台启动应用被系统拦（见下 `RUN2` 扫描） |
+| `RUN2 <tid>` | `RUN2 st=<存储> fl=<标志> rc=…` 逐个试 | ❌ 18 组全失败 |
 | `KILL [tid]` | `KILL tid=… pid=… rc=0x…` | 未单独验证（依赖 RUN 先跑起来） |
 | `PING` 新增 | `fg=<当前前台 TitleID>` | ✅ 未开游戏时为 `0000000000000000` |
 
-**开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠
-（现在这步还会失败，flag 先留着，等 `AWAKE` 修好即生效）。
+**开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠，
+日志实证 `boot: 已关闭自动休眠`，连续三次开机都成功——这条已经生效，远程重启后不会再因为锁屏睡眠掉网。
+
+### `RUN2` 扫描结果：后台启动应用这条路走不通
+
+| 存储 | flags 0/1/2 | 返回 |
+| --- | --- | --- |
+| `NcmStorageId_None(0)` | 全 | `0xa2400a08`（非法存储） |
+| `SdCard(1)` | 全 | `0xa307d802` |
+| `BuiltInUser(2)` / `BuiltInSystem(3)` / `3` / `4` | 全 | `0x00000408` |
+
+结论：`pm:shell` 的 `LaunchProgram` 只服务 qlaunch 这条链路，后台 sysmodule 发起一律被拒；
+启动/截图/录屏这些 applet 级动作，纯 sysmodule 无解（与 §「截屏」结论一致）。
+要把「一键换游戏 + 录屏」做全，必须有一个 **app 级伴生组件**（原来 TorrentShopNX 就适合当这个角色）。
 
 ### 打包必踩的坑：npdm 头不能随便拿
 
