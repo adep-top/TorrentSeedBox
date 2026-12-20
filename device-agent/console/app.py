@@ -261,7 +261,13 @@ def dev_del(ip, path, timeout=30):
 # 里返回 0xe401，已用 v22 探针确认）。名称用游戏库里的 TitleID 反查。
 
 
-ALBUM_ROOT = "/Nintendo/Album"
+# 相册真实位置：真机遇到了两种情况——纯 sysNAND 在 sdmc:/Nintendo/Album，
+# 而这台机器跑的是文件版 emuMMC，相册落在 /emuMMC/SD00/Nintendo/Album（同名子目录）。
+ALBUM_CANDIDATES = [
+    "/emuMMC/SD00/Nintendo/Album",
+    "/Nintendo/Album",
+]
+ALBUM_ROOT = ALBUM_CANDIDATES[0]
 EXPORT_DIR = os.path.join("/tmp", "tseed_exports")
 MEDIA_EXT = {".jpg": "图片", ".jpeg": "图片", ".png": "图片", ".mp4": "视频", ".gif": "图片"}
 
@@ -317,16 +323,22 @@ def dev_album(ip):
         for d in subs:
             walk(path + "/" + d["name"], label + "/" + d["name"], depth + 1)
 
-    root, err = dev_ls(ip, ALBUM_ROOT)
-    if err:
-        return None, err
+    root, root_used, err = None, ALBUM_ROOT, None
+    for cand in [ALBUM_CANDIDATES[0], ALBUM_CANDIDATES[1]]:
+        entries, e = dev_ls(ip, cand)
+        if not e and any(x["dir"] for x in entries):
+            root, root_used = entries, cand
+            break
+    if root is None:
+        return None, e or "相册目录都不可读"
+    ALBUM_USED = root_used
     for e in root:
         if e["dir"]:
-            walk(ALBUM_ROOT + "/" + e["name"], e["name"], 1)
+            walk(ALBUM_USED + "/" + e["name"], e["name"], 1)
         else:
-            files.append(dict(e, path=ALBUM_ROOT + "/" + e["name"]))
+            files.append(dict(e, path=ALBUM_USED + "/" + e["name"]))
     out.sort(key=lambda d: d["name"], reverse=True)   # 年月日，新的在前
-    return {"root": ALBUM_ROOT, "dirs": out, "files": files}, None
+    return {"root": ALBUM_USED, "dirs": out, "files": files}, None
 
 
 def album_export(ip, path):

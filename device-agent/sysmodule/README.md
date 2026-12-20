@@ -196,3 +196,24 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 
 产物：`sym-v26.nsp`（199,318 B，sha1 `1fcec9cb0bbe45d21036a6b0a6bbca2bce6b333c`；
 包内 nsp 封装版部署到卡上为 199,215 B），源码 `source/main.c`。
+
+
+## v27：无人值守四件套（2026-12-21 真机）
+
+| 命令 | 返回 | 真机结论 |
+| --- | --- | --- |
+| `AWAKE ON/OFF` | `AWAKE set_rc=0x… disabled=0/1` | ❌ `spsm` 命令 2/3 一律回 `0xf601`（psm 模块拒绝入参），待换 `applet` 路径再验 |
+| `TREE <path> [depth]` | 每目录一行 `D <path> files=n dirs=m` + `TREE END lines=n` | ✅ 靠它定位到相册真实位置（见 `docs/15`） |
+| `RUN <tid>` | `RUN tid=… rc=0x… pid=… via=sd\|nand` | ❌ 两种存储都回 `0x408`，后台启动应用这条路还没通 |
+| `KILL [tid]` | `KILL tid=… pid=… rc=0x…` | 未单独验证（依赖 RUN 先跑起来） |
+| `PING` 新增 | `fg=<当前前台 TitleID>` | ✅ 未开游戏时为 `0000000000000000` |
+
+**开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠
+（现在这步还会失败，flag 先留着，等 `AWAKE` 修好即生效）。
+
+### 打包必踩的坑：npdm 头不能随便拿
+
+`pack_nsp.py <nso> <模板 nsp> <输出>` 的模板**必须用能正常启动的那份**（我们一直用 `syo.nsp`，npdm 964 B）。
+有一次顺手拿编译产物自带的 nsp 当模板，npdm 变成 1,096 B，结果卡上 `exefs.nsp` 被换掉后
+**atmosphere 根本不拉起进程**：不开端口、不写日志、也不产生 crash report——最难查的那种「静默不启动」。
+判据是 964 B 那份 npdm 里进程名是 `tseed-hF`，1,096 B 那份是 `tseed-sys`。

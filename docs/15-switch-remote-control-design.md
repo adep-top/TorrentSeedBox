@@ -222,3 +222,23 @@
 
 产物：`device-agent/sysmodule/sym-v26.nsp`（构建产物 199,318 B，sha1 `1fcec9cb0bbe45d21036a6b0a6bbca2bce6b333c`；
 卡上部署的是它的 nsp 封装版 199,215 B），源码 `source/main.c` sha1 `7e3faaa048fad15d2972b2976956751c640ce61b`。
+
+
+### 相册真实位置找到了（2026-12-21，v27 `TREE`）
+
+上一节说「网络侧看不到素材」，根因不是我们的 `LS` 写错，而是**相册根本不在 `sdmc:/Nintendo/Album`**：
+
+| 路径 | 内容 | 说明 |
+| --- | --- | --- |
+| `sdmc:/Nintendo/Album` | 只有 `2020/10/17` 一张旧图 | 系统 SD 的相册，几乎空 |
+| `sdmc:/emuMMC/SD00/Nintendo/Album` | 2021→2026 全套，`2026/12/21` 有 11 个文件（4.0 MB） | **真相册在这里** |
+| NAND `Album` | 空 | 与相册无关 |
+
+这台机器是**文件版 emuMMC**（`/emuMMC/SD00`），相册跟着 emuMMC 的 NAND 走。所以取素材不需要 USB MTP，
+`LS/GET/TREE` 走网络就能读全：
+
+- `POST /api/asset/pull` 拉 `2026/12/21` 的 11 个文件：**2.2 s**，不用人碰机器
+- 控制台 `/api/album` 改为按 `["/emuMMC/SD00/Nintendo/Album", "/Nintendo/Album"]` 顺序探测，命中哪个用哪个
+
+顺带修正一条：之前经 MTP 复制出来的 5 s 视频只有 1,573,636 B，**网络取到的是 2,359,624 B**（完整版），
+说明 MTP 那次复制被截断了。素材一律以设备直读为准。

@@ -111,7 +111,7 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 | GET | `/api/apps?ip=` | 已安装应用，返回 `{apps:[{tid,name,app,patch,dlc,storage}],count}` |
 | GET | `/api/power?ip=` | 电量/充电/剩余空间，`raw` 里是设备原始回包 |
 | POST | `/api/app/uninstall` | `{"ip","tid","confirm"}`，`confirm` 必须等于 TitleID |
-| GET | `/api/album?ip=` | 相册里有文件的目录（年月日、条目数、字节数） |
+| GET | `/api/album?ip=` | 相册里有文件的目录（年月日、条目数、字节数）；根目录自动探测 `emuMMC/SD00/Nintendo/Album` 与 `Nintendo/Album` |
 | GET | `/api/album/export?ip=&path=` | 把一个相册目录打成 zip，返回下载地址 |
 | GET | `/api/album/zip?name=` | 下载上面打好的 zip |
 | POST | `/api/fs/mkdir` | `{"ip","path"}` → 设备 `MKDIR` |
@@ -176,3 +176,12 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 - 落盘：中间片段和 `list.txt` 在 `_out/seg-<组名>/`，成片 `_out/<组名>-mix-<时间戳>.mp4`。
 
 真素材实测（1 段 5 s 视频 + 8 张截图）：20.9 s / 1080×1920 / 30 fps / 602,097 B，合成耗时 5.2 s。
+
+## 相册根目录按机器自动探测
+
+真机踩过一次：这台机器是**文件版 emuMMC**，相册在 `/emuMMC/SD00/Nintendo/Album`，
+而 `/Nintendo/Album` 只有一张 2020 年的旧图——按旧路径扫会得出「没有素材」的错误结论。
+
+现在 `dev_album()` 按 `["/emuMMC/SD00/Nintendo/Album", "/Nintendo/Album"]` 顺序探测，
+第一个有子目录的就用它，返回体里的 `root` 就是实际使用的路径。取素材全程走网络，
+`POST /api/asset/pull` 拉 11 个文件（4.0 MB）实测 2.2 s，不需要 USB「管理相册」。
