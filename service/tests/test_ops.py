@@ -456,6 +456,62 @@ def test_alert_lifecycle_feishu_and_dedupe(tmp_path: Path, monkeypatch: pytest.M
     assert ev2["events"] == []
 
 
+class _FakeMediaHealth:
+    def __init__(self) -> None:
+        self.degraded: list[str] = []
+        self.sustained: list[str] = []
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "degraded_hosts": list(self.degraded),
+            "sustained_degraded_hosts": list(self.sustained),
+        }
+
+
+def test_alert_media_host_debounce_and_no_flapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks, engine, _settings = _service(tmp_path, monkeypatch)
+    settings = Settings(
+        data_root=tmp_path / "data",
+        gateway_secret="test-gateway-secret-0123456789",
+        gateway_max_skew_sec=60,
+        public_base_url="https://box.adep.top",
+        feishu_webhook="https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+    )
+    media = _FakeMediaHealth()
+    sent: list[tuple[str, dict[str, Any]]] = []
+    alerts = AlertService(
+        settings,
+        tasks,
+        engine,
+        media,
+        sender=lambda url, payload: sent.append((url, dict(payload))),
+    )
+    # 瞬时冷却（未达到持续降级门槛）不告警
+    media.degraded = ["fastly.jsdelivr.net"]
+    assert alerts.evaluate()["events"] == []
+    assert sent == []
+
+    # 持续降级触发一次
+    media.sustained = ["fastly.jsdelivr.net"]
+    triggered = alerts.evaluate()
+    assert [event["kind"] for event in triggered["events"]] == ["triggered"]
+    assert "图片镜像冷却中" in sent[0][1]["content"]["text"]
+    assert alerts.evaluate()["events"] == []
+
+    # 冷却间隙（degraded 已空但 sustained 仍为真）不误报恢复
+    media.degraded = []
+    assert alerts.evaluate()["events"] == []
+
+    # 真正恢复后发送一次恢复通知
+    media.sustained = []
+    resolved = alerts.evaluate()
+    assert [event["kind"] for event in resolved["events"]] == ["resolved"]
+    assert len(sent) == 2
+    assert "恢复" in sent[1][1]["content"]["text"]
+
+
 def test_healthz_build_info_and_system_endpoints(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TSB_BUILD_REF", "r25")
     monkeypatch.setenv("TSB_BUILD_COMMIT", "abc1234")

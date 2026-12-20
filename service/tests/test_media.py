@@ -136,6 +136,44 @@ def test_proxy_cache_mirror_fallback_cooldown_and_negative_cache(settings: Setti
     assert missing_proxy._hosts == {}
 
 
+def test_media_health_only_reports_sustained_host_degradation(settings: Settings) -> None:
+    proxy = MediaProxy(settings, fetcher=lambda url, timeout: (_png_bytes(), "image/png"))
+    clock = {"now": 1000.0}
+    proxy._now = lambda: clock["now"]
+    proxy.host_cooldown_sec = 300
+    proxy.host_alert_grace_sec = 120
+    proxy.host_alert_hold_sec = 600
+
+    proxy._record_host_failure("fastly.jsdelivr.net", 503)
+    health = proxy.health()
+    assert health["degraded_hosts"] == ["fastly.jsdelivr.net"]
+    assert health["sustained_degraded_hosts"] == []
+
+    # 超过宽限期仍在失败 → 上报为持续降级
+    clock["now"] = 1120.0
+    assert proxy.health()["sustained_degraded_hosts"] == ["fastly.jsdelivr.net"]
+
+    # 冷却到期但最后一次失败仍在保持窗口内 → 桥接冷却间隙，不误报恢复
+    clock["now"] = 1400.0
+    health = proxy.health()
+    assert health["degraded_hosts"] == []
+    assert health["sustained_degraded_hosts"] == ["fastly.jsdelivr.net"]
+
+    # 超过保持窗口且期间无新失败 → 视为恢复
+    clock["now"] = 1601.0
+    assert proxy.health()["sustained_degraded_hosts"] == []
+
+    # 再次失败会延续同一失败周期并刷新保持窗口
+    proxy._record_host_failure("fastly.jsdelivr.net", 503)
+    assert proxy.health()["sustained_degraded_hosts"] == ["fastly.jsdelivr.net"]
+
+    # 成功抓取后立即清除失败记录
+    proxy._record_host_success("fastly.jsdelivr.net")
+    health = proxy.health()
+    assert health["degraded_hosts"] == []
+    assert health["sustained_degraded_hosts"] == []
+
+
 def test_media_endpoint_signed_and_error_cases(client: TestClient, settings: Settings) -> None:
     raw_bytes = _png_bytes(500, 500)
 

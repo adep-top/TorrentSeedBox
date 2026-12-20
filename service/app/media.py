@@ -37,6 +37,10 @@ CACHE_TTL_SEC = 30 * 24 * 3600
 NEGATIVE_TTL_SEC = 600
 HOST_COOLDOWN_SEC = 300
 TRANSIENT_COOLDOWN_SEC = 60
+# 图片镜像告警去抖：连续失败持续达到宽限期才对外报告降级；
+# 最后一次失败后在保持窗口内仍视为降级，避免冷却间隙造成告警反复触发/恢复。
+HOST_ALERT_GRACE_SEC = 120
+HOST_ALERT_HOLD_SEC = 600
 FETCH_TIMEOUT_SEC = 12.0
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP"}
 ALLOWED_IMAGE_SUFFIXES = (
@@ -91,6 +95,8 @@ class _HostState:
     failures: int = 0
     cooldown_until: float = 0.0
     last_error: str = ""
+    failing_since: float = 0.0
+    last_failure_at: float = 0.0
 
 
 def _validate_image_url(raw_url: str) -> urllib.parse.SplitResult:
@@ -269,6 +275,8 @@ class MediaProxy:
             max_cache_bytes = cache_mb * 1024 * 1024
         self.max_cache_bytes = max_cache_bytes
         self.host_cooldown_sec = HOST_COOLDOWN_SEC
+        self.host_alert_grace_sec = HOST_ALERT_GRACE_SEC
+        self.host_alert_hold_sec = HOST_ALERT_HOLD_SEC
         self._now = time.monotonic
         self._lock = threading.RLock()
         self._hosts: dict[str, _HostState] = {}
@@ -287,13 +295,23 @@ class MediaProxy:
             hosts = []
             for host, state in sorted(self._hosts.items()):
                 remaining = max(0, int(state.cooldown_until - now))
+                failing_for = (
+                    max(0, int(now - state.failing_since)) if state.failing_since > 0 else 0
+                )
+                sustained = (
+                    state.failing_since > 0
+                    and failing_for >= self.host_alert_grace_sec
+                    and now - state.last_failure_at <= self.host_alert_hold_sec
+                )
                 hosts.append(
                     {
                         "host": host,
                         "failures": state.failures,
                         "last_error": state.last_error,
                         "cooldown_remaining": remaining,
+                        "failing_for": failing_for,
                         "degraded": remaining > 0,
+                        "sustained_degraded": sustained,
                     }
                 )
             try:
@@ -311,6 +329,9 @@ class MediaProxy:
                 "stats": dict(self._stats),
                 "hosts": hosts,
                 "degraded_hosts": [item["host"] for item in hosts if item["degraded"]],
+                "sustained_degraded_hosts": [
+                    item["host"] for item in hosts if item["sustained_degraded"]
+                ],
                 "negative_entries": len(self._negative),
             }
 
@@ -421,6 +442,9 @@ class MediaProxy:
         now = self._now()
         with self._lock:
             state = self._hosts.setdefault(host, _HostState())
+            if state.failing_since <= 0:
+                state.failing_since = now
+            state.last_failure_at = now
             # 同一波次并发失败合并：冷却期内不继续累加，避免一次抖动直接升级
             if state.cooldown_until > now and state.failures > 0:
                 return

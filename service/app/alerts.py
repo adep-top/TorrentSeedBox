@@ -126,7 +126,9 @@ class AlertService:
         if self.media is not None:
             try:
                 health = self.media.health()
-                degraded = health.get("degraded_hosts") or []
+                # 仅对持续降级（失败已超过宽限期且仍在保持窗口内）的主机告警，
+                # 避免冷却到期与再次失败之间反复触发/恢复刷屏。
+                degraded = health.get("sustained_degraded_hosts") or []
                 if degraded:
                     issues["media_hosts"] = {
                         "level": "warning",
