@@ -440,3 +440,19 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **测试**：`service/tests/test_publish.py` 新增 `test_publish_gzip_negotiation_and_incremental_diff`（gzip/`*`/`q=0`/HEAD 长度、`.gz` 缓存、三版发布下多历史 ETag 增量与未知 ETag 全量回落、304）；`_get/_head` 测试辅助默认 `Accept-Encoding: identity`；全量 **127 passed**。TorrentShopNX 客户端 `downloadToFileEx` 对 `.json` 已设 `CURLOPT_ACCEPT_ENCODING=""`（libcurl 自动协商并解压），无需改客户端。
 - **提交/构建/部署**：提交 `f1169cc`；源码 tar 952,320 B 经 Hub build API 构建 `adep/torrentseedbox:r28`（build `a7180487-7531-434d-980c-b3d5b8a7b8fd`，`sha256:04782caaf92841936475899670ef1ac40da3e78d89b36c4e8599cb621e69f7c8`），`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r28 --wait` → rev 68 / desiredRevision 68，running；`/healthz` 返回 `build.ref=r28`、`commit=f1169cc`。
 - **生产验证**：`HEAD /catalog/zh_hans/catalog_diff.json`（`Accept-Encoding: gzip`）→ 200 `content-length: 7391911`（原 19,518,692，约 2.64×）、`content-encoding: gzip`、`vary: Accept-Encoding`、ETag 不变；`curl --compressed` 公网完整下载 **16.79 s**（~440 KB/s，原 45–122 s）；当前 ETag `If-None-Match` → 304（0.21 s）。按历史 ETag 的增量 diff 由单测覆盖；生产当前仅 1 个版本快照（#1 与当前发布一致），将在下一次目录内容变化生成 #2 后对持有旧 ETag 的客户端生效。
+
+### 自建游戏库 / Web 发布游戏页（S7，2026-12-20）
+
+- **目标**：在现有 TorrentSeedBox 上增加「自建游戏库」：管理端上传游戏文件/文件夹或指定 `data/` 下已有本地文件夹 → 后台制种生成 `.torrent` 与磁力链 → 以 `seed_mode` 直接做种供他人通过磁力下载 → 写入游戏目录（自建游戏，可编辑详情、封面、截图），并提供 Web 控制管理页面（`/library`），同时保持既有上游目录同步/发布兼容。
+- **后端**：
+  - 新增纯 Python 制种模块 `app/torrent_builder.py`（bencode/bdecode、分片 SHA-1、infohash、magnet、大小格式化），不依赖 libtorrent 即可单测；新增 `app/library.py`（目录浏览/检查、分片上传会话、后台上传合并、后台制种 job 与进度、自建游戏 CRUD、图片处理入库、发布触发、任务联动）。
+  - 迁移 `007_library.sql`：`games.is_custom`（自建 id 从 `1_000_000_000` 起）、`catalog_sources.hidden`（预置固定 `id=-1` 隐藏源 `custom://library`）、`catalog_meta.upstream_hash/custom_hash`（`content_hash=sha256("<upstream>:<custom>")`，`item_count` 含自建）、`library_uploads` 上传会话表。
+  - `engine.py`：`TorrentEngine.add` 增加 `torrent_file: Path|None`；`LibtorrentEngine` 无 fastresume 时优先 `lt.load_torrent_file`/`params.ti = lt.torrent_info(path)` 加载自建 `.torrent`，`FakeTorrentEngine` 记录 `torrent_files`。
+  - `tasks.py`：新增 `create_library_seed_task`（`notes=library:<root_name>`、`save_path` 为游戏目录父目录、`seed_mode` 直接做种）；重启恢复/周期维护对 library 任务传 `seed_mode=True` 与 `.torrent`；下载队列仲裁排除 `library:%`；`delete_task(delete_data=true)` 对 library 任务只删除 `save_dir/root_name`，不误删同父目录其他游戏。
+  - `catalog.py`：隐藏源过滤（列表/聚合/定时同步/告警）；上游聚合只删 `is_custom=0` 行及其 FTS 并保留自建游戏，刷新自建内容哈希；游戏视图增加 `is_custom`。`publish.py`：导出时将自建游戏 `/media/custom/...` 相对地址改写为 `public_base_url` 绝对地址。
+  - `main.py`：新增全部 `/api/library/*` 路由（browse、inspect、uploads 会话+分片 PUT、games CRUD、images 原始字节上传/删除、publish、jobs 轮询）、公开 `/media/custom/{filename}` 与 `/t/{btih}.torrent`（GET/HEAD）、SPA 路由 `/library`；分片上限 16 MiB、图片上限 12 MiB、截图最多 24 张、磁盘不足返回 507。
+- **前端**：新增 `web/src/views/LibraryView.vue`（「制作磁力」：上传文件/文件夹（`webkitdirectory`，8 MiB 分片上传带进度）或浏览选择 `data/` 本地文件夹并检查；填写/复用自建游戏信息；提交后台制种并轮询进度，完成后展示磁力链接、复制、下载 `.torrent`、去编辑详情/截图、查看目录条目；「自建游戏」：卡片列表、手动新建、编辑详情/封面（上传/移除）/截图（多选上传、排序、设为封面、移除）、复制磁力、下载种子、删除）；`router.js` 新增 `/library`（标题「发布游戏」，需登录）；`App.vue` 导航新增「发布游戏」；`GamesView.vue` 卡片与详情显示「自建」标记并支持 `?q=` 初始搜索；`TasksView.vue` 为 `library:` 任务显示「自建做种」标签；`styles.css` 增加对应样式。
+- **测试与验证**：
+  - `service/tests/test_library.py` 新增 5 例（分片上传/续传/合并与非法路径、制种+做种任务/磁力/种子下载/自建游戏创建、局部更新与图片上传删除、删除任务作用域数据、发布导出与上游聚合保留自建并改写媒体绝对地址）；`test_db.py` 迁移断言加入 `007_library`；全量 **132 passed**；前端 `bun run build` 成功。
+  - 真实 libtorrent 2.1.3（容器 linux/amd64）端到端验证：`LibtorrentEngine.add(torrent_file=...)` + `seed_mode=True` 无 fastresume 直接进入 `seeding`；独立下载端仅凭磁力 + 本地 peer 地址下载完成，3 个文件与源文件 SHA-256 一致；保存 fastresume 后新建引擎恢复仍直接 `seeding`。
+- **部署注意**：gateway 模式生产部署需在 adep 网关匿名只读白名单加入 `/media/custom/`（GET/HEAD）与 `/t/`（GET/HEAD `.torrent`），否则公开媒体与种子下载链接会被登录拦截；磁力链接本身不依赖该白名单。上传大文件受代理请求体大小限制，服务端单分片上限 16 MiB（前端按 8 MiB 切片）。

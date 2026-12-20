@@ -99,7 +99,7 @@ class AlertService:
                 }
             source_errors = conn.execute(
                 "SELECT name, last_error FROM catalog_sources "
-                "WHERE enabled = 1 AND last_status = 'error' ORDER BY id ASC"
+                "WHERE enabled = 1 AND hidden = 0 AND last_status = 'error' ORDER BY id ASC"
             ).fetchall()
             if source_errors:
                 names = "、".join(str(row["name"]) for row in source_errors[:5])

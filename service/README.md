@@ -19,6 +19,8 @@ service/
 │   ├── catalog.py       # 上游目录解析、聚合与查询
 │   ├── publish.py       # 目录整包/增量导出、版本历史与回滚
 │   ├── media.py         # 目录图片受控代理缓存
+│   ├── torrent_builder.py # 纯 Python 制种（bencode/分片 SHA-1/infohash/magnet）
+│   ├── library.py       # 自建游戏库：分片上传、后台制种做种、自建游戏与媒体管理
 │   ├── alerts.py        # 运行告警（日志 + 可选飞书 Webhook）
 │   ├── settings.py      # 可热生效设置项定义与校验
 │   └── web/share.py     # 未构建前端时的最小管理页与分享页
@@ -36,7 +38,7 @@ service/
 - **standalone**（独立部署）：`POST /api/auth/login` 校验管理员密码（PBKDF2），成功后下发 `tsb_session` HttpOnly Cookie（HMAC-SHA256 签名的 base64url JSON 载荷，默认 7 天）；`POST /api/auth/logout` 清除会话。`/api/me` 匿名返回 `{"authenticated": false, "auth_mode": "standalone"}`。受保护接口未登录返回 401 `TSB_AUTH_MISSING`。登录连续失败 10 次/5 分钟返回 429 `TSB_AUTH_RATE_LIMITED`。
 - **gateway**（adep 平台）：校验网关注入的 `X-Adep-User-Id` / `X-Adep-Ts` / `X-Adep-Signature` HMAC 签名（密钥 `ADEP_GATEWAY_SECRET` 或 `TSB_GATEWAY_SECRET`）；`/api/auth/*` 不提供密码登录。
 - WebSocket `/api/ws`：standalone 校验会话 Cookie，gateway 校验网关签名，失败关闭 1008。
-- 匿名公开只读：`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`；公开页面/资源：`/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz`。
+- 匿名公开只读：`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`；公开页面/资源：`/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz`、自建媒体 `/media/custom/*`、种子下载 `/t/*.torrent`。
 
 ## HTTP API 概览
 
@@ -60,12 +62,14 @@ service/
 | `GET/POST/PUT/DELETE` | `/api/catalog/sources...` | 登录 | 上游目录源管理 |
 | `POST` | `/api/catalog/sync`、`GET /api/catalog/sync/status` | 登录 | 触发同步 / 查看同步状态 |
 | `GET` | `/api/catalog/games`、`/api/catalog/games/{id}`、`/api/catalog/collections` 等 | 公开只读 | 目录搜索、详情与合集 |
+| `*` | `/api/library/*`（browse、inspect、uploads、games、publish、jobs） | 登录 | 自建游戏库：目录浏览、分片上传、制种做种、自建游戏详情与封面/截图管理 |
 | `GET/PUT/POST` | `/api/publish`、`/api/publish/settings`、`/api/publish/rebuild`、`/api/publish/releases...` | 登录 | 目录发布配置、重建、版本列表与回滚 |
 | `GET/PUT` | `/api/settings` | 登录 | 可热生效设置读取与批量更新 |
 | `GET` | `/api/system/stats`、`/api/alerts...`、`/api/media/health` | 登录 | 系统统计与运行诊断 |
 | `GET/HEAD` | `/s/{token}`、`/s/{token}/{path...}` | 公开（可加密码） | 分享页与文件下载（支持 Range/206） |
 | `POST` | `/s/{token}/verify` | 公开 | 提交分享访问密码换取 Cookie |
 | `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开（可加令牌） | 目录整包与 `catalog_diff.json`（ETag/304、gzip、按历史 ETag 增量） |
+| `GET/HEAD` | `/media/custom/{file}`、`/t/{btih}.torrent` | 公开 | 自建游戏封面/截图与 `.torrent` 种子下载 |
 | `WS` | `/api/ws` | 登录 | 每秒快照（`system` / `tasks` / `catalog` / `publish`） |
 
 ## 本地开发
@@ -107,6 +111,7 @@ bun run build    # 产物 dist/，可用 TSB_STATIC_DIR=web/dist 交给后端托
 | `TSB_AUTH_BAD_SIGNATURE` / `TSB_AUTH_TS_SKEW` | 401 | 网关签名无效 / 时间戳超窗 |
 | `TSB_LOW_DISK_SPACE` | 507 | 数据卷剩余空间低于阈值，拒绝新任务 |
 | `TSB_ENGINE_ERROR` / `TSB_ENGINE_UNAVAILABLE` | 503 | libtorrent 引擎错误 / 不可用 |
+| `TSB_LIBRARY_*` / `TSB_UPLOAD_*` / `TSB_CUSTOM_GAME_NOT_FOUND` / `TSB_TORRENT_NOT_FOUND` | 400/404/409/413 | 自建游戏库：路径无效/空目录、分片上传偏移或分片超限、媒体过大或数量超限、自建游戏/任务/种子不存在 |
 | `TSB_NOT_FOUND` | 404 | 资源不存在 |
 | `TSB_INVALID_REQUEST` | 400 | 参数校验失败 |
 

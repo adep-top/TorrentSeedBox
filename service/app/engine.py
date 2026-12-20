@@ -72,6 +72,7 @@ class TorrentEngine(Protocol):
         upload_limit: int = 0,
         restore_fastresume: bool = True,
         seed_mode: bool = False,
+        torrent_file: Path | None = None,
     ) -> None: ...
 
     def status(self, btih: str) -> TorrentSnapshot | None: ...
@@ -330,6 +331,7 @@ class LibtorrentEngine:
         upload_limit: int = 0,
         restore_fastresume: bool = True,
         seed_mode: bool = False,
+        torrent_file: Path | None = None,
     ) -> None:
         with self._lock:
             if btih in self._handles:
@@ -346,6 +348,17 @@ class LibtorrentEngine:
                 except Exception:
                     params = None
             params_from_magnet = False
+            if params is None and torrent_file is not None and Path(torrent_file).is_file():
+                # 本站自建种子：加载 .torrent 元数据，seed_mode 下无需 DHT 获取元数据即可直接做种。
+                try:
+                    loader = getattr(lt, "load_torrent_file", None)
+                    if callable(loader):
+                        params = loader(str(torrent_file))
+                    else:
+                        params = lt.add_torrent_params()
+                        params.ti = lt.torrent_info(str(torrent_file))
+                except Exception as cause:
+                    raise EngineError(f"加载种子文件失败：{cause}") from cause
             if params is None:
                 try:
                     params = lt.parse_magnet_uri(magnet)
@@ -900,6 +913,7 @@ class FakeTorrentEngine:
         self.added: list[str] = []
         self.removed: list[str] = []
         self.seed_modes: dict[str, bool] = {}
+        self.torrent_files: dict[str, str] = {}
         self.selections: dict[str, str] = {}
         self.global_download_limit = 0
         self.global_upload_limit = 0
@@ -917,10 +931,13 @@ class FakeTorrentEngine:
         upload_limit: int = 0,
         restore_fastresume: bool = True,
         seed_mode: bool = False,
+        torrent_file: Path | None = None,
     ) -> None:
         with self._lock:
             save_path.mkdir(parents=True, exist_ok=True)
             self.seed_modes[btih] = bool(seed_mode)
+            if torrent_file is not None and Path(torrent_file).is_file():
+                self.torrent_files[btih] = str(torrent_file)
             if btih in self._snapshots:
                 if paused:
                     self._snapshots[btih].state = "paused"

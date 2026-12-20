@@ -81,6 +81,9 @@
           <n-tag v-if="task.notes && String(task.notes).startsWith('import:')" type="default" size="small" :bordered="false">
             导入
           </n-tag>
+          <n-tag v-if="task.notes && String(task.notes).startsWith('library:')" type="success" size="small" :bordered="false">
+            自建做种
+          </n-tag>
           <n-tag v-if="task.active_share_count > 0" type="info" size="small" :bordered="false">
             分享 {{ task.active_share_count }}
           </n-tag>

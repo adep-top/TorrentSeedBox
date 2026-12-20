@@ -252,3 +252,11 @@
 ```
 
 > 原设计中的 `node.json` / `desired-state.json` / `logs/` / `build-cache/` 落点与实际实现（`state.json` + `current-state.json` + `build-work`）不同，以实际为准；期望状态由 Agent 内存/状态文件按 revision 对账。
+
+## 自建游戏库（迁移 `007_library.sql`，2026-12-20）
+
+- `games.is_custom`（INTEGER，默认 0）：1 表示本站自建游戏（上传/本地目录制种或手动创建），`id` 从 `1_000_000_000` 起分配，避免与上游聚合重建的 1..N 冲突；上游聚合/重建只删除 `is_custom=0` 行及其 FTS 数据，自建游戏保留。
+- `catalog_sources.hidden`（INTEGER，默认 0）：1 表示隐藏源，不参与上游同步、不出现在源列表/失败告警中。迁移预置一行固定 `id=-1`、`url='custom://library'`、`name='本站自建游戏'` 的隐藏源作为自建游戏归属，不占用自增序列。
+- `catalog_meta.upstream_hash` / `catalog_meta.custom_hash`：分别记录上游条目与自建条目的聚合哈希，`content_hash = sha256("<upstream_hash>:<custom_hash>")`；任一变化都会触发目录重新发布，`item_count` 含自建数量。
+- `library_uploads`：分片上传会话。`id`（TEXT 主键）、`folder`（目标文件夹）、`rel_path`（文件夹内相对路径）、`filename`、`total_size`、`received`、`status`（`uploading`/`done`/`canceled`）、时间戳。分片数据暂存 `data/library/.uploads/<id>.part`，完成后原子移动到 `data/library/<folder>/<rel_path>`。
+- 文件布局：自建游戏数据 `data/library/<folder>/...`；封面/截图 `data/library/media/<uuid>.webp`（DB 存相对 URL `/media/custom/<uuid>.webp`，公开路由提供；目录发布导出时改写为 `public_base_url` 绝对地址）；种子文件 `state/torrents/<btih>.torrent`。

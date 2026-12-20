@@ -205,6 +205,7 @@
                 {{ langBadge(game) }}
               </span>
               <span v-if="game.is_port" class="cat-port">移植</span>
+              <span v-if="game.is_custom" class="cat-custom-flag">自建</span>
               <span v-if="game.has_task" class="cat-task-flag">已入库</span>
             </div>
             <div class="cat-body">
@@ -322,6 +323,7 @@
           <n-tag v-if="langBadge(detail.game)" size="small" :bordered="false">{{ langBadge(detail.game) }} · {{ detail.game.interface_lang || '—' }}</n-tag>
           <n-tag v-if="detail.game.genre" size="small" :bordered="false">{{ detail.game.genre }}</n-tag>
           <n-tag v-if="detail.game.is_port" type="info" size="small" :bordered="false">移植 / 同人</n-tag>
+          <n-tag v-if="detail.game.is_custom" type="success" size="small" :bordered="false">自建游戏</n-tag>
           <n-tag v-for="cid in detail.game.collections" :key="cid" size="small" type="warning" :bordered="false">
             {{ collectionName(cid) }}
           </n-tag>
@@ -496,9 +498,13 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { apiGet, apiPost, copyText, mediaUrl } from '../api'
 import { auth } from '../auth'
 import { message } from '../ui'
+
+const route = useRoute()
+const initialQuery = typeof route.query.q === 'string' ? route.query.q : ''
 
 const FAVORITES_KEY = 'tsb.games.favorites.v1'
 
@@ -523,7 +529,7 @@ const activeCollection = ref('all_games')
 const favorites = ref(loadFavorites())
 
 const filters = reactive({
-  q: '',
+  q: initialQuery,
   language: '',
   sizeRange: '',
   hasTask: '',

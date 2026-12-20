@@ -254,7 +254,7 @@ class TaskService:
         row = conn.execute(
             "SELECT COUNT(*) AS c FROM tasks WHERE state IN "
             "('fetching_metadata', 'downloading', 'checking') "
-            "AND COALESCE(notes, '') NOT LIKE 'import:%'"
+            "AND COALESCE(notes, '') NOT LIKE 'import:%' AND COALESCE(notes, '') NOT LIKE 'library:%'"
         ).fetchone()
         return int(row["c"] or 0)
 
@@ -306,7 +306,7 @@ class TaskService:
             actives = conn.execute(
                 "SELECT id, btih FROM tasks WHERE state IN "
                 "('fetching_metadata', 'downloading', 'checking') "
-                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' AND COALESCE(notes, '') NOT LIKE 'library:%' "
                 "ORDER BY priority DESC, added_at ASC, id ASC"
             ).fetchall()
             for item in actives:
@@ -325,7 +325,7 @@ class TaskService:
         if slow_sec > 0:
             stale = conn.execute(
                 "SELECT id, btih FROM tasks WHERE state = 'fetching_metadata' "
-                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' AND COALESCE(notes, '') NOT LIKE 'library:%' "
                 "AND COALESCE(total_size, 0) <= 0 "
                 "AND metadata_started_at IS NOT NULL AND metadata_started_at <= ?",
                 (now - slow_sec,),
@@ -347,7 +347,7 @@ class TaskService:
             rows = conn.execute(
                 "SELECT id, btih FROM tasks WHERE state IN "
                 "('fetching_metadata', 'downloading', 'checking') "
-                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' AND COALESCE(notes, '') NOT LIKE 'library:%' "
                 "ORDER BY priority DESC, added_at ASC, id ASC"
             ).fetchall()
             for item in rows[limit:]:
@@ -366,6 +366,8 @@ class TaskService:
         if slots > 0:
             query = (
                 "SELECT id, btih FROM tasks WHERE state = 'queued' "
+                "AND COALESCE(notes, '') NOT LIKE 'import:%' "
+                "AND COALESCE(notes, '') NOT LIKE 'library:%' "
                 "AND (auto_paused = 0 OR auto_paused_reason IS NULL "
                 "OR auto_paused_reason IN ('download_slot', 'low_space')) "
                 "ORDER BY priority DESC, added_at ASC, id ASC"
@@ -610,15 +612,18 @@ class TaskService:
     ) -> None:
         directory = self.save_dir(row)
         directory.mkdir(parents=True, exist_ok=True)
+        btih = str(row["btih"])
+        torrent_file = self.settings.state_dir / "torrents" / f"{btih}.torrent"
         try:
             self.engine.add(
-                str(row["btih"]),
+                btih,
                 str(row["magnet"]),
                 directory,
                 paused=paused,
                 download_limit=int(row["download_limit"] or 0),
                 upload_limit=int(row["upload_limit"] or 0),
                 seed_mode=seed_mode,
+                torrent_file=torrent_file if torrent_file.is_file() else None,
             )
         except EngineError as cause:
             raise ApiError(503, "TSB_ENGINE_ERROR", str(cause)) from cause
@@ -903,6 +908,53 @@ class TaskService:
         finally:
             conn.close()
 
+    def create_library_seed_task(
+        self,
+        *,
+        btih: str,
+        magnet: str,
+        title: str,
+        save_path: str,
+        root_name: str,
+        topic_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """自建游戏制种后的做种任务：直接 seed_mode 做种（对应 `state/torrents/<btih>.torrent`）。
+
+        `save_path` 为数据根相对父目录（如 `data/library`），`root_name` 为种子根名称（目录/文件名），
+        `notes=library:<root_name>` 用于重启恢复 seed_mode 与删除数据时只清理本游戏目录。
+        """
+        conn = self._connect()
+        try:
+            self._ensure_settings_seed(conn)
+            existing = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            if existing is not None:
+                fresh, snapshot = self._sync_and_rebalance(conn, existing)
+                return self._view(conn, fresh, snapshot), True
+            now = _now()
+            notes = f"library:{root_name}"
+            conn.execute(
+                "INSERT INTO tasks (btih, topic_id, title, magnet, save_path, state, wanted, seeding, "
+                "added_at, updated_at, share_enabled, notes, started_at, metadata_started_at, completed_at, "
+                "seeding_since) VALUES (?, ?, ?, ?, ?, 'queued', 1, 1, ?, ?, 0, ?, ?, ?, ?, ?)",
+                (
+                    btih, topic_id, (title or root_name)[:_TITLE_MAX], magnet, save_path,
+                    now, now, notes, now, now, now, now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE btih = ?", (btih,)).fetchone()
+            try:
+                self._add_to_engine(row, paused=False, seed_mode=True)
+            except ApiError as exc:
+                conn.execute(
+                    "UPDATE tasks SET state = 'error', error = ?, updated_at = ? WHERE id = ?",
+                    (exc.message, _now(), row["id"]),
+                )
+                raise
+            fresh, snapshot = self._sync_and_rebalance(conn, row)
+            return self._view(conn, fresh, snapshot), False
+        finally:
+            conn.close()
+
     def list_tasks(self) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
@@ -1081,7 +1133,18 @@ class TaskService:
             if delete_data and directory.is_dir():
                 data_root = self.settings.data_dir.resolve()
                 if data_root in directory.parents or directory == data_root:
-                    shutil.rmtree(directory, ignore_errors=True)
+                    notes = str(row["notes"] or "")
+                    if notes.startswith("library:"):
+                        # 自建游戏任务的 save_path 是游戏目录的父目录：只删除本游戏根，避免误删同目录其他游戏。
+                        root_name = notes[len("library:") :].strip().strip("/")
+                        target = (directory / root_name).resolve() if root_name else None
+                        if target is not None and directory.resolve() in target.parents:
+                            if target.is_dir():
+                                shutil.rmtree(target, ignore_errors=True)
+                            elif target.is_file():
+                                target.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(directory, ignore_errors=True)
             try:
                 (self.settings.state_dir / f"{btih}.fastresume").unlink(missing_ok=True)
             except OSError:
@@ -1116,7 +1179,11 @@ class TaskService:
                 if row["selected_file"]:
                     conn.execute("UPDATE tasks SET selection_applied = 0 WHERE id = ?", (row["id"],))
                 try:
-                    self._add_to_engine(row, paused=row["state"] in ("paused", "queued"))
+                    self._add_to_engine(
+                        row,
+                        paused=row["state"] in ("paused", "queued"),
+                        seed_mode=str(row["notes"] or "").startswith("library:"),
+                    )
                 except ApiError:
                     now = _now()
                     conn.execute(
@@ -1148,7 +1215,11 @@ class TaskService:
                 if snapshot is None:
                     # DB 有任务但引擎丢失（非暂停/排队态）：按原状态重新挂载
                     try:
-                        self._add_to_engine(row, paused=row["state"] in ("paused", "queued"))
+                        self._add_to_engine(
+                            row,
+                            paused=row["state"] in ("paused", "queued"),
+                            seed_mode=str(row["notes"] or "").startswith("library:"),
+                        )
                         reattached += 1
                     except ApiError:
                         continue

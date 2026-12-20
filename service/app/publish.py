@@ -379,7 +379,7 @@ class PublishService:
     # —— 重建发布文件 ——
 
     @staticmethod
-    def _entry_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _entry_from_row(row: sqlite3.Row, public_base_url: str = "") -> dict[str, Any]:
         try:
             raw = json.loads(row["raw_json"] or "{}")
         except json.JSONDecodeError:
@@ -388,10 +388,23 @@ class PublishService:
             raw = {}
         entry = dict(raw)
         entry["topic_id"] = str(row["exported_topic_id"])
+        base = str(public_base_url or "").rstrip("/")
+        if base:
+            cover = entry.get("cover")
+            if isinstance(cover, str) and cover.startswith("/media/custom/"):
+                entry["cover"] = f"{base}{cover}"
+            screenshots = entry.get("screenshots")
+            if isinstance(screenshots, list):
+                entry["screenshots"] = [
+                    f"{base}{item}"
+                    if isinstance(item, str) and item.startswith("/media/custom/")
+                    else item
+                    for item in screenshots
+                ]
         return entry
 
     def _write_catalog_temp(
-        self, tmp_path: Path, conn: sqlite3.Connection, lang: str
+        self, tmp_path: Path, conn: sqlite3.Connection, lang: str, public_base_url: str = ""
     ) -> tuple[str, int, dict[str, str]]:
         hasher = hashlib.sha256()
         count = 0
@@ -409,7 +422,7 @@ class PublishService:
                 (lang,),
             )
             for row in cursor:
-                entry = self._entry_from_row(row)
+                entry = self._entry_from_row(row, public_base_url)
                 if count:
                     write_text(",")
                 entry_text = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
@@ -429,6 +442,7 @@ class PublishService:
         conn: sqlite3.Connection,
         lang_keys: list[tuple[str, str]],
         tombstones: list[str],
+        public_base_url: str = "",
     ) -> str:
         # diff 不含时间戳，保证内容未变时字节与 ETag 稳定
         hasher = hashlib.sha256()
@@ -454,7 +468,7 @@ class PublishService:
                     (lang,),
                 )
                 for row in cursor:
-                    entry = self._entry_from_row(row)
+                    entry = self._entry_from_row(row, public_base_url)
                     if not first:
                         write_text(",")
                     write_text(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
@@ -549,7 +563,9 @@ class PublishService:
                         lang_dir.mkdir(parents=True, exist_ok=True)
                         catalog_tmp = lang_dir / f".tmp-{file_name}-{uuid.uuid4().hex}"
                         tmp_files.append(catalog_tmp)
-                        sha, count, item_hashes = self._write_catalog_temp(catalog_tmp, conn, lang)
+                        sha, count, item_hashes = self._write_catalog_temp(
+                            catalog_tmp, conn, lang, publish_settings["public_base_url"]
+                        )
                         existing = existing_rows.get(lang)
                         catalog_file = lang_dir / file_name
                         catalog_same = (
@@ -574,7 +590,9 @@ class PublishService:
                     diff_keys = [(lang, client_lang_key(lang)) for lang in configured_langs]
                     diff_tmp = exports_dir / f".tmp-catalog_diff-{uuid.uuid4().hex}"
                     tmp_files.append(diff_tmp)
-                    diff_sha = self._write_diff_temp(diff_tmp, conn, diff_keys, tombstones)
+                    diff_sha = self._write_diff_temp(
+                        diff_tmp, conn, diff_keys, tombstones, publish_settings["public_base_url"]
+                    )
 
                     for plan in plans:
                         lang = plan["lang"]
@@ -924,7 +942,7 @@ class PublishService:
                 "WHERE lang = ? AND btih IS NOT NULL AND btih != '' ORDER BY id ASC LIMIT ?",
                 (lang, limit),
             ).fetchall():
-                entry = self._entry_from_row(sample_row)
+                entry = self._entry_from_row(sample_row, publish_settings["public_base_url"])
                 samples.append(
                     {
                         key: entry.get(key)

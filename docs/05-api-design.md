@@ -248,9 +248,9 @@ WebSocket 消息示例：
 
 ### 静态资源与前端路由
 
-- `/` 及前端路由（`/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。**匿名访客（2026-12-19 r27）**：`/`、`/games` 经网关公开放行，前端以 `/api/me` 401 判定访客态——仅显示「游戏目录」与「登录」按钮，目录页隐藏「加入任务/刷新榜单/已入库筛选」，保留浏览、搜索、合集、详情、收藏与复制磁力；访问 `/tasks` 等管理页仍被网关 302 到 Hub 登录（登录后回跳 `/tasks`），路由守卫在直连 18080 场景下将访客重定向到 `/games`。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
+- `/` 及前端路由（`/games`、`/library`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。**匿名访客（2026-12-19 r27）**：`/`、`/games` 经网关公开放行，前端以 `/api/me` 401 判定访客态——仅显示「游戏目录」与「登录」按钮，目录页隐藏「加入任务/刷新榜单/已入库筛选」，保留浏览、搜索、合集、详情、收藏与复制磁力；访问 `/tasks` 等管理页仍被网关 302 到 Hub 登录（登录后回跳 `/tasks`），路由守卫在直连 18080 场景下将访客重定向到 `/games`。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
 - `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET/HEAD；HEAD 返回 `Content-Length` 与长缓存头无响应体；路径穿越拒绝）。
-- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
+- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/library`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
 
 ## 四、网关与中转流量控制接口
@@ -266,3 +266,16 @@ WebSocket 消息示例：
 - 发布版本化：`GET /api/publish/releases?lang=&limit=` 返回版本列表（`added_count`/`updated_count`/`deleted_count`、`active` 标记）；`POST /api/publish/releases/{release_id}/rollback` 回滚并返回最新发布状态。
 - 新增可热生效设置：`bt.slow_skip_hours`、`bt.seed_ratio_limit`、`bt.seed_time_limit_hours`、`publish.keep_releases`、`alert.enabled`、`alert.cooldown_minutes`。
 - `/healthz` 新增 `build: { ref, commit, time }`（来自镜像构建参数 `BUILD_REF`/`BUILD_COMMIT`/`BUILD_TIME`）。
+
+## 六、自建游戏库接口（S7，2026-12-20）
+
+管理端「发布游戏」页（`/library`，需登录）用于上传游戏文件/文件夹或指定 `data/` 下已有本地文件夹，后台制种生成 `.torrent` 与磁力链并以 `seed_mode` 开始做种，同时写入游戏目录（自建游戏，可编辑详情/封面/截图）。所有 `/api/library/*` 需登录（gateway 模式下需完整 query 参与签名）。
+
+- 路径浏览与检查：`GET /api/library/browse?path=data` 列出数据卷目录（隐藏 `data/library/media` 与点文件）；`GET /api/library/inspect?path=data/...` 返回来源统计（文件数/大小/保存路径/预览）。
+- 分片上传：`POST /api/library/uploads`（`filename`、`relative_path`、`folder`、`total_size`）创建会话 → `PUT /api/library/uploads/{id}/chunk?offset=N`（原始字节，单分片 ≤16 MiB，偏移不连续返回 409 `TSB_UPLOAD_OFFSET`）→ `POST /api/library/uploads/{id}/complete` 原子移动到 `data/library/<folder>/<rel_path>`；`DELETE /api/library/uploads/{id}` 取消并清理；`GET /api/library/uploads` 列出未完成会话。不自动解压压缩包，磁盘不足按 `bt.min_free_space_gb` 返回 507。
+- 制种与做种：`POST /api/library/publish`（`path` 必填，可为 `data/...` 目录/文件或上传完成后的 `data/library/<folder>`；`game_id` 复用已有自建游戏，或用 `game` 创建新自建游戏，`title` 缺省取来源目录名）→ 202 `{job_id, ...}`。后台任务 `GET /api/library/jobs/{id}` 返回 `status`（`running`/`done`/`error`）、`stage`、`progress`（0–100）、`error`、`result`。成功后 `result` 含 `game_id`、`game`、`task`、`duplicate_task`、`btih`、`magnet`、`torrent_url`（`/t/<btih>.torrent`）、`name`、`size_text`、`size_bytes`、`file_count`、`piece_length`、`piece_count`、`path`、`publish`。`.torrent` 存 `state/torrents/<btih>.torrent`；任务 `notes=library:<root_name>`、`save_path` 为游戏目录父目录，以 `seed_mode` 直接做种；下载队列仲裁排除 `library:%`。删除此类任务且 `delete_data=true` 时只删除 `save_dir/root_name`，不影响同父目录其他游戏。
+- 自建游戏管理：`GET /api/library/games`（`{items, total}`）、`POST /api/library/games`（`title` 必填，可选 `magnet`/`description`/`developer`/`publisher`/`genre`/`year`/`interface_lang`/`voice_lang`/`multiplayer`/`version`/`titles`/`cover`/`screenshots`）→ 201；`GET/PUT/DELETE /api/library/games/{id}`（PUT 为部分更新合并）。游戏视图在既有字段基础上增加 `is_custom`、`btih`、`has_task`、`task_state`、`publishable` 等。
+- 封面与截图：`POST /api/library/games/{id}/images?kind=cover|screenshot`（原始图片字节，≤12 MB，Pillow 统一转 WebP 存 `data/library/media/<uuid>.webp`，截图最多 24 张）返回更新后的游戏与 `uploaded_image`；`DELETE /api/library/games/{id}/images?url=...`（删除封面时加 `kind=cover`）。PUT `screenshots` 数组可重排或把截图设为封面。DB 中保存相对 URL `/media/custom/<file>`。
+- 公开资源（无需鉴权，不在 `/api` 下）：`GET/HEAD /media/custom/{filename}` 提供自建游戏媒体；`GET/HEAD /t/{btih}.torrent` 提供种子文件下载。**adep 网关部署时需把这两个前缀加入匿名只读白名单**；目录导出时 `cover`/`screenshots` 的相对地址自动改写为 `public_base_url` 绝对地址。
+- 上游兼容：自建游戏归属隐藏源（`catalog_sources.url='custom://library'`、`hidden=1`），上游同步/聚合只重建 `is_custom=0` 行并保留自建游戏，`item_count` 含自建数量；隐藏源不出现在上游源列表与告警中。手动创建且无磁力的自建游戏在目录可见但 `publishable=false`，不会导出到发布目录。
+- 错误码：`TSB_LIBRARY_PATH_INVALID`(400)、`TSB_LIBRARY_EMPTY`(400)、`TSB_LIBRARY_UPLOAD_INVALID`(400)、`TSB_UPLOAD_NOT_FOUND`(404)、`TSB_UPLOAD_NOT_ACTIVE`(409)、`TSB_UPLOAD_OFFSET`(409)、`TSB_UPLOAD_OVERFLOW`(413)、`TSB_UPLOAD_CORRUPT`(400)、`TSB_UPLOAD_INCOMPLETE`(409)、`TSB_UPLOAD_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_INVALID`(400)、`TSB_LIBRARY_MEDIA_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_LIMIT`(400)、`TSB_CUSTOM_GAME_NOT_FOUND`(404)、`TSB_LIBRARY_JOB_NOT_FOUND`(404)、`TSB_TORRENT_NOT_FOUND`(404)。

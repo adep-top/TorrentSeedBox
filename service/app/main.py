@@ -47,6 +47,11 @@ from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
+from .library import (
+    MAX_CHUNK_BYTES,
+    MAX_CUSTOM_SIZE_BYTES,
+    LibraryService,
+)
 from .media import MediaError, MediaProxy
 from .errors import ApiError
 from .passwords import verify_password
@@ -221,6 +226,23 @@ async def _json_body(request: Request) -> dict[str, Any]:
     return payload
 
 
+async def _read_limited_body(
+    request: Request, limit: int, code: str, message: str
+) -> bytes:
+    """读取原始请求体并限制大小（上传分片/图片），避免一次性读入超大请求。"""
+    raw_length = request.headers.get("content-length")
+    if raw_length:
+        try:
+            if int(raw_length) > limit:
+                raise ApiError(413, code, message)
+        except ValueError:
+            pass
+    body = await request.body()
+    if len(body) > limit:
+        raise ApiError(413, code, message)
+    return body
+
+
 def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None = None) -> FastAPI:
     """创建应用；未传 settings 时从环境变量/配置文件加载（缺 secret 抛 ConfigError）。"""
     resolved = settings if settings is not None else load_settings()
@@ -251,6 +273,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             publish=publish_service,
         )
         settings_service = SettingsService(resolved, active_engine, tasks=task_service)
+        library_service = LibraryService(
+            resolved, task_service, catalog_service, publish_service
+        )
         app.state.engine = active_engine
         app.state.tasks = task_service
         app.state.shares = share_service
@@ -259,6 +284,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.media = media_proxy
         app.state.settings_service = settings_service
         app.state.alerts = alert_service
+        app.state.library = library_service
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         ops_task: asyncio.Task[None] | None = None
@@ -645,6 +671,58 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             headers=headers,
         )
 
+    @app.get("/media/custom/{filename}")
+    def api_custom_media(filename: str, request: Request) -> Response:
+        service: LibraryService = request.app.state.library
+        data = service.read_custom_media(filename)
+        if data is None:
+            raise ApiError(404, "TSB_NOT_FOUND", "图片不存在")
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        }
+        return Response(content=data, media_type="image/webp", headers=headers)
+
+    @app.head("/media/custom/{filename}")
+    def api_custom_media_head(filename: str, request: Request) -> Response:
+        service: LibraryService = request.app.state.library
+        data = service.read_custom_media(filename)
+        if data is None:
+            raise ApiError(404, "TSB_NOT_FOUND", "图片不存在")
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Length": str(len(data)),
+        }
+        return Response(content=b"", media_type="image/webp", headers=headers)
+
+    def _torrent_download_response(btih: str, request: Request, *, head_only: bool) -> Response:
+        service: LibraryService = request.app.state.library
+        path = service.torrent_file_path(btih)
+        if path is None:
+            raise ApiError(404, "TSB_TORRENT_NOT_FOUND", "种子文件不存在")
+        try:
+            data = path.read_bytes()
+        except OSError as cause:
+            raise ApiError(404, "TSB_TORRENT_NOT_FOUND", "种子文件读取失败") from cause
+        headers = {
+            "Cache-Control": "no-cache",
+            "Content-Disposition": f'attachment; filename="{path.name}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        if head_only:
+            headers["Content-Length"] = str(len(data))
+            return Response(content=b"", media_type="application/x-bittorrent", headers=headers)
+        return Response(content=data, media_type="application/x-bittorrent", headers=headers)
+
+    @app.get("/t/{btih}.torrent")
+    def api_torrent_download(btih: str, request: Request) -> Response:
+        return _torrent_download_response(btih, request, head_only=False)
+
+    @app.head("/t/{btih}.torrent")
+    def api_torrent_download_head(btih: str, request: Request) -> Response:
+        return _torrent_download_response(btih, request, head_only=True)
+
     @app.get("/api/catalog/games")
     def api_list_games(request: Request) -> dict[str, Any]:
         service: CatalogService = request.app.state.catalog
@@ -689,6 +767,113 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 except ApiError:
                     task = None
         return {"game": game, "task": task}
+
+    # —— 自建游戏库 API（上传/本地文件夹制种、自建游戏详情与截图） ——
+
+    @app.get("/api/library/browse")
+    def api_library_browse(request: Request, path: str = "") -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.browse(path or None)
+
+    @app.get("/api/library/inspect")
+    def api_library_inspect(request: Request, path: str = "") -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return {"source": service.inspect_source(path)}
+
+    @app.get("/api/library/uploads")
+    def api_library_list_uploads(request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.list_uploads()
+
+    @app.post("/api/library/uploads", status_code=201)
+    async def api_library_start_upload(request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.start_upload(await _json_body(request))
+
+    @app.put("/api/library/uploads/{upload_id}/chunk")
+    async def api_library_upload_chunk(upload_id: str, request: Request) -> dict[str, Any]:
+        raw_offset = request.query_params.get("offset", "")
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError) as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数") from cause
+        if offset < 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数")
+        body = await _read_limited_body(
+            request,
+            MAX_CHUNK_BYTES,
+            "TSB_UPLOAD_TOO_LARGE",
+            f"单个分片不能超过 {MAX_CHUNK_BYTES // 1024 // 1024} MiB",
+        )
+        service: LibraryService = request.app.state.library
+        return service.append_upload(upload_id, offset, body)
+
+    @app.post("/api/library/uploads/{upload_id}/complete")
+    def api_library_complete_upload(upload_id: str, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.complete_upload(upload_id)
+
+    @app.delete("/api/library/uploads/{upload_id}")
+    def api_library_cancel_upload(upload_id: str, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.cancel_upload(upload_id)
+
+    @app.get("/api/library/games")
+    def api_library_list_games(request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.list_games()
+
+    @app.post("/api/library/games", status_code=201)
+    async def api_library_create_game(request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.create_game(await _json_body(request))
+
+    @app.get("/api/library/games/{game_id}")
+    def api_library_get_game(game_id: int, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.get_game(game_id)
+
+    @app.put("/api/library/games/{game_id}")
+    async def api_library_update_game(game_id: int, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.update_game(game_id, await _json_body(request))
+
+    @app.delete("/api/library/games/{game_id}")
+    def api_library_delete_game(game_id: int, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.delete_game(game_id)
+
+    @app.post("/api/library/games/{game_id}/images")
+    async def api_library_add_image(
+        game_id: int, request: Request, kind: str = "cover", filename: str = ""
+    ) -> dict[str, Any]:
+        raw = await _read_limited_body(
+            request,
+            MAX_CUSTOM_SIZE_BYTES,
+            "TSB_LIBRARY_MEDIA_TOO_LARGE",
+            "图片体积超过上限（最大 12 MB）",
+        )
+        service: LibraryService = request.app.state.library
+        return service.add_game_image(game_id, kind, raw, filename=filename)
+
+    @app.delete("/api/library/games/{game_id}/images")
+    def api_library_remove_image(
+        game_id: int, request: Request, url: str = "", kind: str = ""
+    ) -> dict[str, Any]:
+        if not url:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "缺少图片地址参数 url")
+        service: LibraryService = request.app.state.library
+        return service.remove_game_image(game_id, url, kind)
+
+    @app.post("/api/library/publish", status_code=202)
+    async def api_library_publish(request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.start_publish(await _json_body(request))
+
+    @app.get("/api/library/jobs/{job_id}")
+    def api_library_job(job_id: str, request: Request) -> dict[str, Any]:
+        service: LibraryService = request.app.state.library
+        return service.get_job(job_id)
 
     # —— 目录发布 API（S3） ——
 
@@ -916,6 +1101,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/publish", response_class=HTMLResponse)
     def spa_publish() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/library", response_class=HTMLResponse)
+    def spa_library() -> HTMLResponse:
         return _spa_index()
 
     @app.get("/settings", response_class=HTMLResponse)

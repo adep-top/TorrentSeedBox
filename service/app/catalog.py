@@ -66,6 +66,9 @@ MAX_CATALOG_BYTES = 128 * 1024 * 1024
 FETCH_TIMEOUT_SEC = 30.0
 MAX_MIRRORS = 16
 MAX_HEADERS = 32
+# 本站自建游戏（上传/本地文件夹制种）在 games 表中的 id 起始值，避免与上游聚合重建时的 1..N 冲突。
+CUSTOM_GAME_ID_BASE = 1_000_000_000
+CUSTOM_SOURCE_URL = "custom://library"
 
 _LANG_RE = re.compile(r"^[a-z0-9_]{2,16}$")
 _SIZE_RE = re.compile(
@@ -647,7 +650,7 @@ class CatalogService:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM catalog_sources ORDER BY priority ASC, id ASC"
+                "SELECT * FROM catalog_sources WHERE hidden = 0 ORDER BY priority ASC, id ASC"
             ).fetchall()
             return [self._source_view(row) for row in rows]
         finally:
@@ -660,7 +663,7 @@ class CatalogService:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT * FROM catalog_sources WHERE id = ?", (source_id,)
+                "SELECT * FROM catalog_sources WHERE id = ? AND hidden = 0", (source_id,)
             ).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_SOURCE_NOT_FOUND", "上游源不存在")
@@ -1111,7 +1114,7 @@ class CatalogService:
             try:
                 if source_ids is None:
                     rows = conn.execute(
-                        "SELECT * FROM catalog_sources WHERE enabled = 1 "
+                        "SELECT * FROM catalog_sources WHERE enabled = 1 AND hidden = 0 "
                         "ORDER BY priority ASC, id ASC"
                     ).fetchall()
                 else:
@@ -1160,7 +1163,7 @@ class CatalogService:
             try:
                 default_interval = int(read_setting(conn, "catalog.sync_interval_hours") or 12)
                 rows = conn.execute(
-                    "SELECT * FROM catalog_sources WHERE enabled = 1 "
+                    "SELECT * FROM catalog_sources WHERE enabled = 1 AND hidden = 0 "
                     "ORDER BY priority ASC, id ASC"
                 ).fetchall()
             finally:
@@ -1225,18 +1228,139 @@ class CatalogService:
             logger.warning("read cache for source %s failed: %s", row["id"], exc)
             return None
 
+    # —— 本站自建游戏（is_custom=1）辅助 ——
+
+    def _custom_source_id(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT id FROM catalog_sources WHERE url = ?", (CUSTOM_SOURCE_URL,)
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+        now = _now()
+        cursor = conn.execute(
+            "INSERT INTO catalog_sources (id, name, type, url, mirrors_json, lang, priority, enabled, "
+            "last_status, hidden, created_at, updated_at) "
+            "VALUES (-1, '本站自建游戏', 'local_file', ?, '[]', 'zh_hans', 0, 0, 'never', 1, ?, ?)",
+            (CUSTOM_SOURCE_URL, now, now),
+        )
+        return int(cursor.lastrowid or -1)
+
+    @staticmethod
+    def _custom_content_hash(conn: sqlite3.Connection) -> str:
+        rows = conn.execute(
+            "SELECT id, exported_topic_id, raw_json, btih, lang FROM games "
+            "WHERE is_custom = 1 ORDER BY id ASC"
+        ).fetchall()
+        parts = [
+            [
+                int(row["id"]),
+                str(row["exported_topic_id"]),
+                str(row["raw_json"] or ""),
+                str(row["btih"] or ""),
+                str(row["lang"] or ""),
+            ]
+            for row in rows
+        ]
+        return hashlib.sha256(
+            json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def next_custom_game_id(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT MAX(id) AS m FROM games WHERE is_custom = 1").fetchone()
+        current = int(row["m"] or 0) if row is not None else 0
+        return max(CUSTOM_GAME_ID_BASE, current) + 1
+
+    def refresh_custom_catalog(self) -> dict[str, Any]:
+        """自建游戏增删改后刷新 FTS/语言标签/合集/热度并递增目录版本（不重建上游聚合）。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM games_fts WHERE rowid IN "
+                        "(SELECT id FROM games WHERE is_custom = 1)"
+                    )
+                    conn.execute(
+                        "INSERT INTO games_fts (rowid, title_clean, genre, developer, description) "
+                        "SELECT id, title_clean, genre, developer, description FROM games "
+                        "WHERE is_custom = 1"
+                    )
+                    self._enrich_base_fields(conn)
+                    self._apply_collections(conn)
+                    meta = conn.execute("SELECT * FROM catalog_meta WHERE id = 1").fetchone()
+                    custom_hash = self._custom_content_hash(conn)
+                    upstream_hash = (
+                        str(meta["upstream_hash"])
+                        if meta is not None and meta["upstream_hash"]
+                        else hashlib.sha256(b"[]").hexdigest()
+                    )
+                    old_custom_hash = meta["custom_hash"] if meta is not None else None
+                    old_version = int(meta["catalog_version"] or 0) if meta is not None else 0
+                    old_built_at = meta["built_at"] if meta is not None else None
+                    upstream_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM games WHERE is_custom = 0"
+                        ).fetchone()["c"]
+                        or 0
+                    )
+                    custom_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM games WHERE is_custom = 1"
+                        ).fetchone()["c"]
+                        or 0
+                    )
+                    changed = old_custom_hash != custom_hash
+                    now = _now()
+                    version = old_version + 1 if changed else old_version
+                    built_at = now if changed else old_built_at
+                    content_hash = hashlib.sha256(
+                        f"{upstream_hash}:{custom_hash}".encode("utf-8")
+                    ).hexdigest()
+                    source_counts_json = (
+                        str(meta["source_counts_json"] or "{}") if meta is not None else "{}"
+                    )
+                    conn.execute(
+                        "INSERT INTO catalog_meta (id, catalog_version, built_at, item_count, "
+                        "source_counts_json, content_hash, upstream_hash, custom_hash) "
+                        "VALUES (1, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET catalog_version = excluded.catalog_version, "
+                        "built_at = excluded.built_at, item_count = excluded.item_count, "
+                        "source_counts_json = excluded.source_counts_json, "
+                        "content_hash = excluded.content_hash, upstream_hash = excluded.upstream_hash, "
+                        "custom_hash = excluded.custom_hash",
+                        (
+                            version, built_at, upstream_count + custom_count, source_counts_json,
+                            content_hash, upstream_hash, custom_hash,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+            return {
+                "changed": changed,
+                "catalog_version": version,
+                "built_at": built_at,
+                "item_count": upstream_count + custom_count,
+                "custom_count": custom_count,
+            }
+
     def _aggregate_locked(self) -> dict[str, Any]:
         conn = self._connect()
         try:
             now = _now()
             default_lang = str(read_setting(conn, "catalog.default_lang") or "zh_hans")
             sources = conn.execute(
-                "SELECT * FROM catalog_sources WHERE enabled = 1 ORDER BY priority ASC, id ASC"
+                "SELECT * FROM catalog_sources WHERE enabled = 1 AND hidden = 0 "
+                "ORDER BY priority ASC, id ASC"
             ).fetchall()
             previous_map: dict[tuple[int, str], str] = {}
             previous_btih_map: dict[str, str] = {}
             for previous in conn.execute(
-                "SELECT source_id, topic_id, exported_topic_id, btih FROM games"
+                "SELECT source_id, topic_id, exported_topic_id, btih FROM games WHERE is_custom = 0"
             ).fetchall():
                 exported_previous = str(previous["exported_topic_id"])
                 previous_map[(int(previous["source_id"]), str(previous["topic_id"]))] = (
@@ -1370,9 +1494,18 @@ class CatalogService:
                 hash_parts.append(
                     (exported, int(group["primary_source_id"]), base_topic, raw_json)
                 )
-            content_hash = hashlib.sha256(
+            upstream_hash = hashlib.sha256(
                 json.dumps(hash_parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
+            custom_hash = self._custom_content_hash(conn)
+            custom_count = int(
+                conn.execute("SELECT COUNT(*) AS c FROM games WHERE is_custom = 1").fetchone()["c"]
+                or 0
+            )
+            content_hash = hashlib.sha256(
+                f"{upstream_hash}:{custom_hash}".encode("utf-8")
+            ).hexdigest()
+            item_count = len(groups) + custom_count
             meta_row = conn.execute("SELECT * FROM catalog_meta WHERE id = 1").fetchone()
             old_hash = meta_row["content_hash"] if meta_row is not None else None
             old_version = int(meta_row["catalog_version"] or 0) if meta_row is not None else 0
@@ -1383,9 +1516,12 @@ class CatalogService:
             source_counts_json = json.dumps(source_counts, ensure_ascii=False)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("DELETE FROM games_fts")
-                conn.execute("DELETE FROM games")
-                conn.execute("DELETE FROM sqlite_sequence WHERE name = 'games'")
+                # 只重建上游聚合条目；本站自建游戏（is_custom=1）及其 FTS/合集成员保留。
+                conn.execute(
+                    "DELETE FROM games_fts WHERE rowid IN "
+                    "(SELECT id FROM games WHERE is_custom = 0)"
+                )
+                conn.execute("DELETE FROM games WHERE is_custom = 0")
                 conn.executemany(
                     "INSERT INTO games ("
                     "id, topic_id, exported_topic_id, source_id, source_ids_json, alt_topic_ids_json, "
@@ -1403,11 +1539,16 @@ class CatalogService:
                 self._apply_enrichment(conn)
                 conn.execute(
                     "INSERT INTO catalog_meta (id, catalog_version, built_at, item_count, "
-                    "source_counts_json, content_hash) VALUES (1, ?, ?, ?, ?, ?) "
+                    "source_counts_json, content_hash, upstream_hash, custom_hash) "
+                    "VALUES (1, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(id) DO UPDATE SET catalog_version = excluded.catalog_version, "
                     "built_at = excluded.built_at, item_count = excluded.item_count, "
-                    "source_counts_json = excluded.source_counts_json, content_hash = excluded.content_hash",
-                    (version, built_at, len(groups), source_counts_json, content_hash),
+                    "source_counts_json = excluded.source_counts_json, content_hash = excluded.content_hash, "
+                    "upstream_hash = excluded.upstream_hash, custom_hash = excluded.custom_hash",
+                    (
+                        version, built_at, item_count, source_counts_json,
+                        content_hash, upstream_hash, custom_hash,
+                    ),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -1417,7 +1558,7 @@ class CatalogService:
                 "changed": changed,
                 "catalog_version": version,
                 "built_at": built_at,
-                "item_count": len(groups),
+                "item_count": item_count,
                 "source_counts": source_counts,
             }
         finally:
@@ -1500,6 +1641,7 @@ class CatalogService:
             "has_task": row["task_id"] is not None,
             "task_id": row["task_id"],
             "task_state": row["task_state"],
+            "is_custom": bool(row["is_custom"]),
             "first_seen_at": row["first_seen_at"],
             "updated_at": row["updated_at"],
         }

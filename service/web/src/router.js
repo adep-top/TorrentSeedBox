@@ -4,6 +4,7 @@ import TasksView from './views/TasksView.vue'
 import SharesView from './views/SharesView.vue'
 import SourcesView from './views/SourcesView.vue'
 import PublishView from './views/PublishView.vue'
+import LibraryView from './views/LibraryView.vue'
 import SettingsView from './views/SettingsView.vue'
 import LoginView from './views/LoginView.vue'
 import { auth, loadMe } from './auth'
@@ -12,6 +13,7 @@ const routes = [
   { path: '/', redirect: '/games' },
   { path: '/games', name: 'games', component: GamesView, meta: { title: '游戏目录' } },
   { path: '/login', name: 'login', component: LoginView, meta: { title: '登录' } },
+  { path: '/library', name: 'library', component: LibraryView, meta: { title: '发布游戏', requiresAuth: true } },
   { path: '/tasks', name: 'tasks', component: TasksView, meta: { title: '任务', requiresAuth: true } },
   { path: '/shares', name: 'shares', component: SharesView, meta: { title: '分享', requiresAuth: true } },
   { path: '/sources', name: 'sources', component: SourcesView, meta: { title: '上游源', requiresAuth: true } },

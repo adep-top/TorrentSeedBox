@@ -107,6 +107,7 @@ const sessionExpired = ref(false)
 
 const allNavItems = [
   { path: '/games', label: '游戏目录', badge: '游' },
+  { path: '/library', label: '发布游戏', badge: '发' },
   { path: '/tasks', label: '任务', badge: '任' },
   { path: '/shares', label: '分享', badge: '享' },
   { path: '/sources', label: '上游源', badge: '源' },
