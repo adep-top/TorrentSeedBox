@@ -38,6 +38,7 @@ service/state/
 # 设备端构建产物与运行时状态（真机产物请走 Release / 控制台推送，不进仓库）
 device-agent/**/*.nsp
 device-agent/**/*.nro
+device-agent/dist/
 device-agent/console/devices.json
 device-agent/console/config.json
 device-agent/**/*.log
