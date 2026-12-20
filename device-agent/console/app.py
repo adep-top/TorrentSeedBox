@@ -247,6 +247,16 @@ def monitor(JOB):
         time.sleep(3.0)
 
 
+def remote_size(ip, path):
+    """LS 返回 'F push.nsp 1234'，拿最后一列的数字。"""
+    txt = talk(ip, "LS %s" % path, timeout=15) or ""
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "F" and parts[-1].isdigit():
+            return int(parts[-1])
+    return 0
+
+
 def run_job(JOB):
     ip, url, remote = JOB["ip"], JOB["url"], JOB["remote"]
     # 设备可能正息屏/刚掉 Wi-Fi：先挂着等它回来，而不是直接失败
@@ -264,6 +274,14 @@ def run_job(JOB):
             return
         time.sleep(8)
 
+    # 临时文件里可能躺着上一个游戏：尺寸对不上就先删掉，否则续传会 416
+    want = JOB.get("size") or 0
+    if want:
+        have = remote_size(ip, remote)
+        if have and have != want:
+            talk(ip, "DEL %s" % remote, timeout=30)
+            log("[%s] 清掉残留临时文件（%d B != %d B）" % (ip, have, want))
+
     st0 = ping(ip, timeout=4.0) or {}
     JOB["_base"] = (st0.get("dl_done", 0), st0.get("dl_total", 0))
     threading.Thread(target=monitor, args=(JOB,), daemon=True).start()
@@ -274,6 +292,13 @@ def run_job(JOB):
 
     txt = talk(ip, "PUSH %s %s" % (url, remote), timeout=3600)
     ok = bool(txt) and txt.startswith("PUSH ") and "install rc=0" in txt
+
+    if not ok and txt and "http 416" in txt:
+        # 续传偏移超过了服务端文件长度：清掉重来一次
+        log("[%s] 续传 416，删掉临时文件重推" % ip)
+        talk(ip, "DEL %s" % remote, timeout=30)
+        txt = talk(ip, "PUSH %s %s" % (url, remote), timeout=3600)
+        ok = bool(txt) and txt.startswith("PUSH ") and "install rc=0" in txt
 
     m = re.search(r"dl=(\d+) (\d+)", txt or "")
     with LOCK:
@@ -412,11 +437,13 @@ class Handler(BaseHTTPRequestHandler):
             url = (body.get("url") or "").strip()
             remote = (body.get("remote") or "/switch/agent/push.nsp").strip()
             name = (body.get("name") or os.path.basename(urlparse(url).path) or "nsp").strip()
+            size = int(body.get("size") or 0)
             if not ip or not url:
                 self._json({"error": "需要 ip 和 url"}, 400)
                 return
             # 不在这里硬拦：设备可能正在息屏，任务会先挂在「等待设备上线」
             JOB = new_job(ip, url, remote, name)
+            JOB["size"] = size
             threading.Thread(target=run_job, args=(JOB,), daemon=True).start()
             self._json({"ok": True, "id": JOB["id"]})
             return

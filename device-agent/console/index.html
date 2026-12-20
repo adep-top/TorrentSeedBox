@@ -224,7 +224,7 @@ async function pushFile(i) {
   if (!ip) { alert('还没有添加设备'); return; }
   const me = window.event && window.event.target;
   if (me) { me.disabled = true; me.textContent = '推送中…'; }
-  const r = await api('/api/push', { ip, url: f.url, name: f.name }, 60000);
+  const r = await api('/api/push', { ip, url: f.url, name: f.name, size: f.size }, 60000);
   if (me) { me.disabled = false; me.textContent = '推送安装'; }
   if (r.error) { alert(r.error); return; }
   await loadJobs();
