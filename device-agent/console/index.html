@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tseed 控制台</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0e1116; color: #e6edf3;
+         font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid #1f2631; display: flex;
+           align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .sub { color: #7d8896; font-size: 12px; }
+  main { padding: 20px 24px 60px; max-width: 1180px; margin: 0 auto; }
+  section { margin-bottom: 28px; }
+  h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase;
+       color: #8b97a6; margin: 0 0 10px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #1a2029;
+           vertical-align: middle; }
+  th { color: #7d8896; font-weight: 500; font-size: 12px; }
+  tr:hover td { background: #131922; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+         margin-right: 6px; background: #4b5563; }
+  .on { background: #22c55e; box-shadow: 0 0 8px #22c55e88; }
+  .off { background: #ef4444; }
+  .name { font-weight: 600; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px;
+           padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #2f81f7; }
+  button.ghost { background: #1a2029; color: #c9d1d9; }
+  button.ghost:hover { background: #232b36; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input, select { background: #0b0f14; border: 1px solid #232b36; color: #e6edf3;
+                  border-radius: 6px; padding: 6px 9px; font-size: 13px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .bar { height: 6px; background: #1a2029; border-radius: 4px; overflow: hidden;
+         min-width: 120px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg,#1f6feb,#22c55e); }
+  .muted { color: #6b7683; font-size: 12px; }
+  .ok { color: #22c55e; } .bad { color: #ef4444; } .warn { color: #f59e0b; }
+  pre { background: #0b0f14; border: 1px solid #1a2029; border-radius: 8px;
+        padding: 10px; max-height: 220px; overflow: auto; font-size: 12px;
+        color: #9fb0c3; white-space: pre-wrap; }
+  .empty { color: #6b7683; padding: 12px 2px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tseed 控制台</h1>
+  <span class="sub" id="cfg">…</span>
+  <span class="sub" style="margin-left:auto">Switch 端需运行 tseed sysmodule（TCP 8099）</span>
+</header>
+
+<main>
+  <section>
+    <h2>设备</h2>
+    <table>
+      <thead><tr><th>名称</th><th>地址</th><th>状态</th><th>SD 可用</th><th>运行</th><th></th></tr></thead>
+      <tbody id="devs"><tr><td colspan="6" class="empty">还没有设备，先在下面添加一台</td></tr></tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <input id="dip" placeholder="10.0.99.229" size="16">
+      <input id="dname" placeholder="名字（客厅 Switch）" size="20">
+      <button onclick="addDev()">添加</button>
+      <button class="ghost" onclick="loadDevs()">刷新</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>游戏库</h2>
+    <div class="row" style="margin-bottom:10px">
+      <input id="libq" placeholder="搜索游戏名 / TitleID" oninput="renderLib()" style="max-width:320px">
+      <label class="muted" style="display:flex;align-items:center;gap:6px">
+        <input type="checkbox" id="onlyBase" onchange="renderLib()" style="width:auto"> 只看本体（隐藏 DLC/更新）
+      </label>
+      <span class="muted" id="libcount"></span>
+    </div>
+    <table>
+      <thead><tr><th>游戏 / 文件</th><th>大小</th><th>推送到</th><th></th></tr></thead>
+      <tbody id="lib"><tr><td colspan="4" class="empty">扫描中…</td></tr></tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <button class="ghost" onclick="loadLib(true)">重新扫描</button>
+      <span class="muted">库目录可在启动参数 --library 指定；推送地址默认 /switch/agent/push.nsp</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>任务</h2>
+    <table>
+      <thead><tr><th>#</th><th>设备</th><th>文件</th><th>进度</th><th>状态</th><th>耗时</th></tr></thead>
+      <tbody id="jobs"><tr><td colspan="6" class="empty">暂无任务</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>控制台日志</h2>
+    <pre id="events">…</pre>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+let DEVICES = [], LIB = [];
+
+const fmt = n => {
+  if (!n && n !== 0) return '-';
+  const u = ['B','KB','MB','GB','TB']; let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+};
+const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function api(path, body, ms=15000) {
+  const o = body ? { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) } : {};
+  o.signal = AbortSignal.timeout(ms);
+  try {
+    const r = await fetch(path, o);
+    return await r.json();
+  } catch (e) {
+    return { error: String(e) };
+  }
+}
+let BUSY = {};   // 防重入：轮询间隔 5s，上一次没回来就跳过
+
+async function loadCfg() {
+  const c = await api('/api/config');
+  $('#cfg').textContent = `库 ${c.library} · 下发地址 ${c.public_host}:${c.content_port}`;
+}
+
+async function loadDevs() {
+  if (BUSY.devs) return; BUSY.devs = 1;
+  const d = await api('/api/devices');
+  BUSY.devs = 0;
+  if (d.error) return;
+  DEVICES = d;
+  const tb = $('#devs');
+  if (!DEVICES.length) { tb.innerHTML = '<tr><td colspan="6" class="empty">还没有设备，先在下面添加一台</td></tr>'; return; }
+  tb.innerHTML = DEVICES.map(d => {
+    const st = d.online
+      ? '<span class="dot on"></span>在线'
+      : '<span class="dot off"></span>离线' + (d.stale_s ? ' <span class="muted">（' + d.stale_s + 's 前还在）</span>' : '');
+    const free = d.sd_free ? fmt(d.sd_free) + ' / ' + fmt(d.sd_total) : '-';
+    const up = d.up_s != null ? d.up_s + 's' : '-';
+    return `<tr>
+      <td class="name">${esc(d.name)}</td>
+      <td>${esc(d.ip)}</td>
+      <td>${st} <span class="muted">${esc(d.ver||'')}</span></td>
+      <td>${free}</td>
+      <td>${up}</td>
+      <td><button class="ghost" onclick="delDev('${d.ip}')">移除</button></td>
+    </tr>`;
+  }).join('');
+  // 库表格里的“推送到”下拉要跟着设备刷新
+  renderLib();
+}
+
+async function addDev() {
+  const ip = $('#dip').value.trim(), name = $('#dname').value.trim();
+  if (!ip) return;
+  await api('/api/devices', { ip, name });
+  $('#dip').value = ''; $('#dname').value = '';
+  loadDevs();
+}
+
+async function delDev(ip) {
+  await api('/api/devices/remove', { ip });
+  loadDevs();
+}
+
+async function loadLib(refresh) {
+  if (BUSY.lib) return; BUSY.lib = 1;
+  const d = await api('/api/library' + (refresh ? '?refresh=1' : ''), null, 60000);
+  BUSY.lib = 0;
+  if (d.error) return;
+  LIB = d;
+  renderLib();
+}
+
+const SEL = {};   // 记住每个文件选中的设备，避免定时刷新把下拉重置了
+
+function parts(f) {
+  const seg = f.rel.split('/');
+  const file = seg.pop();
+  return { dir: seg.join(' / ') || '（根目录）', file };
+}
+
+function isBase(f) {
+  // DLC/更新多为 100KB 级的小包，这里用体积粗筛，够用
+  return f.size > 8 * 1024 * 1024;
+}
+
+function renderLib() {
+  const tb = $('#lib');
+  if (!LIB.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">库里没有 .nsp / .xci</td></tr>'; return; }
+  const q = ($('#libq').value || '').trim().toLowerCase();
+  const onlyBase = $('#onlyBase').checked;
+  const list = LIB.map((f, i) => ({ f, i })).filter(({ f }) =>
+    (!onlyBase || isBase(f)) &&
+    (!q || (f.rel + ' ' + f.name).toLowerCase().includes(q)));
+  $('#libcount').textContent = `${list.length} / ${LIB.length} 个文件`;
+  const devs = DEVICES;   // 离线也列出来，探测抖动时仍可点（服务端会重试）
+  const opts = devs.map(d => `<option value="${d.ip}">${esc(d.name)}</option>`).join('');
+  if (!list.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">没有匹配的文件</td></tr>'; return; }
+  tb.innerHTML = list.map(({ f, i }) => {
+    const { dir, file } = parts(f);
+    const cur = SEL[f.url] || (devs[0] || {}).ip || '';
+    const sel = devs.map(d => `<option value="${d.ip}"${d.ip === cur ? ' selected' : ''}>${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('');
+    return `<tr>
+      <td><div class="name">${esc(dir)}</div><div class="muted">${esc(file)}</div></td>
+      <td>${fmt(f.size)}</td>
+      <td><select onchange="SEL[this.dataset.u]=this.value" data-u="${esc(f.url)}">${sel || '<option value="">无在线设备</option>'}</select></td>
+      <td><button ${opts ? '' : 'disabled'} onclick="pushFile(${i})">推送安装</button></td>
+    </tr>`;
+  }).join('');
+}
+
+async function pushFile(i) {
+  const f = LIB[i];
+  const ip = SEL[f.url];
+  if (!ip) { alert('没有在线的 Switch'); return; }
+  const btn = event && event.target; if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  const r = await api('/api/push', { ip, url: f.url, name: f.name });
+  if (r.error) { alert(r.error); }
+  loadJobs();
+  setTimeout(loadLib, 300);
+}
+
+function jobRow(j, now) {
+  const pct = j.total ? Math.min(100, Math.round(j.done * 100 / j.total)) : 0;
+  const secs = Math.round(((j.t1 || now/1000) - j.t0));
+  const label = { queued:'排队', running:'进行中', ok:'<span class="ok">完成</span>',
+                  fail:'<span class="bad">失败</span>' }[j.state] || j.state;
+  return `<tr>
+    <td>#${j.id}</td>
+    <td>${esc(j.ip)}</td>
+    <td class="name">${esc(j.name)}</td>
+    <td><div class="bar"><i style="width:${pct}%"></i></div>
+        <span class="muted">${fmt(j.done)} / ${fmt(j.total)} · ${pct}%</span></td>
+    <td>${label}</td>
+    <td>${secs}s</td>
+  </tr>`;
+}
+
+async function loadJobs() {
+  const jobs = await api('/api/jobs');
+  if (jobs.error) return;
+  const now = Date.now();
+  $('#jobs').innerHTML = jobs.length
+    ? jobs.map(j => jobRow(j, now)).join('')
+    : '<tr><td colspan="6" class="empty">暂无任务</td></tr>';
+}
+
+async function loadEvents() {
+  const ev = await api('/api/events');
+  const el = $('#events');
+  el.textContent = ev.join('\n') || '（空）';
+  el.scrollTop = el.scrollHeight;
+}
+
+loadCfg(); loadDevs(); loadLib();
+setInterval(loadDevs, 5000);
+setInterval(loadJobs, 3000);
+setInterval(loadEvents, 4000);
+</script>
+</body>
+</html>

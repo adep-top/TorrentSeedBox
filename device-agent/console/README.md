@@ -1,0 +1,69 @@
+# Tseed 控制台（P4 Web 控制面）
+
+一台电脑上跑的控制台，用来把库里的游戏推到任意一台开着 `tseed` sysmodule 的 Switch 上，
+设备端自己下载 + 安装，装完主页就有图标。零第三方依赖，只用 Python 标准库 + 一个单页 HTML。
+
+## 启动
+
+```bash
+cd /Volumes/data/works/TorrentSeedBox
+python3 device-agent/console/app.py \
+  --port 8088 \
+  --library /Volumes/data/nsp \
+  --public-host 192.168.2.1 \
+  --content-port 8898
+```
+
+然后浏览器打开 `http://127.0.0.1:8088`。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--port` | 控制台自己的端口，默认 8088 |
+| `--library` | 游戏库根目录，会递归找 `.nsp` / `.xci` |
+| `--public-host` | **Switch 能访问到的本机地址**，会被拼进下载 URL。写错设备端就下不动（最常见是写了 `127.0.0.1`） |
+| `--content-port` | 内容服务端口，默认 8898。控制台启动时会顺手拉起 `tools/http_range_server.py`；端口已被占用就直接复用，不报错 |
+| `--keep-file` | 安装完不删设备上的 `/switch/agent/push.nsp`（默认删） |
+
+## 界面
+
+- **设备**：名称 / IP / 在线状态 / 版本 / SD 可用 / 已运行秒数。点「移除」删掉该设备。
+- **游戏库**：按目录分组显示，带搜索框和「只看本体」过滤（DLC/更新包多为 100KB 级，用体积粗筛）。
+  每行右侧选设备 → 点「推送安装」。
+- **任务**：进度条 + 状态 + 耗时。进度来自设备 `PING` 里的 `dl=done/total`，边下边涨。
+- **控制台日志**：服务端事件流水。
+
+## HTTP API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/config` | 当前配置 |
+| GET | `/api/library[?refresh=1]` | 库清单（`name` / `rel` / `size` / `url`），`refresh=1` 强制重扫 |
+| GET | `/api/devices` | 设备列表，每次请求都会实时 PING + INFO |
+| POST | `/api/devices` | 新增设备 `{"ip":"10.0.99.229","name":"客厅 Switch"}` |
+| POST | `/api/devices/remove` | 移除设备 `{"ip":"..."}` |
+| POST | `/api/push` | 推送 `{"ip":"...","url":"http://...","name":"...","remote":"/switch/agent/push.nsp"}` |
+| GET | `/api/jobs` | 任务列表（含 `state` / `done` / `total` / `result`） |
+| GET | `/api/events` | 最近日志行 |
+
+设备表持久化在同目录 `devices.json`。
+
+## 实现要点 / 踩过的坑
+
+1. **进度条会显示上一次任务的残留值**：设备端 `PING` 里的 `dl=` 是全局状态，装完后一直停在上次的数值。
+   所以任务开始时先 PING 一次记基线，之后只有数值变了（或 `dst=1` 明确在下载）才更新进度；结束时用
+   `PUSH dl=X Y ...` 的结果回填最终 `done/total`。
+2. **sysmodule 的 accept 会偶发丢一次连接**（`errno=113` 那类抖动），单发 PING 容易误判离线。
+   所以 `ping()` 带重试；`/api/devices` 用「单次快探测 + 上次成功状态缓存」兜底，界面会把离线设备标成
+   「N 秒前还在」，并允许照样点推送（服务端在 push 前会重试 4 次）。
+3. **安装期间 `INFO` 不应答**：设备端除 `PING`/`REBOOT` 外的命令都进单线程 job 队列，所以进度只能用 `PING` 探。
+4. **前端轮询要防重入**：5s 一次设备、3s 一次任务、4s 一次日志，慢请求叠起来会把页面拖死（表现为页面卡住、
+   快照失败）。所有 fetch 带 15s 超时，同一类请求上一次没回来就跳过这一轮。
+5. **中文路径**：库文件名带中文/空格/方括号，URL 一律 `quote()`，设备端按原样 GET 即可。
+6. **内容服务端口冲突不致命**：8088 被占时控制台直接起不来（`Address already in use`）；
+   8898 被占时只提示「已在运行」，复用旧实例。
+7. 重启控制台前记得 `pkill -9 -f "console/app.py"`；`pkill` 不带 `-9` 有时杀不掉监听线程。
+
+## 已验证
+
+- 推送 121 KB DLC（Boomerang Fu Fresh Flavors）：1 s 完成，`install rc=0 id=0x010081A00EE63001 type=0x82 contents=1`，临时文件自动清理。
+- 推送 248 MB 本体（sxs-vivitter）：70 s 端到端，进度条 18%→99% 实时跳动，`install rc=0 id=0x01007EE01D93A000 type=0x80 contents=4`。
