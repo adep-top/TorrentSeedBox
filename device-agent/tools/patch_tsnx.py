@@ -8,6 +8,10 @@
 2. 去掉 `<borealis.hpp>`
 3. 把 `brls::sync([game_sdk, console_sdk]{ ui::showModKitOfferDialog(...); })`
    换成一行日志——headless 没有 UI，提示只能落日志。
+4. 在 meta 注册阶段补一条 CNMT 来源：有些 NSP 的 *.cnmt.nca 头部是用
+   header_key 做 XTS 加密的（实测 /Volumes/data/nsp 整库如此），NCA 头不是
+   明文，前两条 CNMT 路径都读不到；这里改成从明文 *.cnmt.xml 重建。
+   实现见 ../source/cnmt_xml.cpp。
 
 用法：patch_tsnx.py <__tsnx 目录>
 """
@@ -38,6 +42,41 @@ def patch_hybrid(text: str) -> str:
     text, n = pattern.subn(replacement, text)
     if n != 1:
         print(f"[patch] 警告：brls::sync 替换了 {n} 处（预期 1 处）", file=sys.stderr)
+
+    text = patch_cnmt_xml_fallback(text)
+    return text
+
+
+XML_FALLBACK = """    // [tseed] 第三条路：*_cnmt.nca 的 NCA 头若被 header_key 加密，
+    // 上面两条路径都拿不到 CNMT（扫不到 NCA 头也扫不到 CNMT 明文）。
+    // 这类包内带的明文 *.cnmt.xml 字段齐全，可据此重建 CNMT。
+    if (!cnmt_ready) {
+        if (cnmtxml::loadFromNsp(source_, nsp_header_, cnmt)) {
+            cnmt_ready = true;
+            util::logLine("hybrid: CNMT rebuilt from .cnmt.xml OK");
+        } else {
+            util::logLine("hybrid: CNMT xml fallback failed");
+        }
+    }
+"""
+
+
+def patch_cnmt_xml_fallback(text: str) -> str:
+    """在 meta 注册阶段插入 xml 兜底，并补 include。"""
+    if "cnmtxml::loadFromNsp" in text:
+        return text
+
+    # include 必须落在 namespace installer 之外（文件顶部 include 区之后）
+    anchor = "namespace installer {"
+    if anchor not in text:
+        print("[patch] 警告：找不到 namespace installer，跳过 xml 兜底", file=sys.stderr)
+        return text
+    text = text.replace(anchor, '#include "cnmt_xml.h"\n\n' + anchor, 1)
+
+    pattern = re.compile(r"\n    if \(!cnmt_ready\) \{\n        // Without the CNMT")
+    text, n = pattern.subn("\n" + XML_FALLBACK + "\n    if (!cnmt_ready) {\n        // Without the CNMT", text)
+    if n != 1:
+        print(f"[patch] 警告：CNMT 失败分支定位到 {n} 处（预期 1 处）", file=sys.stderr)
     return text
 
 
