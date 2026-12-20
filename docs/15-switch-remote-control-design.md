@@ -242,3 +242,46 @@
 
 顺带修正一条：之前经 MTP 复制出来的 5 s 视频只有 1,573,636 B，**网络取到的是 2,359,624 B**（完整版），
 说明 MTP 那次复制被截断了。素材一律以设备直读为准。
+
+### 「远程启动游戏」这条路拆开了（2026-12-21，v27 探针 + tlaunch 实测）
+
+先说结论：**纯 sysmodule 永远开不了游戏，但 applet 侧一行代码就能开**。
+
+| 调用方 | API | 真机返回 | 结论 |
+| --- | --- | --- | --- |
+| sysmodule | `pmshellLaunchProgram(0, {tid, None/Sd/Nand})` | `0xac000a08` / `0xac47d802` / `0x408` | ❌ 全拒 |
+| sysmodule | `pmshellLaunchProgram` 扫 6 存储 × 3 标志共 18 组 | `0xa2400a08` / `0xa307d802` / `0x408` | ❌ 全拒 |
+| applet（相册 hbmenu 里跑的 nro） | `pmshellLaunchProgram` 同上 | 同 sysmodule | ❌ 一样被拒 |
+| **applet** | **`appletRequestLaunchApplication(tid, NULL)`** | **`0x0`，游戏真的起来了** | ✅ **可用** |
+| applet | `appletSaveCurrentScreenshot()` | `0x0` 但系统弹「无法截屏」且相册没落盘 | ❌ 假成功 |
+
+`pmshellLaunchProgram` 只服务 qlaunch 这条链路，跟「谁在调用」关系不大；真正被系统接受的是
+`appletRequestLaunchApplication`——这也是 libnx 文档里写明「AppletType_LibraryApplet 在 5.0.0+ 可用」的那条。
+
+**所以架构是「sysmodule + applet 伴生」双层：**
+
+- sysmodule（`010000000000bda2`，常驻）：装机、文件、状态、保活、素材搬运、`RUN/PWR/APP DEL` 这些
+- applet 伴生 `tseed-bridge`（`/switch/tseed-bridge.nro`，相册 hbmenu 里跑）：唯一能「启动某个游戏」的角色
+- 两者不直接通信，用一个文件队列：`sdmc:/switch/agent/queue.txt`，每行 `16进制TitleID 名字`
+- bridge 每 0.5 s 读队列，读到就把该行消费掉、请求系统启动该游戏；同时每 2 s 写心跳
+  `sdmc:/switch/agent/bridge.beat`（`tick 已启动次数`），Web 端看心跳数字变不变就知道它还在不在前台
+
+Web 侧对应 `/api/launch`：
+
+- `GET  /api/launch?ip=` → `{queue:[...], bridge:{alive,tick,launched,reason}}`
+- `POST /api/launch {ip,tid,name,action:"now"|"append"|"clear"}` → 写队列
+- 控制台「已安装应用」每行加了「▶ 启动 / +队列」，顶部有「检查驾驶舱」
+
+**无人值守的真实边界（写清楚，别自欺）：**
+
+| 环节 | 能不能全自动 | 原因 |
+| --- | --- | --- |
+| 装机/卸载/传文件/删改 SD/NAND | ✅ | sysmodule，已验 |
+| 重启设备、看电量与剩余空间 | ✅ | sysmodule，已验 |
+| 重启后不睡眠掉网 | ✅ | `awake.flag` 开机自愈，日志实证 |
+| 锁屏 → 桌面那一下 | ❌ 要人按 3 下 A | 那是系统选择用户界面，在 sysmodule 之前 |
+| 启动某个游戏 | ✅（条件：bridge 在前台） | `appletRequestLaunchApplication` |
+| 游戏运行中由 Web 切下一个游戏/截图/录屏 | ❌ | applet 与 application 互斥，游戏一起来 bridge 就被系统关掉；系统截图接口只给 qlaunch |
+| 把相册里的截图/录像收回来 + 合成成片 | ✅ | `/api/asset/pull` + `asset_compose_mix` |
+
+也就是说：**「素材采集」这一步只能靠手柄上的截图/录制键（这本来也是创作动作）**，其余全链路都能坐在电脑前点完。

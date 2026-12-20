@@ -253,6 +253,60 @@ def dev_del(ip, path, timeout=30):
     return (talk(ip, "DEL %s" % path, timeout=timeout) or "").strip()
 
 
+# ---------------------------------------------------------------- 启动游戏（v28 applet 伴生）
+# 纯 sysmodule 没有 applet 上下文，pmshellLaunchProgram 在真机上恒失败；能启动游戏的只有
+# applet 侧的 tseed-bridge（appletRequestLaunchApplication 实测 rc=0x0）。这里只负责写队列文件。
+QUEUE_PATH = "/switch/agent/queue.txt"
+BEAT_PATH = "/switch/agent/bridge.beat"
+
+
+def dev_write_text(ip, path, text, timeout=30):
+    import io
+    b = text.encode("utf-8") if isinstance(text, str) else text
+    if not b:
+        b = b"#\n"  # 设备端 PUT 不接受 0 字节，用注释行表示空
+    return dev_put(ip, path, io.BytesIO(b), len(b), timeout)
+
+
+def dev_read_text(ip, path, timeout=20):
+    raw = talk(ip, "GET %s" % path, timeout=timeout) or ""
+    if not raw.startswith("OK"):
+        return ""
+    nl = raw.find("\n")
+    return raw[nl + 1:] if nl >= 0 else ""
+
+
+def launch_queue(ip):
+    """读出待启动队列（每行 16 进制 TitleID + 名字）。"""
+    out = []
+    for line in dev_read_text(ip, QUEUE_PATH).splitlines():
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        parts = t.split(None, 1)
+        out.append({"tid": parts[0].upper(), "name": parts[1] if len(parts) > 1 else ""})
+    return out
+
+
+def bridge_status(ip):
+    """tseed-bridge 是否在前台：心跳计数在 1.2 s 内变过就算活着。"""
+    def beat():
+        txt = dev_read_text(ip, BEAT_PATH, timeout=10).strip()
+        p = txt.split()
+        try:
+            return int(p[0]), (int(p[1]) if len(p) > 1 else 0)
+        except (IndexError, ValueError):
+            return None, 0
+    t1, n1 = beat()
+    if t1 is None:
+        return {"alive": False, "tick": None, "launched": 0, "reason": "没有心跳（bridge 没跑过）"}
+    time.sleep(1.2)
+    t2, n2 = beat()
+    alive = t2 is not None and t2 != t1
+    return {"alive": alive, "tick": t2, "launched": n2 or n1,
+            "reason": "" if alive else "心跳停了（bridge 不在前台，可能在游戏里或已退出）"}
+
+
 # ---------------------------------------------------------------- 游戏库
 
 
@@ -834,6 +888,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(dev_power(ip))
             return
 
+        if p.path == "/api/launch":
+            q = parse_qs(p.query)
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                self._json({"error": "缺少 ip"}, 400)
+                return
+            self._json({"queue": launch_queue(ip), "bridge": bridge_status(ip)})
+            return
+
         if p.path == "/api/assets":
             self._json(asset_groups())
             return
@@ -1117,6 +1180,33 @@ class Handler(BaseHTTPRequestHandler):
             JOB["size"] = size
             threading.Thread(target=run_job, args=(JOB,), daemon=True).start()
             self._json({"ok": True, "id": JOB["id"]})
+            return
+
+        if p.path == "/api/launch":
+            ip = (body.get("ip") or "").strip()
+            tid = (body.get("tid") or "").strip().upper()
+            name = (body.get("name") or "").strip().replace("\n", " ")
+            action = (body.get("action") or "now").strip()
+            if not ip:
+                self._json({"error": "需要 ip"}, 400)
+                return
+            if action == "clear":
+                ok, msg = dev_write_text(ip, QUEUE_PATH, "#\n")
+                log("[%s] 清空启动队列：%s" % (ip, msg))
+                self._json({"ok": ok, "msg": msg, "queue": launch_queue(ip)})
+                return
+            if not re.match(r"^[0-9A-F]{16}$", tid):
+                self._json({"error": "TitleID 应是 16 位十六进制"}, 400)
+                return
+            line = "%s %s\n" % (tid, name or tid)
+            if action == "append":
+                cur = launch_queue(ip)
+                text = "".join("%s %s\n" % (x["tid"], x["name"]) for x in cur) + line
+            else:
+                text = line
+            ok, msg = dev_write_text(ip, QUEUE_PATH, text)
+            log("[%s] 排队启动 %s（%s）：%s" % (ip, tid, action, msg))
+            self._json({"ok": ok, "msg": msg, "queue": launch_queue(ip)})
             return
 
         if p.path == "/api/app/uninstall":

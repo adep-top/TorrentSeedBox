@@ -185,3 +185,18 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 现在 `dev_album()` 按 `["/emuMMC/SD00/Nintendo/Album", "/Nintendo/Album"]` 顺序探测，
 第一个有子目录的就用它，返回体里的 `root` 就是实际使用的路径。取素材全程走网络，
 `POST /api/asset/pull` 拉 11 个文件（4.0 MB）实测 2.2 s，不需要 USB「管理相册」。
+
+## 启动游戏（v28，applet 伴生）
+
+sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），真正能开的是相册里跑着的
+`tseed-bridge`。控制台只负责写队列文件，不直接调任何启动接口。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/launch?ip=` | 返回 `{queue:[{tid,name}], bridge:{alive,tick,launched,reason}}`；`alive` 靠 `bridge.beat` 心跳 1.2 s 内是否变化判断 |
+| `POST /api/launch {ip,tid,name,action}` | `action=now` 覆盖队列（立刻开这款）、`append` 追加到队尾、`clear` 清空 |
+
+界面：「已安装应用」每行有「▶ 启动 / +队列」，上方「检查驾驶舱」显示 bridge 是否在前台、已启动几次、队列内容。
+
+前提：Switch 上先从相册打开 `tseed-bridge` 并停在前台；游戏一起来 bridge 会被系统关闭，
+退出游戏回桌面后需要再点一次它的图标（这是 applet 与 application 互斥导致的，见 `docs/15`）。

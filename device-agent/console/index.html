@@ -144,8 +144,11 @@
     <div class="row" style="margin-bottom:10px">
       <select id="appDev" style="max-width:180px"></select>
       <button onclick="loadApps(true)">读取应用列表</button>
+      <button class="ghost" onclick="refreshLaunch()">检查驾驶舱</button>
+      <button class="ghost" onclick="clearQueue()">清空启动队列</button>
       <span class="muted" id="appInfo">设备上装了什么，这里能看能卸</span>
     </div>
+    <div class="muted" id="launchInfo" style="margin-bottom:8px">驾驶舱：未检查。点「▶ 启动」= 让 Switch 现在开这款游戏（需要它在相册里开着 tseed-bridge）</div>
     <table>
       <thead><tr><th>名称</th><th>TitleID</th><th>本体</th><th>更新</th><th>DLC</th><th>位置</th><th></th></tr></thead>
       <tbody id="appList"><tr><td colspan="7" class="empty">选一台在线设备后点「读取应用列表」</td></tr></tbody>
@@ -544,8 +547,43 @@ async function loadApps(hit) {
       <td>${a.patch === null ? '-' : 'v' + a.patch}</td>
       <td>${a.dlc || '-'}</td>
       <td class="muted">${esc(a.storage)}</td>
-      <td><button class="ghost" onclick="uninstall('${a.tid}','${esc(a.name || a.tid)}')">卸载</button></td>
+      <td style="white-space:nowrap"><button onclick="launchGame('${a.tid}','${esc(a.name || a.tid)}','now')">▶ 启动</button><button class="ghost" onclick="launchGame('${a.tid}','${esc(a.name || a.tid)}','append')">+队列</button><button class="ghost" onclick="uninstall('${a.tid}','${esc(a.name || a.tid)}')">卸载</button></td>
     </tr>`).join('') : '<tr><td colspan="7" class="empty">设备上没有非系统应用</td></tr>';
+}
+
+// ---------------------------------------------------------------- 启动游戏（v28 applet 伴生）
+async function refreshLaunch(quiet) {
+  const ip = appIp();
+  const box = $('#launchInfo');
+  if (!ip) { box.textContent = '驾驶舱：先在上面选一台设备'; return null; }
+  const d = await api(`/api/launch?ip=${encodeURIComponent(ip)}`, null, 30000);
+  if (d.error) { box.textContent = '驾驶舱：' + d.error; return null; }
+  const b = d.bridge || {};
+  const q = d.queue || [];
+  const st = b.alive ? '🟢 在线（在前台待命）' : '⚪ 不在前台';
+  const qs = q.length ? q.map(x => (x.name || x.tid)).join(' → ') : '空';
+  box.textContent = `驾驶舱：${st}　已启动 ${b.launched || 0} 次　队列：${qs}` + (b.reason ? `　（${b.reason}）` : '');
+  return d;
+}
+
+async function launchGame(tid, name, mode) {
+  const ip = appIp();
+  if (!ip) return;
+  const r = await api('/api/launch', { ip, tid, name, action: mode }, 30000);
+  if (r.error) { alert(r.error); return; }
+  if (mode === 'now' && r.ok) {
+    $('#launchInfo').textContent = `已下指令：启动「${name}」…（Switch 上是 tseed-bridge 前台就会立刻开）`;
+    setTimeout(() => refreshLaunch(true), 4000);
+  } else {
+    refreshLaunch(true);
+  }
+}
+
+async function clearQueue() {
+  const ip = appIp();
+  if (!ip) return;
+  await api('/api/launch', { ip, action: 'clear' }, 30000);
+  refreshLaunch(true);
 }
 
 async function uninstall(tid, name) {
