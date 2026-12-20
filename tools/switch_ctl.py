@@ -114,23 +114,42 @@ def wait_version(token, deadline=90):
     return None
 
 
+def retry(fn, n=3, delay=3):
+    last = None
+    for i in range(n):
+        try:
+            return fn()
+        except OSError as e:
+            last = e
+            time.sleep(delay)
+    raise last
+
+
 def deploy(local, restart=True):
+    """暂存 → 校验 → CPY 到 contents → 校验 → 重启。
+
+    只做 CPY 而不是直接覆盖运行中的 exefs.nsp：CPY 失败时现场文件保持不变，
+    模块不会因为半个文件而彻底起不来。
+    """
     data = open(local, "rb").read()
     want = hashlib.sha1(data).hexdigest()
     print("本地 : %d B  sha1 %s" % (len(data), want))
     stage = "/switch/agent/%s" % os.path.basename(local)
-    print("上传 :", put(stage, data).decode(errors="replace").strip())
-    back, hdr = get(stage)
+
+    print("上传 :", retry(lambda: put(stage, data, 120)).decode(errors="replace").strip())
+    back, hdr = retry(lambda: get(stage, 120))
     if not back or hashlib.sha1(back).hexdigest() != want:
-        print("暂存校验失败，中止")
+        print("暂存校验失败，中止（现场未改动）")
         return False
     print("暂存校验 OK")
-    print("安装 :", put(CONTENT_DIR + "/exefs.nsp", data).decode(errors="replace").strip())
-    back, hdr = get(CONTENT_DIR + "/exefs.nsp")
+
+    print("安装 :", retry(lambda: raw("CPY %s %s/exefs.nsp" % (stage, CONTENT_DIR), 180)).decode(errors="replace").strip())
+    back, hdr = retry(lambda: get(CONTENT_DIR + "/exefs.nsp", 120))
     if not back or hashlib.sha1(back).hexdigest() != want:
         print("安装校验失败，未重启（旧版仍在运行）")
         return False
     print("安装校验 OK")
+
     if restart:
         print("重启 :", raw("REBOOT", 10).decode(errors="replace").strip())
     return True
@@ -169,7 +188,7 @@ def main():
     elif a.cmd == "deploy":
         ok = deploy(a.args[0])
         if ok:
-            p = wait_version("v", 120)
+            p = wait_version(os.environ.get("TSEED_WANT", "PONG"), 150)
             print("回来后 :", p or "未在 120s 内上线，请检查")
         return 0 if ok else 1
     else:
