@@ -39,7 +39,8 @@
             </template>
             <div class="repo-tip">
               <strong>喜欢就点个 Star ⭐</strong>
-              <span v-if="repoStarsText">现在 {{ repoStarsText }} 个 Star。</span>
+              <span v-if="repoStars === 0">还没有人点 Star，欢迎你来做第一个。</span>
+              <span v-else-if="repoStarsText">已有 {{ repoStarsText }} 个 Star。</span>
               <span>如果云驿柯站帮到了你，去 GitHub 点一下 Star，给作者一点继续维护的动力。</span>
             </div>
           </n-tooltip>
