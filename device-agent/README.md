@@ -1,0 +1,60 @@
+# TorrentSeedBox 设备端 Agent
+
+Switch 上跑的无 UI 安装器：把下发的 NSP 装进系统，出现在主页。
+
+## 为什么基于 TorrentShopNX
+
+安装链路上真正难的部分（placeholder → 写数据 → `ncmContentStorageRegister` →
+写并提交 content meta → `nsPushApplicationRecord`）在
+[TorrentShopNX](https://github.com/Langegen/TorrentShopNX) 里已经跑通并适配过本固件。
+这里只复用它的安装核心，不链接 borealis UI，改成可被远程驱动的 headless 形态。
+
+复用的编译单元（见 `Makefile` 的 `TSNX_CPP`）：
+
+- `installer/hybrid_nsp_installer.*` — 双线程流水线（采集 → 环形缓冲 → 写入 → 收尾注册）
+- `installer/ncm_installer.*` — placeholder / register / meta db
+- `installer/cnmt_parser.*`、`nsp_header.*`、`xci_header.*`、`ncz_parser.*`
+- `installer/ticket_installer.*`（票据 → ES）、`ns_ext.*`（ns 应用记录）
+- `datasource/file_data_source.*`（本地文件源；HTTP 源是下一步）
+- `buffer/ring_buffer.*`、`utils/log.*`、`utils/nacp_text.*`、`engine/engine_log.c`
+
+上游 `hybrid_nsp_installer.cpp` 直接 `#include <borealis.hpp>`。我们的改造写在
+`tools/patch_tsnx.py`，只有两处：摘掉 UI 头、把 ModKit 提示弹窗换成一行日志。
+其余源码原样编译，方便跟上游同步（`git pull` 后重跑 make 即可）。
+
+## 构建
+
+需要 devkitPro（devkitA64 + libnx），并准备好 TorrentShopNX 源码：
+
+```bash
+export DEVKITPRO=/opt/devkitpro
+make TSNX_ROOT=/path/to/TorrentShopNX
+```
+
+产物 `tseed-agent.nro`。除 TorrentShopNX 源码外还要两样：
+
+- 它的 `include/`（`switch_posix_compat.h`）
+- `_external/borealis/library/include`（只为了 `nlohmann/json.hpp`，编译期头文件，不链接 borealis）
+
+`source/tsnx_stubs.cpp` 补了上游放在 `main.cpp` / `switch_utils.cpp` 里的几个符号
+（`g_appExiting`、`g_switch_service_mutex`、`backgroundBoostBegin/End`、`getConsoleSdkVersion`）。
+其中 boost 顺带做"安装期间禁自动休眠"，长任务不会中途被系统挂起。
+
+## 运行
+
+1. 把 `.nsp` 放进 `sdmc:/switch/agent/`（有多个时用配置指定）
+2. 相册 → hbmenu/sphaira → `switch/agent/tseed-agent.nro`
+3. 结果看 `sdmc:/switch/agent/result.txt` 与 `log.txt`
+
+配置 `sdmc:/switch/agent/config.ini`：
+
+```ini
+nsp=sdmc:/switch/agent/test.nsp   ; 留空则自动用该目录下第一个 .nsp
+storage=sd                        ; sd | nand
+```
+
+## 已知限制
+
+- 只支持文件源；HTTP 边下边装（`RemoteDataSource` + switch-curl）是下一步。
+- 退出用 `_exit(0)` + 系统默认 exit-to-home，不经 hbmenu 回收链。
+- `result.txt` 只有结论，过程在 `log.txt`。
