@@ -74,6 +74,24 @@ static void writeResult(const std::string& line) {
     std::fclose(rf);
 }
 
+// 不退出，原地驻留。
+//
+// 为什么：这个 nro 由 hbl 加载（相册 → sphaira → nro）。实测任何 nro 从这里
+// 返回都会把 hbloader 自己带崩（sdmc:/atmosphere/crash_reports 里
+// Process Name: hbloader、Data Abort、Fault Address 0，连 139 KB 的空壳 nro
+// 也一样），用户侧看到的就是大气层蓝屏 + 必须重启。
+// 所以跑完就停在这儿：用户按 Home 回主页，需要时从主页把本程序关掉，
+// 这条路径不经过 hbl 的返回逻辑。
+static void parkForever() {
+    util::logLine("agent: parked (press HOME to leave, close from home menu)");
+    std::printf("\n按 HOME 回主页，再从主页菜单关闭本程序。\n");
+    std::printf("不要等它自己退出——hbl 的返回路径会蓝屏。\n");
+    for (;;) {
+        consoleUpdate(NULL);
+        svcSleepThread(250000000ULL);
+    }
+}
+
 // 没写 nsp= 时，自动在 sdmc:/switch/agent/ 下找第一个 .nsp，
 // 省掉“上卡还要手改配置”这一步。
 static std::string findFirstNsp(const char* dir, std::string& err) {
@@ -93,8 +111,7 @@ static std::string findFirstNsp(const char* dir, std::string& err) {
 }
 
 int main(int argc, char** argv) {
-    // 退出走系统默认的 exit-to-home（不链式回 hbmenu），且末尾用 _exit(0)，
-    // 绕开 C++ 全局析构与 atexit——这两点是嵌套启动时出栈崩溃的常见来源。
+    // 结束后不退出，见 parkForever() 的说明。
 
     consoleInit(NULL);
     util::logInit();
@@ -121,7 +138,7 @@ int main(int argc, char** argv) {
         util::logLine("agent: no nsp configured");
         writeResult("result=no_config");
         util::logClose();
-        _exit(0);
+        parkForever();
     }
 
     datasource::FileDataSource src(nsp);
@@ -130,7 +147,7 @@ int main(int argc, char** argv) {
         util::logLine("agent: open source failed: " + nsp);
         writeResult("result=open_source_failed");
         util::logClose();
-        _exit(0);
+        parkForever();
     }
 
     const uint64_t total = src.totalSize();
@@ -162,7 +179,7 @@ int main(int argc, char** argv) {
         writeResult("result=start_failed error=" + inst.errorMessage());
         src.close();
         util::logClose();
-        _exit(0);
+        parkForever();
     }
 
     installer::InstallState last = installer::InstallState::Idle;
@@ -197,10 +214,6 @@ int main(int argc, char** argv) {
     fsdevCommitDevice("sdmc");
     util::logClose();
 
-    std::printf("\n8 秒后自动退出（结果见 result.txt）\n");
-    for (int i = 0; i < 8; i++) {
-        consoleUpdate(NULL);
-        svcSleepThread(1000000000ULL);
-    }
-    _exit(0);
+    std::printf("\n完成，结果见 result.txt\n");
+    parkForever();
 }
