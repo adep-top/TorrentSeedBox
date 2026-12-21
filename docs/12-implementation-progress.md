@@ -548,3 +548,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **部署**：`docker-compose.yml` 增加 `TSB_DEVICE_ASSETS_DIR=/app/device-assets` 与 `./device-agent/dist:/app/device-assets:ro`；README / service/README / docs/05 / docs/06 / docs/15 §13 同步回填。
 - **验证**：`pytest` 全量通过（`test_devices.py` 新增 10 例，`test_db.py` 迁移断言补 011）；`ruff` 新改文件 All checks passed；`bun run build` 成功；`node e2e/readonly-audit.mjs` 通过；假 SD 卡实测 `install_sdcard.py` 部署含 `remote.conf` 的部署包并通过哈希校验。
 - **未做**：S2 设备端 `remote.conf` + 轮询/心跳线程、S3 前台应用探测（需真机）；生产镜像未重建发布。
+
+### 设备接入 S1 生产部署（r44 / rev 100，2026-12-22）
+
+- **源码与构建**：提交 `268ac0b` 推送 origin main；`python3 tools/package_service_tar.py -o /tmp/tsb-service-r44.tar` 生成 1,413,120 B 构建上下文 tar（66 个 service 文件 + 5 个 `device-assets/`：`tseed-sysmodule.nsp`、`tseed-bridge.nro`、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json`）；Hub build `ff4e22fb-704c-4d83-b7c5-fceb7c001c26` 构建 `adep/torrentseedbox:r44`（`sha256:3a4f2d4f0cb8bc5cd938e52e17405bae95172c73e32ea1b4eb811ed0c5308471`），构建日志确认 `COPY device-assets ./device-assets` 与 `TSB_DEVICE_ASSETS_DIR=/app/device-assets`。
+- **部署**：`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r44 --wait` → Release rev 100，`running`。
+- **生产验证**：`https://box.adep.top/healthz` → `build.ref=r44, commit=268ac0b`；`/games` bundle `assets/index-Dp_kqSyc.js`（与本地构建一致，含「添加 Switch 设备」「接入教程」「下载 sysmodule」「重置 Token」「已连接」「游戏中」文案）；只读账号 `ops@jajabjbj.top`（Bearer 会话）`/api/me` 200 readonly、`GET /api/devices` 200 `{"items":[]}`、`GET /api/device-assets` 403 `TSB_FORBIDDEN_READONLY`（新端点已上线且 admin 门禁生效）。管理员账号的添加设备/下载部署包页面实测需管理员浏览器登录态抽查（本机无管理员凭据）。
+- **部署补齐**：Dockerfile 内置 `device-assets` 并设置 `TSB_DEVICE_ASSETS_DIR=/app/device-assets`，线上无需额外挂载宿主 `device-agent/dist` 即可下载设备端文件（挂载 `./device-agent/dist:/app/device-assets:ro` 仅用于本地 compose 覆盖）。
