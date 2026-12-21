@@ -380,7 +380,7 @@ Web 侧对应 `/api/launch`：
 
 | `type` | 说明 | 现状 |
 | --- | --- | --- |
-| `exit_app` | 关闭当前应用 | **API 层结论（2026-12-21）**：`pmdmnt` 服务无终止进程接口（只能 `GetApplicationProcessId` 读 pid）；终止前台应用只能走 `pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)` / `pmshellTerminateProgram(tid)`。§9 已真机证实 sysmodule 上下文 `pmshellLaunchProgram` 18 组全拒（`0xac000a08` 等），同一 pmshell 权限墙大概率同样拒终止；`pgl` 未验证。场景里默认不依赖本动作，失败降级为「提示用户按 HOME」，不计入硬阻塞。**v28 `APP EXIT` 探针已容器编译并暂存真机 `/switch/agent/v28-exit-probe.nsp`**（202,971 B，sha1 `47ff52eb…`），待授权重启部署后读真机 init/term rc；台账见 13 D17 |
+| `exit_app` | 关闭当前应用 | **API 层结论（2026-12-21）**：`pmdmnt` 服务无终止进程接口（只能 `GetApplicationProcessId` 读 pid）；终止前台应用只能走 `pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)` / `pmshellTerminateProgram(tid)`。§9 已真机证实 sysmodule 上下文 `pmshellLaunchProgram` 18 组全拒（`0xac000a08` 等），同一 pmshell 权限墙大概率同样拒终止；`pgl` 未验证。场景里默认不依赖本动作，失败降级为「提示用户按 HOME」，不计入硬阻塞。**v28 `APP EXIT` 探针已部署上线**（`PONG v28`，boot=`57d8`）：桌面态实测 `pgl_init=0x0`、`psh_init=0x0`（双路径服务在 sysmodule init 成功，未被白名单挡在 init 层），pid=0 未触发 terminate；term 路径仍需前台游戏 pid 实测（远程无法拉起应用，见 13 D17）。台账见 13 D17 |
 
 **明确不做（不进白名单）：**
 
@@ -462,7 +462,7 @@ Web 侧对应 `/api/launch`：
 | P8-a | 场景定义持久化 `scenes.json` + 后端白名单校验；前端编辑器（步骤列表、动作参数表单、`on_error` 选择） | ✅ 已落地（2026-12-21，console 离线自测）：能新建/保存/编辑一条场景，非法动作类型、非法 TitleID、缺必填参数被 400 拒绝；`scenes.json` 与 `devices.json` 同口径 gitignore |
 | P8-b | 场景执行器：复用 job 队列顺序跑 `launch`/`wait`/`pull_album`/`compose`/`note`，步骤状态与事件流回写 | ✅ 已落地：后台线程按序执行，步骤 `pending→running→done/skip/fail`，开始/结束/失败写事件流；`abort` 中止后续、`continue` 失败步标 `skip`；无真机时步骤返回明确错误、线程不崩 |
 | P8-c | `manifest.json` 骨架写入 + 合成后回填 `output`；素材组详情接口暴露 manifest；前端只读展示 | ✅ 已落地：`pull_album` 写骨架、`compose` 回填 `output`；`GET /api/assets/<group>/manifest` 只读暴露；素材库行可查看 manifest；视频时长读不到留 `null` |
-| P8-d（部分后置） | ① 录屏方案（系统采集主路线，不做主动 REC 协议）；② `exit_app` 真机探针复测 | ① ✅ 2026-12-21 真机取证：emuMMC Album 系统录屏经网络 GET 直读字节完整（见 §10「录屏素材实测」）；② 探针已加并容器编译暂存（v28 `APP EXIT`，pgl/pmshell 两路径回传 init/pid/term rc，见 13 D17）；待授权重启部署：桌面先读 init rc，bridge 前台拉起游戏拿非 0 pid 后再读 term rc；当前 bridge 不在前台、重启属高危不自动触发 |
+| P8-d（部分后置） | ① 录屏方案（系统采集主路线，不做主动 REC 协议）；② `exit_app` 真机探针复测 | ① ✅ 2026-12-21 真机取证：emuMMC Album 系统录屏经网络 GET 直读字节完整（见 §10「录屏素材实测」）；② 探针已部署上线（v28 `APP EXIT`，pgl/pmshell 两路径回传 init/pid/term rc，见 13 D17）；桌面态 init 双路径 rc=0 已实证，term 待前台游戏拿非 0 pid 后再读 term rc（远程无法拉起应用，需用户配合） |
 
 ### 11.8 与现有文档的关系
 
