@@ -30,11 +30,15 @@ Switch 上跑的无 UI 安装器：把下发的 NSP 装进系统，出现在主�
 需要 devkitPro（devkitA64 + libnx），并准备好 TorrentShopNX 源码：
 
 ```bash
+# 上游源码树放在与本仓库同级的 works/ 目录（对齐 build_in_docker.sh 的 TSNX_ROOT 默认值）
+#   本仓库：<works>/TorrentSeedBox/device-agent
+#   上游：  <works>/TorrentShopNX/
+git clone https://github.com/Langegen/TorrentShopNX ../works/TorrentShopNX
 export DEVKITPRO=/opt/devkitpro
 make TSNX_ROOT=/path/to/TorrentShopNX
 ```
 
-产物 `tseed-agent.nro`。除 TorrentShopNX 源码外还要两样：
+产物 `tseed-agent.nro`。除 TorrentShopNX 源码外还要两样（随上游仓库就位，非 submodule，无需单独初始化）：
 
 - 它的 `include/`（`switch_posix_compat.h`）
 - `_external/borealis/library/include`（只为了 `nlohmann/json.hpp`，编译期头文件，不链接 borealis）
