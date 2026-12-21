@@ -8,8 +8,8 @@
 #   bash tools/package_device_assets.sh
 #
 # 可通过环境变量覆盖默认源产物（发新版、换产物时改这里）：
-#   SYS_SRC=device-agent/sysmodule/sym-v26.nsp \
-#   BRIDGE_SRC=device-agent/bridge/tseed-bridge-v2.nro \
+#   SYS_SRC=device-agent/sysmodule/tseed-sys.nsp \
+#   BRIDGE_SRC=device-agent/bridge/tseed-bridge.nro \
 #     bash tools/package_device_assets.sh
 #
 # 输出（device-agent/dist/）：
@@ -24,12 +24,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-SYS_SRC="${SYS_SRC:-device-agent/sysmodule/sym-v26.nsp}"
-BRIDGE_SRC="${BRIDGE_SRC:-device-agent/bridge/tseed-bridge-v2.nro}"
+SYS_SRC="${SYS_SRC:-device-agent/sysmodule/tseed-sys.nsp}"
+BRIDGE_SRC="${BRIDGE_SRC:-device-agent/bridge/tseed-bridge.nro}"
 DIST="device-agent/dist"
 
 # 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）
-SYS_VERSION="v26"
+SYS_VERSION="v27"
 BRIDGE_VERSION="v2"
 
 fail() { echo "package_device_assets: $*" >&2; exit 1; }
