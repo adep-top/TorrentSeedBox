@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v36**（2026-12-22，D1 文件上传/下载传输；代码 + 容器构建通过，真机验收阻塞，见文末 v36 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v37**（2026-12-22，D2 应用管理增强：`APP EXIT` 状态收敛；代码 + 容器构建通过，真机验收阻塞，见文末 v37 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -285,3 +285,14 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **版本串**：心跳 `firmware`、四处 User-Agent、`PONG`、boot log 由 v35 升至 v36；`PING` 返回 `PONG v36 ...`。
 - **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 525,505 B，sha256 `0bb70217d15c6168cc9fc34d356f807b69c31e4048ca854e6918bc1af7ea671f`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v36`）同步。
 - **阻塞证据**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v36 未部署，上传/下载 I/O、小文件与 ≥100 MB 大文件 SHA-256 对账、取消/断网重试均未真机跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v36` 与心跳 `firmware=v36`，再跑传输闭环并把大小/哈希/耗时回填 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。
+
+## v37：`APP EXIT` 退出状态收敛（D2，2026-12-22，**未真机验收**）
+
+- **状态分类**：`APP EXIT` 回传首行 `APP EXIT status=<状态> rc=0x<错误码> pgl_init=… pgl_pid=… pgl_term=…`，随后一行 pmshell 明细 + `APP EXIT END`。状态枚举：
+  - `no_foreground`：pgl 与 pmshell 都取不到前台 pid（桌面/无前台应用），未执行终止；
+  - `exited`：至少一条路径 `terminate` 返回 0，进程已被终止（强杀，非干净退出）；
+  - `failed`：取到 pid 但 `terminate` 返回非 0，`rc=` 带明确错误码（优先 pgl 错误码）。
+- **已知行为（保留说明）**：`pglTerminateProcess` 为直接终止进程，系统可能弹「软件已关闭」错误框，需按 OK 后回桌面；`pmshell` 在 sysmodule 上下文通常取不到 application pid，不可用（真机结论见 `docs/15` §11.3 / §13.11）。
+- **版本串**：心跳 `firmware`、四处 User-Agent、`PONG`、boot log 由 v36 升至 v37；`PING` 返回 `PONG v37 ...`。
+- **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 525,572 B，sha256 `cdaad6cc2eda6c3743bde5ae3935ae0663b9510186bed616b969bc85f7cbb316`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v37`）同步。
+- **阻塞证据**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v37 未部署，`no_foreground / exited / failed` 三态与错误码、退出后回桌面链路均未真机跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v37` 与心跳 `firmware=v37`，再在前台游戏上执行退出并把状态/错误码回填 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。

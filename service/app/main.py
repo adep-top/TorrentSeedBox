@@ -1388,6 +1388,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_history(device_id: str, request: Request) -> dict[str, Any]:
         return {"items": request.app.state.devices.device_tasks(device_id)}
 
+    @app.get("/api/devices/{device_id}/apps")
+    def api_device_apps(device_id: str, request: Request) -> dict[str, Any]:
+        return request.app.state.devices.device_apps(device_id)
+
     @app.post("/api/devices/{device_id}/dispatch", status_code=201)
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:
         payload = await _json_body(request)

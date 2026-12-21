@@ -9,6 +9,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.db import connect
 from app.engine import FakeTorrentEngine
 from app.main import create_app
 from tests.conftest import sign_headers
@@ -808,3 +809,109 @@ def test_transfer_device_auth_required(client: TestClient) -> None:
     assert no_token.status_code == 401
     bad = client.get("/api/devices/me/transfers", headers={"X-Device-Token": "wrong"})
     assert bad.status_code == 401
+
+
+# —— D2：应用管理增强（目录关联 / 退出当前游戏） ——
+
+
+def test_app_exit_requires_confirmation_and_translates(client: TestClient) -> None:
+    _register(client, "switch-exit")
+    path = "/api/devices/switch-exit/dispatch"
+
+    r = client.post(path, json={"action": "app_exit"}, headers=_signed("POST", path))
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    r_ok = client.post(
+        path, json={"action": "app_exit", "confirmed": True}, headers=_signed("POST", path)
+    )
+    assert r_ok.status_code == 201, r_ok.text
+    assert r_ok.json()["task"]["command"] == "APP EXIT"
+
+
+def test_device_apps_associates_catalog_and_marks_unmatched(
+    client: TestClient, settings: Settings
+) -> None:
+    reg = _register(client, "switch-apps")
+    token = reg["token"]
+
+    # 目录库种子：一条命中 TitleID，一条未收录
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO catalog_sources (name, type, url, created_at, updated_at)"
+            " VALUES ('seed', 'json_url', 'https://box.adep.top/s/seed', 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO games (topic_id, exported_topic_id, source_id, title, title_clean,"
+            " size_bytes, cover, magnet, title_id, raw_json, first_seen_at, updated_at)"
+            " VALUES (?, ?, 1, ?, ?, ?, ?, '', ?, ?, 1, 1)",
+            (
+                "t-pico",
+                "e-pico",
+                "PICO PARK",
+                "PICO PARK",
+                2_400_000,
+                "covers/pico.jpg",
+                "01004ea00df70000",
+                '{"version":"1.0.0"}',
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    list_path = "/api/devices/switch-apps/dispatch"
+    dispatched = client.post(
+        list_path, json={"action": "app_list"}, headers=_signed("POST", list_path)
+    )
+    assert dispatched.status_code == 201, dispatched.text
+    task_id = dispatched.json()["task"]["id"]
+    msg = (
+        "A 01004EA00DF70000 v=65536 st=sd type=80\n"
+        "A 010081a00ee62000 v=1507328 st=nand type=82\n"
+        "END\n"
+    )
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={"state": "done", "result_code": 0, "result_msg": msg},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+
+    apps_path = "/api/devices/switch-apps/apps"
+    resp = client.get(apps_path, headers=_signed("GET", apps_path))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    items = data["items"]
+    assert len(items) == 2
+
+    matched = next(item for item in items if item["title_id"] == "01004ea00df70000")
+    assert matched["matched"] is True
+    assert matched["name"] == "PICO PARK"
+    assert matched["cover"] == "covers/pico.jpg"
+    assert matched["size_bytes"] == 2_400_000
+    assert matched["catalog_version"] == "1.0.0"
+    assert matched["storage"] == "sd"
+    assert matched["type_label"] == "本体应用"
+
+    unmatched = next(item for item in items if item["title_id"] == "010081a00ee62000")
+    assert unmatched["matched"] is False
+    assert unmatched["name"] == ""
+    assert unmatched["cover"] == ""
+    assert unmatched["size_bytes"] is None
+    assert unmatched["type_label"] == "追加内容 / DLC"
+
+    # 只读账号可读取应用列表（读操作不拦）
+    guest = sign_headers(method="GET", path=apps_path, email="guest@example.com")
+    guest_resp = client.get(apps_path, headers=guest)
+    assert guest_resp.status_code == 200
+    assert len(guest_resp.json()["items"]) == 2
+
+
+def test_device_apps_unknown_device_404(client: TestClient) -> None:
+    resp = client.get(
+        "/api/devices/nobody/apps", headers=_signed("GET", "/api/devices/nobody/apps")
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "TSB_DEVICE_NOT_FOUND"

@@ -197,11 +197,27 @@
           </span>
         </div>
         <div class="rc-toolbar-actions">
+          <n-button
+            v-if="canWrite"
+            size="small"
+            type="warning"
+            secondary
+            :loading="appExitBusy"
+            :disabled="!online"
+            @click="confirmExitApp"
+          >
+            退出当前游戏
+          </n-button>
           <n-button size="small" secondary :loading="appsLoading" @click="loadApps(true)">刷新列表</n-button>
         </div>
       </div>
 
       <div v-if="appsError" class="rc-alert warn">{{ appsError }}</div>
+
+      <div v-if="appsActionResult" class="rc-alert" :class="appsActionResult.type">
+        <strong>{{ appsActionResult.title }}</strong>
+        <pre v-if="appsActionResult.msg" class="apps-action-msg">{{ appsActionResult.msg }}</pre>
+      </div>
 
       <div class="apps-summary">
         <div class="apps-stat">
@@ -251,26 +267,40 @@
       </div>
 
       <div v-else class="app-list">
-        <div v-for="app in filteredApps" :key="app.tid" class="app-row">
-          <div class="app-glyph" :class="app.storage">{{ app.typeShort }}</div>
+        <div v-for="app in filteredApps" :key="app.title_id" class="app-row">
+          <div class="app-cover" :class="app.storage">
+            <img
+              v-if="coverSrc(app)"
+              :src="coverSrc(app)"
+              :alt="app.name || app.title_id"
+              loading="lazy"
+              decoding="async"
+              referrerpolicy="no-referrer"
+              @error="onCoverError(app)"
+            />
+            <span v-else class="app-cover-fallback">{{ appTypeShort(app.type) }}</span>
+          </div>
           <div class="app-main">
             <div class="app-title-line">
-              <strong class="mono">{{ formatTitleId(app.tid) }}</strong>
+              <strong class="ellipsis">{{ app.name || formatTitleId(app.title_id) }}</strong>
               <span class="app-version">v{{ app.version }}</span>
             </div>
             <div class="app-sub">
               <span class="app-pill" :class="app.storage">{{ app.storage === 'sd' ? 'SD 卡' : '机身存储' }}</span>
-              <span>{{ app.typeLabel }}</span>
+              <span>{{ app.type_label }}</span>
+              <span v-if="!app.matched" class="app-pill muted">未收录</span>
+              <span class="app-size">{{ app.size_bytes != null ? fmtBytes(app.size_bytes) : '大小未知' }}</span>
             </div>
+            <div class="app-tid mono">{{ formatTitleId(app.title_id) }}</div>
           </div>
           <div class="app-actions">
-            <n-button size="tiny" quaternary @click="copyText(app.tid)">复制 ID</n-button>
+            <n-button size="tiny" quaternary @click="copyText(app.title_id)">复制 ID</n-button>
             <n-button
               v-if="canWrite"
               size="tiny"
               type="error"
               secondary
-              :loading="uninstalling === app.tid"
+              :loading="uninstalling === app.title_id"
               @click="confirmUninstall(app)"
             >
               卸载
@@ -671,6 +701,7 @@ import {
   fmtBytes,
   fmtDuration,
   fmtTime,
+  mediaUrl,
   saveBlob,
 } from '../api'
 import { dialog, message } from '../ui'
@@ -910,48 +941,31 @@ const appSnap = ref(null)
 const appQuery = ref('')
 const appFilter = ref('all')
 const uninstalling = ref('')
+const appExitBusy = ref(false)
+const appsActionResult = ref(null)
+const appsData = ref({ items: [], updated_at: null })
+const coverFailed = reactive({})
 
-const APP_TYPE_LABELS = {
-  '80': { label: '本体应用', short: 'APP' },
-  '81': { label: '更新补丁', short: 'UPD' },
-  '82': { label: '追加内容 / DLC', short: 'DLC' },
+const APP_TYPE_SHORT = { '128': 'APP', '129': 'UPD', '130': 'DLC' }
+
+function appTypeShort(type) {
+  return APP_TYPE_SHORT[type] || 'PKG'
+}
+function coverSrc(app) {
+  if (!app.cover || coverFailed[app.title_id]) return ''
+  return mediaUrl(app.cover, 120)
+}
+function onCoverError(app) {
+  coverFailed[app.title_id] = true
 }
 
-function parseApps(msg) {
-  const items = []
-  let complete = false
-  let sdCount = 0
-  let nandCount = 0
-  for (const rawLine of String(msg || '').split('\n')) {
-    const line = rawLine.trim()
-    if (line === 'END') complete = true
-    const match = /^A ([0-9a-fA-F]{16})\s+v=(\d+)\s+st=(sd|nand)\s+type=([0-9a-fA-F]+)/.exec(line)
-    if (!match) continue
-    const typeKey = String(parseInt(match[4], 16))
-    const typeInfo = APP_TYPE_LABELS[typeKey] || { label: `类型 0x${match[4]}`, short: 'PKG' }
-    const item = {
-      tid: match[1].toLowerCase(),
-      version: Number(match[2]),
-      storage: match[3],
-      type: typeKey,
-      typeLabel: typeInfo.label,
-      typeShort: typeInfo.short,
-    }
-    items.push(item)
-    if (item.storage === 'sd') sdCount += 1
-    else nandCount += 1
-  }
-  items.sort((a, b) => a.tid.localeCompare(b.tid))
-  return {
-    items,
-    complete,
-    sdCount,
-    nandCount,
-    appCount: items.filter((item) => item.type === '128').length,
-    truncated: String(msg || '').length >= 11600,
-  }
-}
-const appsParsed = computed(() => parseApps(appSnap.value?.msg))
+const appsParsed = computed(() => ({
+  items: appsData.value.items,
+  sdCount: appsData.value.items.filter((item) => item.storage === 'sd').length,
+  nandCount: appsData.value.items.filter((item) => item.storage === 'nand').length,
+  appCount: appsData.value.items.filter((item) => item.type === '128').length,
+  truncated: String(appSnap.value?.msg || '').length >= 11600,
+}))
 const appTabs = computed(() => [
   { value: 'all', label: `全部 ${appsParsed.value.items.length}` },
   { value: 'sd', label: `SD 卡 ${appsParsed.value.sdCount}` },
@@ -962,11 +976,22 @@ const filteredApps = computed(() => {
   return appsParsed.value.items.filter((item) => {
     if (appFilter.value !== 'all' && item.storage !== appFilter.value) return false
     if (!query) return true
-    return item.tid.includes(query) || String(item.version).includes(query) || item.typeLabel.toLowerCase().includes(query)
+    const name = (item.name || '').toLowerCase()
+    return (
+      item.title_id.includes(query) ||
+      String(item.version).includes(query) ||
+      item.type_label.toLowerCase().includes(query) ||
+      name.includes(query)
+    )
   })
 })
 function formatTitleId(tid) {
   return `${tid.slice(0, 8)}-${tid.slice(8)}`
+}
+
+async function refreshApps() {
+  const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/apps`)
+  appsData.value = data || { items: [], updated_at: null }
 }
 
 async function loadApps(manual = false) {
@@ -977,10 +1002,12 @@ async function loadApps(manual = false) {
   if (appsLoading.value) return
   appsLoading.value = true
   appsError.value = ''
+  appsActionResult.value = null
   try {
     const task = await runTask('app_list', {}, { timeout: 14000, key: 'apps' })
     if (task?.state === 'done') {
       appSnap.value = { msg: task.result_msg, updated_at: task.updated_at, id: task.id, state: task.state }
+      await refreshApps()
     } else if (task?.state === 'failed') {
       appsError.value = task.result_msg || '读取应用列表失败'
     } else {
@@ -993,30 +1020,74 @@ async function loadApps(manual = false) {
   }
 }
 
+function confirmExitApp() {
+  dialog.warning({
+    title: '退出当前游戏',
+    content:
+      '将强制关闭 Switch 前台运行的应用（强杀进程，非干净退出）；系统可能弹出「软件已关闭」错误框，需按 OK 后回桌面。确定继续吗？',
+    positiveText: '确认退出',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      appExitBusy.value = true
+      appsActionResult.value = null
+      try {
+        const task = await runTask('app_exit', {}, { confirmed: true, timeout: 14000 })
+        const msg = task?.result_msg || ''
+        const status = /status=([a-z_]+)/.exec(msg)?.[1] || ''
+        if (task?.state === 'done' && status === 'exited') {
+          appsActionResult.value = { type: 'ok', title: '已退出当前应用', msg }
+          message.success('已退出当前前台应用')
+        } else if (status === 'no_foreground') {
+          appsActionResult.value = { type: 'warn', title: '当前无前台应用', msg }
+          message.info('当前处于桌面态，没有可退出的应用')
+        } else {
+          const rc = /rc=0x([0-9a-fA-F]+)/.exec(msg)?.[1] || '?'
+          appsActionResult.value = { type: 'error', title: `退出失败（rc=0x${rc}）`, msg }
+          message.error(task?.result_msg || '退出失败，请查看设备回传')
+        }
+        await refreshApps()
+      } catch (cause) {
+        appsActionResult.value = { type: 'error', title: '退出失败', msg: cause.message || '' }
+        message.error(cause.message || '退出失败')
+      } finally {
+        appExitBusy.value = false
+      }
+    },
+  })
+}
+
 function confirmUninstall(app) {
-  const label = formatTitleId(app.tid)
+  const label = app.name || formatTitleId(app.title_id)
   dialog.warning({
     title: '卸载应用',
-    content: `确定从「${props.dev.display_name}」卸载 ${label}（${app.typeLabel}）吗？本体、更新补丁与相关内容都会被删除，且不可恢复。`,
+    content: `确定从「${props.dev.display_name}」卸载 ${label}（${app.type_label}）吗？本体、更新补丁与相关内容都会被删除，且不可恢复。`,
     positiveText: '确认卸载',
     negativeText: '取消',
     onPositiveClick: async () => {
-      uninstalling.value = app.tid
+      uninstalling.value = app.title_id
+      appsActionResult.value = null
       try {
         const task = await runTask('app_uninstall', {}, {
           confirmed: true,
           timeout: 16000,
-          extra: { title_id: app.tid },
+          extra: { title_id: app.title_id },
         })
         if (task?.state === 'done') {
           const metas = Number(/metas=(\d+)/.exec(task.result_msg || '')?.[1] || 0)
-          if (metas > 0) message.success(`已卸载 ${label}，正在刷新列表`)
-          else message.warning('卸载指令已执行，但设备未返回删除条目，请刷新确认')
+          if (metas > 0) {
+            appsActionResult.value = { type: 'ok', title: `已卸载 ${label}`, msg: task.result_msg }
+            message.success(`已卸载 ${label}，正在刷新列表`)
+          } else {
+            appsActionResult.value = { type: 'warn', title: '卸载未删除条目', msg: task.result_msg || '设备未返回删除条目' }
+            message.warning('卸载指令已执行，但设备未返回删除条目，请刷新确认')
+          }
           await loadApps(true)
         } else {
+          appsActionResult.value = { type: 'error', title: '卸载失败', msg: task?.result_msg || '设备回传为空' }
           message.error(task?.result_msg || '卸载失败，请查看设备回传')
         }
       } catch (cause) {
+        appsActionResult.value = { type: 'error', title: '卸载失败', msg: cause.message || '' }
         message.error(cause.message || '卸载失败')
       } finally {
         uninstalling.value = ''
@@ -1625,6 +1696,7 @@ function openTile(id) {
     appsShow.value = true
     appsError.value = ''
     appSnap.value = appSnap.value || readSnapshot('apps')
+    refreshApps().catch(() => {})
     loadApps()
   } else if (id === 'album') {
     openFileBrowser('album')
@@ -2144,24 +2216,34 @@ function openTile(id) {
   border-color: rgba(79, 140, 255, 0.28);
   background: rgba(79, 140, 255, 0.055);
 }
-.app-glyph {
+.app-cover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 36px;
-  height: 36px;
+  width: 48px;
+  height: 48px;
   border-radius: 10px;
+  overflow: hidden;
   background: rgba(79, 140, 255, 0.13);
   border: 1px solid rgba(79, 140, 255, 0.22);
+}
+.app-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.app-cover-fallback {
   color: #9fc3ff;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.3px;
 }
-.app-glyph.nand {
+.app-cover.nand {
   background: rgba(111, 214, 164, 0.11);
   border-color: rgba(111, 214, 164, 0.22);
+}
+.app-cover.nand .app-cover-fallback {
   color: #8fe2b8;
 }
 .app-main {
@@ -2208,6 +2290,35 @@ function openTile(id) {
   align-items: center;
   gap: 4px;
   flex: none;
+}
+.app-tid {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.app-size {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.app-pill.muted {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+}
+.apps-action-msg {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.22);
+  color: inherit;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.rc-alert.error {
+  border-color: rgba(240, 113, 113, 0.28);
+  background: rgba(240, 113, 113, 0.1);
+  color: #f2a3a3;
 }
 
 /* ---- 文件浏览器 ---- */

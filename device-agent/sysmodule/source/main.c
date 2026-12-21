@@ -67,7 +67,7 @@ static char g_task_last[64] = "-";
 static char g_task_resp[16384];
 static int g_rep_pending_id = 0;
 static int g_rep_pending_ok = 0;
-/* v36：平台文件传输（upload=设备→平台，download=平台→设备） */
+/* v37：平台文件传输（upload=设备→平台，download=平台→设备） */
 static volatile u32 g_tr_ok = 0, g_tr_err = 0;
 static volatile int g_tr_busy = 0;
 
@@ -562,7 +562,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -714,33 +714,57 @@ static void cmdAwake(int c, const char* cmd) {
     logf_("awake: on rc=0x%08x is=0x%08x st=%d", set_rc, is_rc, (int)on);
 }
 
-/* APP EXIT 探针：探测 sysmodule 上下文能否关闭前台应用。
- * 两条路径分别记录 init / pid / term rc；仅当取到非 0 pid 才调 terminate，
- * 服务初始化被拒则 pid 留 0、不触发终止。回传明细供 Web 与文档定性权限墙。 */
+/* APP EXIT：关闭前台应用。两条路径分别记录 init / pid / term rc；仅当取到非 0 pid
+ * 才调 terminate，服务初始化被拒则 pid 留 0、不触发终止。
+ * 状态分类（回传 `status=`）：
+ *   no_foreground  两条路径都取不到前台 pid（桌面/无前台应用），未执行终止；
+ *   exited         至少一条路径 terminate 返回 0（进程已被终止，强杀非干净退出）；
+ *   failed         取到 pid 但 terminate 返回非 0，`rc=` 带明确错误码。
+ * 已知行为：pglTerminateProcess 为直接终止进程，系统可能弹「软件已关闭」错误框，
+ * 需按 OK 后回桌面；pmshell 在 sysmodule 上下文通常取不到 application pid，不可用。 */
 static void cmdAppExit(int c) {
     Result pgl_init = pglInitialize();
     u64 pgl_pid = 0; Result pgl_term = 0xf601;
+    bool pgl_got_pid = false;
     if (R_SUCCEEDED(pgl_init)) {
-        if (R_SUCCEEDED(pglGetApplicationProcessId(&pgl_pid)) && pgl_pid)
+        if (R_SUCCEEDED(pglGetApplicationProcessId(&pgl_pid)) && pgl_pid) {
+            pgl_got_pid = true;
             pgl_term = pglTerminateProcess(pgl_pid);
+        }
         pglExit();
     }
     Result psh_init = pmshellInitialize();
     u64 psh_pid = 0; Result psh_term = 0xf601;
+    bool psh_got_pid = false;
     if (R_SUCCEEDED(psh_init)) {
-        if (R_SUCCEEDED(pmshellGetApplicationProcessIdForShell(&psh_pid)) && psh_pid)
+        if (R_SUCCEEDED(pmshellGetApplicationProcessIdForShell(&psh_pid)) && psh_pid) {
+            psh_got_pid = true;
             psh_term = pmshellTerminateProcess(psh_pid);
+        }
         pmshellExit();
     }
-    char r[288];
+
+    const char* status;
+    Result rc = 0;
+    if (!pgl_got_pid && !psh_got_pid) {
+        status = "no_foreground";
+    } else if (R_SUCCEEDED(pgl_term) || R_SUCCEEDED(psh_term)) {
+        status = "exited";
+    } else {
+        status = "failed";
+        rc = R_FAILED(pgl_term) ? pgl_term : psh_term;
+    }
+    char r[320];
     int n = snprintf(r, sizeof(r),
-        "APP EXIT pgl_init=0x%08x pgl_pid=0x%016llx pgl_term=0x%08x\n"
+        "APP EXIT status=%s rc=0x%08x pgl_init=0x%08x pgl_pid=0x%016llx pgl_term=0x%08x\n"
         "APP EXIT psh_init=0x%08x psh_pid=0x%016llx psh_term=0x%08x\n"
         "APP EXIT END\n",
+        status, (unsigned)rc,
         pgl_init, (unsigned long long)pgl_pid, pgl_term,
         psh_init, (unsigned long long)psh_pid, psh_term);
     tseed_send(c, r, n);
-    logf_("appexit: pgl_init=0x%08x pgl_pid=%llx pgl_term=0x%08x | psh_init=0x%08x psh_pid=%llx psh_term=0x%08x",
+    logf_("appexit: status=%s rc=0x%08x pgl_init=0x%08x pgl_pid=%llx pgl_term=0x%08x | psh_init=0x%08x psh_pid=%llx psh_term=0x%08x",
+        status, (unsigned)rc,
         pgl_init, (unsigned long long)pgl_pid, pgl_term,
         psh_init, (unsigned long long)psh_pid, psh_term);
 }
@@ -749,7 +773,7 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v36 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
+            "PONG v37 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
@@ -1116,18 +1140,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v36\",%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v37\",%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v36\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v37\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v36\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v37\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     }
     char url[256];
@@ -1151,7 +1175,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1366,7 +1390,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1398,7 +1422,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1489,7 +1513,7 @@ static void taskThread(void* arg) {
     }
 }
 
-/* ---------------- v36：平台文件传输（分片/续传/临时文件原子替换） ---------------- */
+/* ---------------- v37：平台文件传输（分片/续传/临时文件原子替换） ---------------- */
 
 #define TR_CHUNK_SIZE (256 * 1024)
 
@@ -1684,7 +1708,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1746,7 +1770,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1776,7 +1800,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1853,7 +1877,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v36 boot ====");
+    logf_("==== tseed-sys v37 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

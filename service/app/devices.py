@@ -30,10 +30,10 @@ _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
 _ACTIONS = (
     "install", "note", "reboot", "shutdown", "power_info",
-    "app_list", "app_uninstall", "fs_list", "fs_tree", "fs_delete",
+    "app_list", "app_uninstall", "app_exit", "fs_list", "fs_tree", "fs_delete",
     "fs_mkdir", "fs_move", "album_list", "screenshot",
 )
-_CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "fs_delete")
+_CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete")
 _MAX_RESULT_MSG = 12000
 _MAX_DETAIL_TEXT = 60000
 _TICKET_TTL_SEC = 24 * 3600
@@ -51,6 +51,41 @@ def _screenshot_saved(result_msg: str) -> bool:
     if not codes:
         return True
     return any(code == 0 for code in codes)
+
+
+_APP_LIST_RE = re.compile(r"^A ([0-9a-fA-F]{16})\s+v=(\d+)\s+st=(sd|nand)\s+type=([0-9a-fA-F]+)")
+_APP_TYPE_LABELS = {"128": "本体应用", "129": "更新补丁", "130": "追加内容 / DLC"}
+
+
+def _parse_app_list(result_msg: str) -> list[dict[str, Any]]:
+    """解析 sysmodule `APP LIST` 回传条目：`A <tid> v=<版本> st=<sd|nand> type=<hex>`。"""
+    items: list[dict[str, Any]] = []
+    for raw_line in str(result_msg or "").split("\n"):
+        match = _APP_LIST_RE.match(raw_line.strip())
+        if not match:
+            continue
+        type_key = str(int(match[4], 16))
+        items.append(
+            {
+                "title_id": match[1].lower(),
+                "version": int(match[2]),
+                "storage": match[3],
+                "type": type_key,
+                "type_label": _APP_TYPE_LABELS.get(type_key, f"类型 0x{match[4]}"),
+            }
+        )
+    items.sort(key=lambda item: item["title_id"])
+    return items
+
+
+def _best_catalog_match(rows: list[Any]) -> Any:
+    """同一 TitleID 命中多条目录时，优先有封面、其次有大小的条目；不做名称猜测。"""
+    if not rows:
+        return None
+    with_cover = [row for row in rows if str(row["cover"] or "").strip()]
+    pool = with_cover or rows
+    with_size = [row for row in pool if row["size_bytes"] is not None]
+    return (with_size or pool)[0]
 _MAX_URL = 2048
 _MAX_CAP_LEN = 4096
 _MAX_NAME = 64
@@ -245,6 +280,8 @@ def _build_device_command(
         return "PWR", {}
     if action == "app_list":
         return "APP LIST", {}
+    if action == "app_exit":
+        return "APP EXIT", {}
     if action == "app_uninstall":
         if not _TITLE_ID_PATTERN.fullmatch(title_id):
             raise ApiError(400, "TSB_INVALID_REQUEST", "app_uninstall 须提供 16 位十六进制 TitleID")
@@ -1464,6 +1501,58 @@ class DeviceService:
                 "SELECT * FROM device_tasks WHERE device_id = ? ORDER BY id DESC", (device_id,)
             ).fetchall()
             return [self._task_view(r) for r in rows]
+        finally:
+            conn.close()
+
+    def device_apps(self, device_id: str) -> dict[str, Any]:
+        """已安装应用列表按目录库关联：TitleID 命中返回名称/封面/版本/大小；未命中保留
+        TitleID 并标记未收录，不伪造名称或封面。数据来源为最近一次 `app_list` 任务回传。"""
+        device_id = _clean_text(device_id, 64, "device_id")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
+            latest = conn.execute(
+                "SELECT result_msg, updated_at FROM device_tasks"
+                " WHERE device_id = ? AND action = 'app_list'"
+                " ORDER BY id DESC LIMIT 1",
+                (device_id,),
+            ).fetchone()
+            apps = _parse_app_list(str(latest["result_msg"] or "")) if latest else []
+            for app in apps:
+                catalog_rows = conn.execute(
+                    "SELECT title_clean, title, cover, size_bytes, raw_json FROM games"
+                    " WHERE LOWER(title_id) = LOWER(?)",
+                    (app["title_id"],),
+                ).fetchall()
+                match = _best_catalog_match(list(catalog_rows))
+                if match is None:
+                    app.update(
+                        matched=False,
+                        name="",
+                        cover="",
+                        catalog_version="",
+                        size_bytes=None,
+                    )
+                    continue
+                try:
+                    raw = json.loads(match["raw_json"] or "{}")
+                except (ValueError, TypeError):
+                    raw = {}
+                name = str(match["title_clean"] or match["title"] or "").strip()
+                app.update(
+                    matched=True,
+                    name=name,
+                    cover=str(match["cover"] or ""),
+                    catalog_version=str(raw.get("version") or raw.get("update_version") or ""),
+                    size_bytes=int(match["size_bytes"]) if match["size_bytes"] is not None else None,
+                )
+            return {
+                "device_id": device_id,
+                "updated_at": str(latest["updated_at"]) if latest else None,
+                "items": apps,
+            }
         finally:
             conn.close()
 

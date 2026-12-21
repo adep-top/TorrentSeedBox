@@ -103,6 +103,8 @@
   - 待办负载 `{id, direction:"upload"|"download", device_path, file_name, size?, ticket?}`；`upload` 设备读本地文件按 256 KiB 分片 `POST /me/transfers/{id}/upload?offset=`（原始字节），完成后上报 `sha256/size`；`download` 平台暂存就绪后设备 `GET /me/transfers/{id}/file`（支持 Range）续传到 `<target>.tsbtmp`，校验大小与 SHA-256 后删旧目标并 `fsFsRenameFile` 原子替换，失败清理临时文件、不在用户目录留残留。
   - 上报 `POST /me/transfers/{id}/report`：`{state, progress?, size?, sha256?, result_msg?}`；状态 `queued/downloading/uploading/done/failed/canceled`；平台在 `done` 时复核大小/哈希，不一致置 `failed`；票据 24 h 过期、重放偏移不连续 409。`firmware=v36`，`PING` 返回 `PONG v36 ...`。
 
+- **v37 `APP EXIT` 协议补充（D2，2026-12-22，待真机验收）**：`APP EXIT` 回传首行 `APP EXIT status=<状态> rc=0x<错误码> pgl_init=… pgl_pid=… pgl_term=…`，第二行 pmshell 明细，末行 `APP EXIT END`。状态枚举：`no_foreground`（两条路径都取不到前台 pid，桌面/无前台应用，未执行终止）、`exited`（至少一条路径 terminate 返回 0，进程已被强杀）、`failed`（取到 pid 但 terminate 非 0，`rc=` 带明确错误码，优先 pgl 错误码）。已知行为：`pglTerminateProcess` 为直接终止进程，系统可能弹「软件已关闭」错误框，需按 OK 后回桌面；`pmshell` 在 sysmodule 上下文通常取不到 application pid，不可用。平台侧 `GET /api/devices/{id}/apps` 把最近一次 `APP LIST` 回传按目录库 TitleID 关联名称/封面/版本/大小，未命中保留 TitleID 并标记未收录。`firmware=v37`，`PING` 返回 `PONG v37 ...`。
+
 ## 4. 控制台（Web）信息架构
 
 ```
@@ -809,3 +811,11 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **前端**：`SwitchRemotePanel.vue` 传输进度面板（文件名/状态/进度条/取消/失败原因，15 s 轮询、120 s 超时）；相册缩略图网格 + 大图预览弹窗 + 单张/批量下载；文件列表行下载按钮；上传/取消等写操作按 `canWrite` 对只读账号隐藏。
 - **本地门禁**：`pytest` 197 passed（`test_devices.py` 新增 upload→admin 下载闭环、download 暂存分片→设备拉取 + Range 206、受保护路径缺确认 400、只读 403、偏移不连续 409、哈希不匹配 failed、设备 token 缺失/错误 401 共 7 例；`test_db.py` 迁移断言补 013）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
 - **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v36 未部署，上传/下载 I/O、小文件与 ≥100 MB 大文件 SHA-256 对账、取消/断网重试均未真机跑通。待设备解锁在线后：`tools/switch_ctl.py deploy` 推 v36，核对 `PONG v36`/心跳 firmware=v36，再跑小/大文件上传下载闭环并把大小、SHA-256、耗时回填本节与 `docs/12`/`docs/17`。
+
+### 13.13 D2 应用管理增强落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
+
+- **平台侧目录关联**：迁移 `014_device_app_exit.sql` 重建 `device_tasks`，`action` 白名单加入 `app_exit`；`DeviceService.device_apps` 取最近一次 `app_list` 回传，解析 `A <tid> v=<ver> st=<sd|nand> type=<hex>`，按目录库 `games.title_id`（`LOWER()` 大小写不敏感）关联 `title_clean/title`、`cover`、`size_bytes`、`raw_json.version/update_version`；多条目优先有封面、其次有大小的行；未命中 `matched=false`、名称/封面置空、`size_bytes=null`，保留 TitleID 不伪造。`GET /api/devices/{id}/apps` 只读账号可读，设备不存在 404 `TSB_DEVICE_NOT_FOUND`（详见 `docs/05`）。
+- **设备端（sysmodule v37，代码 + 容器构建，未真机部署）**：`cmdAppExit` 分类 `no_foreground / exited / failed` 三态，回传首行带 `status=` 与 `rc=` 明确错误码；pgl/pmshell 两条路径 init/pid/term 明细保留。版本串 v36→v37（心跳 firmware、四处 User-Agent、PONG、boot log）。devkitPro 容器构建通过：`tseed-sys.nsp` 525,572 B，sha256 `cdaad6cc2eda6c3743bde5ae3935ae0663b9510186bed616b969bc85f7cbb316`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 随 `tools/package_device_assets.sh`（`SYS_VERSION=v37`）同步。
+- **前端**：`SwitchRemotePanel.vue` 应用卡片展示封面（加载失败回落类型标识）、名称、TitleID、版本、大小；「退出当前游戏」二次确认，按 `no_foreground / exited / failed` 回显结果与失败原因；卸载保留二次确认与结果/失败原因回显；退出/卸载写操作按 `canWrite` 对只读账号隐藏；保持独立工作台弹窗形态。
+- **本地门禁**：`pytest` 200 passed（`test_devices.py` 新增 app_exit 二次确认与命令翻译、目录关联命中/未收录、404、只读可读共 4 例；`test_db.py` 迁移断言补 014）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
+- **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v37 未部署，2048 名称/封面匹配、运行中游戏退出三态与回桌面、卸载后列表刷新均未真机跑通。待设备解锁在线后：`tools/switch_ctl.py deploy` 推 v37，核对 `PONG v37`/心跳 firmware=v37，再跑应用列表关联、退出与卸载闭环，把状态/错误码/耗时回填本节与 `docs/12`/`docs/17`。
