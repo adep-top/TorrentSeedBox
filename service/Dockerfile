@@ -45,9 +45,11 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY device-assets ./device-assets
 COPY --from=web-builder /web/dist ./static
 # 某些构建器（如 adep classic builder）会保留 0700 权限，显式保证非 root 运行用户可读源码与前端产物。
-RUN chmod -R a+rX /app/app /app/static
+RUN chmod -R a+rX /app/app /app/static /app/device-assets
+ENV TSB_DEVICE_ASSETS_DIR=/app/device-assets
 
 USER 10001:10001
 EXPOSE 8080 6881/tcp 6881/udp

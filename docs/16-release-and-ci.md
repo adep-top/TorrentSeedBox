@@ -119,6 +119,7 @@ shasum -a 256 -c SHA256SUMS.txt
   - 设备端 `device-agent/` → `/app/agent`
   - 上游 `TorrentShopNX/` → `/app/works/TorrentShopNX`
   - borealis 头 `_external/borealis/` → `/app/works/_external/borealis`
+- **Hub 镜像构建上下文**：`python3 tools/package_service_tar.py -o /tmp/tsb-service.tar` 生成 GNU_FORMAT 未压缩 tar（排除 `.venv`/`node_modules`/`.pytest-tmp` 等，并把 `device-agent/dist/` 内 nsp/nro/install_sdcard.py/SHA256SUMS.txt/manifest.json 注入 `device-assets/`，由 Dockerfile 打入镜像 `/app/device-assets`）。
 - **一条命令**：`bash device-agent/tools/build_in_docker.sh [bridge|sysmodule|agent|all]`
   - `bridge` → `tseed-bridge.nro`（纯 C，仅链 libnx）
   - `sysmodule` → `tseed-sys.nsp`（C++，仅链 libnx；nso/nsp 由 libnx `switch_rules` 模式规则生成，**npdm 预置复用基线 964B 文件** `tseed-sys.npdm`，不再由 npdmtool 按 json 重新生成——后者产物会被 atmosphere 静默拒绝）
