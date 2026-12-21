@@ -819,3 +819,13 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **前端**：`SwitchRemotePanel.vue` 应用卡片展示封面（加载失败回落类型标识）、名称、TitleID、版本、大小；「退出当前游戏」二次确认，按 `no_foreground / exited / failed` 回显结果与失败原因；卸载保留二次确认与结果/失败原因回显；退出/卸载写操作按 `canWrite` 对只读账号隐藏；保持独立工作台弹窗形态。
 - **本地门禁**：`pytest` 200 passed（`test_devices.py` 新增 app_exit 二次确认与命令翻译、目录关联命中/未收录、404、只读可读共 4 例；`test_db.py` 迁移断言补 014）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
 - **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v37 未部署，2048 名称/封面匹配、运行中游戏退出三态与回桌面、卸载后列表刷新均未真机跑通。待设备解锁在线后：`tools/switch_ctl.py deploy` 推 v37，核对 `PONG v37`/心跳 firmware=v37，再跑应用列表关联、退出与卸载闭环，把状态/错误码/耗时回填本节与 `docs/12`/`docs/17`。
+
+### 13.14 D4 通知与自动化落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
+
+- **设备事件口径（平台侧，不改 sysmodule 协议）**：平台把设备生命周期与任务/传输结果归一为 `device_events` 事件——`device_online/device_offline`（注册/心跳上线；心跳超 90 s 巡检对账置离线）、`install_done/install_failed`（任务终态；截图失败归类 `screenshot_failed`）、`transfer_done/transfer_failed`（传输终态）、`auto_action`（自动化动作已下发）、`notify_test`（测试通知）。事件只记录设备 ID、类型、级别、文案与结构化 detail，不携带设备敏感标识；投递结果 `delivery` 随事件留痕。
+- **通知与脱敏**：飞书机器人 Webhook 地址/token 只走环境变量 `TSB_FEISHU_WEBHOOK` 或 `config.toml [alert].feishu_webhook`，不入库、API 不回显完整地址、不写日志；外发前经分类开关、去重窗口、每分钟限流门禁；发送异常吞掉不影响设备回写主流程，事件标 `failed`，异常文案去除 URL。
+- **自动化规则**：`retry_failed` 开启时失败任务在 `max_retries`（0–5，`device_tasks.retries` 计数）内重置为 `dispatched` 重试（`note` 纯备注不重试）；非终态任务超 `timeout_cleanup_sec`（0=关闭）置 `failed` 并记事件；`on_install_done_action=shutdown`（默认 `none`）时安装成功后自动下发关机任务，写审计 `device.auto_shutdown`，关机动作仍走既有二次确认门禁。
+- **接口**：`GET /api/settings/notify`（配置只读回显，含 `webhook_configured` 布尔）、`POST /api/settings/notify/test`（管理员测试发送，审计 `notify.test`）、`GET /api/devices/{id}/activity?limit=20`（最近活动时间线）；契约详见 `docs/05`「设备活动事件与通知自动化」。
+- **前端**：设置页「通知与自动化」面板（订阅开关/限流/去重窗口/重试/超时/自动动作下拉，Webhook 状态 + 帮助提示 + 测试发送）；设备工作台「最近活动」时间线（类型标签/投递状态/相对时间/展开 detail），只读账号可见。
+- **本地门禁**：`pytest` 206 passed（`test_notifications.py` 6 例：发送/去重/限流/异常兜底、未配置/关闭、测试发送不回显、重试与超时清理、自动关机下发与审计、活动接口与枚举校验；`test_db.py` 补 015 断言）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。本机回环 mock Webhook 冒烟：sent/deduped/测试发送通过，外发 POST 2 条，事件落库泄露地址 0 条。
+- **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠离线，设备 8099 TCP 超时、ICMP 丢包；自动关机下发与回写、失败重试重入队、超时清理、真机飞书外发可达性均未跑通。待设备解锁上线后：核对活动时间线与投递状态，触发安装完成验证自动关机链路，把状态/耗时/外发结果回填本节与 `docs/12`/`docs/17`。

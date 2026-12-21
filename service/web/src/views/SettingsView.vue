@@ -143,6 +143,77 @@
         <span class="muted">限速与下载/做种并发上限会立即应用到当前会话/任务槽位（调低时较新任务自动暂停排队，槽位释放或调高后按加入顺序恢复）；做种开关与磁盘阈值对后续新任务生效；监听端口等需在部署配置中修改。</span>
       </div>
     </div>
+
+    <div class="panel">
+      <h2 class="panel-title">通知与自动化</h2>
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">启用事件通知推送</span>
+          <n-switch v-model:value="form.notifyEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">安装完成 / 失败通知</span>
+          <n-switch v-model:value="form.notifyOnInstall" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">设备上线 / 离线通知</span>
+          <n-switch v-model:value="form.notifyOnDeviceState" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">文件传输完成通知</span>
+          <n-switch v-model:value="form.notifyOnTransfer" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">截图失败通知</span>
+          <n-switch v-model:value="form.notifyOnScreenshotFail" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">每分钟推送上限（条）</span>
+          <n-input-number v-model:value="form.notifyRateLimit" :min="1" :max="600" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">重复事件去重窗口（秒）</span>
+          <n-input-number v-model:value="form.notifyDedupWindow" :min="10" :max="3600" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">失败任务自动重试</span>
+          <n-switch v-model:value="form.autoRetryFailed" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">最大自动重试次数（0–5）</span>
+          <n-input-number v-model:value="form.autoMaxRetries" :min="0" :max="5" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">超时任务清理阈值（秒，0 = 关闭）</span>
+          <n-input-number v-model:value="form.autoTimeoutCleanupSec" :min="0" :max="86400" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">安装成功后自动动作（危险动作，默认关闭）</span>
+          <n-select
+            v-model:value="form.autoInstallDoneAction"
+            :disabled="!canWrite"
+            :options="[
+              { label: '不动作', value: 'none' },
+              { label: '自动关机 / 休眠', value: 'shutdown' },
+            ]"
+          />
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px; align-items: center">
+        <n-tooltip>
+          <template #trigger>
+            <span class="help-dot" title="通知配置说明">?</span>
+          </template>
+          <span>Webhook 地址与机器人 token 只走环境变量 TSB_FEISHU_WEBHOOK 或 config.toml [alert].feishu_webhook，不入库、界面不回显完整地址、不写入日志。申请方式：飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 Webhook 填入部署配置。</span>
+        </n-tooltip>
+        <span>Webhook：{{ notifyConfig.webhook_configured ? '已配置（仅状态回显，不显示完整地址）' : '未配置（事件仅标记 unconfigured，不外发）' }}</span>
+        <a href="https://open.feishu.cn/" target="_blank" rel="noopener noreferrer">飞书开放平台</a>
+      </div>
+      <div class="actions-row" style="margin-top: 12px">
+        <n-button v-if="canWrite" size="small" secondary :loading="testingNotify" @click="testNotify">测试发送</n-button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -156,7 +227,9 @@ import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 const loading = ref(false)
 const saving = ref(false)
 const checkingAlerts = ref(false)
+const testingNotify = ref(false)
 const alertsStatus = ref({})
+const notifyConfig = ref({})
 const concurrencyPresets = [
   { label: '省资源 1', value: 1 },
   { label: '均衡 2', value: 2 },
@@ -183,6 +256,17 @@ const form = reactive({
   shareDefaultExpireDays: 0,
   shareLimitKiB: 0,
   shareMaxConcurrent: 0,
+  notifyEnabled: true,
+  notifyOnInstall: true,
+  notifyOnDeviceState: true,
+  notifyOnTransfer: true,
+  notifyOnScreenshotFail: true,
+  notifyRateLimit: 20,
+  notifyDedupWindow: 600,
+  autoRetryFailed: false,
+  autoMaxRetries: 1,
+  autoTimeoutCleanupSec: 1800,
+  autoInstallDoneAction: 'none',
 })
 
 function apply(settings) {
@@ -206,6 +290,17 @@ function apply(settings) {
   form.shareDefaultExpireDays = Number(settings['share.default_expire_days'] ?? 0)
   form.shareLimitKiB = Math.round((settings['share.global_download_limit'] || 0) / 1024)
   form.shareMaxConcurrent = Number(settings['share.max_concurrent_downloads'] ?? 0)
+  form.notifyEnabled = settings['notify.enabled'] !== false
+  form.notifyOnInstall = settings['notify.on_install'] !== false
+  form.notifyOnDeviceState = settings['notify.on_device_state'] !== false
+  form.notifyOnTransfer = settings['notify.on_transfer'] !== false
+  form.notifyOnScreenshotFail = settings['notify.on_screenshot_fail'] !== false
+  form.notifyRateLimit = Number(settings['notify.rate_limit_per_minute'] ?? 20)
+  form.notifyDedupWindow = Number(settings['notify.dedup_window_sec'] ?? 600)
+  form.autoRetryFailed = Boolean(settings['automation.retry_failed'])
+  form.autoMaxRetries = Number(settings['automation.max_retries'] ?? 1)
+  form.autoTimeoutCleanupSec = Number(settings['automation.timeout_cleanup_sec'] ?? 1800)
+  form.autoInstallDoneAction = settings['automation.on_install_done_action'] || 'none'
 }
 
 async function loadAlerts() {
@@ -216,12 +311,20 @@ async function loadAlerts() {
   }
 }
 
+async function loadNotify() {
+  try {
+    notifyConfig.value = (await apiGet('/api/settings/notify')).config || {}
+  } catch (cause) {
+    if (cause.status !== 401) message.error(cause.message || '加载通知配置失败')
+  }
+}
+
 async function load() {
   loading.value = true
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
-    await loadAlerts()
+    await Promise.all([loadAlerts(), loadNotify()])
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {
@@ -256,6 +359,17 @@ async function save() {
         'publish.keep_releases': Math.max(1, Math.round(Number(form.keepReleases || 5))),
         'alert.enabled': Boolean(form.alertEnabled),
         'alert.cooldown_minutes': Math.max(1, Math.round(Number(form.alertCooldownMinutes || 15))),
+        'notify.enabled': Boolean(form.notifyEnabled),
+        'notify.on_install': Boolean(form.notifyOnInstall),
+        'notify.on_device_state': Boolean(form.notifyOnDeviceState),
+        'notify.on_transfer': Boolean(form.notifyOnTransfer),
+        'notify.on_screenshot_fail': Boolean(form.notifyOnScreenshotFail),
+        'notify.rate_limit_per_minute': Math.min(600, Math.max(1, Math.round(Number(form.notifyRateLimit || 20)))),
+        'notify.dedup_window_sec': Math.min(3600, Math.max(10, Math.round(Number(form.notifyDedupWindow || 600)))),
+        'automation.retry_failed': Boolean(form.autoRetryFailed),
+        'automation.max_retries': Math.min(5, Math.max(0, Math.round(Number(form.autoMaxRetries || 0)))),
+        'automation.timeout_cleanup_sec': Math.min(86400, Math.max(0, Math.round(Number(form.autoTimeoutCleanupSec || 0)))),
+        'automation.on_install_done_action': form.autoInstallDoneAction,
       },
     }
     const data = await apiPut('/api/settings', payload)
@@ -280,6 +394,20 @@ async function checkAlerts() {
     message.error(cause.message || '告警检查失败')
   } finally {
     checkingAlerts.value = false
+  }
+}
+
+async function testNotify() {
+  if (!canWrite.value) return
+  testingNotify.value = true
+  try {
+    const data = await apiPost('/api/settings/notify/test', {})
+    if (data.ok) message.success(data.message || '测试通知已发送')
+    else message.warning(data.message || '测试通知未发送')
+  } catch (cause) {
+    message.error(cause.message || '测试通知失败')
+  } finally {
+    testingNotify.value = false
   }
 }
 

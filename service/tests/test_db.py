@@ -39,6 +39,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "012_device_remote_actions",
         "013_device_transfers",
         "014_device_app_exit",
+        "015_device_events",
     ]
     for directory in (
         settings.config_dir,
@@ -70,6 +71,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "012_device_remote_actions",
             "013_device_transfers",
             "014_device_app_exit",
+            "015_device_events",
         ]
         names = table_names(settings.db_path)
         assert {
@@ -86,6 +88,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "published_topics",
             "game_collections",
             "collection_sync_meta",
+            "device_events",
         } <= names
         game_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()
@@ -95,6 +98,10 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
         }
         assert "auto_paused" in task_columns
+        device_task_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(device_tasks)").fetchall()
+        }
+        assert "retries" in device_task_columns
         assert read_setting(conn, "auth.gateway_max_skew_sec") == 60
         assert read_setting(conn, "publish.public_base_url") == "https://box.adep.top"
         assert read_setting(conn, "bt.listen_port") == 6881

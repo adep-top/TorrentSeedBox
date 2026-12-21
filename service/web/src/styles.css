@@ -2103,3 +2103,53 @@ code {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* D4 设备最近活动时间线 */
+.activity-row {
+  padding: 7px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.activity-row:first-of-type {
+  border-top: none;
+}
+
+.activity-main {
+  align-items: center;
+  cursor: pointer;
+}
+
+.activity-message {
+  color: var(--text);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.activity-detail {
+  margin-top: 6px;
+}
+
+.activity-detail pre {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: #cfe0f2;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.help-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: help;
+}

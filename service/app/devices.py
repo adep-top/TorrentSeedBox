@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import re
 import secrets
 import time
@@ -22,9 +23,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .audit import record_event
 from .config import Settings
 from .db import connect
 from .errors import ApiError
+
+_logger = logging.getLogger("tsb.devices")
+# 设备超过该秒数无心跳视为离线（与通知服务同口径）。
+_OFFLINE_AFTER_SEC = 90
 
 _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
@@ -314,9 +320,15 @@ def _build_device_command(
 
 
 class DeviceService:
-    def __init__(self, settings: Settings, tasks: Any | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        tasks: Any | None = None,
+        notifier: Any | None = None,
+    ) -> None:
         self.settings = settings
         self.tasks = tasks
+        self.notifier = notifier
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -507,7 +519,8 @@ class DeviceService:
         now = _now()
         conn = self._connect()
         try:
-            self._get_row(conn, device_id)
+            old_row = self._get_row(conn, device_id)
+            old_status = str(old_row["status"] or "offline")
             if cap_text is not None and firmware:
                 conn.execute(
                     "UPDATE devices SET last_seen_at = ?, status = 'online', machine_state = ?,"
@@ -590,6 +603,15 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        if old_status != "online" and self.notifier is not None:
+            self.notifier.notify(
+                device_id=device_id,
+                event_type="device_online",
+                level="info",
+                message=f"设备上线（心跳 {machine_state}）",
+                detail={"machine_state": machine_state, "firmware": firmware},
+                dedup_key=f"device_online:{device_id}",
+            )
         return {"ok": True, "server_time": now}
 
     # —— 注册与鉴权 ——
@@ -617,9 +639,10 @@ class DeviceService:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT id, token_hash, token_enc FROM devices WHERE device_id = ?", (device_id,)
+                "SELECT id, token_hash, token_enc, status FROM devices WHERE device_id = ?", (device_id,)
             ).fetchone()
             now = _now()
+            online_event = row is None or str(row["status"] or "offline") != "online"
             if row is None:
                 token = self._new_token()
                 conn.execute(
@@ -638,17 +661,28 @@ class DeviceService:
                     ),
                 )
                 conn.commit()
-                return {"device_id": device_id, "token": token, "registered": True}
-            # 已存在：保留原 token，仅刷新展示信息与心跳
-            conn.execute(
-                "UPDATE devices SET hostname = ?, firmware = ?, capabilities = ?, last_seen_at = ?, status = 'online'"
-                " WHERE device_id = ?",
-                (hostname, firmware, cap_text, now, device_id),
-            )
-            conn.commit()
-            return {"device_id": device_id, "token": None, "registered": False}
+                result = {"device_id": device_id, "token": token, "registered": True}
+            else:
+                # 已存在：保留原 token，仅刷新展示信息与心跳
+                conn.execute(
+                    "UPDATE devices SET hostname = ?, firmware = ?, capabilities = ?, last_seen_at = ?, status = 'online'"
+                    " WHERE device_id = ?",
+                    (hostname, firmware, cap_text, now, device_id),
+                )
+                conn.commit()
+                result = {"device_id": device_id, "token": None, "registered": False}
         finally:
             conn.close()
+        if online_event and self.notifier is not None:
+            self.notifier.notify(
+                device_id=device_id,
+                event_type="device_online",
+                level="info",
+                message=f"设备接入上线（{hostname or firmware or device_id}）",
+                detail={"hostname": hostname, "firmware": firmware},
+                dedup_key=f"device_online:{device_id}",
+            )
+        return result
 
     def authenticate(self, token: str | None) -> dict[str, Any] | None:
         if not token:
@@ -788,9 +822,195 @@ class DeviceService:
                     (job_state, job_state, result_msg[:_MAX_TEXT], now, task_pk),
                 )
             conn.commit()
-            return self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
+            terminal_row = dict(row)
+            view = self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
         finally:
             conn.close()
+        if state in _TERMINAL_STATES:
+            self._on_task_terminal(terminal_row, state, result_code, result_msg, detail)
+        return view
+
+    def _on_task_terminal(
+        self,
+        row: Mapping[str, Any],
+        state: str,
+        result_code: int,
+        result_msg: str,
+        detail: Any,
+    ) -> None:
+        """终态事件落库 + 自动化规则（失败重试 / 安装完成自动关机）；不影响设备回写主流程。"""
+        task_id = int(row["id"])
+        device_id = str(row["device_id"])
+        action = str(row["action"])
+        title = str(row["title"] or "")
+        if state == "failed":
+            event_type = "screenshot_failed" if action == "screenshot" else "install_failed"
+            level = "warning"
+            message = f"任务失败：{title or action}（#{task_id}）"
+            if result_msg:
+                message += f"：{result_msg[:200]}"
+        else:
+            event_type = "install_done"
+            level = "info"
+            message = f"任务完成：{title or action}（#{task_id}）"
+        event_detail: dict[str, Any] = {
+            "task_id": task_id,
+            "action": action,
+            "title_id": str(row["title_id"] or ""),
+            "title": title,
+            "result_code": result_code,
+            "result_msg": result_msg[:500],
+            "retries": int(row["retries"] or 0),
+        }
+        if isinstance(detail, dict):
+            event_detail["detail"] = detail
+        if self.notifier is not None:
+            self.notifier.notify(
+                device_id=device_id,
+                event_type=event_type,
+                level=level,
+                message=message,
+                detail=event_detail,
+                dedup_key=f"{event_type}:{task_id}",
+            )
+            cfg = self.notifier.config()
+        else:
+            cfg = {}
+
+        # 失败任务自动重试（note 为纯备注，不重试）
+        if state == "failed" and cfg.get("retry_failed") and action != "note":
+            retries = int(row["retries"] or 0)
+            max_retries = int(cfg.get("max_retries", 1))
+            if retries < max_retries:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "UPDATE device_tasks SET state = 'dispatched', result_code = 0, result_msg = '',"
+                        " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
+                        (retries + 1, _now(), task_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        # 安装完成后可选自动关机（默认 none；危险动作经任务下发并写审计）
+        if state == "done" and action == "install" and cfg.get("on_install_done_action") == "shutdown":
+            self._dispatch_auto_shutdown(row)
+
+    def _dispatch_auto_shutdown(self, row: Mapping[str, Any]) -> None:
+        """自动化规则下发关机任务；写审计事件并通知活动流。失败不抛异常。"""
+        task_id = int(row["id"])
+        device_id = str(row["device_id"])
+        try:
+            command, norm_params = _build_device_command("shutdown", "", "", {})
+            params_text = json.dumps(norm_params, ensure_ascii=False)
+            now = _now()
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
+                    " state, created_at, updated_at) VALUES (?, 'shutdown', '', '', '', ?, ?, 'dispatched', ?, ?)",
+                    (device_id, params_text, command, now, now),
+                )
+                conn.commit()
+                auto_id = int(cur.lastrowid)
+            finally:
+                conn.close()
+            record_event(
+                self.settings.db_path,
+                action="device.auto_shutdown",
+                method="POST",
+                path=f"/api/devices/{device_id}/dispatch",
+                target=str(auto_id),
+                status_code=200,
+                actor_role="guest",
+                detail=f"安装完成自动关机：源任务 #{task_id}，自动任务 #{auto_id}",
+            )
+            if self.notifier is not None:
+                self.notifier.notify(
+                    device_id=device_id,
+                    event_type="auto_action",
+                    level="info",
+                    message=f"安装完成，已自动下发关机指令（自动任务 #{auto_id}）",
+                    detail={"source_task_id": task_id, "auto_task_id": auto_id},
+                    dedup_key=f"auto_action:{auto_id}",
+                )
+        except Exception:  # 自动化失败不影响主流程
+            _logger.warning("自动关机任务下发失败（任务 #%s）", task_id)
+
+    def automation_maintenance(self) -> dict[str, int]:
+        """后台巡检：离线对账、超时任务清理、失败重试。由设备任务循环周期调用。"""
+        stats = {"offline": 0, "timed_out": 0, "retried": 0}
+        if self.notifier is None:
+            return stats
+        cfg = self.notifier.config()
+        now = _now()
+        conn = self._connect()
+        try:
+            # 离线对账：超过阈值无心跳的在线设备置离线并记事件
+            offline_rows = conn.execute(
+                "SELECT device_id, status, last_seen_at, machine_state FROM devices"
+            ).fetchall()
+            for dev in offline_rows:
+                last_seen = int(dev["last_seen_at"] or 0)
+                if str(dev["status"]) == "online" and last_seen and now - last_seen > _OFFLINE_AFTER_SEC:
+                    conn.execute(
+                        "UPDATE devices SET status = 'offline' WHERE device_id = ?",
+                        (str(dev["device_id"]),),
+                    )
+                    stats["offline"] += 1
+                    if self.notifier is not None:
+                        self.notifier.notify(
+                            device_id=str(dev["device_id"]),
+                            event_type="device_offline",
+                            level="warning",
+                            message="设备离线（心跳超时）",
+                            detail={"machine_state": str(dev["machine_state"] or "unknown")},
+                            dedup_key=f"device_offline:{dev['device_id']}",
+                        )
+            # 超时任务清理：非终态且超过阈值仍未完成，标记失败
+            timeout_sec = int(cfg.get("timeout_cleanup_sec", 0))
+            if timeout_sec > 0:
+                deadline = now - timeout_sec
+                stuck = conn.execute(
+                    "SELECT * FROM device_tasks WHERE state IN ('dispatched', 'downloading', 'installing')"
+                    " AND updated_at < ?",
+                    (deadline,),
+                ).fetchall()
+                for stuck_task in stuck:
+                    conn.execute(
+                        "UPDATE device_tasks SET state = 'failed', result_code = 1,"
+                        " result_msg = '超时未完成，平台自动清理', updated_at = ?, reported_at = ? WHERE id = ?",
+                        (now, now, int(stuck_task["id"])),
+                    )
+                    stats["timed_out"] += 1
+                    if self.notifier is not None:
+                        self.notifier.notify(
+                            device_id=str(stuck_task["device_id"]),
+                            event_type="install_failed",
+                            level="warning",
+                            message=f"任务超时已清理：{str(stuck_task['title'] or stuck_task['action'])}（#{stuck_task['id']}）",
+                            detail={"task_id": int(stuck_task["id"]), "action": str(stuck_task["action"])},
+                            dedup_key=f"install_failed:{stuck_task['id']}",
+                        )
+            # 失败重试：在最大重试次数内重新入队
+            if cfg.get("retry_failed"):
+                max_retries = int(cfg.get("max_retries", 1))
+                failed = conn.execute(
+                    "SELECT * FROM device_tasks WHERE state = 'failed' AND action != 'note' AND retries < ?",
+                    (max_retries,),
+                ).fetchall()
+                for task in failed:
+                    conn.execute(
+                        "UPDATE device_tasks SET state = 'dispatched', result_code = 0, result_msg = '',"
+                        " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
+                        (int(task["retries"] or 0) + 1, now, int(task["id"])),
+                    )
+                    stats["retried"] += 1
+            conn.commit()
+        finally:
+            conn.close()
+        return stats
 
     # —— 磁力链 -> 平台下载 -> 推送 Switch 安装 ——
 
@@ -1360,9 +1580,32 @@ class DeviceService:
             )
             conn.commit()
             row = self._transfer_row(conn, transfer_id, device_id)
-            return {"transfer": self._transfer_view(row)}
+            view = self._transfer_view(row)
+            snapshot = {
+                "direction": str(row["direction"]),
+                "file_name": name,
+                "size": int(row["size"] or 0),
+                "sha256": str(row["sha256"] or ""),
+                "error": str(row["error"] or ""),
+            }
         finally:
             conn.close()
+        if final_state in ("done", "failed") and self.notifier is not None:
+            event_type = "transfer_done" if final_state == "done" else "transfer_failed"
+            level = "info" if final_state == "done" else "warning"
+            action_label = "上传" if snapshot["direction"] == "upload" else "下载"
+            message = f"文件传输{('完成' if final_state == 'done' else '失败')}：{snapshot['file_name'] or transfer_id}（{action_label}）"
+            if final_state == "failed" and snapshot["error"]:
+                message += f"：{snapshot['error'][:200]}"
+            self.notifier.notify(
+                device_id=device_id,
+                event_type=event_type,
+                level=level,
+                message=message,
+                detail={"transfer_id": transfer_id, **snapshot},
+                dedup_key=f"transfer:{transfer_id}:{final_state}",
+            )
+        return {"transfer": view}
 
     def _resolve_staged(self, row: Mapping[str, Any]) -> Path:
         rel = str(row["staged_path"] or "")
@@ -1556,6 +1799,18 @@ class DeviceService:
         finally:
             conn.close()
 
+    def device_activity(self, device_id: str, limit: int = 20) -> dict[str, Any]:
+        """设备最近活动摘要（重要事件时间线，非原始任务流水账）。"""
+        device_id = _clean_text(device_id, 64, "device_id")
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+        finally:
+            conn.close()
+        if self.notifier is None:
+            return {"items": [], "total": 0, "limit": limit}
+        return self.notifier.list_activity(device_id, limit)
+
     # —— 设备端部署文件（device_assets_dir） ——
 
     def assets_dir(self) -> Path:
@@ -1732,6 +1987,7 @@ class DeviceService:
             "result_code": row["result_code"],
             "result_msg": row["result_msg"],
             "detail": detail,
+            "retries": int(row["retries"] or 0) if "retries" in keys else 0,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "reported_at": row["reported_at"],

@@ -62,6 +62,7 @@ from .library import (
     LibraryService,
 )
 from .media import MediaError, MediaProxy
+from .notifications import NotificationService
 from .passwords import verify_password
 from .publish import PublishService
 from .settings import SettingsService
@@ -152,6 +153,7 @@ async def _device_jobs_loop(devices: DeviceService) -> None:
     while True:
         try:
             await asyncio.to_thread(devices.sync_download_jobs)
+            await asyncio.to_thread(devices.automation_maintenance)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -361,7 +363,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.settings_service = settings_service
         app.state.alerts = alert_service
         app.state.library = library_service
-        app.state.devices = DeviceService(resolved, tasks=task_service)
+        notify_service = NotificationService(resolved)
+        app.state.notify = notify_service
+        app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         ops_task: asyncio.Task[None] | None = None
@@ -1190,6 +1194,30 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         payload = await _json_body(request)
         return service.update_settings(payload)
 
+    @app.get("/api/settings/notify")
+    def api_get_notify_settings(request: Request) -> dict[str, Any]:
+        service: NotificationService = request.app.state.notify
+        return {"config": service.config()}
+
+    @app.post("/api/settings/notify/test")
+    async def api_test_notify(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        service: NotificationService = request.app.state.notify
+        result = service.test_send()
+        identity = getattr(request.state, "identity", None)
+        record_event(
+            resolved.db_path,
+            action="notify.test",
+            method=request.method,
+            path=request.url.path,
+            target="",
+            status_code=200 if result.get("ok") else 502,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
+        )
+        return result
+
     # —— 系统统计（最小） ——
 
     @app.get("/api/system/stats")
@@ -1391,6 +1419,16 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.get("/api/devices/{device_id}/apps")
     def api_device_apps(device_id: str, request: Request) -> dict[str, Any]:
         return request.app.state.devices.device_apps(device_id)
+
+    @app.get("/api/devices/{device_id}/activity")
+    def api_device_activity(device_id: str, request: Request) -> dict[str, Any]:
+        svc: DeviceService = request.app.state.devices
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = int(raw_limit) if raw_limit else 20
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为整数") from cause
+        return svc.device_activity(device_id, limit)
 
     @app.post("/api/devices/{device_id}/dispatch", status_code=201)
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:

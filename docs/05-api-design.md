@@ -281,12 +281,42 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **网关白名单说明**：设备自鉴权路径（`/api/devices/me/transfers...`）与现有 `/me/tasks`、`/me/heartbeat` 同口径，由 Service 内独立设备 token 校验，不套用用户会话/网关签名；adep 网关只需把这些 `/api/devices/me/...` 路径随现有设备出站路径一并转发（本轮未改动 adep 仓库）。管理端点 `/api/devices/{id}/transfers...` 沿用现有已鉴权 `/api/devices/*` 路由，网关无需新增匿名放行；公开读不开放传输文件下载。
 
+### 设备活动事件与通知自动化（D4，2026-12-22；实现见 `docs/17` §D4）
+
+> Webhook 地址/机器人 token 只从环境变量 `TSB_FEISHU_WEBHOOK` 或 `config.toml` `[alert].feishu_webhook` 读取，**不入库、不在 API 回显完整地址、不写入日志**；接口只回显 `webhook_configured` 布尔。事件落 `device_events` 表，投递结果随事件记录；推送失败不影响主流程（异常吞掉，事件标 `failed`，日志/事件文案脱敏）。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/settings/notify` | admin/只读 | 通知与自动化配置只读回显：`enabled/on_install/on_device_state/on_transfer/on_screenshot_fail/rate_limit_per_minute/dedup_window_sec/retry_failed/max_retries/timeout_cleanup_sec/on_install_done_action/webhook_configured`；不含 Webhook 地址 |
+| POST | `/api/settings/notify/test` | admin | 用已配置 Webhook 发一条测试通知；返回 `{ok, delivery, message}`（`delivery ∈ sent/unconfigured/failed`）；写审计 `notify.test`；只读账号 403 |
+| GET | `/api/devices/{device_id}/activity?limit=20` | admin/只读 | 设备最近活动事件时间线（重要事件，非原始任务流水账）；未注册设备 404；返回 `{items:[{id,event_type,level,message,detail,delivery,created_at}],total,limit}` |
+
+**事件类型与分类开关**：`install_done`/`install_failed`（`notify.on_install`）、`device_online`/`device_offline`（`notify.on_device_state`）、`transfer_done`/`transfer_failed`（`notify.on_transfer`）、`screenshot_failed`（`notify.on_screenshot_fail`）；另有 `auto_action`（自动化动作已下发）、`notify_test`（测试通知）。
+
+**投递结果 `delivery`**：`sent` 已推送；`unconfigured` 未配置 Webhook；`disabled` 通知总开关关闭；`skipped` 分类未订阅；`deduped` 去重窗口内重复；`rate_limited` 触达每分钟上限；`failed` 发送异常（文案脱敏）。
+
+**自动化规则设置键（经 `PUT /api/settings` 写入）**：
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `notify.enabled` | bool | true | 事件通知总开关 |
+| `notify.on_install` | bool | true | 安装完成/失败订阅 |
+| `notify.on_device_state` | bool | true | 设备上线/离线订阅 |
+| `notify.on_transfer` | bool | true | 文件传输完成/失败订阅 |
+| `notify.on_screenshot_fail` | bool | true | 截图失败订阅 |
+| `notify.rate_limit_per_minute` | int 1–600 | 20 | 每分钟外发上限 |
+| `notify.dedup_window_sec` | int 10–3600 | 600 | 同去重键重复事件抑制窗口 |
+| `automation.retry_failed` | bool | false | 失败任务自动重试开关（`note` 纯备注不重试） |
+| `automation.max_retries` | int 0–5 | 1 | 最大自动重试次数；`device_tasks.retries` 计数 |
+| `automation.timeout_cleanup_sec` | int 0–86400 | 1800 | 非终态任务超时阈值；0 = 关闭；超时置 `failed` 并记事件 |
+| `automation.on_install_done_action` | enum `none`/`shutdown` | `none` | 安装成功后自动动作；默认关闭；自动下发的关机任务走既有二次确认门禁并写审计 `device.auto_shutdown` |
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/system/stats` | 全局速率、累计上传、任务计数、磁盘剩余、监听端口与连接状态、IP 发布状态 |
-| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复下载/做种任务，超出部分自动排队）、`bt.slow_skip_hours`、`bt.seed_ratio_limit`、`bt.seed_time_limit_hours`、`bt.auto_public_trackers`、`bt.extra_trackers`（公共 tracker 列表：scheme 白名单 `http/https/udp/ws/wss`、最多 20 个、按去重键去重；更新后即时应用到现有任务句柄）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`、`share.max_concurrent_downloads`、`publish.keep_releases`、`alert.enabled`、`alert.cooldown_minutes`；返回 `{"settings":{...}}`，未知键/类型越界 400 |
+| GET / PUT | `/api/settings` | 读取/更新可热生效设置：`bt.global_download_limit`/`bt.global_upload_limit`（立即应用到 libtorrent）、`bt.min_free_space_gb`、`bt.seed_after_download`、`bt.max_active_downloads`、`bt.max_active_seeds`（修改后立即按槽位暂停/恢复下载/做种任务，超出部分自动排队）、`bt.slow_skip_hours`、`bt.seed_ratio_limit`、`bt.seed_time_limit_hours`、`bt.auto_public_trackers`、`bt.extra_trackers`（公共 tracker 列表：scheme 白名单 `http/https/udp/ws/wss`、最多 20 个、按去重键去重；更新后即时应用到现有任务句柄）、`catalog.sync_interval_hours`、`share.default_expire_days`、`share.global_download_limit`、`share.max_concurrent_downloads`、`publish.keep_releases`、`alert.enabled`、`alert.cooldown_minutes`、通知与自动化键（见下「设备活动事件与通知自动化」）；返回 `{"settings":{...}}`，未知键/类型越界 400 |
 | GET | `/healthz` | 存活与引擎就绪（公开，仅返回最小信息） |
 | WS | `/api/ws` | 已实现：须经 Hub 网关签名头鉴权（未授权关闭 1008）；每 1 秒推送 `{type:"snapshot",ts,system,tasks,catalog:{meta,sources}}`；经 Hub 网关 WebSocket 升级与隧道承载 |
 

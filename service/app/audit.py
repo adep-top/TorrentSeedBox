@@ -68,6 +68,8 @@ ACTION_LABELS: dict[str, str] = {
     "device.transfer.create": "创建设备文件传输",
     "device.transfer.cancel": "取消设备文件传输",
     "device.transfer.download": "下载设备已上传文件",
+    "device.auto_shutdown": "设备自动关机（自动化规则）",
+    "notify.test": "测试通知发送",
     "api.write": "写操作",
 }
 

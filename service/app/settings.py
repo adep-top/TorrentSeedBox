@@ -32,6 +32,19 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "alert.enabled": ("bool", None, None),
     "alert.cooldown_minutes": ("int", 1, 1440),
     "publish.keep_releases": ("int", 1, 20),
+    # D4 事件通知（Webhook 地址不入库，只走环境变量/配置文件引用）
+    "notify.enabled": ("bool", None, None),
+    "notify.on_install": ("bool", None, None),
+    "notify.on_device_state": ("bool", None, None),
+    "notify.on_transfer": ("bool", None, None),
+    "notify.on_screenshot_fail": ("bool", None, None),
+    "notify.rate_limit_per_minute": ("int", 1, 600),
+    "notify.dedup_window_sec": ("int", 10, 3600),
+    # D4 自动化规则（危险动作默认关闭）
+    "automation.retry_failed": ("bool", None, None),
+    "automation.max_retries": ("int", 0, 5),
+    "automation.timeout_cleanup_sec": ("int", 0, 86400),
+    "automation.on_install_done_action": ("str", None, None),
 }
 
 SETTING_DEFAULTS: dict[str, Any] = {
@@ -53,6 +66,17 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "alert.enabled": True,
     "alert.cooldown_minutes": 15,
     "publish.keep_releases": 5,
+    "notify.enabled": True,
+    "notify.on_install": True,
+    "notify.on_device_state": True,
+    "notify.on_transfer": True,
+    "notify.on_screenshot_fail": True,
+    "notify.rate_limit_per_minute": 20,
+    "notify.dedup_window_sec": 600,
+    "automation.retry_failed": False,
+    "automation.max_retries": 1,
+    "automation.timeout_cleanup_sec": 1800,
+    "automation.on_install_done_action": "none",
 }
 
 
@@ -82,6 +106,8 @@ class SettingsService:
                     values[key] = [str(item).strip() for item in raw if str(item).strip()]
                 else:
                     values[key] = list(SETTING_DEFAULTS[key])
+            elif kind == "str":
+                values[key] = str(raw or SETTING_DEFAULTS[key]).strip()
             elif kind == "float":
                 try:
                     values[key] = float(raw)
@@ -124,6 +150,15 @@ class SettingsService:
                     updates[key] = normalize_tracker_list(value)
                 except TrackerListError as cause:
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
+            elif kind == "str":
+                if not isinstance(value, str) or not value.strip():
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为非空字符串")
+                value = value.strip()
+                if key == "automation.on_install_done_action" and value not in ("none", "shutdown"):
+                    raise ApiError(
+                        400, "TSB_INVALID_REQUEST", "on_install_done_action 须为 none 或 shutdown"
+                    )
+                updates[key] = value
             elif kind == "float":
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为数字")

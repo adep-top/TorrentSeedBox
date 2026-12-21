@@ -175,6 +175,35 @@
         </div>
       </div>
 
+      <!-- 最近活动（重要事件时间线，非原始任务流水账） -->
+      <div v-if="activityOf(dev.device_id).length" class="panel" style="margin-top: 10px">
+        <h2 class="panel-title">最近活动（{{ activityOf(dev.device_id).length }}）</h2>
+        <div
+          v-for="event in activityOf(dev.device_id)"
+          :key="event.id"
+          class="activity-row"
+          :class="{ expanded: expandedActivity.has(event.id) }"
+        >
+          <div class="meta-row activity-main" @click="toggleActivity(event.id)">
+            <n-tag :type="eventType(event.event_type)" size="small" :bordered="false">
+              {{ eventLabel(event.event_type) }}
+            </n-tag>
+            <span class="activity-message">{{ event.message }}</span>
+            <span class="muted">{{ deliveryLabel(event.delivery) }}</span>
+            <span class="muted">{{ relTime(event.created_at) }}</span>
+            <n-button size="tiny" quaternary @click.stop="toggleActivity(event.id)">
+              {{ expandedActivity.has(event.id) ? '收起' : '详情' }}
+            </n-button>
+          </div>
+          <div
+            v-if="expandedActivity.has(event.id) && event.detail && Object.keys(event.detail).length"
+            class="activity-detail"
+          >
+            <pre>{{ JSON.stringify(event.detail, null, 2) }}</pre>
+          </div>
+        </div>
+      </div>
+
       </div>
 
     <!-- 添加设备 -->
@@ -280,6 +309,8 @@ import SwitchRemotePanel from '../components/SwitchRemotePanel.vue'
 
 const devices = ref([])
 const jobMap = ref({})
+const activityMap = ref({})
+const expandedActivity = ref(new Set())
 const loading = ref(false)
 const rotatingId = ref(null)
 const guideOpen = ref(false)
@@ -319,6 +350,48 @@ const jobTypes = {
 }
 const jobStateLabel = (state) => jobLabels[state] || state
 const jobStateType = (state) => jobTypes[state] || 'default'
+
+const EVENT_LABELS = {
+  install_done: '安装完成',
+  install_failed: '安装失败',
+  device_online: '设备上线',
+  device_offline: '设备离线',
+  transfer_done: '传输完成',
+  transfer_failed: '传输失败',
+  screenshot_failed: '截图失败',
+  auto_action: '自动动作',
+  notify_test: '测试通知',
+}
+const EVENT_TYPES = {
+  install_done: 'success',
+  install_failed: 'error',
+  device_online: 'success',
+  device_offline: 'warning',
+  transfer_done: 'success',
+  transfer_failed: 'warning',
+  screenshot_failed: 'warning',
+  auto_action: 'info',
+}
+const DELIVERY_LABELS = {
+  sent: '已推送',
+  failed: '推送失败',
+  skipped: '未订阅',
+  disabled: '通知关闭',
+  unconfigured: '未配置',
+  deduped: '重复去重',
+  rate_limited: '限流',
+  pending: '待投递',
+}
+const eventLabel = (type) => EVENT_LABELS[type] || type
+const eventType = (type) => EVENT_TYPES[type] || 'default'
+const deliveryLabel = (state) => DELIVERY_LABELS[state] || state
+
+function toggleActivity(id) {
+  const next = new Set(expandedActivity.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedActivity.value = next
+}
 
 const ASSET_BUTTON_LABELS = {
   'tseed-sysmodule.nsp': '下载 sysmodule',
@@ -374,12 +447,16 @@ function jobsOf(deviceId) {
   return jobMap.value[deviceId] || []
 }
 
+function activityOf(deviceId) {
+  return activityMap.value[deviceId] || []
+}
+
 async function load({ silent = false } = {}) {
   if (!silent) loading.value = true
   try {
     const data = await apiGet('/api/devices')
     devices.value = data.items || []
-    await Promise.all(devices.value.map((dev) => loadJobs(dev.device_id)))
+    await Promise.all(devices.value.flatMap((dev) => [loadJobs(dev.device_id), loadActivity(dev.device_id)]))
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设备失败')
   } finally {
@@ -406,6 +483,15 @@ async function loadJobs(deviceId) {
     jobMap.value = { ...jobMap.value, [deviceId]: data.items || [] }
   } catch {
     jobMap.value = { ...jobMap.value, [deviceId]: [] }
+  }
+}
+
+async function loadActivity(deviceId) {
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/activity?limit=20`)
+    activityMap.value = { ...activityMap.value, [deviceId]: data.items || [] }
+  } catch {
+    activityMap.value = { ...activityMap.value, [deviceId]: [] }
   }
 }
 
