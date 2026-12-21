@@ -1,32 +1,21 @@
 {
   "name": "tseed-sys",
-  "program_id": "0x4200000000000F02",
-  "program_id_range_min": "0x4200000000000F02",
-  "program_id_range_max": "0x4200000000000F02",
-  "main_thread_stack_size": "0x00010000",
-  "main_thread_priority": 44,
+  "program_id": "0x010000000000bda2",
+  "program_id_range_min": "0x010000000000bda2",
+  "program_id_range_max": "0x010000000000bda2",
+  "main_thread_stack_size": "0x00001000",
+  "main_thread_priority": 42,
   "default_cpu_id": 3,
   "process_category": 0,
   "is_retail": true,
   "pool_partition": 2,
   "is_64_bit": true,
-  "address_space_type": 1,
+  "address_space_type": 3,
   "filesystem_access": {
     "permissions": "0xffffffffffffffff"
   },
   "service_access": [
-    "sm:",
-    "fsp-srv",
-    "ncm",
-    "nifm",
-    "set:sys",
-    "time:a",
-    "time:u",
-    "bsd:s",
-    "bsd:u",
-    "pm:dmnt",
-    "ldr:dmnt",
-    "spl:"
+    "*"
   ],
   "service_host": [
     "*"

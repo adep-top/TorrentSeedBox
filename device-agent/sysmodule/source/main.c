@@ -419,13 +419,106 @@ extern int tseed_app_name(int c, u64 tid);
 extern int tseed_power(char* out, int outsz);
 extern int tseed_shot(int c);
 
+/* ---------------- v27：前台 TitleID / 自动休眠 / 目录树 ---------------- */
+
+#define AWAKE_FLAG_PATH "/switch/agent/awake.flag"
+
+/* 读当前前台应用 TitleID；无前台（桌面/相册）时填全 0。 */
+static void fgTitleId(char* out, size_t outsz) {
+    u64 pid = 0, tid = 0;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid)
+            pmdmntGetProgramId(&tid, pid);
+        pmdmntExit();
+    }
+    if (tid) snprintf(out, outsz, "%016llX", (unsigned long long)tid);
+    else snprintf(out, outsz, "0000000000000000");
+}
+
+/* 关闭/开启自动休眠。真机实证：sysmodule 上下文 applet 接口返回 0x1159 不可用，
+ * 关休眠走 spsm 服务命令 2 直连 IPC（真机探针 u8/u32/u64 入参均回 0x0）。 */
+static Result setAutoSleep(bool disable) {
+    Result rc = 0xf601;
+    if (R_SUCCEEDED(spsmInitialize())) {
+        u8 arg = disable ? 1 : 0;
+        rc = serviceDispatchIn(spsmGetServiceSession(), 2, arg);
+        spsmExit();
+    }
+    return rc;
+}
+
+/* 递归目录树：每目录一行 `D <path> files=n dirs=m`，返回输出行数。 */
+static int treeWalk(int c, FsFileSystem* sd, const char* path, int depth, int maxDepth, int* lines) {
+    FsDir d;
+    Result rc = fsFsOpenDirectory(sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
+    if (R_FAILED(rc)) return (int)rc;
+    int files = 0, dirs = 0;
+    char subs[32][FS_MAX_PATH]; int nsub = 0;
+    FsDirectoryEntry ent; s64 nr = 0;
+    while (R_SUCCEEDED(fsDirRead(&d, &nr, 1, &ent)) && nr > 0) {
+        if (ent.type == FsDirEntryType_Dir) {
+            dirs++;
+            if (depth < maxDepth && nsub < 32) {
+                snprintf(subs[nsub], sizeof(subs[nsub]), "%s/%s", path, ent.name);
+                nsub++;
+            }
+        } else {
+            files++;
+        }
+    }
+    fsDirClose(&d);
+    char line[600];
+    int n = snprintf(line, sizeof(line), "D %s files=%d dirs=%d\n", path, files, dirs);
+    tseed_send(c, line, n);
+    (*lines)++;
+    for (int i = 0; i < nsub; i++) treeWalk(c, sd, subs[i], depth + 1, maxDepth, lines);
+    return 0;
+}
+
+static void cmdTree(int c, const char* cmd) {
+    char* path = malloc(FS_MAX_PATH); int depth = 1;
+    int k = path ? sscanf(cmd + 5, "%767s %d", path, &depth) : 0;
+    if (k < 1) { free(path); tseed_send(c, "ERR args\n", 9); return; }
+    if (depth < 1) depth = 1;
+    FsFileSystem sd;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) {
+        free(path);
+        char m[96]; int n = snprintf(m, sizeof(m), "TREE rc=0x%08x\n", rc);
+        tseed_send(c, m, n); return;
+    }
+    int lines = 0;
+    treeWalk(c, &sd, path, 0, depth, &lines);
+    char end[96]; int n = snprintf(end, sizeof(end), "TREE END lines=%d\n", lines);
+    tseed_send(c, end, n);
+    fsFsClose(&sd); free(path);
+}
+
+static void cmdAwake(int c, const char* cmd) {
+    const char* arg = cmd + 5;
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        /* 查询：真机无该查询命令（0xf601），disabled 读不到，记 0（假象）。 */
+        char r[128]; int n = snprintf(r, sizeof(r), "AWAKE rc=0x%08x disabled=0\n", 0xf601);
+        tseed_send(c, r, n); return;
+    }
+    bool on = !strcmp(arg, "ON");
+    Result set_rc = setAutoSleep(on);
+    Result is_rc = 0xf601;  /* 真机无查询命令 */
+    char r[160]; int n = snprintf(r, sizeof(r),
+        "AWAKE set_rc=0x%08x is_rc=0x%08x disabled=0\n", set_rc, is_rc);
+    tseed_send(c, r, n);
+    logf_("awake: on rc=0x%08x is=0x%08x st=%d", set_rc, is_rc, (int)on);
+}
+
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
-        char r[256]; int n = snprintf(r, sizeof(r),
-            "PONG v26 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d\n",
+        char fg[17]; fgTitleId(fg, sizeof(fg));
+        char r[300]; int n = snprintf(r, sizeof(r),
+            "PONG v27 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
-            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
+            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg);
         tseed_send(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -580,6 +673,10 @@ static void dispatch(int c, const char* cmd) {
             tseed_app_uninstall(c, tid);
         } else tseed_send(c, "ERR args\n", 9);
         free(hextid);
+    } else if (!strncmp(cmd, "TREE ", 5)) {
+        cmdTree(c, cmd);
+    } else if (!strcmp(cmd, "AWAKE") || !strncmp(cmd, "AWAKE ", 6)) {
+        cmdAwake(c, cmd);
     } else if (!strncmp(cmd, "SHOT", 4)) {
         tseed_shot(c);
     } else if (!strncmp(cmd, "MKDIR ", 6)) {
@@ -697,7 +794,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v26 boot ====");
+    logf_("==== tseed-sys v27 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
@@ -710,6 +807,28 @@ int main(int argc, char** argv) {
     if (R_SUCCEEDED(threadCreate(&tt, tcpThread, NULL, g_stack_tcp, sizeof(g_stack_tcp), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tt)))
         logf_("tcp thread ok"); else logf_("tcp thread FAILED");
     flushQ();
+
+    /* 开机自愈：卡上存在 awake.flag 时，起来 3 s 后自动关闭自动休眠。 */
+    {
+        svcSleepThread(3000000000ULL);
+        bool flag = false;
+        FsFileSystem sdw;
+        if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sdw))) {
+            FsFile ff;
+            if (R_SUCCEEDED(fsFsOpenFile(&sdw, AWAKE_FLAG_PATH, FsOpenMode_Read, &ff))) {
+                fsFileClose(&ff); flag = true;
+            }
+            fsFsClose(&sdw);
+        }
+        if (!flag) {
+            logf_("boot: awake.flag 不存在，保持系统默认休眠策略");
+        } else if (R_SUCCEEDED(setAutoSleep(true))) {
+            logf_("boot: 已关闭自动休眠");
+        } else {
+            logf_("boot: 关闭自动休眠失败");
+        }
+        flushQ();
+    }
 
     u32 tick = 0, last_heal = 0;
     while (true) {
