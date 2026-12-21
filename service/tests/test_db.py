@@ -35,6 +35,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "008_share_concurrency",
         "009_audit_logs",
         "010_devices",
+        "011_device_provisioning",
     ]
     for directory in (
         settings.config_dir,
@@ -62,6 +63,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "008_share_concurrency",
             "009_audit_logs",
             "010_devices",
+            "011_device_provisioning",
         ]
         names = table_names(settings.db_path)
         assert {

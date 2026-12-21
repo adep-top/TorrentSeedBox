@@ -83,6 +83,7 @@ class Settings:
     session_ttl_sec: int = DEFAULT_SESSION_TTL_HOURS * 3600
     admin_emails: frozenset[str] = frozenset({DEFAULT_ADMIN_EMAIL})
     auth_hub_url: str = ""
+    device_assets_dir: Path | None = None
 
     def is_admin_email(self, email: str | None) -> bool:
         """网关模式下，邮箱是否在管理员白名单内（大小写不敏感、去空白）。"""
@@ -139,6 +140,13 @@ class Settings:
     @property
     def state_dir(self) -> Path:
         return self.data_root / "state"
+
+    @property
+    def resolved_device_assets_dir(self) -> Path:
+        """设备端部署文件目录（默认仓库内 `device-agent/dist`，可用 `TSB_DEVICE_ASSETS_DIR` 覆盖）。"""
+        if self.device_assets_dir is not None:
+            return Path(self.device_assets_dir)
+        return Path(__file__).resolve().parents[2] / "device-agent" / "dist"
 
     @property
     def frontend_dir(self) -> Path:
@@ -404,6 +412,14 @@ def load_settings(
     )
     auth_hub_url = _parse_hub_url(hub_raw, hub_source)
 
+    device_section = config.get("device") if isinstance(config.get("device"), dict) else {}
+    assets_raw, _assets_source = _env_or_toml(
+        source_env, "TSB_DEVICE_ASSETS_DIR", device_section, "assets_dir", ""
+    )
+    device_assets_dir: Path | None = None
+    if isinstance(assets_raw, str) and assets_raw.strip():
+        device_assets_dir = Path(assets_raw.strip()).expanduser().resolve(strict=False)
+
     return Settings(
         data_root=resolved_root,
         gateway_secret=gateway_secret,
@@ -417,4 +433,5 @@ def load_settings(
         session_ttl_sec=session_ttl_sec,
         admin_emails=admin_emails,
         auth_hub_url=auth_hub_url,
+        device_assets_dir=device_assets_dir,
     )

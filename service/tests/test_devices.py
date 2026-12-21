@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import io
+import zipfile
+from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from app.config import Settings
+from app.engine import FakeTorrentEngine
+from app.main import create_app
 from tests.conftest import sign_headers
 
 
@@ -160,3 +166,305 @@ def test_admin_lists_devices(client: TestClient) -> None:
     resp = client.get("/api/devices", headers=_signed("GET", "/api/devices"))
     assert resp.status_code == 200
     assert any(d["device_id"] == "switch-list" for d in resp.json()["items"])
+
+
+# —— B6 阶段 1.5：预配设备、配置包与心跳 ——
+
+
+def _admin_post(client: TestClient, path: str, body: dict[str, Any]) -> Any:
+    return client.post(path, json=body, headers=_signed("POST", path))
+
+
+def test_provision_device_creates_pending_with_config(client: TestClient) -> None:
+    resp = _admin_post(client, "/api/devices", {"name": "客厅 Switch"})
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+    device = data["device"]
+    assert device["device_id"].startswith("sw-")
+    assert device["display_name"] == "客厅 Switch"
+    assert device["link_state"] == "pending"
+    assert device["machine_state"] == "unknown"
+    assert device["source"] == "provisioned"
+    assert device["has_config"] is True
+    assert device["last_seen_at"] is None
+    token = data["token"]
+    assert token.startswith("tsbd_")
+    assert token not in device["token_hint"]
+    assert device["token_hint"].startswith("tsbd_")
+    config = data["config"]
+    assert f"device_id={device['device_id']}" in config
+    assert f"token={token}" in config
+    assert "platform_url=https://box.adep.top" in config
+    assert "device_name=客厅 Switch" in config
+    assert "poll_interval_s=15" in config
+
+    # 列表里能看到预配设备（无设备心跳也可管理）
+    listed = client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+    row = next(item for item in listed if item["device_id"] == device["device_id"])
+    assert row["link_state"] == "pending"
+    assert row["name"] == "客厅 Switch"
+
+
+def test_provision_name_validation(client: TestClient) -> None:
+    p = "/api/devices"
+    assert client.post(p, json={"name": "  "}, headers=_signed("POST", p)).status_code == 400
+    assert client.post(p, json={"name": "a\nb"}, headers=_signed("POST", p)).status_code == 400
+    assert client.post(p, json={"name": "x" * 65}, headers=_signed("POST", p)).status_code == 400
+
+
+def test_heartbeat_turns_device_online_and_reports_state(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "游戏房 Switch"}).json()
+    device_id = created["device"]["device_id"]
+    token = created["token"]
+
+    hb = client.post(
+        "/api/devices/me/heartbeat",
+        json={
+            "machine_state": "in_game",
+            "foreground_title_id": "01004ea00df70000",
+            "foreground_title": "PICO PARK",
+            "battery": 88,
+            "charging": True,
+            "storage_free": 123456789,
+            "uptime_s": 3600,
+            "firmware": "v30",
+            "capabilities": ["install"],
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert hb.status_code == 200, hb.text
+    assert hb.json()["ok"] is True
+
+    listed = client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+    row = next(item for item in listed if item["device_id"] == device_id)
+    assert row["link_state"] == "online"
+    assert row["status"] == "online"
+    assert row["machine_state"] == "in_game"
+    assert row["foreground_title_id"] == "01004ea00df70000"
+    assert row["foreground_title"] == "PICO PARK"
+    assert row["battery"] == 88
+    assert row["charging"] is True
+    assert row["storage_free"] == 123456789
+    assert row["uptime_s"] == 3600
+    assert row["firmware"] == "v30"
+    assert row["capabilities"] == ["install"]
+    assert row["last_seen_at"] is not None
+
+    # 非游戏中状态清空前台字段
+    hb2 = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "foreground_title_id": "01004ea00df70000"},
+        headers={"X-Device-Token": token},
+    )
+    assert hb2.status_code == 200
+    row = next(
+        item
+        for item in client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+        if item["device_id"] == device_id
+    )
+    assert row["machine_state"] == "idle"
+    assert row["foreground_title_id"] == ""
+    assert row["battery"] is None
+
+
+def test_heartbeat_validation_and_auth(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "x"}).json()
+    token = created["token"]
+    assert client.post("/api/devices/me/heartbeat", json={"machine_state": "idle"}).status_code == 401
+    bad_token = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle"},
+        headers={"X-Device-Token": "wrong"},
+    )
+    assert bad_token.status_code == 401
+    bad_state = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "playing"},
+        headers={"X-Device-Token": token},
+    )
+    assert bad_state.status_code == 400
+    bad_title = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "in_game", "foreground_title_id": "not-a-title"},
+        headers={"X-Device-Token": token},
+    )
+    assert bad_title.status_code == 400
+    bad_battery = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "battery": 101},
+        headers={"X-Device-Token": token},
+    )
+    assert bad_battery.status_code == 400
+
+
+def test_config_download_and_bundle(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "书房 Switch"}).json()
+    device_id = created["device"]["device_id"]
+    token = created["token"]
+
+    cfg_path = f"/api/devices/{device_id}/config"
+    cfg = client.get(cfg_path, headers=_signed("GET", cfg_path))
+    assert cfg.status_code == 200
+    assert cfg.headers["cache-control"] == "no-store"
+    assert 'filename="remote.conf"' in cfg.headers["content-disposition"]
+    assert f"token={token}" in cfg.text
+
+    zip_path = f"/api/devices/{device_id}/bundle"
+    bundle = client.get(zip_path, headers=_signed("GET", zip_path))
+    assert bundle.status_code == 200
+    assert bundle.headers["content-type"].startswith("application/zip")
+    assert bundle.headers["cache-control"] == "no-store"
+    archive = zipfile.ZipFile(io.BytesIO(bundle.content))
+    names = archive.namelist()
+    assert f"tsb-switch-{device_id}/remote.conf" in names
+    assert f"tsb-switch-{device_id}/SHA256SUMS.txt" in names
+    assert f"tsb-switch-{device_id}/安装说明.txt" in names
+    assert f"token={token}" in archive.read(f"tsb-switch-{device_id}/remote.conf").decode()
+
+    # 下载操作写入审计日志（GET 也留痕）
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    actions = {item["action"] for item in logs}
+    assert "device.config.download" in actions
+    assert "device.bundle.download" in actions
+
+
+def test_rename_rotate_and_delete(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "旧名字"}).json()
+    device_id = created["device"]["device_id"]
+    old_token = created["token"]
+
+    p = f"/api/devices/{device_id}"
+    renamed = client.patch(p, json={"name": "新名字"}, headers=_signed("PATCH", p))
+    assert renamed.status_code == 200
+    assert renamed.json()["device"]["display_name"] == "新名字"
+
+    # 设备先心跳上线
+    client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle"},
+        headers={"X-Device-Token": old_token},
+    )
+
+    rp = f"/api/devices/{device_id}/token/rotate"
+    rotated = client.post(rp, headers=_signed("POST", rp))
+    assert rotated.status_code == 200
+    new_token = rotated.json()["token"]
+    assert new_token != old_token
+    assert rotated.json()["device"]["link_state"] == "pending"
+    # 旧 token 失效，新 token 可用
+    assert (
+        client.get("/api/devices/me/tasks", headers={"X-Device-Token": old_token}).status_code == 401
+    )
+    assert (
+        client.post(
+            "/api/devices/me/heartbeat",
+            json={"machine_state": "idle"},
+            headers={"X-Device-Token": new_token},
+        ).status_code
+        == 200
+    )
+
+    # 删除必须带匹配 confirm
+    assert client.request("DELETE", p, json={"confirm": "wrong"}, headers=_signed("DELETE", p)).status_code == 400
+    ok = client.request("DELETE", p, json={"confirm": device_id}, headers=_signed("DELETE", p))
+    assert ok.status_code == 200
+    assert ok.json()["deleted"] == device_id
+    assert client.get(p, headers=_signed("GET", p)).status_code in (404, 405)
+
+
+def test_self_registered_device_has_no_config_until_rotate(client: TestClient) -> None:
+    reg = _register(client, "legacy-switch")
+    assert reg["token"]
+    listed = client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+    row = next(item for item in listed if item["device_id"] == "legacy-switch")
+    assert row["source"] == "self"
+    assert row["has_config"] is False
+
+    cfg_path = "/api/devices/legacy-switch/config"
+    cfg = client.get(cfg_path, headers=_signed("GET", cfg_path))
+    assert cfg.status_code == 409
+
+    rp = "/api/devices/legacy-switch/token/rotate"
+    rotated = client.post(rp, headers=_signed("POST", rp))
+    assert rotated.status_code == 200
+    assert rotated.json()["device"]["has_config"] is True
+    cfg2 = client.get(cfg_path, headers=_signed("GET", cfg_path))
+    assert cfg2.status_code == 200
+    assert rotated.json()["token"] in cfg2.text
+
+
+def test_readonly_cannot_manage_devices(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "管理员设备"}).json()
+    device_id = created["device"]["device_id"]
+    def guest_headers(method: str, path: str) -> dict[str, str]:
+        return sign_headers(method=method, path=path, email="guest@example.com")
+
+    p = "/api/devices"
+    r = client.post(p, json={"name": "x"}, headers=guest_headers("POST", p))
+    assert r.status_code == 403
+    for method, path in (
+        ("PATCH", f"/api/devices/{device_id}"),
+        ("POST", f"/api/devices/{device_id}/token/rotate"),
+        ("DELETE", f"/api/devices/{device_id}"),
+        ("GET", f"/api/devices/{device_id}/config"),
+        ("GET", f"/api/devices/{device_id}/bundle"),
+        ("GET", "/api/device-assets"),
+        ("GET", "/api/device-assets/SHA256SUMS.txt"),
+    ):
+        resp = client.request(method, path, headers=guest_headers(method, path))
+        assert resp.status_code == 403, f"{method} {path} -> {resp.status_code}"
+
+    # 只读可看设备列表（含状态字段，但不暴露明文 token）
+    listed = client.get("/api/devices", headers=guest_headers("GET", "/api/devices"))
+    assert listed.status_code == 200
+    row = next(item for item in listed.json()["items"] if item["device_id"] == device_id)
+    assert "token" not in row
+
+
+def test_device_assets_served_from_configured_dir(tmp_path: Path) -> None:
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    (assets / "tseed-sysmodule.nsp").write_bytes(b"NSPDATA")
+    (assets / "tseed-bridge.nro").write_bytes(b"NRODATA")
+    (assets / "install_sdcard.py").write_text("print('hi')\n", encoding="utf-8")
+    (assets / "SHA256SUMS.txt").write_text("x  tseed-sysmodule.nsp\n", encoding="utf-8")
+    (assets / "manifest.json").write_text(
+        '{"assets":[{"name":"tseed-sysmodule.nsp","version":"v99"}]}', encoding="utf-8"
+    )
+    cfg = Settings(
+        data_root=tmp_path / "data",
+        gateway_secret="test-gateway-secret-0123456789",
+        gateway_max_skew_sec=60,
+        public_base_url="https://box.adep.top",
+        device_assets_dir=assets,
+    )
+    client = TestClient(create_app(cfg, engine=FakeTorrentEngine(cfg)))
+    with client:
+        listing = client.get("/api/device-assets", headers=_signed("GET", "/api/device-assets"))
+        assert listing.status_code == 200
+        data = listing.json()
+        assert data["available"] is True
+        by_name = {item["file"]: item for item in data["items"]}
+        assert by_name["tseed-sysmodule.nsp"]["version"] == "v99"
+        assert by_name["tseed-sysmodule.nsp"]["size"] == len(b"NSPDATA")
+        assert by_name["tseed-sysmodule.nsp"]["url"] == "/api/device-assets/tseed-sysmodule.nsp"
+
+        dl_path = "/api/device-assets/tseed-sysmodule.nsp"
+        dl = client.get(dl_path, headers=_signed("GET", dl_path))
+        assert dl.status_code == 200
+        assert dl.content == b"NSPDATA"
+        assert dl.headers["cache-control"] == "no-store"
+
+        # 白名单之外 / 路径穿越拒绝
+        for bad in ("../../etc/passwd", "..%2F..%2Fetc%2Fpasswd", "other.bin"):
+            bp = f"/api/device-assets/{bad}"
+            assert client.get(bp, headers=_signed("GET", bp)).status_code == 404
+
+        # 部署包带上资产
+        created = _admin_post(client, "/api/devices", {"name": "带资产设备"}).json()
+        device_id = created["device"]["device_id"]
+        zpath = f"/api/devices/{device_id}/bundle"
+        bundle = client.get(zpath, headers=_signed("GET", zpath))
+        names = zipfile.ZipFile(io.BytesIO(bundle.content)).namelist()
+        assert f"tsb-switch-{device_id}/tseed-sysmodule.nsp" in names
+        assert f"tsb-switch-{device_id}/install_sdcard.py" in names

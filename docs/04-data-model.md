@@ -269,3 +269,11 @@
 - `audit_logs`：记录所有 `/api/*` 写方法（POST/PUT/PATCH/DELETE）以及只读账号被拒绝的写请求；由 HTTP 中间件统一入账，新增写接口无需逐个埋点。
 - 字段：`id`、`created_at`、`actor_email`、`actor_user_id`、`actor_role`（`admin`/`readonly`/`guest`）、`action`（如 `settings.update`、`publish.token.rotate`、`task.delete`）、`method`、`path`（不含 query 与请求体，避免令牌/密码/分享口令入库）、`target`（任务/源/版本等数字 ID 或上传 ID）、`status_code`、`result`（`ok`/`denied`/`error`）、`detail`（`METHOD path` 摘要）。
 - 索引：`id DESC`、`(action, id DESC)`、`(actor_email, id DESC)`；分片上传 `PUT /api/library/uploads/{id}/chunk` 不逐片入账。日志写入失败只记服务端日志，不影响业务响应。
+
+## 设备接入（迁移 `010_devices.sql` + `011_device_provisioning.sql`，2026-12-22）
+
+- `devices`：一台远程 Switch 一行。
+  - 身份与凭据：`device_id`（`sw-` + 10 位小写 base32，预配生成；自注册可为设备自报 ID）、`token_hash`（SHA-256 鉴权）、`token_enc`（HMAC-CTR + encrypt-then-MAC 可逆密文，仅预配设备有，供 admin 再次导出 `remote.conf`）、`token_hint`（掩码展示，如 `tsbd_ab12…k9x2`）、`token_rotated_at`。
+  - 展示：`name`（用户命名，可改，不随设备上报覆盖）、`hostname`、`firmware`、`capabilities`（逗号分隔）、`source`（`provisioned`/`self`）、`created_by`、`created_at`。
+  - 在线与机器状态：`last_seen_at`（心跳/拉任务刷新；空 = 待接入）、`status`（兼容旧口径 `online`/`offline`，由心跳维护）、`machine_state`（`idle`/`in_game`/`installing`/`sleeping`/`unknown`）、`foreground_title_id`、`foreground_title`、`battery`、`charging`、`storage_free`、`uptime_s`、`state_updated_at`。`link_state`（`pending`/`online`/`offline`，TTL 45 s）不入库，由 `last_seen_at` 派生。
+- `device_tasks`：下发任务队列。`id`、`device_id`、`action`（`install`/`note`）、`title_id`、`title`、`nsp_url`、`state`（`dispatched`→`downloading`→`installing`→`done`/`failed`）、`result_code`、`result_msg`、`detail`（JSON）、`created_at`、`updated_at`、`reported_at`；设备只能读写自己名下的任务。删除设备时级联清理该设备的任务。

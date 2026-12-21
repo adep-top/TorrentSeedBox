@@ -187,6 +187,12 @@ async function main() {
     const libraryGame = await api('POST', '/api/library/games', { title: 'E2E 自建游戏' })
     assert.ok([200, 201].includes(libraryGame.status), `创建自建游戏失败：${JSON.stringify(libraryGame.data)}`)
 
+    const device = await api('POST', '/api/devices', { name: 'E2E Switch' })
+    assert.equal(device.status, 201, `预配设备失败：${JSON.stringify(device.data)}`)
+    assert.ok(device.data.token, '预配设备未返回 token')
+    assert.ok(device.data.device.device_id.startsWith('sw-'), '预配设备 device_id 异常')
+    assert.equal(device.data.device.link_state, 'pending')
+
     // 管理员改设置（ok）+ 只读改设置（403 denied），供操作日志页展示
     const adminSetting = await api('PUT', '/api/settings', {
       settings: { 'bt.max_active_downloads': 2 },
@@ -379,9 +385,31 @@ async function main() {
     writes = []
     await gotoPage('/devices', '/api/devices')
     controls = await collectControls()
-    assertNoWriteButtons(controls, ['下发'], '/devices')
+    assertNoWriteButtons(
+      controls,
+      [
+        '添加 Switch 设备',
+        '下发',
+        '复制配置',
+        '下载配置',
+        '下载部署包',
+        '重置 Token',
+        '重置 Token 并生成配置',
+        '删除',
+        '重命名',
+        '复制 Token',
+        '下载 sysmodule',
+        '下载 tseed-bridge',
+        '下载安装脚本',
+        '下载 SHA256SUMS',
+      ],
+      '/devices'
+    )
+    assert.ok((await page.locator('.share-card').count()) >= 1, '/devices 未加载到夹具设备')
+    assert.ok((await page.locator('text=待接入').count()) >= 1, '/devices 未显示预配设备状态')
+    assert.ok((await page.locator('text=接入教程').count()) >= 1, '/devices 缺少接入教程')
     assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
-    log('只读 /devices：分发表单隐藏，无写请求')
+    log('只读 /devices：添加入口/配置下载/重置/删除/下发全部隐藏，无写请求')
 
     writes = []
     await gotoPage('/games', '/api/catalog/games')
@@ -465,6 +493,38 @@ async function main() {
 
     await gotoPage('/shares', '/api/shares')
     assert.ok((await page.getByRole('button', { name: '撤销' }).count()) > 0, '管理员 /shares 缺少撤销按钮')
+
+    // 管理员设备页：添加设备 → 创建结果弹窗 → 卡片可操作
+    writes = []
+    await gotoPage('/devices', '/api/devices')
+    assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /devices 不应出现只读横幅')
+    assert.ok(await page.getByRole('button', { name: '添加 Switch 设备' }).isVisible(), '管理员 /devices 缺少添加按钮')
+    assert.ok((await page.getByRole('button', { name: '复制配置' }).count()) > 0, '管理员 /devices 缺少复制配置按钮')
+    assert.ok((await page.getByRole('button', { name: '下载配置' }).count()) > 0, '管理员 /devices 缺少下载配置按钮')
+    assert.ok((await page.getByRole('button', { name: '下载部署包' }).count()) > 0, '管理员 /devices 缺少下载部署包按钮')
+    assert.ok((await page.getByRole('button', { name: '重置 Token' }).count()) > 0, '管理员 /devices 缺少重置 Token 按钮')
+    await page.getByRole('button', { name: '添加 Switch 设备' }).click()
+    await page.waitForTimeout(200)
+    const nameInput = page.locator('.n-modal input').first()
+    await nameInput.fill('E2E 新 Switch')
+    const createResp = page.waitForResponse(
+      (resp) => resp.url().endsWith('/api/devices') && resp.request().method() === 'POST',
+      { timeout: 10000 }
+    )
+    await page.getByRole('button', { name: '创建', exact: true }).click()
+    const createdResp = await createResp
+    assert.equal(createdResp.status(), 201, '创建 Switch 设备失败')
+    await page.waitForTimeout(350)
+    const dialog = page.getByRole('dialog')
+    assert.ok(await dialog.getByRole('button', { name: '复制 Token' }).isVisible(), '创建结果弹窗缺少复制 Token')
+    assert.ok(await dialog.getByRole('button', { name: '复制配置' }).isVisible(), '创建结果弹窗缺少复制配置')
+    assert.ok(await dialog.getByRole('button', { name: '下载 remote.conf' }).isVisible(), '创建结果弹窗缺少下载 remote.conf')
+    assert.ok(await dialog.getByRole('button', { name: '下载一键部署包' }).isVisible(), '创建结果弹窗缺少下载部署包')
+    await dialog.getByRole('button', { name: '完成' }).click()
+    await page.waitForTimeout(300)
+    assert.ok((await page.locator('text=E2E 新 Switch').count()) >= 1, '新建设备未出现在列表')
+    assert.ok(writes.some((item) => item.method === 'POST' && item.path === '/api/devices'), '未产生创建设备写请求')
+    log('管理员 /devices：可添加设备并展示 token/配置/部署包操作')
     log('管理员身份：配置页无只读横幅，开关/输入/写按钮均可用')
 
     assert.deepEqual(pageErrors, [], `页面出现未捕获异常：${JSON.stringify(pageErrors)}`)

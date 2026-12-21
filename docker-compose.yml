@@ -24,10 +24,13 @@ services:
       TSB_SESSION_TTL_HOURS: ${TSB_SESSION_TTL_HOURS:-168}
       TSB_PUBLIC_BASE_URL: ${TSB_PUBLIC_BASE_URL:-http://localhost:8080}
       TSB_DATA_ROOT: /var/lib/torrentseedbox
+      # 设备端部署文件目录（/devices 页下载 sysmodule/bridge/安装脚本）
+      TSB_DEVICE_ASSETS_DIR: /app/device-assets
       # 可选：运行告警飞书机器人 Webhook
       # TSB_FEISHU_WEBHOOK: ${TSB_FEISHU_WEBHOOK:-}
     volumes:
       - tsb-data:/var/lib/torrentseedbox
+      - ./device-agent/dist:/app/device-assets:ro
     healthcheck:
       test:
         - CMD

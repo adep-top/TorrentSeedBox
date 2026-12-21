@@ -246,14 +246,14 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
 
-**预配设备与状态心跳（设计稿，见 `docs/15` §13，尚未实现）**：
+**预配设备与状态心跳（B6 阶段 1.5 S1 已实现，设计见 `docs/15` §13）**：
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | POST | `/api/devices` | admin | 预配设备 `{name}`，返回 `{device, token, config}`，初始 `link_state=pending` |
 | PATCH | `/api/devices/{device_id}` | admin | 改显示名 `{name}` |
 | POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token，返回新 `{token, config}`，旧 token 立即失效 |
-| GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计） |
+| GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计）；自注册设备未保存 token 时 409 `TSB_DEVICE_CONFIG_UNAVAILABLE`，需先重置 Token |
 | GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（配置 + sysmodule + bridge + 安装脚本 + 校验和，`no-store`，写审计） |
 | DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |
 | GET | `/api/devices` | admin/只读 | 视图新增 `name/display_name/link_state/machine_state/foreground_title_id/foreground_title/battery/charging/storage_free/uptime_s/state_updated_at/token_hint/source/has_config` |

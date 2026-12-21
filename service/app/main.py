@@ -36,7 +36,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .alerts import AlertService
-from .audit import list_audit_logs, record_request, should_skip_audit
+from .audit import list_audit_logs, record_event, record_request, should_skip_audit
 from .auth import (
     SESSION_COOKIE_NAME,
     GatewayIdentity,
@@ -224,6 +224,7 @@ def _is_write_method(method: str) -> bool:
 _DEVICE_SELF_PATHS = frozenset({
     "/api/devices/register",
     "/api/devices/me/tasks",
+    "/api/devices/me/heartbeat",
 })
 
 
@@ -1211,6 +1212,30 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             raise ApiError(401, "TSB_DEVICE_UNAUTHORIZED", "设备 token 无效或缺失")
         return svc, dev
 
+    def _require_admin(request: Request) -> None:
+        if not getattr(request.state, "is_admin", False):
+            raise ApiError(403, "TSB_FORBIDDEN_READONLY", "仅管理员可执行该操作")
+
+    def _audit_device_download(request: Request, action: str, target: str) -> None:
+        identity = getattr(request.state, "identity", None)
+        record_event(
+            resolved.db_path,
+            action=action,
+            method=request.method,
+            path=request.url.path,
+            target=target,
+            status_code=200,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
+        )
+
+    @app.post("/api/devices/me/heartbeat")
+    async def api_device_heartbeat(request: Request) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        payload = await _json_body(request)
+        return svc.heartbeat(dev["device_id"], payload)
+
     @app.post("/api/devices/register", status_code=201)
     async def api_device_register(request: Request) -> dict[str, Any]:
         payload = await _json_body(request)
@@ -1243,6 +1268,87 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.get("/api/devices")
     def api_list_devices(request: Request) -> dict[str, Any]:
         return {"items": request.app.state.devices.list_devices()}
+
+    @app.post("/api/devices", status_code=201)
+    async def api_device_create(request: Request) -> JSONResponse:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        identity = getattr(request.state, "identity", None)
+        created_by = str(
+            getattr(identity, "email", "") or getattr(identity, "user_id", "") or ""
+        )
+        result = svc.create_device(payload.get("name"), created_by=created_by)
+        return JSONResponse(status_code=201, content=result)
+
+    @app.patch("/api/devices/{device_id}")
+    def api_device_rename(device_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.rename_device(device_id, payload.get("name"))
+
+    @app.post("/api/devices/{device_id}/token/rotate")
+    def api_device_rotate(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.rotate_token(device_id)
+
+    @app.get("/api/devices/{device_id}/config")
+    def api_device_config(device_id: str, request: Request) -> Response:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        text = svc.build_config(device_id)
+        _audit_device_download(request, "device.config.download", device_id)
+        return Response(
+            content=text,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="remote.conf"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/devices/{device_id}/bundle")
+    def api_device_bundle(device_id: str, request: Request) -> Response:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        data, filename = svc.build_bundle(device_id)
+        _audit_device_download(request, "device.bundle.download", device_id)
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.delete("/api/devices/{device_id}")
+    async def api_device_delete(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.delete_device(device_id, payload.get("confirm"))
+
+    @app.get("/api/device-assets")
+    def api_device_assets(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.list_assets()
+
+    @app.get("/api/device-assets/{file}")
+    def api_device_asset_download(file: str, request: Request) -> Response:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        path, _label, mime = svc.asset_file(file)
+        return Response(
+            content=path.read_bytes(),
+            media_type=mime,
+            headers={
+                "Content-Disposition": f'attachment; filename="{file}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/api/devices/{device_id}/tasks")
     def api_device_history(device_id: str, request: Request) -> dict[str, Any]:

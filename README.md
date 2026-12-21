@@ -194,6 +194,7 @@ cd service
 | `TSB_DATA_ROOT` | `/var/lib/torrentseedbox` | 数据根目录（须为绝对路径）；容器内建议挂载持久卷 |
 | `TSB_PUBLIC_BASE_URL` | standalone: `http://localhost:8080`；gateway: `https://box.adep.top` | 对外地址前缀，用于分享 `page_url` 与目录发布地址 |
 | `TSB_STATIC_DIR` | `service/static`（容器内 `/app/static`） | 前端构建产物目录 |
+| `TSB_DEVICE_ASSETS_DIR` | 仓库 `device-agent/dist` | Switch 设备端部署文件目录（`tseed-sysmodule.nsp` / `tseed-bridge.nro` / `install_sdcard.py` / `SHA256SUMS.txt` / `manifest.json`），供 `/devices` 页下载与打包部署包；Docker 部署只读挂载 `./device-agent/dist:/app/device-assets:ro` |
 | `TSB_FEISHU_WEBHOOK` | 空 | 可选，运行告警飞书机器人 Webhook |
 | `TSB_BUILD_REF` / `TSB_BUILD_COMMIT` / `TSB_BUILD_TIME` | `dev` / `unknown` / `unknown` | 写入 `/healthz` 的构建信息 |
 

@@ -1950,3 +1950,86 @@ code {
   margin-left: 6px;
   font-size: 12px;
 }
+
+
+/* 设备接入：教程卡、token 展示与状态行 */
+.device-guide {
+  margin-bottom: 14px;
+}
+.device-guide-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.device-guide-body {
+  margin-top: 10px;
+}
+.guide-steps {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #c3cfdb;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.device-asset-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.device-asset-list {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.device-asset-meta {
+  margin-top: 8px;
+  gap: 12px;
+}
+.device-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.device-status-row {
+  margin-top: 8px;
+}
+.device-actions {
+  margin-top: 10px;
+}
+.device-created-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.device-token-box {
+  background: #11171e;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.device-token-label {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.device-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.device-token-value {
+  flex: 1;
+  min-width: 200px;
+  word-break: break-all;
+  font-size: 12px;
+}

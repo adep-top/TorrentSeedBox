@@ -59,7 +59,7 @@ export const apiGet = (path) => api(path)
 export const apiPost = (path, body) => api(path, { method: 'POST', body: body === undefined ? {} : body })
 export const apiPut = (path, body) => api(path, { method: 'PUT', body: body === undefined ? {} : body })
 export const apiPatch = (path, body) => api(path, { method: 'PATCH', body: body === undefined ? {} : body })
-export const apiDelete = (path) => api(path, { method: 'DELETE' })
+export const apiDelete = (path, body) => api(path, { method: 'DELETE', body: body === undefined ? undefined : body })
 
 export function fmtBytes(value) {
   let amount = Number(value || 0)

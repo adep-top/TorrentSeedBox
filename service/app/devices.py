@@ -1,20 +1,25 @@
-"""设备接入与远程下发队列（B6 阶段 1，平台侧骨架）。
+"""设备接入与远程下发队列（B6 阶段 1/1.5，平台侧）。
 
-- 设备主动出站注册，平台签发高熵设备 token；库内只存 token 的 SHA-256 哈希，
-  明文仅在注册响应返回一次（设备后续请求携带 `X-Device-Token`）。
+- 预配模式：平台先生成 device_id + 高熵 token（存 SHA-256 哈希用于鉴权；另存 HMAC-CTR 密文供 admin
+  再次复制/下载 `remote.conf`），设备拿配置出站心跳后自动上线；同时保留设备自注册链路。
 - 下发任务：admin 分发（install/note），设备出站轮询领取、逐步回写状态与结果。
 - 设备身份与用户会话/网关签名隔离；本模块只做数据与业务校验，HTTP 鉴权接入见 main.py。
-- 设备端轮询协议与真机验证边界见 `docs/15-switch-remote-control-design.md` §12；
+- 设计、状态模型与协议边界见 `docs/15-switch-remote-control-design.md` §12/§13；
   未真机验证前不新增设备端命令。
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import io
+import json
 import re
 import secrets
 import time
+import zipfile
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -22,12 +27,30 @@ from .db import connect
 from .errors import ApiError
 
 _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
 _ACTIONS = ("install", "note")
 _STATES = ("dispatched", "downloading", "installing", "done", "failed")
 _TERMINAL_STATES = ("done", "failed")
+_MACHINE_STATES = ("idle", "in_game", "installing", "sleeping", "unknown")
 _MAX_TEXT = 256
 _MAX_URL = 2048
 _MAX_CAP_LEN = 4096
+_MAX_NAME = 64
+_TOKEN_PREFIX = "tsbd_"
+_DEVICE_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
+# 设备心跳周期 15 s；3 个周期（45 s）没有心跳判定离线（设计见 docs/15 §13.2）
+DEVICE_ONLINE_TTL_SEC = 45
+DEVICE_POLL_INTERVAL_SEC = 15
+_ENC_INFO = "tsb-device-token-v1"
+
+# 平台侧可下载的设备端文件白名单：文件名 → (展示名, MIME)
+ASSET_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("tseed-sysmodule.nsp", "后台 sysmodule（部署为卡上 exefs.nsp）", "application/octet-stream"),
+    ("tseed-bridge.nro", "伴生程序 tseed-bridge（远程启动游戏用）", "application/octet-stream"),
+    ("install_sdcard.py", "SD 卡一键安装脚本", "text/x-python; charset=utf-8"),
+    ("SHA256SUMS.txt", "SHA256 校验和", "text/plain; charset=utf-8"),
+)
+_ASSET_BY_NAME = {name: (label, mime) for name, label, mime in ASSET_SPECS}
 
 
 def _now() -> int:
@@ -36,6 +59,67 @@ def _now() -> int:
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _hkdf_sha256(secret: bytes, info: bytes, length: int = 32) -> bytes:
+    """最小 HKDF-SHA256（RFC 5869）：盐固定为协议版本串，避免引入第三方加密依赖。"""
+    prk = hmac.new(_ENC_INFO.encode("utf-8"), secret, hashlib.sha256).digest()
+    output = b""
+    block = b""
+    counter = 1
+    while len(output) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        output += block
+        counter += 1
+    return output[:length]
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    output = bytearray()
+    counter = 0
+    while len(output) < length:
+        output += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    return bytes(output[:length])
+
+
+def encrypt_device_token(secret: str, token: str) -> str:
+    """token 明文 → hex(nonce(16B) + ciphertext + tag(32B))；stdlib HMAC-CTR + encrypt-then-MAC。"""
+    if not secret:
+        raise RuntimeError("缺少设备 token 加密密钥（app_secret 为空）")
+    raw = token.encode("utf-8")
+    enc_key = _hkdf_sha256(secret.encode("utf-8"), b"enc")
+    mac_key = _hkdf_sha256(secret.encode("utf-8"), b"mac")
+    nonce = secrets.token_bytes(16)
+    stream = _keystream(enc_key, nonce, len(raw))
+    cipher = bytes(left ^ right for left, right in zip(raw, stream, strict=True))
+    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    return (nonce + cipher + tag).hex()
+
+
+def decrypt_device_token(secret: str, blob: str) -> str:
+    if not secret:
+        raise RuntimeError("缺少设备 token 加密密钥（app_secret 为空）")
+    try:
+        data = bytes.fromhex(blob)
+    except ValueError as cause:
+        raise ApiError(500, "TSB_DEVICE_TOKEN_CORRUPT", "设备 token 密文损坏") from cause
+    if len(data) < 16 + 32:
+        raise ApiError(500, "TSB_DEVICE_TOKEN_CORRUPT", "设备 token 密文损坏")
+    nonce, cipher, tag = data[:16], data[16:-32], data[-32:]
+    enc_key = _hkdf_sha256(secret.encode("utf-8"), b"enc")
+    mac_key = _hkdf_sha256(secret.encode("utf-8"), b"mac")
+    expect = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expect):
+        raise ApiError(500, "TSB_DEVICE_TOKEN_CORRUPT", "设备 token 密文校验失败")
+    stream = _keystream(enc_key, nonce, len(cipher))
+    return bytes(left ^ right for left, right in zip(cipher, stream, strict=True)).decode("utf-8")
+
+
+def _token_hint(token: str) -> str:
+    if len(token) <= 14:
+        return token[:3] + "…"
+    return f"{token[:9]}…{token[-4:]}"
 
 
 def _clean_text(value: Any, limit: int, field: str) -> str:
@@ -47,12 +131,308 @@ def _clean_text(value: Any, limit: int, field: str) -> str:
     return text
 
 
+def _clean_name(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if any(ch in text for ch in ("\r", "\n", "\t")):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "设备名称不能包含换行或制表符")
+    if len(text) > _MAX_NAME:
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"设备名称长度须不超过 {_MAX_NAME}")
+    return text
+
+
+def _optional_int(value: Any, lo: int, hi: int, field: str) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"{field} 须为整数")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as cause:
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"{field} 须为整数") from cause
+    if number < lo or number > hi:
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"{field} 超出范围（{lo}~{hi}）")
+    return number
+
+
 class DeviceService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
+
+    # —— 预配设备（B6 阶段 1.5） ——
+
+    def _new_device_id(self, conn) -> str:  # type: ignore[no-untyped-def]
+        for _ in range(20):
+            candidate = "sw-" + "".join(secrets.choice(_DEVICE_ID_ALPHABET) for _ in range(10))
+            if conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (candidate,)).fetchone() is None:
+                return candidate
+        raise ApiError(500, "TSB_DEVICE_ID_EXHAUSTED", "生成设备 ID 失败，请重试")
+
+    def _new_token(self) -> str:
+        return _TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+    def _get_row(self, conn, device_id: str):  # type: ignore[no-untyped-def]
+        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
+        return row
+
+    def create_device(self, name: Any, created_by: str = "") -> dict[str, Any]:
+        clean_name = _clean_name(name)
+        if not clean_name:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "请填写 Switch 设备名称")
+        conn = self._connect()
+        try:
+            device_id = self._new_device_id(conn)
+            token = self._new_token()
+            now = _now()
+            conn.execute(
+                "INSERT INTO devices (device_id, token_hash, token_enc, token_hint, name, source,"
+                " hostname, firmware, capabilities, created_at, last_seen_at, status, created_by)"
+                " VALUES (?, ?, ?, ?, ?, 'provisioned', '', '', '', ?, NULL, 'offline', ?)",
+                (
+                    device_id,
+                    _hash_token(token),
+                    encrypt_device_token(self.settings.app_secret, token),
+                    _token_hint(token),
+                    clean_name,
+                    now,
+                    created_by,
+                ),
+            )
+            conn.commit()
+            row = self._get_row(conn, device_id)
+            return {
+                "device": self._device_view(row, now=now),
+                "token": token,
+                "config": self._build_config(row, token),
+            }
+        finally:
+            conn.close()
+
+    def rename_device(self, device_id: str, name: Any) -> dict[str, Any]:
+        clean_name = _clean_name(name)
+        if not clean_name:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "设备名称不能为空")
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            conn.execute("UPDATE devices SET name = ? WHERE device_id = ?", (clean_name, device_id))
+            conn.commit()
+            row = self._get_row(conn, device_id)
+            return {"device": self._device_view(row)}
+        finally:
+            conn.close()
+
+    def token_for_device(self, device_id: str) -> str:
+        conn = self._connect()
+        try:
+            row = self._get_row(conn, device_id)
+            return self._token_from_row(row)
+        finally:
+            conn.close()
+
+    def _token_from_row(self, row: Mapping[str, Any]) -> str:
+        blob = str(row["token_enc"] or "")
+        if not blob:
+            raise ApiError(
+                409,
+                "TSB_DEVICE_CONFIG_UNAVAILABLE",
+                "该设备为自注册设备，平台未保存 token；请先重置 Token 后再生成配置",
+            )
+        return decrypt_device_token(self.settings.app_secret, blob)
+
+    def build_config(self, device_id: str) -> str:
+        conn = self._connect()
+        try:
+            row = self._get_row(conn, device_id)
+            return self._build_config(row, self._token_from_row(row))
+        finally:
+            conn.close()
+
+    def _build_config(self, row: Mapping[str, Any], token: str) -> str:
+        display = str(row["name"] or row["hostname"] or row["device_id"])
+        lines = [
+            "# TorrentSeedBox Switch 远程接入配置（由平台生成，请勿外传）",
+            f"platform_url={self.settings.public_base_url}",
+            f"device_id={row['device_id']}",
+            f"token={token}",
+            f"device_name={display}",
+            f"poll_interval_s={DEVICE_POLL_INTERVAL_SEC}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def rotate_token(self, device_id: str) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            token = self._new_token()
+            now = _now()
+            conn.execute(
+                "UPDATE devices SET token_hash = ?, token_enc = ?, token_hint = ?, token_rotated_at = ?,"
+                " last_seen_at = NULL, status = 'offline', machine_state = 'unknown',"
+                " foreground_title_id = '', foreground_title = '', state_updated_at = NULL"
+                " WHERE device_id = ?",
+                (
+                    _hash_token(token),
+                    encrypt_device_token(self.settings.app_secret, token),
+                    _token_hint(token),
+                    now,
+                    device_id,
+                ),
+            )
+            conn.commit()
+            row = self._get_row(conn, device_id)
+            return {
+                "device": self._device_view(row, now=now),
+                "token": token,
+                "config": self._build_config(row, token),
+            }
+        finally:
+            conn.close()
+
+    def delete_device(self, device_id: str, confirm: Any) -> dict[str, Any]:
+        if str(confirm or "").strip() != device_id:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "确认信息不匹配：请输入完整 device_id 以确认删除")
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            conn.execute("DELETE FROM device_tasks WHERE device_id = ?", (device_id,))
+            conn.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
+            conn.commit()
+            return {"deleted": device_id}
+        finally:
+            conn.close()
+
+    # —— 心跳与机器状态 ——
+
+    def heartbeat(self, device_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        machine_state = str(payload.get("machine_state") or "unknown").strip()
+        if machine_state not in _MACHINE_STATES:
+            raise ApiError(
+                400, "TSB_INVALID_REQUEST", f"machine_state 须为 {'/'.join(_MACHINE_STATES)}"
+            )
+        title_id = _clean_text(payload.get("foreground_title_id"), 32, "foreground_title_id").lower()
+        if title_id and not _TITLE_ID_PATTERN.fullmatch(title_id):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "foreground_title_id 须为 16 位十六进制 TitleID")
+        title = _clean_text(payload.get("foreground_title"), _MAX_TEXT, "foreground_title")
+        if machine_state != "in_game":
+            title_id = ""
+            title = ""
+        battery = _optional_int(payload.get("battery"), 0, 100, "battery")
+        charging_raw = payload.get("charging")
+        if charging_raw is None or charging_raw == "":
+            charging: int | None = None
+        elif isinstance(charging_raw, bool):
+            charging = 1 if charging_raw else 0
+        elif charging_raw in (0, 1, "0", "1"):
+            charging = int(charging_raw)
+        else:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "charging 须为布尔或 0/1")
+        storage_free = _optional_int(payload.get("storage_free"), 0, 1 << 50, "storage_free")
+        uptime_s = _optional_int(payload.get("uptime_s"), 0, 1 << 40, "uptime_s")
+        firmware = _clean_text(payload.get("firmware"), _MAX_TEXT, "firmware")
+        capabilities_raw = payload.get("capabilities")
+        cap_text: str | None = None
+        if capabilities_raw is not None:
+            if not isinstance(capabilities_raw, list) or not all(
+                isinstance(item, str) for item in capabilities_raw
+            ):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "capabilities 须为字符串数组")
+            cap_text = ",".join(capabilities_raw)
+            if len(cap_text) > _MAX_CAP_LEN:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "capabilities 过长")
+        now = _now()
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            if cap_text is not None and firmware:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, status = 'online', machine_state = ?,"
+                    " foreground_title_id = ?, foreground_title = ?, battery = ?, charging = ?,"
+                    " storage_free = ?, uptime_s = ?, state_updated_at = ?, firmware = ?,"
+                    " capabilities = ? WHERE device_id = ?",
+                    (
+                        now,
+                        machine_state,
+                        title_id,
+                        title,
+                        battery,
+                        charging,
+                        storage_free,
+                        uptime_s,
+                        now,
+                        firmware,
+                        cap_text,
+                        device_id,
+                    ),
+                )
+            elif firmware:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, status = 'online', machine_state = ?,"
+                    " foreground_title_id = ?, foreground_title = ?, battery = ?, charging = ?,"
+                    " storage_free = ?, uptime_s = ?, state_updated_at = ?, firmware = ?"
+                    " WHERE device_id = ?",
+                    (
+                        now,
+                        machine_state,
+                        title_id,
+                        title,
+                        battery,
+                        charging,
+                        storage_free,
+                        uptime_s,
+                        now,
+                        firmware,
+                        device_id,
+                    ),
+                )
+            elif cap_text is not None:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, status = 'online', machine_state = ?,"
+                    " foreground_title_id = ?, foreground_title = ?, battery = ?, charging = ?,"
+                    " storage_free = ?, uptime_s = ?, state_updated_at = ?, capabilities = ?"
+                    " WHERE device_id = ?",
+                    (
+                        now,
+                        machine_state,
+                        title_id,
+                        title,
+                        battery,
+                        charging,
+                        storage_free,
+                        uptime_s,
+                        now,
+                        cap_text,
+                        device_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, status = 'online', machine_state = ?,"
+                    " foreground_title_id = ?, foreground_title = ?, battery = ?, charging = ?,"
+                    " storage_free = ?, uptime_s = ?, state_updated_at = ? WHERE device_id = ?",
+                    (
+                        now,
+                        machine_state,
+                        title_id,
+                        title,
+                        battery,
+                        charging,
+                        storage_free,
+                        uptime_s,
+                        now,
+                        device_id,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"ok": True, "server_time": now}
 
     # —— 注册与鉴权 ——
 
@@ -78,14 +458,26 @@ class DeviceService:
 
         conn = self._connect()
         try:
-            row = conn.execute("SELECT id, token_hash FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            row = conn.execute(
+                "SELECT id, token_hash, token_enc FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
             now = _now()
             if row is None:
-                token = secrets.token_urlsafe(32)
+                token = self._new_token()
                 conn.execute(
-                    "INSERT INTO devices (device_id, token_hash, hostname, firmware, capabilities, created_at, last_seen_at, status)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'online')",
-                    (device_id, _hash_token(token), hostname, firmware, cap_text, now, now),
+                    "INSERT INTO devices (device_id, token_hash, token_hint, name, source, hostname,"
+                    " firmware, capabilities, created_at, last_seen_at, status)"
+                    " VALUES (?, ?, ?, '', 'self', ?, ?, ?, ?, ?, 'online')",
+                    (
+                        device_id,
+                        _hash_token(token),
+                        _token_hint(token),
+                        hostname,
+                        firmware,
+                        cap_text,
+                        now,
+                        now,
+                    ),
                 )
                 conn.commit()
                 return {"device_id": device_id, "token": token, "registered": True}
@@ -109,15 +501,18 @@ class DeviceService:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT device_id, hostname, firmware, capabilities, status, created_at, last_seen_at"
-                " FROM devices WHERE token_hash = ?",
+                "SELECT * FROM devices WHERE token_hash = ?",
                 (_hash_token(token),),
             ).fetchone()
             if row is None:
                 return None
-            conn.execute("UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?", (_now(), row["device_id"]))
+            now = _now()
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?",
+                (now, row["device_id"]),
+            )
             conn.commit()
-            return self._device_view(row)
+            return self._device_view(row, now=now)
         finally:
             conn.close()
 
@@ -187,8 +582,6 @@ class DeviceService:
         result_msg = _clean_text(result_msg, _MAX_TEXT, "result_msg")
         detail_text = ""
         if detail is not None:
-            import json
-
             detail_text = json.dumps(detail, ensure_ascii=False)
             if len(detail_text) > _MAX_CAP_LEN:
                 raise ApiError(400, "TSB_INVALID_REQUEST", "detail 过长")
@@ -197,11 +590,16 @@ class DeviceService:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
-            reported = _now() if state in _TERMINAL_STATES else None
+            now = _now()
+            reported = now if state in _TERMINAL_STATES else None
             conn.execute(
                 "UPDATE device_tasks SET state = ?, result_code = ?, result_msg = ?, detail = ?, updated_at = ?, reported_at = COALESCE(?, reported_at)"
                 " WHERE id = ?",
-                (state, result_code, result_msg, detail_text, _now(), reported, task_pk),
+                (state, result_code, result_msg, detail_text, now, reported, task_pk),
+            )
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?",
+                (now, device_id),
             )
             conn.commit()
             return self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
@@ -211,39 +609,185 @@ class DeviceService:
     # —— 管理查询 ——
 
     def list_devices(self) -> list[dict[str, Any]]:
+        now = _now()
         conn = self._connect()
         try:
             rows = conn.execute("SELECT * FROM devices ORDER BY id ASC").fetchall()
-            return [self._device_view(r) for r in rows]
+            active_rows = conn.execute(
+                "SELECT DISTINCT device_id FROM device_tasks WHERE state IN ('downloading', 'installing')"
+            ).fetchall()
+            active = {str(item["device_id"]) for item in active_rows}
+            return [
+                self._device_view(row, now=now, active_task=row["device_id"] in active)
+                for row in rows
+            ]
         finally:
             conn.close()
 
     def device_tasks(self, device_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
-            rows = conn.execute("SELECT * FROM device_tasks WHERE device_id = ? ORDER BY id DESC", (device_id,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM device_tasks WHERE device_id = ? ORDER BY id DESC", (device_id,)
+            ).fetchall()
             return [self._task_view(r) for r in rows]
         finally:
             conn.close()
 
+    # —— 设备端部署文件（device_assets_dir） ——
+
+    def assets_dir(self) -> Path:
+        return self.settings.resolved_device_assets_dir
+
+    def list_assets(self) -> dict[str, Any]:
+        base = self.assets_dir()
+        manifest: dict[str, Any] = {}
+        manifest_path = base / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    manifest = parsed
+            except (OSError, ValueError):
+                manifest = {}
+        versions: dict[str, str] = {}
+        for item in manifest.get("assets") or []:
+            if isinstance(item, dict) and item.get("name"):
+                versions[str(item["name"])] = str(item.get("version") or "")
+        items: list[dict[str, Any]] = []
+        for name, label, mime in ASSET_SPECS:
+            path = base / name
+            if not path.is_file():
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            items.append(
+                {
+                    "file": name,
+                    "label": label,
+                    "mime": mime,
+                    "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "version": versions.get(name, ""),
+                    "url": f"/api/device-assets/{name}",
+                }
+            )
+        return {
+            "available": any(item["file"] in ("tseed-sysmodule.nsp", "tseed-bridge.nro") for item in items),
+            "items": items,
+            "hint": "" if items else "平台未找到设备端部署文件：请把产物放到 device_assets_dir（TSB_DEVICE_ASSETS_DIR）",
+        }
+
+    def asset_file(self, name: str) -> tuple[Path, str, str]:
+        if name not in _ASSET_BY_NAME:
+            raise ApiError(404, "TSB_ASSET_NOT_FOUND", "部署文件不存在")
+        base = self.assets_dir().resolve()
+        path = (base / name).resolve()
+        if path.parent != base or not path.is_file():
+            raise ApiError(404, "TSB_ASSET_NOT_FOUND", "部署文件不存在")
+        label, mime = _ASSET_BY_NAME[name]
+        return path, label, mime
+
+    def build_bundle(self, device_id: str) -> tuple[bytes, str]:
+        """生成单设备部署包 ZIP（含专属 remote.conf），返回 (bytes, 文件名)。"""
+        conn = self._connect()
+        try:
+            row = self._get_row(conn, device_id)
+            config_text = self._build_config(row, self._token_from_row(row))
+            display_name = str(row["name"] or row["hostname"] or device_id)
+        finally:
+            conn.close()
+        root = f"tsb-switch-{device_id}"
+        base = self.assets_dir()
+        files: list[tuple[str, bytes]] = [("remote.conf", config_text.encode("utf-8"))]
+        for name, _label, _mime in ASSET_SPECS:
+            if name == "SHA256SUMS.txt":
+                continue  # 包内按实际携带文件重新生成校验和
+            path = base / name
+            if path.is_file():
+                try:
+                    files.append((name, path.read_bytes()))
+                except OSError:
+                    continue
+        sums_lines = [
+            f"{hashlib.sha256(data).hexdigest()}  {name}"
+            for name, data in files
+            if name != "SHA256SUMS.txt"
+        ]
+        readme = (
+            f"TorrentSeedBox Switch 接入包 — {display_name}\n"
+            f"设备 ID：{device_id}\n\n"
+            "使用方法：\n"
+            "  1. 把本目录整个复制到一台装有 Python 3 的电脑；\n"
+            "  2. 取出 Switch 的 SD 卡插到电脑；\n"
+            "  3. 在本目录执行：python3 install_sdcard.py --source .\n"
+            "     （或手工复制：tseed-sysmodule.nsp → atmosphere/contents/010000000000bda2/exefs.nsp，\n"
+            "       tseed-bridge.nro → switch/tseed-bridge.nro，remote.conf → switch/agent/remote.conf，\n"
+            "       并新建空文件 atmosphere/contents/010000000000bda2/flags/boot2.flag 与 switch/agent/awake.flag）\n"
+            "  4. 插回 SD 卡开机重启 Switch，约 15 秒后回到平台「设备接入」页面查看是否已连接。\n\n"
+            "注意：remote.conf 内含本设备专属 token，请勿分享给他人。\n"
+        )
+        files.append(("SHA256SUMS.txt", ("\n".join(sums_lines) + "\n").encode("utf-8")))
+        files.append(("安装说明.txt", readme.encode("utf-8")))
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in files:
+                archive.writestr(f"{root}/{name}", data)
+        return buffer.getvalue(), f"tsb-switch-{device_id}.zip"
+
     # —— 视图 ——
 
-    def _device_view(self, row: Mapping[str, Any]) -> dict[str, Any]:
-
+    def _device_view(
+        self,
+        row: Mapping[str, Any],
+        *,
+        now: int | None = None,
+        active_task: bool = False,
+    ) -> dict[str, Any]:
+        current = _now() if now is None else now
         caps = [c for c in str(row["capabilities"] or "").split(",") if c]
+        last_seen = row["last_seen_at"]
+        if last_seen is None or int(last_seen) == 0:
+            link_state = "pending"
+        elif current - int(last_seen) <= DEVICE_ONLINE_TTL_SEC:
+            link_state = "online"
+        else:
+            link_state = "offline"
+        machine_state = str(row["machine_state"] or "unknown")
+        if machine_state not in _MACHINE_STATES:
+            machine_state = "unknown"
+        if active_task and machine_state != "installing":
+            machine_state = "installing"
+        name = str(row["name"] or "")
+        hostname = str(row["hostname"] or "")
+        display_name = name or hostname or str(row["device_id"])
         return {
             "device_id": row["device_id"],
-            "hostname": row["hostname"],
+            "name": name,
+            "display_name": display_name,
+            "hostname": hostname,
             "firmware": row["firmware"],
             "capabilities": caps,
-            "status": row["status"],
+            "status": "online" if link_state == "online" else "offline",
+            "link_state": link_state,
+            "machine_state": machine_state,
+            "foreground_title_id": str(row["foreground_title_id"] or ""),
+            "foreground_title": str(row["foreground_title"] or ""),
+            "battery": row["battery"],
+            "charging": None if row["charging"] is None else bool(row["charging"]),
+            "storage_free": row["storage_free"],
+            "uptime_s": row["uptime_s"],
+            "state_updated_at": row["state_updated_at"],
+            "token_hint": str(row["token_hint"] or ""),
+            "source": str(row["source"] or "self"),
+            "has_config": bool(str(row["token_enc"] or "").strip()),
             "created_at": row["created_at"],
-            "last_seen_at": row["last_seen_at"],
+            "last_seen_at": last_seen,
         }
 
     def _task_view(self, row: Mapping[str, Any]) -> dict[str, Any]:
-        import json
-
         try:
             detail = json.loads(row["detail"]) if row["detail"] else {}
         except (ValueError, TypeError):

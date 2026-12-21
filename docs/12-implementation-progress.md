@@ -538,3 +538,13 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **4）只读态统一**：新增 `components/ReadonlyBanner.vue` 并在 `/settings /publish /sources /library` 统一使用；新增 `permission.js` 集中 `known/canWrite/role` 状态，`auth.js` 在 `/api/me` 后同步并继续导出 `canWrite`；`api.js` 在请求层对只读账号的非会话写请求（登录/退出放行）直接抛 403 `TSB_FORBIDDEN_READONLY`，作为新页面漏禁用控件时的默认兜底。同步更新 `docs/04-data-model.md`、`docs/05-api-design.md`、`docs/06-deployment.md`、`README.md`、`service/README.md`。
 - **测试**：新增 `tests/test_audit.py` 6 例（管理员写操作入账与只读可查、只读被拒入账、动作/结果/操作人筛选与 limit 校验、未登录 401、分片上传跳过、退出登录入账）；`test_db.py` 迁移断言补 `009_audit_logs`；全量 **171 passed**（6 个测试文件全绿），`ruff check app` All checks passed；前端 `bun run build` 成功；`bun run e2e:readonly` 全流程通过。
 - **提交/构建/部署**：功能提交 `02b2287`；源码 tar 1,249,280 B → Hub build `4b5f033f-a152-4d98-96e2-b4e7f722672a` 构建 `adep/torrentseedbox:r43`（`sha256:196b90fd2728182153804d56ef240a16d298615c1917b15dd50a6220e8de89cf`，`BUILD_COMMIT=02b2287`）；`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r43 --wait` → Release rev 98 running；线上 bundle `assets/index-CzacKQ7S.js`。
+
+
+### Switch 设备接入预配（B6 阶段 1.5 S1，2026-12-22）
+
+- **需求**：没有设备主动出站注册时也能看到管理页面并添加 Switch；平台预配 token、可复制/下载 `remote.conf` 与设备端部署包；页面显示连接状态（已连接/离线/待接入）与机器状态（空闲/游戏中/安装中/休眠/未知）。
+- **后端**：迁移 `011_device_provisioning.sql`；`DeviceService` 新增 `create_device` / `rename_device` / `rotate_token` / `delete_device` / `build_config` / `build_bundle` / `heartbeat` / `list_assets` / `asset_file`，`link_state`（TTL 45 s）与 `machine_state` 分离；token 用 stdlib HKDF + HMAC-CTR + encrypt-then-MAC 密文存 `token_enc`（`token_hash` 鉴权不变）；`/api/devices/me/heartbeat` 加入设备自鉴权；管理端点 admin-only（只读 403），GET 配置/部署包 `record_event` 审计留痕；`Settings.device_assets_dir`（`TSB_DEVICE_ASSETS_DIR`）与 `/api/device-assets*` 白名单下载；`tools/install_sdcard.py` 识别并部署 `remote.conf`（同步 `device-agent/dist/`）。
+- **前端**：`DevicesView.vue` 重做：接入教程卡（无设备默认展开、设备端文件下载区）、「添加 Switch 设备」两步弹窗（token 显示/隐藏、复制 Token、复制配置、下载 remote.conf、下载一键部署包）、设备卡片（连接/机器状态徽标、电量/充电/SD 剩余/运行时长/前台 TitleID、最近心跳、复制配置/下载配置/下载部署包/重置 Token/重命名/二次确认删除、下发任务历史与表单）、10 s 轮询；只读账号隐藏管理控件 + 只读横幅；`apiDelete` 支持 body。
+- **部署**：`docker-compose.yml` 增加 `TSB_DEVICE_ASSETS_DIR=/app/device-assets` 与 `./device-agent/dist:/app/device-assets:ro`；README / service/README / docs/05 / docs/06 / docs/15 §13 同步回填。
+- **验证**：`pytest` 全量通过（`test_devices.py` 新增 10 例，`test_db.py` 迁移断言补 011）；`ruff` 新改文件 All checks passed；`bun run build` 成功；`node e2e/readonly-audit.mjs` 通过；假 SD 卡实测 `install_sdcard.py` 部署含 `remote.conf` 的部署包并通过哈希校验。
+- **未做**：S2 设备端 `remote.conf` + 轮询/心跳线程、S3 前台应用探测（需真机）；生产镜像未重建发布。

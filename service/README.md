@@ -97,6 +97,9 @@ bun install
 bun run dev      # http://localhost:5173，代理 /api /s /catalog /c /assets /healthz 到 127.0.0.1:8080
 bun run build    # 产物 dist/，可用 TSB_STATIC_DIR=web/dist 交给后端托管
 bun run e2e:readonly  # 只读权限 + 操作日志 E2E（需先构建；Playwright 可用 PLAYWRIGHT_MODULE 指定）
+
+# 设备端部署文件目录（/devices 页下载 sysmodule/bridge/安装脚本；默认仓库 device-agent/dist）
+export TSB_DEVICE_ASSETS_DIR=/path/to/TorrentSeedBox/device-agent/dist
 ```
 
 ## 测试约定
@@ -120,6 +123,7 @@ bun run e2e:readonly  # 只读权限 + 操作日志 E2E（需先构建；Playwri
 | `TSB_LOW_DISK_SPACE` | 507 | 数据卷剩余空间低于阈值，拒绝新任务 |
 | `TSB_ENGINE_ERROR` / `TSB_ENGINE_UNAVAILABLE` | 503 | libtorrent 引擎错误 / 不可用 |
 | `TSB_LIBRARY_*` / `TSB_UPLOAD_*` / `TSB_CUSTOM_GAME_NOT_FOUND` / `TSB_TORRENT_NOT_FOUND` | 400/404/409/413 | 自建游戏库：路径无效/空目录、分片上传偏移或分片超限、媒体过大或数量超限、自建游戏/任务/种子不存在 |
+| `TSB_DEVICE_NOT_FOUND` / `TSB_DEVICE_UNAUTHORIZED` / `TSB_DEVICE_CONFIG_UNAVAILABLE` / `TSB_DEVICE_TOKEN_CORRUPT` / `TSB_ASSET_NOT_FOUND` | 404/401/409/500/404 | 设备接入：设备不存在、设备 token 无效、自注册设备无可导出配置（先重置 Token）、token 密文损坏、部署文件不存在/不在白名单 |
 | `TSB_NOT_FOUND` | 404 | 资源不存在 |
 | `TSB_INVALID_REQUEST` | 400 | 参数校验失败 |
 

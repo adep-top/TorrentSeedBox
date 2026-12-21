@@ -58,6 +58,13 @@ ACTION_LABELS: dict[str, str] = {
     "library.game.image.remove": "移除游戏图片",
     "library.publish": "发布自建游戏",
     "alerts.check": "立即检查告警",
+    "device.create": "添加 Switch 设备",
+    "device.rename": "重命名 Switch 设备",
+    "device.token.rotate": "重置设备 Token",
+    "device.delete": "删除 Switch 设备",
+    "device.dispatch": "向设备下发任务",
+    "device.config.download": "下载设备配置",
+    "device.bundle.download": "下载设备部署包",
     "api.write": "写操作",
 }
 
@@ -104,6 +111,13 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ),
     ("POST", re.compile(r"^/api/library/publish$"), "library.publish", None),
     ("POST", re.compile(r"^/api/system/alerts/check$"), "alerts.check", None),
+    ("POST", re.compile(r"^/api/devices$"), "device.create", None),
+    ("PATCH", re.compile(r"^/api/devices/([^/]+)$"), "device.rename", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/token/rotate$"), "device.token.rotate", 1),
+    ("DELETE", re.compile(r"^/api/devices/([^/]+)$"), "device.delete", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/dispatch$"), "device.dispatch", 1),
+    ("GET", re.compile(r"^/api/devices/([^/]+)/config$"), "device.config.download", 1),
+    ("GET", re.compile(r"^/api/devices/([^/]+)/bundle$"), "device.bundle.download", 1),
 ]
 
 
@@ -176,6 +190,49 @@ def record_request(
             conn.close()
     except Exception:  # noqa: BLE001
         _logger.exception("写入审计日志失败：%s %s", method, path)
+
+
+def record_event(
+    db_path: Path,
+    *,
+    action: str,
+    method: str,
+    path: str,
+    target: str = "",
+    status_code: int = 200,
+    actor_email: str = "",
+    actor_user_id: str = "",
+    actor_role: str = "admin",
+    detail: str = "",
+) -> None:
+    """显式记录一条审计事件（用于 GET 下载等中间件不自动覆盖的敏感操作）；失败不影响业务。"""
+    result = result_for_status(status_code)
+    try:
+        conn = connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO audit_logs "
+                "(created_at, actor_email, actor_user_id, actor_role, action, method, path, "
+                " target, status_code, result, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(time.time()),
+                    actor_email or "",
+                    actor_user_id or "",
+                    actor_role if actor_role in ("admin", "readonly", "guest") else "guest",
+                    action,
+                    method.upper(),
+                    path,
+                    target,
+                    int(status_code),
+                    result,
+                    detail or f"{method.upper()} {path}",
+                ),
+            )
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        _logger.exception("写入审计事件失败：%s %s", method, path)
 
 
 def _row_to_item(row: Mapping[str, Any]) -> dict[str, Any]:

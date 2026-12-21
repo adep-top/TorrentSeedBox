@@ -5,6 +5,7 @@
   - 把后台服务写入 ``atmosphere/contents/010000000000bda2/exefs.nsp``
   - 把伴生程序写入 ``switch/tseed-bridge.nro``
   - 写空的 ``flags/boot2.flag``（开机自启）与 ``switch/agent/awake.flag``（关休眠保活，可关）
+  - 若源目录带 ``remote.conf``（平台「设备接入」下载的部署包），复制到 ``switch/agent/remote.conf``
   - 复制前后核对 sha256；覆盖已有文件前自动留 ``.bak`` 备份；不删除卡上任何其他文件
 
 用法：
@@ -42,6 +43,7 @@ SYS_DST = Path("atmosphere") / "contents" / SYS_ID / "exefs.nsp"
 BRIDGE_DST = Path("switch") / "tseed-bridge.nro"
 BOOT_FLAG_DST = Path("atmosphere") / "contents" / SYS_ID / "flags" / "boot2.flag"
 AWAKE_FLAG_DST = Path("switch") / "agent" / "awake.flag"
+REMOTE_CONF_DST = Path("switch") / "agent" / "remote.conf"
 
 DEFAULT_SOURCE = REPO_ROOT / "device-agent" / "dist"
 
@@ -208,11 +210,14 @@ def main() -> int:
         print(f"警告：{sd_root} 下没有 atmosphere/ 或 switch/ 目录，可能不是 Switch SD 卡。", file=sys.stderr)
         return 2
 
-    # 3) 汇总将要执行的操作
+    # 3) 汇总将要执行的操作（remote.conf 可选：平台预配设备的部署包会带上）
     plan = [
         (sys_src, sd_root / SYS_DST),
         (bridge_src, sd_root / BRIDGE_DST),
     ]
+    remote_src = source / "remote.conf"
+    if remote_src.is_file():
+        plan.append((remote_src, sd_root / REMOTE_CONF_DST))
     print(f"SD 卡根目录：{sd_root}")
     print(f"产物目录：{source}")
     print("将要部署：")
@@ -263,7 +268,10 @@ def main() -> int:
     print("\n完成。下一步：")
     print("  1. 安全弹出 SD 卡，插回 Switch 并正常开机。")
     print("  2. 进相册 hbmenu，能看到 tseed-bridge 图标即伴生程序在位。")
-    print("  3. 在电脑 Web 控制台添加这台 Switch（见 GUIDE.md §5）。")
+    if remote_src.is_file():
+        print("  3. 约 15 秒后回到平台「设备接入」页面，设备会自动变为「已连接」。")
+    else:
+        print("  3. 在电脑 Web 控制台添加这台 Switch（见 GUIDE.md §5）。")
     return 0
 
 
