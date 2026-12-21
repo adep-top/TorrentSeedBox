@@ -25,7 +25,7 @@
         <div class="stat-label">数据卷剩余空间</div>
       </div>
       <div class="stat-card">
-        <div class="stat-value">{{ system.engine_ready ? '就绪' : '不可用' }}</div>
+        <div class="stat-value">{{ system.engine_ready ? '就绪' : '未就绪' }}</div>
         <div class="stat-label">引擎 · 监听端口 {{ system.listen_port || '—' }}</div>
       </div>
       <div class="stat-card">
@@ -65,7 +65,7 @@
 
     <div v-for="task in tasks" :key="task.id" class="task-card">
       <div class="task-head">
-        <div class="task-title">{{ task.title || task.btih }}</div>
+        <div class="task-title">{{ taskTitle(task) }}</div>
         <div class="tag-row">
           <n-tag :type="taskStateType(task.state)" size="small" :bordered="false">
             {{ TASK_STATE_LABELS[task.state] || task.state }}
@@ -291,6 +291,16 @@ const priorityOptions = [
   { label: '普通（1）', value: 1 },
   { label: '高（2）', value: 2 },
 ]
+
+const META_PENDING_STATES = ['queued', 'fetching_metadata', 'downloading']
+
+function taskTitle(task) {
+  const raw = task.title || task.btih || ''
+  const pending = META_PENDING_STATES.includes(task.state)
+  // 尚未拿到元数据、标题退化为 btih 哈希时，显示可读过渡态文案，避免一长串哈希占满标题。
+  if (pending && (!task.title || task.title === task.btih)) return '正在获取元数据…'
+  return raw
+}
 
 const importShow = ref(false)
 const importing = ref(false)

@@ -170,7 +170,7 @@
           <div class="catalog-grid">
           <article v-for="game in items" :key="game.id" class="cat-card">
             <div class="cat-cover" @click="openDetail(game)">
-              <span class="cat-cover-fallback">NO COVER</span>
+              <span class="cat-cover-fallback">暂无封面</span>
               <img
                 v-if="coverSrc(game)"
                 :src="coverSrc(game)"
@@ -266,7 +266,7 @@
           <div class="similar-grid">
             <article v-for="game in similarItems" :key="'similar-' + game.id" class="similar-card">
               <div class="similar-cover" @click="openDetail(game)">
-                <span class="cat-cover-fallback">NO COVER</span>
+                <span class="cat-cover-fallback">暂无封面</span>
                 <img
                   v-if="similarCoverSrc(game)"
                   :src="similarCoverSrc(game)"
@@ -341,11 +341,16 @@
           <div class="kv-item"><div class="kv-label">语音语言</div><div class="kv-value">{{ detail.game.voice_lang || '—' }}</div></div>
           <div class="kv-item"><div class="kv-label">格式</div><div class="kv-value">{{ detail.game.image_format || '—' }}</div></div>
           <div class="kv-item"><div class="kv-label">多人</div><div class="kv-value">{{ detail.game.multiplayer || '—' }}</div></div>
-          <div class="kv-item"><div class="kv-label">topic_id</div><div class="kv-value mono">{{ detail.game.exported_topic_id }}</div></div>
-          <div class="kv-item"><div class="kv-label">btih</div><div class="kv-value mono">{{ detail.game.btih || '—' }}</div></div>
-          <div class="kv-item"><div class="kv-label">语言字段</div><div class="kv-value">{{ detail.game.languages || '—' }}</div></div>
-          <div class="kv-item"><div class="kv-label">title_id / version</div><div class="kv-value">{{ detail.game.title_id || '—' }} / {{ detail.game.version || '—' }}</div></div>
         </div>
+        <details class="tech-details">
+          <summary>技术信息（排障用）</summary>
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">标题 ID / 版本</div><div class="kv-value">{{ detail.game.title_id || '—' }} / {{ detail.game.version || '—' }}</div></div>
+            <div class="kv-item"><div class="kv-label">语言标签</div><div class="kv-value">{{ detail.game.languages || '—' }}</div></div>
+            <div class="kv-item"><div class="kv-label">话题 ID</div><div class="kv-value mono">{{ detail.game.exported_topic_id }}</div></div>
+            <div class="kv-item"><div class="kv-label">磁力哈希（BTIH）</div><div class="kv-value mono">{{ detail.game.btih || '—' }}</div></div>
+          </div>
+        </details>
         <div class="divider"></div>
         <div class="form-label">磁力链接</div>
         <div class="url-row">
@@ -411,7 +416,7 @@
           <div class="related-list">
             <div v-for="item in detail.game.versions" :key="'version-' + item.id" class="related-item">
               <div class="related-cover" @click="openDetail(item)">
-                <span class="cat-cover-fallback">NO COVER</span>
+                <span class="cat-cover-fallback">暂无封面</span>
                 <img v-if="item.cover" :src="mediaUrl(item.cover, 120)" :alt="displayTitle(item)" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="hideOnError" />
               </div>
               <div class="related-main">
@@ -447,7 +452,7 @@
           <div class="related-list">
             <div v-for="item in detail.game.related" :key="'related-' + item.id" class="related-item">
               <div class="related-cover" @click="openDetail(item)">
-                <span class="cat-cover-fallback">NO COVER</span>
+                <span class="cat-cover-fallback">暂无封面</span>
                 <img v-if="item.cover" :src="mediaUrl(item.cover, 120)" :alt="displayTitle(item)" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="hideOnError" />
               </div>
               <div class="related-main">

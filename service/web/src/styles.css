@@ -591,6 +591,21 @@ code {
   margin-top: 2px;
 }
 
+.tech-details {
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.tech-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+}
+
+.tech-details .kv-grid {
+  margin-top: 10px;
+}
+
 .divider {
   height: 1px;
   background: var(--border);

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db import connect
-from app.engine import FakeTorrentEngine, UnavailableEngine
+from app.engine import ENGINE_UNAVAILABLE_MSG, FakeTorrentEngine, UnavailableEngine
 from app.main import create_app
 from app.tasks import parse_btih
 from tests.conftest import TEST_SECRET, sign_headers
@@ -257,16 +257,19 @@ def test_task_delete_keeps_or_removes_data(
 
 def test_task_engine_unavailable_marks_error_and_fails_loud(tmp_path: Path) -> None:
     settings = Settings(data_root=tmp_path / "data", gateway_secret=TEST_SECRET)
+    # reason 仅为内部排障信息，对外错误文案不得携带原始模块名 / 异常串。
     with TestClient(create_app(settings, engine=UnavailableEngine("libtorrent missing"))) as local:
         response = local.post(
             "/api/tasks", json={"magnet": MAGNET}, headers=_signed("POST", "/api/tasks")
         )
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "TSB_ENGINE_ERROR"
-        assert "libtorrent missing" in response.json()["error"]["message"]
+        assert ENGINE_UNAVAILABLE_MSG in response.json()["error"]["message"]
+        assert "libtorrent missing" not in response.json()["error"]["message"]
         listed = local.get("/api/tasks", headers=_signed("GET", "/api/tasks")).json()["items"]
         assert listed and listed[0]["state"] == "error"
-        assert "libtorrent missing" in (listed[0]["error"] or "")
+        assert ENGINE_UNAVAILABLE_MSG in (listed[0]["error"] or "")
+        assert "libtorrent missing" not in (listed[0]["error"] or "")
         assert local.get("/healthz").status_code == 200
 
 

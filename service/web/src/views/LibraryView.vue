@@ -122,15 +122,15 @@
           </div>
           <div class="form-row">
             <span class="form-label">开发商</span>
-            <n-input v-model:value="gameForm.developer" :disabled="publishing || !!publishGameId" />
+            <n-input v-model:value="gameForm.developer" :disabled="publishing || !!publishGameId" placeholder="如 Nintendo" />
           </div>
           <div class="form-row">
             <span class="form-label">发行商</span>
-            <n-input v-model:value="gameForm.publisher" :disabled="publishing || !!publishGameId" />
+            <n-input v-model:value="gameForm.publisher" :disabled="publishing || !!publishGameId" placeholder="如 Nintendo" />
           </div>
           <div class="form-row">
             <span class="form-label">类型（如 Action / RPG）</span>
-            <n-input v-model:value="gameForm.genre" :disabled="publishing || !!publishGameId" />
+            <n-input v-model:value="gameForm.genre" :disabled="publishing || !!publishGameId" placeholder="如 Action / RPG" />
           </div>
           <div class="form-row">
             <span class="form-label">年份</span>
@@ -151,6 +151,7 @@
               type="textarea"
               :rows="2"
               :disabled="publishing || !!publishGameId"
+              placeholder="每行一个别名"
             />
           </div>
           <div class="form-row full">
@@ -237,7 +238,7 @@
       <div class="lib-game-grid">
         <div v-for="game in customGames" :key="game.id" class="lib-game-card">
           <div class="lib-game-cover" @click="openEditGame(game)">
-            <span class="cat-cover-fallback">NO COVER</span>
+            <span class="cat-cover-fallback">暂无封面</span>
             <img v-if="game.cover" :src="game.cover" :alt="game.title" loading="lazy" decoding="async" />
             <span v-if="game.has_task" class="cat-task-flag">做种中</span>
           </div>
@@ -322,11 +323,11 @@
         </div>
         <div class="form-row">
           <span class="form-label">开发商</span>
-          <n-input v-model:value="editForm.developer" />
+          <n-input v-model:value="editForm.developer" placeholder="如 Nintendo" />
         </div>
         <div class="form-row">
           <span class="form-label">发行商</span>
-          <n-input v-model:value="editForm.publisher" />
+          <n-input v-model:value="editForm.publisher" placeholder="如 Nintendo" />
         </div>
         <div class="form-row">
           <span class="form-label">类型</span>
@@ -334,7 +335,7 @@
         </div>
         <div class="form-row">
           <span class="form-label">年份</span>
-          <n-input v-model:value="editForm.year" />
+          <n-input v-model:value="editForm.year" placeholder="2026" />
         </div>
         <div class="form-row">
           <span class="form-label">界面语言</span>
@@ -342,11 +343,11 @@
         </div>
         <div class="form-row">
           <span class="form-label">语音语言</span>
-          <n-input v-model:value="editForm.voice_lang" />
+          <n-input v-model:value="editForm.voice_lang" placeholder="如 中文 / 英文" />
         </div>
         <div class="form-row">
           <span class="form-label">版本</span>
-          <n-input v-model:value="editForm.version" />
+          <n-input v-model:value="editForm.version" placeholder="v1.0 / 最终版" />
         </div>
         <div v-if="editMode === 'create'" class="form-row full">
           <span class="form-label">磁力链接（可选，也可之后用「制作磁力」生成）</span>
@@ -354,11 +355,11 @@
         </div>
         <div class="form-row full">
           <span class="form-label">别名（每行一个，用于目录搜索）</span>
-          <n-input v-model:value="editForm.titlesText" type="textarea" :rows="2" />
+          <n-input v-model:value="editForm.titlesText" type="textarea" :rows="2" placeholder="每行一个别名" />
         </div>
         <div class="form-row full">
           <span class="form-label">简介</span>
-          <n-input v-model:value="editForm.description" type="textarea" :rows="4" />
+          <n-input v-model:value="editForm.description" type="textarea" :rows="4" placeholder="游戏玩法、版本说明等" />
         </div>
       </div>
 

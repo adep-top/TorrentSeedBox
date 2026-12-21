@@ -12,7 +12,6 @@
           show-password-on="click"
           placeholder="请输入管理员密码"
           autofocus
-          @keyup.enter="submit"
         />
         <p v-if="error" class="login-error">{{ error }}</p>
         <n-button type="primary" block :loading="submitting" attr-type="submit">登录</n-button>
@@ -37,6 +36,7 @@ const submitting = ref(false)
 const error = ref('')
 
 async function submit() {
+  if (submitting.value) return
   if (!password.value) {
     error.value = '请输入密码'
     return
@@ -50,7 +50,7 @@ async function submit() {
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/tasks'
     router.replace(redirect.startsWith('/') ? redirect : '/tasks')
   } catch (cause) {
-    error.value = cause.message || '登录失败'
+    error.value = cause?.message || '登录失败，请检查密码或稍后重试'
   } finally {
     submitting.value = false
   }

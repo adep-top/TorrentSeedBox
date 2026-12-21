@@ -33,6 +33,11 @@ class EngineError(RuntimeError):
     """引擎操作失败（未安装 libtorrent、会话/句柄异常等）。"""
 
 
+# 对外友好文案：引擎未就绪时不向终端用户暴露 Python 模块名 / 异常类型 / 堆栈，
+# 原始原因保留在异常的 __cause__ 与服务端日志中。
+ENGINE_UNAVAILABLE_MSG = "下载引擎未就绪（libtorrent 不可用），请检查服务端部署"
+
+
 @dataclass(frozen=True)
 class TorrentFile:
     path: str
@@ -122,7 +127,7 @@ class LibtorrentEngine:
         try:
             import libtorrent as lt  # type: ignore[import-not-found]
         except Exception as cause:  # pragma: no cover - 依赖容器环境
-            raise EngineError(f"libtorrent 不可用：{cause}") from cause
+            raise EngineError(ENGINE_UNAVAILABLE_MSG) from cause
         self._lt = lt
         self._settings = settings
         self._lock = threading.RLock()
@@ -862,10 +867,11 @@ class UnavailableEngine:
     ready = False
 
     def __init__(self, reason: str = "libtorrent 未安装") -> None:
+        # reason 仅用于内部排障 / 日志，不拼进对外错误文案。
         self.reason = reason
 
     def _raise(self) -> None:
-        raise EngineError(f"引擎不可用：{self.reason}")
+        raise EngineError(ENGINE_UNAVAILABLE_MSG)
 
     def add(self, btih: str, magnet: str, save_path: Path, **_: Any) -> None:
         self._raise()

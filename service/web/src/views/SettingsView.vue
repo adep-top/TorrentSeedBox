@@ -15,15 +15,15 @@
       <div class="form-grid">
         <div class="form-row">
           <span class="form-label">全局下载限速（KiB/s，0 = 不限）</span>
-          <n-input-number v-model:value="form.downloadKiB" :min="0" :show-button="false" />
+          <n-input-number v-model:value="form.downloadKiB" :min="0" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row">
           <span class="form-label">全局上传限速（KiB/s，0 = 不限）</span>
-          <n-input-number v-model:value="form.uploadKiB" :min="0" :show-button="false" />
+          <n-input-number v-model:value="form.uploadKiB" :min="0" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row">
           <span class="form-label">数据卷最小剩余空间（GB，低于阈值暂停新任务）</span>
-          <n-input-number v-model:value="form.minFreeGb" :min="0" :max="1000000" :show-button="false" />
+          <n-input-number v-model:value="form.minFreeGb" :min="0" :max="1000000" :show-button="false" placeholder="如 50" />
         </div>
         <div class="form-row">
           <span class="form-label">新任务自动做种</span>
@@ -31,7 +31,7 @@
         </div>
         <div class="form-row">
           <span class="form-label">最大活跃下载任务数（0 = 不限，超出自动排队等待）</span>
-          <n-input-number v-model:value="form.maxActiveDownloads" :min="0" :max="1000" :show-button="false" />
+          <n-input-number v-model:value="form.maxActiveDownloads" :min="0" :max="1000" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row full">
           <span class="form-label">并发档位（当前容器 1 GiB 内存，建议 1–3，不建议拉满）</span>
@@ -50,19 +50,19 @@
         </div>
         <div class="form-row">
           <span class="form-label">慢元数据降级阈值（小时，0 = 关闭；超时仍未拿到元数据则暂停并让出槽位，需手动恢复）</span>
-          <n-input-number v-model:value="form.slowSkipHours" :min="0" :max="720" :show-button="false" />
+          <n-input-number v-model:value="form.slowSkipHours" :min="0" :max="720" :show-button="false" placeholder="0 = 关闭" />
         </div>
         <div class="form-row">
           <span class="form-label">最大活跃做种数（0 = 不限，超出自动暂停并排队等待槽位）</span>
-          <n-input-number v-model:value="form.maxActiveSeeds" :min="0" :max="10000" :show-button="false" />
+          <n-input-number v-model:value="form.maxActiveSeeds" :min="0" :max="10000" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row">
           <span class="form-label">做种分享率上限（0 = 不限制；达到后自动暂停，需手动恢复或调高）</span>
-          <n-input-number v-model:value="form.seedRatioLimit" :min="0" :max="100" :step="0.1" :show-button="false" />
+          <n-input-number v-model:value="form.seedRatioLimit" :min="0" :max="100" :step="0.1" :show-button="false" placeholder="0 = 不限制" />
         </div>
         <div class="form-row">
           <span class="form-label">做种时长上限（小时，0 = 不限制；达到后自动暂停）</span>
-          <n-input-number v-model:value="form.seedTimeLimitHours" :min="0" :max="100000" :show-button="false" />
+          <n-input-number v-model:value="form.seedTimeLimitHours" :min="0" :max="100000" :show-button="false" placeholder="0 = 不限制" />
         </div>
         <div class="form-row">
           <span class="form-label">始终为磁力追加公共 tracker（关闭后仅在磁力无 tr= 或 DHT 关闭时追加）</span>
@@ -85,19 +85,19 @@
       <div class="form-grid">
         <div class="form-row">
           <span class="form-label">目录自动同步间隔（小时）</span>
-          <n-input-number v-model:value="form.syncIntervalHours" :min="1" :max="720" :show-button="false" />
+          <n-input-number v-model:value="form.syncIntervalHours" :min="1" :max="720" :show-button="false" placeholder="如 12" />
         </div>
         <div class="form-row">
           <span class="form-label">分享默认有效期（天，0 = 永久）</span>
-          <n-input-number v-model:value="form.shareDefaultExpireDays" :min="0" :max="3650" :show-button="false" />
+          <n-input-number v-model:value="form.shareDefaultExpireDays" :min="0" :max="3650" :show-button="false" placeholder="0 = 永久" />
         </div>
         <div class="form-row">
           <span class="form-label">分享全局下载限速（KiB/s，0 = 不限）</span>
-          <n-input-number v-model:value="form.shareLimitKiB" :min="0" :show-button="false" />
+          <n-input-number v-model:value="form.shareLimitKiB" :min="0" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row">
           <span class="form-label">目录发布历史保留版本数（1–20）</span>
-          <n-input-number v-model:value="form.keepReleases" :min="1" :max="20" :show-button="false" />
+          <n-input-number v-model:value="form.keepReleases" :min="1" :max="20" :show-button="false" placeholder="如 5" />
         </div>
       </div>
     </div>
@@ -111,7 +111,7 @@
         </div>
         <div class="form-row">
           <span class="form-label">同类告警冷却/重复提醒间隔（分钟）</span>
-          <n-input-number v-model:value="form.alertCooldownMinutes" :min="1" :max="1440" :show-button="false" />
+          <n-input-number v-model:value="form.alertCooldownMinutes" :min="1" :max="1440" :show-button="false" placeholder="如 15" />
         </div>
       </div>
       <div class="meta-row" style="margin-top: 12px">
