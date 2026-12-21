@@ -740,8 +740,12 @@ function parsePower(msg) {
   out.raw = num(kv.raw)
   out.charger = num(kv.charger)
   out.charging = kv.chg_en === '1'
-  out.pcb = num(kv.pcb_mc) / 1000
-  out.soc = num(kv.soc_mc) / 1000
+  const tempC = (value) => {
+    const milli = num(value)
+    return Number.isFinite(milli) && milli > -500 ? milli / 1000 : NaN
+  }
+  out.pcb = tempC(kv.pcb_mc)
+  out.soc = tempC(kv.soc_mc)
   out.sdTotal = num(kv.sd_total)
   out.sdFree = num(kv.sd_free)
   out.ip = kv.ip || ''
@@ -791,7 +795,7 @@ const chargerText = computed(() => {
   return '未连接充电器'
 })
 function formatTemp(value) {
-  if (!Number.isFinite(value) || value <= -100) return '—'
+  if (!Number.isFinite(value) || value <= -50) return '—'
   return `${value.toFixed(1)} °C`
 }
 
