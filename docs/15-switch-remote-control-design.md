@@ -289,3 +289,168 @@ Web 侧对应 `/api/launch`：
 | 把相册里的截图/录像收回来 + 合成成片 | ✅ | `/api/asset/pull` + `asset_compose_mix` |
 
 也就是说：**「素材采集」这一步只能靠手柄上的截图/录制键（这本来也是创作动作）**，其余全链路都能坐在电脑前点完。
+
+
+## 11. B4 场景编排与素材 manifest 模型定稿（2026-12-21）
+
+> 本节是 P8 实现前的设计定稿：先把「场景动作模型」「素材目录结构」「`manifest.json` 契约」定死，再由实现侧按 §11.7 拆步落地。
+> 一切动作类型都必须落在 §10「无人值守边界」表已验证的能力范围内；被否掉的能力（游戏内自动截图/连拍/主动录屏）不进动作白名单。
+
+### 11.1 场景定位
+
+一条「场景（Scene）」= **面向一次创作任务的有序动作序列**，典型形态：
+
+```
+装机/推送（可选）→ 启动游戏（bridge 已在前台）→ 等待 N 秒（玩家上手/手动采集）
+→ 把相册素材收回素材库 → 合成竖版成片 → 记录运行结果
+```
+
+场景**不**负责游戏内自动采集：素材由手柄截图/录制键落 `/Nintendo/Album`（emuMMC 路径见 §10），场景只做「编排、等待、搬运、合成、归档」。
+
+### 11.2 场景 JSON 模型
+
+场景定义（持久化在 console 配置目录 `scenes.json`，与 `devices.json` 同级，gitignore 不入库）：
+
+```json
+{
+  "id": "scene-20261221-01",
+  "name": "PICO PARK 首局素材",
+  "device": { "ip": "10.0.99.229", "alias": "PC 房 Switch" },
+  "title_id": "01004EA00DF70000",
+  "game": "PICO PARK",
+  "on_error": "abort",
+  "steps": [ /* 见 11.3，有序 */ ],
+  "created_at": "2026-12-21T03:42:57+08:00"
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 场景唯一标识，`scene-<时间>-<序号>`，新建时生成 |
+| `name` | 场景展示名，编辑器里可改 |
+| `device` | 目标设备 `ip` + `alias`；缺省取 `devices.json` 当前默认设备 |
+| `title_id` / `game` | 目标游戏（可空，纯素材搬运场景不需要） |
+| `on_error` | `abort`（任一步失败即中止整场景）/ `continue`（失败记为 skip，继续后续步骤），默认 `abort` |
+| `steps[]` | 有序动作列表，见 11.3 |
+
+每个运行步骤（运行期状态，不落 `scenes.json`，进 job 与事件流）：
+
+```json
+{
+  "id": "s1",
+  "type": "launch",
+  "params": { "title_id": "01004EA00DF70000", "name": "PICO PARK" },
+  "state": "done",
+  "started_at": "…", "finished_at": "…",
+  "msg": "last_launch rc=0x0",
+  "output": { "group": null, "video": null }
+}
+```
+
+`state` 取值：`pending` → `running` → `done` / `skip` / `fail`。
+
+### 11.3 动作类型白名单
+
+只允许下列类型；后端做白名单校验，未知类型直接拒绝保存。**参数沿用现有接口语义**，不新增设备端命令。
+
+| `type` | 作用 | 参数 | 复用现有能力 | 真机边界 |
+| --- | --- | --- | --- | --- |
+| `launch` | 经 bridge 队列拉起游戏，轮询 `last_launch.txt` 判成功 | `title_id`, `name` | `POST /api/launch` 写队列 + `last_launch()` 回读 | 条件：bridge（LibraryApplet）已在前台；游戏起来后 bridge 被系统关闭，后续步骤不能再依赖 bridge 通道 |
+| `wait` | 等待固定秒数，或等到设备上线 | `seconds`（二选一）/ `until: "online"` | 现有 `ping()` 上线探测 | 纯等待，不触发采集 |
+| `pull_album` | 把相册某目录（或最新一天）收进素材库，产出一个 group | `path?`、`day?`、`tag`、`filter?`（扩展名/图片视频过滤） | `asset_pull()` | 目录取真实相册路径（emuMMC 优先，见 §10）；网络读不到时回传明确错误，不静默 |
+| `compose` | 对指定素材组合成竖版 mp4 | `group`、`mode?`（`auto`/`slideshow`/`concat`/`mix`） | `asset_compose()` | 输出规格固定 1080×1920 / 30 fps / yuv420p / AAC 48k，见 §10 混剪规格 |
+| `note` | 仅写一条标注到运行记录（不操作设备） | `text` | 事件日志 | 便于在素材归档时留创作备注 |
+
+**探针/降级动作（默认不进主流程，标为可选）：**
+
+| `type` | 说明 | 现状 |
+| --- | --- | --- |
+| `exit_app` | 关闭当前应用 | 真机 ns 上下文 `rc=0xe401`，`APP EXIT` 未必可用；场景里默认不依赖，失败时降级为「提示用户按 HOME」，不计入硬阻塞 |
+
+**明确不做（不进白名单）：**
+
+- 主动截屏 / 连拍：sysmodule 无 applet 图层、`caps:su` 不授权（`0x1159` / `0x66cce`），已被否掉。
+- 主动录屏（`REC START/STOP`）：无对应设备端协议；素材走系统录制键落相册 + 程序搬运合成（§2.4 方案 C）。
+- 游戏运行中由 Web 切下一个游戏：applet 与 application 互斥。
+
+### 11.4 执行语义与持久化
+
+- **队列复用**：沿用现有单线程 job 队列（`new_job`/`run_job`）。一次场景运行 = 一个 job，`steps` 在 job 内顺序执行；不引入并发步骤。
+- **状态回写**：每步进入 `running` 时记 `started_at`，结束记 `finished_at` 与 `msg`/`output`；整场景进度（`done/total`）与现有 job 字段对齐。
+- **事件流**：步骤开始/结束/失败都写进 `/api/events` 同源事件流，前端实时日志按步骤展示。
+- **失败策略**：按 `on_error`——`abort` 时后续步骤标 `pending` 不执行；`continue` 时失败步标 `skip` 并继续。
+- **设备等待**：`wait until: online` 与现有 `run_job` 等上线逻辑一致（默认等设备 `wait_device_s`，超时判 fail）。
+- **持久化**：场景定义存 `scenes.json`；运行记录只落事件/日志，不入库；成片与素材在素材库目录（§11.5）。
+
+### 11.5 素材目录结构与 `manifest.json`
+
+目录沿用现有素材库布局，不改名规则：
+
+```
+<assets_root>/                         # 默认 ~/Movies/tseed-assets，可配置
+├── <group>/                           # 一组素材，= pull_album 的 tag / 时间戳
+│   ├── <group>-<YYYYMMDD-HHMMSS>-01.jpg
+│   ├── <group>-<YYYYMMDD-HHMMSS>-02.mp4
+│   └── manifest.json                  # 本节契约，入库时写骨架，合成后回填 output
+└── _out/                              # 成片输出（既有约定）
+    └── <group>-mix-<时间>.mp4
+```
+
+`manifest.json` schema（`schema_version: "1"`）：
+
+```json
+{
+  "schema_version": "1",
+  "scene": { "id": "scene-…", "name": "…", "title_id": "…", "game": "…" },
+  "device": { "ip": "10.0.99.229", "alias": "PC 房 Switch" },
+  "captured_at": "2026-12-21T03:42:57+08:00",
+  "source": {
+    "album_dir": "emuMMC/SD00/Nintendo/Album/2026/12/21",
+    "transported": "network"
+  },
+  "spec": {
+    "resolution": "1080x1920", "fps": 30, "pix_fmt": "yuv420p",
+    "audio": "aac 48kHz stereo", "container": "mp4"
+  },
+  "inputs": [
+    { "file": "…-01.jpg", "kind": "image",  "size": 86120,  "duration_sec": null, "source": "…" },
+    { "file": "…-02.mp4", "kind": "video",  "size": 2359624, "duration_sec": 5.0,   "source": "…" }
+  ],
+  "output": {
+    "file": "_out/…-mix-20261221-034510.mp4",
+    "mode": "mix", "seconds": 20.9, "bytes": 602097, "inputs": 9
+  },
+  "notes": ""
+}
+```
+
+| 字段 | 生成时机 |
+| --- | --- |
+| `scene`/`device`/`captured_at`/`source`/`spec` | `pull_album` 入库时写骨架 |
+| `inputs[]` | 入库时按文件清单写；图片 `duration_sec=null`，视频尽力读时长（读不到留 null） |
+| `output` | `compose` 成功后回填；未合成时 `output=null` |
+| `notes` | `note` 步骤或编辑器手工填写 |
+
+### 11.6 下游剪辑脚本契约
+
+下游（代码剪辑，不用文生视频模型）只依赖 `manifest.json` + 同目录文件：
+
+- `inputs` 按文件名排序即时间序（文件名内嵌 `YYYYMMDD-HHMMSS` + 序号，沿用现有命名）。
+- 图片 `duration_sec=null` 由剪辑器按默认张数时长（现有轮播 2 s/张）处理；视频按时长串联。
+- `spec` 是合成归一化口径，下游以此为准，不再各自探测转码参数。
+- `output` 为 `null` 表示该组尚未成片，下游只消费 `inputs`。
+
+### 11.7 实现阶段拆分（留给实现侧，不阻塞真机）
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| P8-a | 场景定义持久化 `scenes.json` + 后端白名单校验；前端编辑器（步骤列表、动作参数表单、`on_error` 选择） | 能新建/保存/编辑一条场景，非法动作类型被拒 |
+| P8-b | 场景执行器：复用 job 队列顺序跑 `launch`/`wait`/`pull_album`/`compose`/`note`，步骤状态与事件流回写 | 一条场景按序跑完，每步状态/结果可见，失败按 `on_error` 处理 |
+| P8-c | `manifest.json` 骨架写入 + 合成后回填 `output`；素材组详情接口暴露 manifest；前端只读展示 | 每组素材都有 manifest，字段齐全；成片回填后 output 非空 |
+| P8-d（后置） | `exit_app` 真机探针复测；录屏方案（系统采集主路线，不做主动 REC 协议） | 真机证据回填 §9/§10 |
+
+### 11.8 与现有文档的关系
+
+- 本节模型只覆盖 console 侧编排与归档；设备端协议见 §3，真机能力定性见 §9/§10。
+- 场景动作不新增 sysmodule/bridge 命令；若后续要主动录屏，需另立设备端探针并先在真机验证。
+- 本定稿落地后，`17-backlog` B4 的前置「场景动作模型先在 §6 定稿」即转为已满足。
