@@ -65,7 +65,7 @@ GitHub Actions 暂不可复现该构建链。
 | --- | --- | --- | --- | --- | --- |
 | D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（后端/前端本地门禁通过；设备端真机验证阻塞，见 §D1 证据） |
 | D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（后端/前端本地门禁通过；sysmodule v37 代码 + 容器构建 + dist 同步完成，真机三态/退出闭环阻塞：设备休眠离线 8099 不可达） |
-| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | open |
+| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；applet 上下文探针 `probe/sshots` 已容器构建；真机离线阻塞，未部署未验收，见 §D3） |
 | D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | open |
 | D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | open |
 
@@ -83,12 +83,12 @@ GitHub Actions 暂不可复现该构建链。
 - [x] **前端应用管理弹窗**：应用卡片展示封面（加载失败回落类型标识）、名称、TitleID、版本、大小；新增「退出当前游戏」（二次确认，按 `no_foreground / exited / failed` 回显结果与失败原因）；卸载保留二次确认、执行结果与失败原因回显；只读账号隐藏退出/卸载写操作；保持独立工作台弹窗形态。**`bun run build` 与 `e2e:readonly` 通过；真机联调待后端部署到生产后进行。**
 - [ ] **验证**：本地门禁——后端 `pytest` 200 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机 2048 名称/封面匹配、运行中游戏退出三态与回桌面、卸载后列表刷新；待 Switch 解锁上线、v37 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
 
-### D3 截图与录屏能力（P2，open）
+### D3 截图与录屏能力（P2，in_progress：源码/证据排查完成；真机探针阻塞离线）
 
-- [ ] **技术探针**：排查 sysmodule 上下文 `appletSaveCurrentScreenshot` / `capssuSaveScreenShot` 返回 `0x1159` / `capssu_rc=1` 的根因；尝试伴生 applet/overlay（优先复用/扩展 `device-agent/bridge/`）在前台调用保存截图到 SD/相册，记录各路径返回码。
-- [ ] **可行则实现闭环**：平台下发截图请求 → 伴生组件在前台完成截图 → 保存至 SD/相册 → 平台刷新相册缩略图并可下载；如权限仍不可达，在 `docs/15`/`docs/13` 写清证据与替代方案（例如系统录制键 + 相册搬运），不得将失败标为 done。
-- [ ] **设备端产物**：任何 sysmodule/伴生组件改动必须容器构建 + 真机部署验证，刷新 `device-agent/dist` 资产与 manifest，版本号递增。
-- [ ] **验证**：失败语义回归用例保持通过；真机截图成功后回填文件路径、大小与图片可访问证据；文档同步。
+- [x] **技术探针（源码/证据级）**：已解码两条真机返回码并定位根因（证据与 libnx 源码行号见 `docs/15` §2.4 / §9 与 `device-agent/sysmodule/README.md` 截屏节）：`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`——sysmodule 未建立 applet service 会话，IPC 未发出；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方。**待真机**：新增 applet 上下文探针 `device-agent/probe/sshots/`（`perm` / `applet_save` / `capssu_init` / `capssu_save` / `capsu_init` 五条返回码落盘 `sdmc:/switch/agent/shot_probe.txt`，由 sysmodule `GET` 读回），已经 devkitPro 容器编译通过（`sshots.nro` 155,648 B，sha256 `f50d6b19…`）；本轮 Switch 息屏休眠离线，探针未部署、未在真机运行，各路径返回码待设备上线后回填。
+- [ ] **可行则实现闭环**：平台下发截图请求 → 伴生组件在前台完成截图 → 保存至 SD/相册 → 平台刷新相册缩略图并可下载；如权限仍不可达，在 `docs/15`/`docs/13` 写清证据与替代方案（系统录制键 + 相册搬运，方案 C 已真机取证见 15 §10），不得将失败标为 done。**前置**：探针真机结果先证明 applet 上下文存在可用截图路径；现有证据（15 §9）显示 applet 上下文 `appletSaveCurrentScreenshot` 返回 0x0 但系统弹「无法截屏」且不落盘，闭环能否成立待探针结论。
+- [ ] **设备端产物**：任何 sysmodule/伴生组件改动必须容器构建 + 真机部署验证，刷新 `device-agent/dist` 资产与 manifest，版本号递增；本轮未改 sysmodule/bridge（版本串保持 v37），探针 nro 不进 dist。
+- [ ] **验证**：失败语义回归用例保持通过（`test_screenshot_failure_report_is_marked_failed`）；真机截图成功后回填文件路径、大小与图片可访问证据；文档同步。
 
 ### D4 通知与自动化（P1，in_progress：本地门禁通过；真机验收阻塞）
 

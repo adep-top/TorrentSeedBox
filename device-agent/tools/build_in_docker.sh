@@ -5,7 +5,7 @@
 # 容器内已含 devkitA64（GCC）、libnx 与常用 portlibs（curl/mbedtls/zlib/zstd）。
 #
 # 用法：
-#   bash tools/build_in_docker.sh [bridge|sysmodule|agent|all]
+#   bash tools/build_in_docker.sh [bridge|sysmodule|agent|probe|all]
 #
 # 环境变量：
 #   DKP_IMAGE  devkitPro 容器镜像（默认走国内 SWR 同步源；有 Docker Hub 网络时可换
@@ -50,6 +50,16 @@ build_sysmodule() {
       make -f Makefile.sysmodule -j4'
 }
 
+build_probe() {
+  echo "==> 构建截图探针 sshots（probe/sshots）"
+  docker run --rm \
+    -v "$HERE:$CONTAINER_AGENT" \
+    -w "$CONTAINER_AGENT/probe/sshots" \
+    "$DKP_IMAGE" bash -lc '
+      source /opt/devkitpro/devkita64.sh
+      make -j4'
+}
+
 build_agent() {
   if [ -z "$TSNX_ROOT" ] || [ ! -d "$TSNX_ROOT/source" ]; then
     echo "agent 目标需要上游 TorrentShopNX 源码树（TSNX_ROOT=$TSNX_ROOT），跳过。" >&2
@@ -75,13 +85,15 @@ case "$TARGET" in
   bridge) build_bridge ;;
   sysmodule) build_sysmodule ;;
   agent) build_agent ;;
+  probe) build_probe ;;
   all)
     build_bridge
     build_sysmodule
     build_agent
+    build_probe
     ;;
   *)
-    echo "未知目标：$TARGET（可选 bridge|sysmodule|agent|all）" >&2
+    echo "未知目标：$TARGET（可选 bridge|sysmodule|agent|probe|all）" >&2
     exit 2
     ;;
 esac

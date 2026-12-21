@@ -653,3 +653,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **本地门禁**：`pytest` 206 passed（`test_notifications.py` 新增 6 例：发送/去重/限流/异常兜底、未配置/关闭、测试发送不回显地址、失败重试与超时清理、自动关机下发与审计、活动接口与设置枚举校验；`test_db.py` 迁移断言补 015、`device_events` 表与 `retries` 列）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
 - **本机 mock Webhook 冒烟**：临时启动本机回环 HTTP 服务（随机端口）作为飞书 Webhook，`TSB_FEISHU_WEBHOOK` 指向该地址；安装完成事件 `delivery=sent`，同去重键重复事件 `delivery=deduped`，测试发送 `ok=true / delivery=sent`；共收到外发 POST 2 条（事件 1 + 测试发送）；事件落库（message/detail）泄露 Webhook 地址 0 条。冒烟脚本为本轮临时工具，未入库仓库。
 - **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠离线，设备 8099 TCP 超时、ICMP 丢包；自动关机下发与回写、失败重试重入队、超时清理、真机事件外发（飞书机器人可达性）均未真机跑通。待设备解锁上线后：核对心跳/任务回写与活动时间线，触发一次安装完成验证自动关机链路，把状态、耗时与外发结果回填本节与 `docs/15`/`docs/17`。
+
+### D3 截图与录屏能力（2026-12-22，源码/证据级根因排查 + applet 探针容器构建；真机验收阻塞）
+
+- **根因解码（离线对照 libnx 源码，证据详见 `docs/15` §13.15）**：sysmodule 真机回传 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`。`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`——sysmodule 未调 `appletInitialize`、applet 服务会话为空，libnx IPC 宏本地拦截，未发 IPC；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方；`capssu_rc=1` 是初始化失败后的保留初值，保存路径未执行。applet 上下文既有真机证据：`appletSaveCurrentScreenshot` 回 `0x0` 但系统弹「无法截屏」且相册不落盘（假成功）。
+- **探针落地（未改 sysmodule/bridge，版本串保持 v37）**：新增 `device-agent/probe/sshots/`，以 LibraryApplet 身份从 hbmenu 运行，逐条记录 `perm / applet_save / capssu_init / capssu_save / capsu_init` 五条返回码到 `sdmc:/switch/sshots.log` 与摘要 `sdmc:/switch/agent/shot_probe.txt`（sysmodule `GET` 可读回）；`capssu_save` 写 1280×720 RGBA 图案缓冲便于辨认产物。`device-agent/tools/build_in_docker.sh` 新增 `probe` 目标。容器编译通过：`sshots.nro` 155,648 B，sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`；探针 nro 不进 `device-agent/dist/`。
+- **平台侧**：本轮无代码改动；既有失败语义保持——`report_task` 解析 `applet_rc/capssu_rc`，两者均非 0 强制落 `failed` + `result_code=1`，回归用例 `test_screenshot_failure_report_is_marked_failed` 通过。
+- **本地门禁**：`pytest` 206 passed；`ruff check app` 通过；`bun run build` 成功。
+- **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 丢包，探针未推送未运行。待设备解锁在线后：推送 `sshots.nro` 到 `sdmc:/switch/`，hbmenu 运行一次，读回 `shot_probe.txt` 五条 rc 回填本节与 `docs/15`/`docs/17`；存在可用路径再评估接入 bridge 伴生闭环，全拒则固化证据、素材采集维持方案 C（手柄录制键 + 相册搬运 + ffmpeg 合成）。

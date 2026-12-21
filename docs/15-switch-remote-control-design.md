@@ -61,7 +61,7 @@
 
 | 功能 | 方案 | 状态 |
 | --- | --- | --- |
-| 截屏（PNG/JPEG 落 SD） | `appletSaveCurrentScreenshot` / `caps:su` | ❌ **v22 实测不可行**：`0x1159` + `0x66cce`，后台 sysmodule 没有 applet 图层、`caps:su` 也不授权 |
+| 截屏（PNG/JPEG 落 SD） | `appletSaveCurrentScreenshot` / `caps:su` | ❌ **v22 实测不可行**：`0x1159` + `0x66cce`，后台 sysmodule 没有 applet 图层、`caps:su` 也不授权。**2026-12-22 根因解码**：`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`（libnx `applet.c` IPC 宏先查 `serviceIsActive`，sysmodule 未调 `appletInitialize`、会话为空，本地直接返回 NotInitialized，IPC 未发出）；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方。applet 上下文复测：`appletSaveCurrentScreenshot` 返回 0x0 但系统弹「无法截屏」且相册不落盘（假成功，见 §9） |
 | 连拍（定时 N 张） | 依赖上面的截屏 | ❌ 随截屏一起否掉 |
 | 短录屏 | ~~方案 A：循环截屏 + ffmpeg 合成~~（截屏不可行，前提没了）<br>方案 B：SysDVR 式实时抓帧（要 hook 显示链路，工程量大，单独立项）<br>**方案 C（当前主路线）**：系统自己截屏/录 30 s 落 `/Nintendo/Album`，控制台负责批量搬运 + 代码合成 | B 缓做，C 立刻可用 |
 | 素材回传 | 小文件走 `GET`；大文件走新增的 `PULL <path> <url>`（设备主动 POST 到控制台），绕开 `GET` 慢的问题 | 🟡 |
@@ -280,7 +280,7 @@
 | sysmodule | `pmshellLaunchProgram` 扫 6 存储 × 3 标志共 18 组 | `0xa2400a08` / `0xa307d802` / `0x408` | ❌ 全拒 |
 | applet（相册 hbmenu 里跑的 nro） | `pmshellLaunchProgram` 同上 | 同 sysmodule | ❌ 一样被拒 |
 | **applet** | **`appletRequestLaunchApplication(tid, NULL)`** | **`0x0`，游戏真的起来了** | ✅ **可用** |
-| applet | `appletSaveCurrentScreenshot()` | `0x0` 但系统弹「无法截屏」且相册没落盘 | ❌ 假成功 |
+| applet | `appletSaveCurrentScreenshot()` | `0x0` 但系统弹「无法截屏」且相册没落盘 | ❌ 假成功（applet 会话在位，IPC 已发出，但截图权限/图层被系统拒绝） |
 
 `pmshellLaunchProgram` 只服务 qlaunch 这条链路，跟「谁在调用」关系不大；真正被系统接受的是
 `appletRequestLaunchApplication`——这也是 libnx 文档里写明「AppletType_LibraryApplet 在 5.0.0+ 可用」的那条。
@@ -308,7 +308,7 @@ Web 侧对应 `/api/launch`：
 | 重启后不睡眠掉网 | ❌ | 系统锁屏休眠后 Wi-Fi 断开；`spsm` 命令 2 并非关自动休眠接口，`awake.flag` 实际无效（2026-12-22 真机复核） |
 | 锁屏 → 桌面那一下 | ❌ 要人按 3 下 A | 那是系统选择用户界面，在 sysmodule 之前 |
 | 启动某个游戏 | ✅（条件：bridge 在前台） | `appletRequestLaunchApplication` |
-| 游戏运行中由 Web 切下一个游戏/截图/录屏 | ❌ | applet 与 application 互斥，游戏一起来 bridge 就被系统关掉；系统截图接口只给 qlaunch |
+| 游戏运行中由 Web 切下一个游戏/截图/录屏 | ❌ | applet 与 application 互斥，游戏一起来 bridge 就被系统关掉；系统截图接口只给 qlaunch；sysmodule 两路径返回码根因见 §2.4，applet 上下文探针待真机复测（§13.15） |
 | 把相册里的截图/录像收回来 + 合成成片 | ✅ | `/api/asset/pull` + `asset_compose_mix` |
 
 也就是说：**「素材采集」这一步只能靠手柄上的截图/录制键（这本来也是创作动作）**，其余全链路都能坐在电脑前点完。
@@ -829,3 +829,25 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **前端**：设置页「通知与自动化」面板（订阅开关/限流/去重窗口/重试/超时/自动动作下拉，Webhook 状态 + 帮助提示 + 测试发送）；设备工作台「最近活动」时间线（类型标签/投递状态/相对时间/展开 detail），只读账号可见。
 - **本地门禁**：`pytest` 206 passed（`test_notifications.py` 6 例：发送/去重/限流/异常兜底、未配置/关闭、测试发送不回显、重试与超时清理、自动关机下发与审计、活动接口与枚举校验；`test_db.py` 补 015 断言）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。本机回环 mock Webhook 冒烟：sent/deduped/测试发送通过，外发 POST 2 条，事件落库泄露地址 0 条。
 - **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠离线，设备 8099 TCP 超时、ICMP 丢包；自动关机下发与回写、失败重试重入队、超时清理、真机飞书外发可达性均未跑通。待设备解锁上线后：核对活动时间线与投递状态，触发安装完成验证自动关机链路，把状态/耗时/外发结果回填本节与 `docs/12`/`docs/17`。
+
+### 13.15 D3 截图与录屏能力：根因排查与 applet 探针（2026-12-22，源码/证据级；真机阻塞离线）
+
+**真机既有证据**（sysmodule 上下文回传记录）：
+`SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`
+
+**返回码解码（对照 libnx 源码，本机离线完成）**：
+
+| 路径 | 返回码 | 解码 | 根因 |
+| --- | --- | --- | --- |
+| `appletSaveCurrentScreenshot` | `0x1159` | 模块 345 = `Module_Libnx`，描述 8 = `LibnxError_NotInitialized`（`MAKERESULT(345,8)`） | sysmodule `__nx_applet_type = AppletType_None`，未调 `appletInitialize`；libnx `IPC_MAKE_CMD_IMPL` 宏先查 `serviceIsActive(g_appletISelfController)`，会话为空直接返回 NotInitialized，**IPC 根本没发到 applet 服务**（libnx `nx/source/services/applet.c` 宏定义与 `appletSaveCurrentScreenshot` 命令 120） |
+| `capssuInitialize` | `0x66cce` | 模块 206 / 描述 822，`smGetService(&g_capssuSrv, "caps:su")` 服务端拒绝 | 调用方是无 applet 资源身份（ARUID）的后台 sysmodule，`caps:su` 不向其开放；`capssu_rc=1` 只是初始化失败后保留的初值，capssu 保存路径实际未执行（`tseed_manage.cpp` `tseed_shot`） |
+
+**applet 上下文既有真机证据**（§9）：hbmenu 里跑的 nro 调 `appletSaveCurrentScreenshot()` 返回 `0x0`，但系统弹「无法截屏」、相册不落盘——假成功，IPC 通了但系统按截图权限/图层策略拒绝落盘。
+
+**本轮落地（离线，未真机部署）**：
+- 新增探针 `device-agent/probe/sshots/`，以 LibraryApplet 身份从 hbmenu 运行，逐条记录五条返回码到 `sdmc:/switch/sshots.log` 与摘要 `sdmc:/switch/agent/shot_probe.txt`（`perm` / `applet_save` / `capssu_init` / `capssu_save` / `capsu_init`），由 sysmodule `GET` 命令读回平台；`capssu_save` 写 1280×720 RGBA 图案缓冲，便于在相册辨认探针产物。
+- 容器编译：`bash device-agent/tools/build_in_docker.sh probe` 通过；`sshots.nro` 155,648 B，sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`。探针 nro 不进 `device-agent/dist/`，未真机部署，**不计真机验收**。
+
+**阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 丢包，探针未推送、未运行。待设备解锁在线后：把 `sshots.nro` 推到 `sdmc:/switch/`，hbmenu 运行一次，读回 `shot_probe.txt` 各条 rc 回填本节——若 `capssu_save`/`applet_save` 任一返回 0 且相册可见新图，再评估把截图路径接进 bridge 伴生闭环；若仍全拒，结论固化为「程序主动截屏在本架构不可达」，素材采集维持方案 C（手柄截图/录制键落 emuMMC 相册，平台经网络搬运 + ffmpeg 合成，见 §10）。
+
+**录屏口径（沿用方案 C，不变）**：不做主动 `REC START/STOP` 协议；SysDVR 式 hook 显示链路属单独立项，工程量与风险均不在本轮范围。

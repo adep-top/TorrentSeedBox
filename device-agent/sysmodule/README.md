@@ -181,11 +181,13 @@ push: install rc=0 id=0x0100B410138C0000 v0 type=0x80 contents=3
 SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 ```
 
-- `appletSaveCurrentScreenshot` → `0x1159`（applet 上下文/图层不存在）
-- `capssuInitialize()` → `0x66cce`（`caps:su` 不给后台 sysmodule 开）
+- `appletSaveCurrentScreenshot` → `0x1159`：解码为 libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`。sysmodule 未调 `appletInitialize`、applet 服务会话为空，libnx IPC 宏本地拦截直接返回 NotInitialized，IPC 未发出；不是系统拒绝截屏。
+- `capssuInitialize()` → `0x66cce`：模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝，`caps:su` 不给无 applet 资源身份的后台 sysmodule 开；`capssu_rc=1` 是初始化失败后的保留初值，保存路径未执行。
+- applet 上下文既有真机证据：hbmenu nro 调 `appletSaveCurrentScreenshot()` 回 `0x0`，但系统弹「无法截屏」且相册不落盘（假成功）。
 
 所以「自动截屏/自动录屏」在本架构里没有干净路径，只有 SysDVR 式抓帧（要 hook 显示链路，
 工程量单独立项）。素材流水线改成「系统自己截图/录 30 s → 我们负责批量搬运 + 代码合成」。
+applet 上下文复测探针见 `../probe/sshots/`（五条 rc 落盘 `sdmc:/switch/agent/shot_probe.txt`），待真机上线运行后回填返回码；存在可用路径再评估接 bridge 伴生闭环，全拒则维持上述方案 C。
 
 
 ## v26：读 NAND 相册（2026-12-21 真机验证）
