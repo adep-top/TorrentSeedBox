@@ -212,17 +212,18 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 | `KILL [tid]` | `KILL tid=… pid=… rc=0x…` | 未单独验证（依赖 RUN 先跑起来） |
 | `PING` 新增 | `fg=<当前前台 TitleID>` | ✅ 未开游戏时为 `0000000000000000` |
 
-## v28：`APP EXIT` 退出应用探针（2026-12-21 部署上线，init 实证；term 待前台游戏）
+## v28：`APP EXIT` 退出应用探针（2026-12-21 真机闭环）
 
 新增 `APP EXIT` 命令，探测 sysmodule 上下文能否关闭前台应用。两条路径分别回传 init / pid / term rc：
 
 | 命令 | 返回 | 状态 |
 | --- | --- | --- |
-| `APP EXIT` | `APP EXIT pgl_init=0x… pgl_pid=0x… pgl_term=0x…` / `psh_init=… psh_pid=… psh_term=…` / `APP EXIT END` | ✅ 已部署上线（`PONG v28`，boot=`57d8`，202,971 B，sha1 `47ff52eb…`）；桌面态实测 `pgl_init=0x0`、`psh_init=0x0`（双路径 init 成功），pid=0 未触发 terminate；term 待前台游戏实测 |
+| `APP EXIT` | `APP EXIT pgl_init=0x… pgl_pid=0x… pgl_term=0x…` / `psh_init=… psh_pid=… psh_term=…` / `APP EXIT END` | ✅ 真机闭环（`PONG v28`，boot=`57d8`，202,971 B，sha1 `47ff52eb…`）：桌面态双路径 init=0x0；前台 PICO PARK 时 `pgl_pid=0x86` `pgl_term=0x0` 成功终止游戏；`psh_pid=0` pmshell 取不到 pid |
 
 - 仅当取到非 0 pid 才调 terminate；服务初始化被拒则 pid 留 0、不触发终止。
 - 终止途径：`pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)`；`pmdmnt` 无 terminate 接口（只能读 pid）。
-- §9 已证 sysmodule `pmshellLaunchProgram` 18 组全拒；本探针验证 pgl / pmshell 的**终止**在 sysmodule 上下文是否同样被权限墙拒绝。init 层已通过，终止调用层仍待前台游戏 rc 实证。
+- **真机定性**：启动/终止权限墙不对称——§9 `pmshellLaunchProgram`（启动）18 组全拒，但 `pglTerminateProcess`（终止）经 pgl 服务可用；pmshell 在 sysmodule 取不到 application pid，不可用。
+- **强杀遗留现象**：`pglTerminateProcess` 为直接终止进程，Switch 按「软件异常关闭」弹「由于发生错误，软件已关闭」错误框（感叹号 + OK），点 OK 后先闪游戏画面再回桌面；属强制退出，非干净退出。
 - 旧 README 记的 `KILL [tid]` 未实装，由本探针承接其意图。
 
 **开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠，

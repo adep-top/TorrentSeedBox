@@ -29,7 +29,7 @@ BRIDGE_SRC="${BRIDGE_SRC:-device-agent/bridge/tseed-bridge.nro}"
 DIST="device-agent/dist"
 
 # 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）
-SYS_VERSION="v27"
+SYS_VERSION="v28"
 BRIDGE_VERSION="v2"
 
 fail() { echo "package_device_assets: $*" >&2; exit 1; }
