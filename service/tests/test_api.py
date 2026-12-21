@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app, origin_form_target
+from app import __version__
 from tests.conftest import TEST_SECRET, direct_headers, sign_headers
 
 
@@ -15,7 +16,7 @@ def test_healthz_public_and_db_initialized(client: TestClient, settings: Setting
     body = response.json()
     assert body["status"] == "ok"
     assert body["service"] == "torrentseedbox"
-    assert body["version"] == "0.1.0"
+    assert body["version"] == __version__
     assert set(body["build"].keys()) == {"ref", "commit", "time"}
     assert settings.db_path.is_file()
 
