@@ -237,13 +237,13 @@
       </div>
       <div class="lib-game-grid">
         <div v-for="game in customGames" :key="game.id" class="lib-game-card">
-          <div class="lib-game-cover" @click="openEditGame(game)">
+          <div class="lib-game-cover" :class="{ clickable: canWrite }" @click="canWrite && openEditGame(game)">
             <span class="cat-cover-fallback">暂无封面</span>
             <img v-if="game.cover" :src="game.cover" :alt="game.title" loading="lazy" decoding="async" />
             <span v-if="game.has_task" class="cat-task-flag">做种中</span>
           </div>
           <div class="lib-game-body">
-            <div class="lib-game-title" :title="game.title" @click="openEditGame(game)">{{ game.title }}</div>
+            <div class="lib-game-title" :class="{ clickable: canWrite }" :title="game.title" @click="canWrite && openEditGame(game)">{{ game.title }}</div>
             <div class="cat-meta">
               <span>{{ game.size || '—' }}</span>
               <template v-if="game.year"><span class="dot">·</span><span>{{ game.year }}</span></template>
@@ -803,6 +803,7 @@ function fillEditForm(game) {
 }
 
 function openCreateGame() {
+  if (!canWrite.value) return
   editMode.value = 'create'
   editGame.value = null
   fillEditForm(null)
@@ -810,6 +811,7 @@ function openCreateGame() {
 }
 
 function openEditGame(game) {
+  if (!canWrite.value) return
   editMode.value = 'edit'
   editGame.value = game
   fillEditForm(game)
@@ -837,7 +839,7 @@ function editPayload(includeMagnet) {
 }
 
 async function saveEdit() {
-  if (editSaving.value) return
+  if (!canWrite.value || editSaving.value) return
   if (!editForm.title.trim()) {
     message.warning('请填写游戏标题')
     return

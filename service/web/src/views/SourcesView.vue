@@ -218,12 +218,14 @@ function resetForm() {
 }
 
 function openCreate() {
+  if (!canWrite.value) return
   editingId.value = null
   resetForm()
   formShow.value = true
 }
 
 function openEdit(source) {
+  if (!canWrite.value) return
   editingId.value = source.id
   form.name = source.name
   form.type = source.type
@@ -238,6 +240,7 @@ function openEdit(source) {
 }
 
 async function save() {
+  if (!canWrite.value) return
   if (!form.name.trim() || !form.url.trim()) {
     message.warning('请填写名称与主地址')
     return
@@ -291,6 +294,7 @@ async function save() {
 }
 
 async function toggle(source) {
+  if (!canWrite.value) return
   try {
     await apiPut(`/api/catalog/sources/${source.id}`, { enabled: !source.enabled })
     message.success(source.enabled ? '已停用' : '已启用')
@@ -301,6 +305,7 @@ async function toggle(source) {
 }
 
 async function syncOne(source) {
+  if (!canWrite.value) return
   syncingId.value = source.id
   try {
     const res = await apiPost(`/api/catalog/sources/${source.id}/sync`, {})
@@ -319,6 +324,7 @@ async function syncOne(source) {
 }
 
 async function syncAll() {
+  if (!canWrite.value) return
   syncing.value = true
   try {
     const res = await apiPost('/api/catalog/sync', {})
@@ -337,6 +343,7 @@ async function syncAll() {
 }
 
 async function testOne(source) {
+  if (!canWrite.value) return
   testingId.value = source.id
   try {
     const res = await apiPost(`/api/catalog/sources/${source.id}/test`, {})

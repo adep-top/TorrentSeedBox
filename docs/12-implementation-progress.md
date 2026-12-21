@@ -517,3 +517,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **浏览器端到端验证（本机）**：standalone（uvicorn + Playwright）：登录 → 用户胶囊/弹层/账号信息弹窗 → 切换账号跳到 `/login?redirect=/tasks&switch=1` 并回跳 → 退出回到 `/games` 且顶栏恢复「登录」，无 console/pageerror。gateway（本地模拟 Hub 登录/登出 + 网关签名代理 + TSB gateway 实例）：只读账号 viewer@example.com 显示「只读」胶囊 → 在 `/settings` 切换账号 → Hub 登出请求携带原始会话 Cookie/Origin、浏览器 Cookie 被清 → 以管理员重新登录回跳 `/settings` → 账号信息弹窗字段齐全 → `/login` 显示 Hub 登录引导 → 退出登录回到 Hub `/login?callbackURL=.../games`，再访问 `/tasks` 重新被网关要求登录。
 - **部署/生产验证**：已上线（2026-12-21，镜像 `adep/torrentseedbox:r41`，BUILD_COMMIT `87008e7`，build `51f7d4a5-0e29-4b1b-a2eb-c1088f77eccf`，`sha256:f2ef8c84edf40595c62da64acc768260abfddff24da72d6a7652e352c9e442e0`，Release rev 94，status=running）。线上 `/healthz` 返回 `build.ref=r41`、`commit=87008e7`；`https://box.adep.top/games` 新 bundle 为 `assets/index-CZrBnBHr.js`（与本地构建一致，含「切换账号」「退出登录」「账号信息」「adep Hub 统一登录」「前往 Hub 登录」「hub_url」）；未登录 `POST /api/auth/logout` 被 Hub 网关拦截 401 `BOX_UNAUTHORIZED`（到达 Service 前）。真实 Hub 账号下点击并完成 Hub 登出/切换账号闭环需在浏览器登录态抽查。
 
+### 只读账号配置页控件拦截补齐（2026-12-21）
+
+- **问题**：只读账号（如 `ops@jajabjbj.top`）在「目录发布」页仍可拨动「启用对外发布 / 聚合变化后自动发布 / 启用访问令牌前缀」开关、编辑公开地址与发布语言；「设置」页所有输入框/开关/并发档位预设也可操作。后端中间件已对只读写操作返回 403 `TSB_FORBIDDEN_READONLY`（未发生实际写入），但前端仅隐藏了保存按钮，控件本身未禁用，造成可修改的错觉。
+- **修复**：`PublishView.vue` 发布配置 3 个开关、公开地址输入、语言多选统一 `:disabled="!canWrite"`，并在面板顶部显示只读提示横幅；`SettingsView.vue` 全部 `n-input-number` / `n-switch` / `n-input` 与并发档位按钮统一 `:disabled="!canWrite"` 并加只读横幅；`LibraryView.vue` 自建游戏封面/标题点击不再对只读账号打开编辑弹窗（`openEditGame` / `openCreateGame` / `saveEdit` 加 `canWrite` 守卫，非可点时取消 hover/手型样式）；`PublishView` 的 `save/rebuild/rotateToken/rollbackRelease` 与 `SourcesView` 的 `save/toggle/syncOne/testOne/remove/syncAll/openCreate/openEdit` 补 `canWrite` 函数守卫（纵深防御）；`styles.css` 新增 `.readonly-banner`。
+- **排查结论**：`TasksView` 添加/操作按钮、`SourcesView` 行内开关与操作、`SharesView` 撤销、`GamesView` 刷新榜单与加入任务均已按 `canWrite` 隐藏并有函数守卫；`GamesView` 收藏仅写 localStorage 属个人偏好，保留只读可用；复制磁力/下载种子等只读操作保留。
+- **验证**：前端 `bun run build` 通过；本地 gateway 模拟只读身份（viewer@example.com）Playwright 验证：`/publish` 只读横幅显示、3 个开关 `n-switch--disabled` 且强制点击不改变状态、公开地址输入与语言选择禁用、写按钮数量 0；`/settings` 只读横幅显示、3 个开关 / 14 个数字输入 / 文本域 / 并发预设按钮全部禁用、写按钮数量 0，无 pageerror；只读身份直接 `PUT /api/settings`、`PUT /api/publish/settings` 均返回 403 `TSB_FORBIDDEN_READONLY`。
+- **部署/生产验证**：待部署。
+

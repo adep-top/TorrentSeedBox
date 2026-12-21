@@ -1870,3 +1870,25 @@ code {
   gap: 4px;
   padding: 6px;
 }
+
+/* 只读账号提示与禁用控件 */
+.readonly-banner {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(242, 201, 125, 0.35);
+  background: rgba(242, 201, 125, 0.08);
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.lib-game-cover:not(.clickable),
+.lib-game-title:not(.clickable) {
+  cursor: default;
+}
+
+.lib-game-cover:not(.clickable):hover,
+.lib-game-title:not(.clickable):hover {
+  color: inherit;
+}

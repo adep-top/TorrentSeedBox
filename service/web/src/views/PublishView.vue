@@ -34,22 +34,25 @@
 
     <div class="panel">
       <h2 class="panel-title">发布配置</h2>
+      <div v-if="!canWrite" class="readonly-banner">
+        当前账号为只读账号：发布配置仅可查看，不能切换或保存；如需调整请联系管理员。
+      </div>
       <div class="form-grid">
         <div class="form-row">
           <span class="form-label">启用对外发布</span>
-          <n-switch v-model:value="cfg.enabled" />
+          <n-switch v-model:value="cfg.enabled"  :disabled="!canWrite" />
         </div>
         <div class="form-row">
           <span class="form-label">聚合变化后自动发布</span>
-          <n-switch v-model:value="cfg.auto_publish" />
+          <n-switch v-model:value="cfg.auto_publish"  :disabled="!canWrite" />
         </div>
         <div class="form-row">
           <span class="form-label">启用访问令牌前缀（/c/{token}/...）</span>
-          <n-switch v-model:value="cfg.access_token_enabled" />
+          <n-switch v-model:value="cfg.access_token_enabled"  :disabled="!canWrite" />
         </div>
         <div class="form-row">
           <span class="form-label">公开地址前缀</span>
-          <n-input v-model:value="cfg.public_base_url" placeholder="https://box.example.com" />
+          <n-input v-model:value="cfg.public_base_url" placeholder="https://box.example.com"  :disabled="!canWrite" />
         </div>
         <div class="form-row full">
           <span class="form-label">发布语言（可添加自定义语言标签，如 zh_hans / en / ru）</span>
@@ -60,7 +63,7 @@
             filterable
             tag
             placeholder="选择发布语言"
-          />
+           :disabled="!canWrite" />
         </div>
       </div>
       <div class="toolbar" style="margin-top: 12px">
@@ -245,6 +248,7 @@ async function load() {
 }
 
 function rollbackRelease(rel) {
+  if (!canWrite.value) return
   dialog.warning({
     title: '回滚发布版本',
     content: `确认将 ${rel.lang} 目录回滚到 #${rel.id}（${fmtTime(rel.published_at)}，${rel.item_count} 条）？恢复后对外整包与 diff 将立即切换到该版本。`,
@@ -266,6 +270,7 @@ function rollbackRelease(rel) {
 }
 
 async function save() {
+  if (!canWrite.value) return
   if (!cfg.public_base_url.trim()) {
     message.warning('请填写公开地址前缀')
     return
@@ -294,6 +299,7 @@ async function save() {
 }
 
 async function rebuild() {
+  if (!canWrite.value) return
   rebuilding.value = true
   try {
     const res = await apiPost('/api/publish/rebuild', {})
@@ -311,6 +317,7 @@ async function rebuild() {
 }
 
 function rotateToken() {
+  if (!canWrite.value) return
   dialog.warning({
     title: '轮换访问令牌',
     content: '轮换后旧令牌立即失效；若已开启令牌前缀，客户端需更新为新地址。确认继续？',
