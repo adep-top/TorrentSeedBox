@@ -124,7 +124,7 @@ shasum -a 256 -c SHA256SUMS.txt
   - `agent` → `tseed-agent.nro`（需上游 TSNX 树 + borealis 头 + portlibs）
 - **实测结果**：三目标在容器内均编译打包成功产出 nro/nsp；bridge nro 与随附 v2 真机产物同大小（221184 B），
   sysmodule nsp 结构为 `main.npdm` + `main`。sysmodule 源码已回填 v27 并真机闭环（2026-12-21，见 §5）；
-  bridge 源码已对齐 v2、待真机链路复测。设备端产物纳入 Release 前仍需 Switch 真机复验。
+  bridge 源码对齐 v2 且真机链路闭环（2026-12-21，队列→消费→`rc=0x0`→前台进入游戏→`last_launch.txt` 回写，见 §5）。设备端产物纳入 Release 前仍需 Switch 真机复验。
 - **网络备注**：Docker Hub 直连被墙，sjtu/ustc 镜像 TLS 不通；可用源为华为云 SWR 同步镜像，
   第三方代理（1ms.run / dockerproxy）manifest 可达但大镜像层下载受限。
 
@@ -135,7 +135,7 @@ shasum -a 256 -c SHA256SUMS.txt
 | 资产 | 产物版本 | 说明 |
 | --- | --- | --- |
 | `tseed-sysmodule.nsp` | v27 | 源码已回填 v27（AWAKE 保活、TREE 目录树、PING `fg=` 前台 TitleID、awake.flag 开机自愈）；2026-12-21 容器构建 + 真机闭环，干净重建产物 `tseed-sys.nsp`（201400B，sha1 `20efb9f4540a9be497fdb4ec5a69d2280567b4e0`），真机回 `PONG v27`、`fg=` 在位、TREE 可用；npdm 预置基线 964B（`preset.npdm.bin`，tseed-hF/handle 128），后缀刻意避开 libnx `%.npdm` 模式规则被 npdmtool 覆盖 |
-| `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准；源码已对齐 v2，待真机链路复测 |
+| `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准；源码对齐 v2。2026-12-21 真机链路闭环：队列写 `01004ea00df70000 PICO PARK` → bridge 消费 → `appletRequestLaunchApplication rc=0x0` → 前台进入游戏，`last_launch.txt` 回写 `01004ea00df70000 PICO PARK rc=0x0 ok`，心跳 `bridge.beat=0 1`；容器构建 nro 221184B，与真机在位版同大小同界面串（sha1 差异属构建环境） |
 
 > **已知分叉**：`docs/15` 与控制台文档记录的 v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，
 > 磁盘上对应产物为真机验证版。把这部分源码补齐并重新真机验证属单独任务，不在 CI/CD 改动范围内。
