@@ -146,6 +146,18 @@ async def _catalog_scheduler_loop(
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
+async def _device_jobs_loop(devices: DeviceService) -> None:
+    """设备远程任务循环：推进磁力下载 -> 生成安装任务，并同步设备任务终态。"""
+    while True:
+        try:
+            await asyncio.to_thread(devices.sync_download_jobs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            _catalog_scheduler_logger.exception("device jobs tick failed")
+        await asyncio.sleep(5)
+
+
 async def _ops_scheduler_loop(tasks: TaskService, alerts: AlertService) -> None:
     """后台运维循环：任务自愈/队列仲裁/低空间保护 + 告警评估与飞书通知。"""
     while True:
@@ -206,6 +218,7 @@ _auth_logger = logging.getLogger("tsb.auth")
 # 无网关签名头时按匿名访客处理，其余 /api/* 仍必须携带有效网关身份签名。
 _PUBLIC_CATALOG_READ_RE = re.compile(r"^/api/catalog/games(?:/\d+)?$")
 _PUBLIC_CATALOG_READ_PATHS = frozenset({"/api/catalog/collections", "/api/media/image"})
+_DEVICE_DOWNLOAD_RE = re.compile(r"^/api/device-downloads/[A-Za-z0-9_-]{16,128}$")
 _GATEWAY_IDENTITY_HEADERS = (
     "X-Adep-User-Id",
     "X-Adep-Email",
@@ -239,7 +252,11 @@ def _is_device_self_path(method: str, path: str) -> bool:
 def _is_public_api_read(method: str, path: str) -> bool:
     if method.upper() not in ("GET", "HEAD"):
         return False
-    return path in _PUBLIC_CATALOG_READ_PATHS or bool(_PUBLIC_CATALOG_READ_RE.fullmatch(path))
+    return (
+        path in _PUBLIC_CATALOG_READ_PATHS
+        or bool(_PUBLIC_CATALOG_READ_RE.fullmatch(path))
+        or bool(_DEVICE_DOWNLOAD_RE.fullmatch(path))
+    )
 
 
 def _is_anonymous_request(request: Request) -> bool:
@@ -333,19 +350,21 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.settings_service = settings_service
         app.state.alerts = alert_service
         app.state.library = library_service
-        app.state.devices = DeviceService(resolved)
+        app.state.devices = DeviceService(resolved, tasks=task_service)
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         ops_task: asyncio.Task[None] | None = None
+        device_jobs_task: asyncio.Task[None] | None = None
         if engine is None:
             scheduler_task = asyncio.create_task(
                 _catalog_scheduler_loop(catalog_service, publish_service)
             )
             ops_task = asyncio.create_task(_ops_scheduler_loop(task_service, alert_service))
+            device_jobs_task = asyncio.create_task(_device_jobs_loop(app.state.devices))
         try:
             yield
         finally:
-            for pending in (scheduler_task, ops_task):
+            for pending in (scheduler_task, ops_task, device_jobs_task):
                 if pending is not None:
                     pending.cancel()
                     try:
@@ -1364,8 +1383,66 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             title_id=payload.get("title_id", ""),
             title=payload.get("title", ""),
             nsp_url=payload.get("nsp_url", ""),
+            params=payload.get("params"),
+            confirmed=payload.get("confirmed", False),
         )
         return {"task": task}
+
+    @app.get("/api/device-download-jobs")
+    def api_device_download_jobs(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        device_id = (request.query_params.get("device_id") or "").strip() or None
+        svc: DeviceService = request.app.state.devices
+        return {"items": svc.list_download_jobs(device_id)}
+
+    @app.post("/api/devices/{device_id}/magnet", status_code=201)
+    async def api_device_magnet(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.queue_magnet_job(device_id, payload)
+
+    @app.get("/api/device-downloads/{ticket}")
+    def api_device_download_file(ticket: str, request: Request) -> Response:
+        svc: DeviceService = request.app.state.devices
+        path, file_name, size = svc.ticket_file(ticket)
+        range_header = (request.headers.get("range") or "").strip()
+        start = 0
+        end = max(0, size - 1)
+        status_code = 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+        if match and size > 0:
+            raw_start, raw_end = match.group(1), match.group(2)
+            if raw_start:
+                start = int(raw_start)
+                if raw_end:
+                    end = min(int(raw_end), size - 1)
+            else:
+                suffix = int(raw_end or "0")
+                start = max(0, size - suffix)
+            if start >= size or start > end:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            status_code = 206
+        length = end - start + 1
+        def _iter() -> Iterator[bytes]:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+        headers = {
+            "Content-Length": str(length),
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{file_name}"',
+            "Cache-Control": "no-store",
+        }
+        if status_code == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return StreamingResponse(_iter(), status_code=status_code, media_type="application/octet-stream", headers=headers)
 
     # —— 页面与公开分享 ——
 

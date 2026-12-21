@@ -468,3 +468,111 @@ def test_device_assets_served_from_configured_dir(tmp_path: Path) -> None:
         names = zipfile.ZipFile(io.BytesIO(bundle.content)).namelist()
         assert f"tsb-switch-{device_id}/tseed-sysmodule.nsp" in names
         assert f"tsb-switch-{device_id}/install_sdcard.py" in names
+
+
+# —— B7：远程动作命令翻译、二次确认与磁力链流水线 ——
+
+
+def test_remote_actions_translate_commands_and_require_confirmation(client: TestClient) -> None:
+    reg = _register(client, "switch-remote")
+    token = reg["token"]
+
+    def dispatch(body: dict[str, Any]) -> Any:
+        return client.post(
+            "/api/devices/switch-remote/dispatch", json=body, headers=_signed("POST", "/api/devices/switch-remote/dispatch")
+        )
+
+    r = dispatch({"action": "app_list"})
+    assert r.status_code == 201, r.text
+    assert r.json()["task"]["command"] == "APP LIST"
+
+    r_reboot = dispatch({"action": "reboot"})
+    assert r_reboot.status_code == 400
+    assert r_reboot.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+    r_reboot_ok = dispatch({"action": "reboot", "confirmed": True})
+    assert r_reboot_ok.status_code == 201
+    assert r_reboot_ok.json()["task"]["command"] == "REBOOT"
+
+    r_del = dispatch({"action": "fs_delete", "params": {"path": "/switch/agent/a.txt"}})
+    assert r_del.status_code == 400
+    r_del_ok = dispatch({"action": "fs_delete", "params": {"path": "/switch/agent/a.txt"}, "confirmed": True})
+    assert r_del_ok.status_code == 201
+    assert r_del_ok.json()["task"]["command"] == "DEL /switch/agent/a.txt"
+
+    r_space = dispatch({"action": "fs_mkdir", "params": {"path": "/switch/has space"}})
+    assert r_space.status_code == 400
+
+    r_un = dispatch({"action": "app_uninstall", "title_id": "010081A00EE62000", "confirmed": True})
+    assert r_un.status_code == 201
+    assert r_un.json()["task"]["command"] == "APP DEL 010081a00ee62000"
+
+    r_album = dispatch({"action": "album_list"})
+    assert r_album.status_code == 201
+    assert r_album.json()["task"]["command"] == "LS /emuMMC/SD00/Nintendo/Album"
+
+    items = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    commands = [item["command"] for item in items]
+    assert "APP LIST" in commands and "REBOOT" in commands
+
+
+def test_magnet_job_downloads_to_switch_and_serves_ticket(client: TestClient, settings: Settings, engine: Any) -> None:
+    reg = _register(client, "switch-mag")
+    token = reg["token"]
+    btih = "a" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-mag/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Demo Switch Game", "title_id": "010081a00ee62000"},
+    )
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+    job_id = data["job"]["id"]
+    task_id = data["torrent_task"]["id"]
+    assert data["job"]["state"] == "downloading"
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    payload = b"NSP-DEMO-DATA-" * 100
+    (save_dir / "demo.nsp").write_bytes(payload)
+    engine.set_snapshot(btih, has_metadata=True, name="Demo Switch Game")
+    engine.complete(btih, files=[])
+
+    stats = client.app.state.devices.sync_download_jobs()
+    assert stats["dispatched"] == 1
+
+    jobs = client.get(
+        "/api/device-download-jobs?device_id=switch-mag",
+        headers=_signed("GET", "/api/device-download-jobs?device_id=switch-mag"),
+    ).json()["items"]
+    job = next(item for item in jobs if item["id"] == job_id)
+    assert job["state"] == "dispatched"
+    assert job["file_name"] == "demo.nsp"
+
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    install = next(item for item in pending if item["action"] == "install")
+    assert install["title"] == "Demo Switch Game"
+    assert install["title_id"] == "010081a00ee62000"
+    ticket = install["nsp_url"].rsplit("/", 1)[-1]
+
+    full = client.get(f"/api/device-downloads/{ticket}")
+    assert full.status_code == 200
+    assert full.content == payload
+    assert full.headers["accept-ranges"] == "bytes"
+
+    partial = client.get(f"/api/device-downloads/{ticket}", headers={"Range": "bytes=12-23"})
+    assert partial.status_code == 206
+    assert partial.content == payload[12:24]
+    assert partial.headers["content-range"].startswith("bytes 12-23/")
+
+    donerep = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert donerep.status_code == 200
+    jobs = client.get(
+        "/api/device-download-jobs?device_id=switch-mag",
+        headers=_signed("GET", "/api/device-download-jobs?device_id=switch-mag"),
+    ).json()["items"]
+    assert next(item for item in jobs if item["id"] == job_id)["state"] == "done"
+    assert task_id > 0

@@ -37,6 +37,7 @@ static u8 g_stack_writer[STACK_WRITER] __attribute__((aligned(0x1000)));
 static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 static u8 g_stack_poll[STACK_POLL] __attribute__((aligned(0x1000)));
+static u8 g_stack_tasks[STACK_POLL] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
 static const char* LOG_PATH = "/switch/agent/sys25.log";
@@ -57,6 +58,13 @@ static int g_udperr = 0;
 static volatile u64 g_dl_done = 0, g_dl_total = 0; static volatile int g_dl_state = 0;
 /* 平台远程接入（remote.conf 出站心跳） */
 static volatile u32 g_hb_ok = 0, g_hb_err = 0, g_hb_code = 0;
+/* v30：平台任务拉取/执行/回写 */
+static volatile u32 g_task_polls = 0, g_task_ok = 0, g_task_err = 0, g_task_rep = 0;
+static volatile int g_task_busy = 0;
+static char g_task_last[64] = "-";
+static char g_task_resp[16384];
+static int g_rep_pending_id = 0;
+static int g_rep_pending_ok = 0;
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
 static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
@@ -323,7 +331,10 @@ static int httpConnect(const char* host, int port) {
 }
 
 /* 下载 url 到 path；off>0 时用 Range 续传。msg 回填结果概要。 */
+static bool curlDownload(const char* url, const char* path, s64 off, char* msg, size_t msgl);
+
 static bool httpDownload(const char* url, const char* path, s64 off, char* msg, size_t msgl) {
+    if (!strncasecmp(url, "https://", 8)) return curlDownload(url, path, off, msg, msgl);
     char host[128], rpath[512]; int port = 80;
     urlSplit(url, host, sizeof(host), &port, rpath, sizeof(rpath));
     logf_("dl: %s:%d%s off=%ld", host, port, rpath, (long)off); flushQ();
@@ -412,6 +423,151 @@ static bool httpDownload(const char* url, const char* path, s64 off, char* msg, 
     if (ok && got == clen) { snprintf(msg, msgl, "%ld %ld", (long)got, (long)(off + clen)); return true; }
     if (ok) { snprintf(msg, msgl, "short %ld/%ld", (long)got, (long)clen); return false; }
     return false;
+}
+
+/* ---------------- v30：libcurl 下载（支持 HTTPS，PUSH 走平台票据链接时用） ---------------- */
+
+typedef struct {
+    FsFile f;
+    s64 base;
+    long status;
+    long long clen;
+    long long total;
+    long long written;
+} CurlDlCtx;
+
+static size_t dlCurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    CurlDlCtx* d = (CurlDlCtx*)userdata;
+    size_t n = size * nmemb;
+    if (n == 0) return 0;
+    Result rc = fsFileWrite(&d->f, d->base + (s64)d->written, ptr, n, 0);
+    if (R_FAILED(rc)) {
+        logf_("cdl: write fail 0x%08x @%lld", (unsigned)rc, (long long)(d->base + d->written));
+        flushQ();
+        return 0;
+    }
+    d->written += (long long)n;
+    g_dl_done = (u64)(d->base + d->written);
+    int pct = d->total > 0 ? (int)((d->base + d->written) * 100 / d->total) : 0;
+    if (pct >= 100 && d->total > 0) pct = 99;
+    static int last_pct = -1;
+    if (pct >= last_pct + 10) {
+        last_pct = pct;
+        logf_("cdl: %d%% %llu/%lld", pct, (unsigned long long)(d->base + d->written), d->total);
+        flushQ();
+    }
+    return n;
+}
+
+static size_t dlCurlHeaderCb(char* buffer, size_t size, size_t nitems, void* userdata) {
+    CurlDlCtx* d = (CurlDlCtx*)userdata;
+    size_t n = size * nitems;
+    char line[256];
+    if (n >= sizeof(line)) n = sizeof(line) - 1;
+    memcpy(line, buffer, n); line[n] = 0;
+    if (!strncasecmp(line, "HTTP/", 5)) {
+        const char* sp = strchr(line, ' ');
+        d->status = sp ? atol(sp + 1) : 0;
+        /* 服务端忽略 Range 返回 200 时，重置写入偏移，从头写 */
+        if (d->status == 200 && d->base > 0) {
+            d->base = 0;
+            d->written = 0;
+            g_dl_done = 0;
+        }
+    } else if (!strncasecmp(line, "Content-Length:", 15)) {
+        d->clen = atoll(line + 15);
+        if (d->total <= 0) d->total = d->base + (d->clen > 0 ? d->clen : 0);
+        g_dl_total = (u64)(d->total > 0 ? d->total : 0);
+    } else if (!strncasecmp(line, "Content-Range:", 14)) {
+        const char* sl = strchr(line, '/');
+        if (sl) {
+            long long tot = atoll(sl + 1);
+            if (tot > 0) d->total = tot;
+            g_dl_total = (u64)(tot > 0 ? tot : 0);
+        }
+    }
+    return size * nitems;
+}
+
+static bool curlDownload(const char* url, const char* path, s64 off, char* msg, size_t msgl) {
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd"); return false; }
+    fsFsCreateFile(&sd, path, 0, 0);
+    CURL* curl = curl_easy_init();
+    if (!curl) { fsFsClose(&sd); snprintf(msg, msgl, "curl init"); return false; }
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        s64 base = attempt == 0 ? off : 0;
+        FsFile f;
+        Result rc_open = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
+        if (R_FAILED(rc_open)) { snprintf(msg, msgl, "open 0x%08x", (unsigned)rc_open); break; }
+        CurlDlCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.f = f; ctx.base = base; ctx.status = 0; ctx.clen = -1; ctx.total = base > 0 ? base : -1; ctx.written = 0;
+        g_dl_done = (u64)(base > 0 ? base : 0);
+        g_dl_total = (u64)(base > 0 ? base : 0);
+        g_dl_state = 1;
+
+        curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, dlCurlWriteCb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, dlCurlHeaderCb);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+        curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
+
+        CURLcode crc = curl_easy_perform(curl);
+        long code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        u64 written_now = (u64)(ctx.base + ctx.written);
+        if (base > 0 && attempt == 0 && (crc == CURLE_RANGE_ERROR || (crc == CURLE_OK && code == 200))) {
+            /* Range 不被支持或服务端返回 200：从 0 重来 */
+            fsFileClose(&f);
+            logf_("cdl: range retry base=%ld code=%ld crc=%d", (long)base, code, (int)crc); flushQ();
+            continue;
+        }
+        if (crc != CURLE_OK || (code != 200 && code != 206)) {
+            snprintf(msg, msgl, "http %ld rc=%d", code, (int)crc);
+            g_dl_state = 3;
+            fsFileClose(&f);
+            logf_("cdl: fail %s", msg); flushQ();
+            break;
+        }
+        long long expect = ctx.clen >= 0 ? ctx.clen : -1;
+        long long got = ctx.written;
+        if (expect >= 0 && got != expect) {
+            snprintf(msg, msgl, "short %lld/%lld", got, expect);
+            g_dl_state = 3;
+            fsFileClose(&f);
+            logf_("cdl: %s", msg); flushQ();
+            break;
+        }
+        Result rset = fsFileSetSize(&f, (s64)written_now);
+        fsFileFlush(&f);
+        fsFileClose(&f);
+        long long tot = ctx.total > 0 ? ctx.total : (long long)written_now;
+        snprintf(msg, msgl, "%llu %lld", (unsigned long long)written_now, tot);
+        g_dl_total = (u64)tot;
+        g_dl_done = written_now;
+        g_dl_state = 2;
+        logf_("cdl: done %llu/%lld code=%ld", (unsigned long long)written_now, tot, code); flushQ();
+        (void)rset;
+        ok = true;
+        break;
+    }
+    curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)0);
+    curl_easy_cleanup(curl);
+    fsFsClose(&sd);
+    return ok;
 }
 
 void tseed_log_cb(const char* s) { logf_("%s", s); flushQ(); }
@@ -550,12 +706,13 @@ static void cmdAppExit(int c) {
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
-        char r[300]; int n = snprintf(r, sizeof(r),
-            "PONG v29 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u\n",
+        char r[480]; int n = snprintf(r, sizeof(r),
+            "PONG v30 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
-            (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code);
+            (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
+            (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last);
         tseed_send(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -639,7 +796,7 @@ static void dispatch(int c, const char* cmd) {
         } else tseed_send(c, "ERR args\n", 10);
         free(path);
     } else if (!strncmp(cmd, "REBOOT", 6)) {
-        tseed_send(c, "REBOOTING\n", 10); svcSleepThread(300000000ULL); rebootNow();
+        tseed_send(c, "REBOOTING\n", 10); svcSleepThread(1200000000ULL); rebootNow();
     } else if (!strncmp(cmd, "PUT ", 4)) {
         char* path = malloc(512); long size = 0;
         if (path && sscanf(cmd + 4, "%511s %ld", path, &size) == 2 && size > 0) {
@@ -688,7 +845,7 @@ static void dispatch(int c, const char* cmd) {
     } else if (!strncmp(cmd, "PWR", 3)) {
         if (!strncmp(cmd + 3, " OFF", 4)) {
             tseed_send(c, "SHUTTING DOWN\n", 14);
-            svcSleepThread(300000000ULL);
+            svcSleepThread(1200000000ULL);
             if (R_SUCCEEDED(spsmInitialize())) spsmShutdown(false);
         } else {
             char pw[512]; tseed_power(pw, sizeof(pw)); tseed_send(c, pw, (long)strlen(pw));
@@ -895,12 +1052,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v29\",\"capabilities\":[\"install\"]}",
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v30\","
+            "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s);
+    } else if (g_task_busy) {
+        snprintf(body, sizeof(body),
+            "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
+            "\"firmware\":\"v30\",\"capabilities\":[\"install\",\"remote\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v29\",\"capabilities\":[\"install\"]}",
+            "\"firmware\":\"v30\",\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s);
     }
     char url[256];
@@ -924,7 +1087,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v29");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -965,6 +1128,302 @@ static void pollThread(void* arg) {
     }
 }
 
+/* ---------------- v30：平台任务拉取 -> 本机 8099 执行 -> 回写结果 ---------------- */
+
+static void jsonEscape(const char* in, char* out, size_t outsz) {
+    size_t j = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p && j + 7 < outsz; p++) {
+        unsigned char ch = *p;
+        if (ch == '"' || ch == '\\') { out[j++] = '\\'; out[j++] = (char)ch; }
+        else if (ch == '\n') { out[j++] = '\\'; out[j++] = 'n'; }
+        else if (ch == '\r') { out[j++] = '\\'; out[j++] = 'r'; }
+        else if (ch == '\t') { out[j++] = '\\'; out[j++] = 't'; }
+        else if (ch < 0x20) { j += (size_t)snprintf(out + j, outsz - j, "\\u%04x", ch); }
+        else out[j++] = (char)ch;
+    }
+    out[j] = 0;
+}
+
+static bool jsonParseString(const char* p, char* out, size_t outsz) {
+    /* p 指向字段名的结束引号之后 */
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < outsz) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[j++] = '\n';
+            else if (*p == 'r') out[j++] = '\r';
+            else if (*p == 't') out[j++] = '\t';
+            else out[j++] = *p;
+            p++;
+        } else out[j++] = *p++;
+    }
+    out[j] = 0;
+    return true;
+}
+
+static bool taskRespOk(const char* resp) {
+    if (!resp[0]) return false;
+    if (!strncmp(resp, "ERR", 3)) return false;
+    if (strstr(resp, "BUSY")) return false;
+    const char* p = strstr(resp, "install rc=");
+    if (p) {
+        int rc = atoi(p + 11);
+        if (rc != 0) return false;
+    }
+    p = strstr(resp, "APP DEL ");
+    if (p) {
+        const char* mp = strstr(p, "metas=");
+        if (mp) {
+            int metas = atoi(mp + 6);
+            if (metas <= 0) return false;
+        }
+    }
+    p = resp;
+    while ((p = strstr(p, " rc=0x")) != NULL) {
+        unsigned long rc = strtoul(p + 6, NULL, 16);
+        if (rc != 0) return false;
+        p += 6;
+    }
+    return true;
+}
+
+static int localExec(const char* cmd, char* resp, size_t respsz) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { snprintf(resp, respsz, "ERR socket errno=%d", errno); return -1; }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(TCP_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool connected = false;
+    for (int i = 0; i < 20 && !connected; i++) {
+        if (connect(fd, (struct sockaddr*)&a, sizeof(a)) == 0) { connected = true; break; }
+        svcSleepThread(500000000ULL);
+    }
+    if (!connected) {
+        snprintf(resp, respsz, "ERR connect local errno=%d", errno);
+        close(fd);
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = 1800; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = 10; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char wire[640];
+    snprintf(wire, sizeof(wire), "%s\n", cmd);
+    size_t wl = strlen(wire), off = 0;
+    while (off < wl) {
+        ssize_t n = send(fd, wire + off, wl - off, 0);
+        if (n <= 0) { snprintf(resp, respsz, "ERR send errno=%d", errno); close(fd); return -1; }
+        off += (size_t)n;
+    }
+    bool power_cmd = !strncmp(cmd, "REBOOT", 6) || !strncmp(cmd, "PWR OFF", 7);
+    size_t total = 0;
+    while (total + 1 < respsz) {
+        ssize_t n = recv(fd, resp + total, respsz - 1 - total, 0);
+        if (n <= 0) break;
+        total += (size_t)n;
+        resp[total] = 0;
+        if (power_cmd && total > 0 && resp[total - 1] == '\n') break;
+    }
+    if (total == 0) snprintf(resp, respsz, "ERR no response");
+    else {
+        while (total > 0 && (resp[total - 1] == '\n' || resp[total - 1] == '\r')) resp[--total] = 0;
+    }
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+    return total > 0 ? 0 : -1;
+}
+
+static size_t capWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    HbResp* r = (HbResp*)userdata;
+    size_t n = size * nmemb;
+    if (r->len + n < sizeof(r->body)) {
+        memcpy(r->body + r->len, ptr, n);
+        r->len += n;
+        r->body[r->len] = 0;
+    }
+    return n;
+}
+
+typedef struct { char* data; size_t len; size_t cap; } BigResp;
+static size_t bigWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    BigResp* r = (BigResp*)userdata;
+    size_t n = size * nmemb;
+    if (r->len + n + 1 > r->cap) {
+        size_t ncap = r->cap ? r->cap * 2 : 4096;
+        while (ncap < r->len + n + 1) ncap *= 2;
+        char* nb = (char*)realloc(r->data, ncap);
+        if (!nb) return 0;
+        r->data = nb; r->cap = ncap;
+    }
+    memcpy(r->data + r->len, ptr, n);
+    r->len += n;
+    r->data[r->len] = 0;
+    return n;
+}
+
+static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/devices/me/tasks/%d/report", g_platform_url, id);
+    char hdr_token[220];
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    size_t need = strlen(msg) * 2 + 256;
+    char* body = (char*)malloc(need);
+    if (!body) return false;
+    char* esc = (char*)malloc(strlen(msg) * 2 + 8);
+    if (!esc) { free(body); return false; }
+    jsonEscape(msg, esc, strlen(msg) * 2 + 8);
+    snprintf(body, need, "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\"}",
+             ok ? "done" : "failed", ok ? 0 : 1, esc);
+    free(esc);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, hdr_token);
+    HbResp resp; memset(&resp, 0, sizeof(resp));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, capWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_slist_free_all(headers);
+    free(body);
+    bool rok = (rc == CURLE_OK && code == 200);
+    if (rok) { g_task_rep++; logf_("task: report #%d ok state=%s http=%ld", id, ok ? "done" : "failed", code); }
+    else { g_task_err++; logf_("task: report #%d fail rc=%d http=%ld resp=%.80s", id, (int)rc, code, resp.body); }
+    flushQ();
+    return rok;
+}
+
+static bool taskFetch(CURL* curl, char** out_body) {
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/devices/me/tasks", g_platform_url);
+    char hdr_token[220];
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, hdr_token);
+    BigResp br; memset(&br, 0, sizeof(br));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, bigWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &br);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_slist_free_all(headers);
+    g_task_polls++;
+    if (rc != CURLE_OK || code != 200) {
+        g_task_err++;
+        if ((g_task_err % 8) == 1) {
+            logf_("task: fetch fail rc=%d http=%ld resp=%.80s", (int)rc, code, br.data ? br.data : "");
+            flushQ();
+        }
+        free(br.data);
+        return false;
+    }
+    if (!br.data) { br.data = (char*)calloc(1, 1); }
+    *out_body = br.data;
+    return true;
+}
+
+static void taskThread(void* arg) {
+    (void)arg;
+    /* 等 pollThread 初始化 curl global、tcpThread 起 8099 监听 */
+    svcSleepThread(8ULL * 1000000000ULL);
+    if (!g_platform_url[0] || !g_device_token[0]) {
+        logf_("task: remote.conf 未就绪，任务线程退出");
+        flushQ();
+        return;
+    }
+    CURL* curl = curl_easy_init();
+    if (!curl) { logf_("task: curl init failed"); flushQ(); return; }
+    logf_("task: thread start poll=%ds", 4);
+    flushQ();
+    while (true) {
+        /* 1) 先重试上次未成功的回写，避免重复执行设备动作 */
+        if (g_rep_pending_id > 0) {
+            if (taskReport(curl, g_rep_pending_id, g_rep_pending_ok != 0, g_task_resp)) {
+                g_rep_pending_id = 0;
+                if (g_task_resp[0] && (strstr(g_task_resp, "REBOOTING") || strstr(g_task_resp, "SHUTTING DOWN"))) {
+                    /* 设备马上重启/关机，等系统切换 */
+                    svcSleepThread(10ULL * 1000000000ULL);
+                }
+            } else {
+                svcSleepThread(4ULL * 1000000000ULL);
+                continue;
+            }
+        }
+        char* body = NULL;
+        if (taskFetch(curl, &body)) {
+            const char* p = body;
+            while ((p = strstr(p, "\"command\"")) != NULL) {
+                const char* ob = p;
+                while (ob > body && *ob != '{') ob--;
+                const char* idp = (*ob == '{') ? strstr(ob, "\"id\"") : NULL;
+                int id = 0;
+                if (idp && idp < p) {
+                    const char* cp = strchr(idp, ':');
+                    if (cp) id = atoi(cp + 1);
+                }
+                char cmd[900];
+                cmd[0] = 0;
+                jsonParseString(p + 9, cmd, sizeof(cmd));
+                p += 9;
+                if (id <= 0 || !cmd[0]) continue;
+                /* 与待重试回写相比避免刚执行过又拿到旧列表（理论上回写成功后不会再返回） */
+                g_task_busy = 1;
+                snprintf(g_task_last, sizeof(g_task_last), "%s", cmd);
+                logf_("task: exec #%d %s", id, cmd); flushQ();
+                g_task_resp[0] = 0;
+                localExec(cmd, g_task_resp, sizeof(g_task_resp));
+                bool ok = taskRespOk(g_task_resp);
+                if (ok) g_task_ok++; else g_task_err++;
+                logf_("task: #%d ok=%d resp=%.160s", id, (int)ok, g_task_resp); flushQ();
+                /* 回写完成前保持 busy，避免心跳在安装收尾时误报空闲 */
+                if (!taskReport(curl, id, ok, g_task_resp)) {
+                    g_rep_pending_id = id;
+                    g_rep_pending_ok = ok ? 1 : 0;
+                    g_task_busy = 0;
+                    break;
+                }
+                g_task_busy = 0;
+                if (strstr(g_task_resp, "REBOOTING") || strstr(g_task_resp, "SHUTTING DOWN")) {
+                    svcSleepThread(10ULL * 1000000000ULL);
+                }
+            }
+            free(body);
+        }
+        svcSleepThread(4ULL * 1000000000ULL);
+    }
+}
+
 static void netHeal(void) {
     g_reopen++;
     if (g_sock >= 0) { close(g_sock); g_sock = -1; }
@@ -990,12 +1449,13 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v29 boot ====");
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    logf_("==== tseed-sys v30 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
 
-    Thread tw, tt, tk, tp;
+    Thread tw, tt, tk, tp, tq;
     if (R_SUCCEEDED(threadCreate(&tw, writerThread, NULL, g_stack_writer, sizeof(g_stack_writer), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tw)))
         logf_("writer thread ok"); else logf_("writer thread FAILED");
     if (R_SUCCEEDED(threadCreate(&tk, workerThread, NULL, g_stack_worker, sizeof(g_stack_worker), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tk)))
@@ -1004,6 +1464,8 @@ int main(int argc, char** argv) {
         logf_("tcp thread ok"); else logf_("tcp thread FAILED");
     if (R_SUCCEEDED(threadCreate(&tp, pollThread, NULL, g_stack_poll, sizeof(g_stack_poll), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tp)))
         logf_("poll thread ok"); else logf_("poll thread FAILED");
+    if (R_SUCCEEDED(threadCreate(&tq, taskThread, NULL, g_stack_tasks, sizeof(g_stack_tasks), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tq)))
+        logf_("task thread ok"); else logf_("task thread FAILED");
     flushQ();
 
     /* 开机自愈：卡上存在 awake.flag 时，起来 3 s 后自动关闭自动休眠。 */

@@ -2033,3 +2033,44 @@ code {
   word-break: break-all;
   font-size: 12px;
 }
+
+.cat-btn.push {
+  border-color: rgba(79, 140, 255, 0.45);
+  color: #bcd4ff;
+}
+
+.cat-btn.push:hover:not(:disabled) {
+  border-color: rgba(79, 140, 255, 0.8);
+  background: rgba(79, 140, 255, 0.16);
+  color: #fff;
+}
+
+.remote-quick-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.task-result-preview {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.task-result-pre {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  max-height: 380px;
+  overflow: auto;
+  background: #0d131a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: #cfe0f2;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

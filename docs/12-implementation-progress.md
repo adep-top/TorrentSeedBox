@@ -570,3 +570,13 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **验收**：`PING` 显示 `hb=… hbcode=200`；管理页 `/devices` 显示「客厅 Switch」「已连接」「空闲」、固件 v29、SD 剩余 33.4 GiB、运行时长与「最近心跳 1 秒前」，由真实 Switch 出站心跳点亮。
 - **未做**：设备端任务拉取（`GET /api/devices/me/tasks`）与进度回写；`curl` 证书校验待正式版开启；电量/充电上报。
 - **平台产物部署（r45 / rev 102）**：`tools/package_service_tar.py` 打包 1,730,560 B（含 `device-assets/` 5 个文件，manifest `v29`）；Hub build `e7243af0-b26e-4f5d-b976-faaf66243bb5` 构建 `adep/torrentseedbox:r45`（`sha256:4223c4d9…`，`BUILD_REF=r45`、`BUILD_COMMIT=63b5cbb`）；`adep services deploy torrentseedbox --image adep/torrentseedbox:r45 --wait` → rev 102 running；`/healthz` 返回 `ref=r45, commit=63b5cbb`；页面教程显示「下载 sysmodule（v29）」「sha256 2f1697ed…」，真机设备仍为「已连接 / 空闲」、固件 v29、最近心跳数秒前。
+
+### 设备远程控制扩展 + 磁力链推送（B7，sysmodule v30，2026-12-22）
+
+- **迁移**：`012_device_remote_actions.sql`（`device_tasks` 重建扩展 14 个 action + `params`/`command`；`device_download_jobs`；`device_download_tickets`）。
+- **后端**：`DeviceService` 扩展动作白名单、危险动作二次确认（`confirmed=true`）、`_build_device_command` 命令翻译、`_safe_device_path` 路径校验；新增 `queue_magnet_job` / `list_download_jobs` / `sync_download_jobs` / `ticket_file`；`main.py` 注入 `DeviceService(..., tasks=task_service)`，新增 `_device_jobs_loop`（5 s）、`GET /api/device-download-jobs`、`POST /api/devices/{id}/magnet`、公开 `GET /api/device-downloads/{ticket}`（Range 206，`_is_public_api_read` 放行）。
+- **Hub 网关**：adep 外部 worktree 修改 `server/domains/gateway/box.ts` 仅放行 `GET/HEAD /api/device-downloads/{16-128 位票据}`，单测 26 passed；提交 `847a4606` 合回 main 并推 Gitea，等待/确认 CI 部署。
+- **前端**：`DevicesView` 新增远程控制快捷按钮 + 自定义操作表单（动态字段/确认弹窗）、磁力推送任务进度、任务结果弹窗；`TasksView` 任务卡片「推送至 Switch」；`GamesView` 卡片/相似/详情/变体「推送 Switch」；新增 `PushSwitchModal.vue`。
+- **设备端 v30**：`taskThread` 拉取任务 -> 本机 8099 执行 -> 回写；`curlDownload` 支持 HTTPS + Range 续传；`PING` 版本 v30 + `tq/rep/busy/last`；静态栈 + 并发 curl 句柄；容器构建 `tseed-sys.nsp` 517,105 B。
+- **验证**：`pytest` 全量通过（新增远程动作/确认/磁力流水线/公开票据 Range/回写联动用例）；`ruff` 通过；`bun run build` 成功；`readonly-audit.mjs` 通过。
+- **待办**：dist/manifest v30 同步与生产 r46 部署、真机 FTP 上传 v30 与端到端任务/远程控制实测（详见本轮交付记录）。

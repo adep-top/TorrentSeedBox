@@ -122,6 +122,7 @@
           <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
           <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
           <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
+          <n-button size="small" type="primary" secondary @click="openPush(task)">推送至 Switch</n-button>
         </template>
         <n-button size="small" secondary @click="copy(taskMagnet(task))">复制磁力</n-button>
         <n-button v-if="canWrite" size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
@@ -263,6 +264,8 @@
         <n-button @click="deleteShow = false">取消</n-button>
       </div>
     </n-modal>
+
+    <PushSwitchModal v-model:show="pushShow" :payload="pushPayload" @pushed="load(true)" />
   </div>
 </template>
 
@@ -285,6 +288,7 @@ import {
 import { message } from '../ui'
 import { live } from '../ws'
 import { canWrite } from '../auth'
+import PushSwitchModal from '../components/PushSwitchModal.vue'
 
 const tasks = ref([])
 const system = ref({})
@@ -328,6 +332,17 @@ const deleteShow = ref(false)
 const deleteTarget = ref(null)
 const deleteData = ref(false)
 const deleting = ref(false)
+
+const pushShow = ref(false)
+const pushPayload = ref(null)
+
+function openPush(task) {
+  pushPayload.value = {
+    magnet: taskMagnet(task),
+    title: taskTitle(task),
+  }
+  pushShow.value = true
+}
 
 let pollTimer = null
 

@@ -28,7 +28,16 @@ from .errors import ApiError
 
 _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
-_ACTIONS = ("install", "note")
+_ACTIONS = (
+    "install", "note", "reboot", "shutdown", "power_info",
+    "app_list", "app_uninstall", "fs_list", "fs_tree", "fs_delete",
+    "fs_mkdir", "fs_move", "album_list", "screenshot",
+)
+_CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "fs_delete")
+_MAX_RESULT_MSG = 12000
+_MAX_DETAIL_TEXT = 60000
+_TICKET_TTL_SEC = 24 * 3600
+_TICKET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _STATES = ("dispatched", "downloading", "installing", "done", "failed")
 _TERMINAL_STATES = ("done", "failed")
 _MACHINE_STATES = ("idle", "in_game", "installing", "sleeping", "unknown")
@@ -156,9 +165,78 @@ def _optional_int(value: Any, lo: int, hi: int, field: str) -> int | None:
     return number
 
 
+def _safe_device_path(value: Any, field: str, *, default: str = "") -> str:
+    text = str(value if value not in (None, "") else default).strip()
+    if not text:
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"{field} 不能为空")
+    if len(text) > 200 or any(ch in text for ch in (" ", "\t", "\r", "\n", '"')) or ".." in text.split("/"):
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"{field} 非法（不允许空格/引号/..）")
+    if not text.startswith("/"):
+        text = "/" + text
+    return text
+
+
+def _build_device_command(
+    action: str,
+    title_id: str,
+    nsp_url: str,
+    params: Mapping[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """把平台动作翻译成 sysmodule 8099 文本命令；返回 (command, normalized_params)。"""
+    if action == "install":
+        if not nsp_url:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "install 任务须提供 nsp_url")
+        if not (nsp_url.startswith("http://") or nsp_url.startswith("https://")):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "nsp_url 须为 http/https 直链")
+        if any(ch in nsp_url for ch in (" ", "\t", "\r", "\n", '"')):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "nsp_url 不能包含空白或引号")
+        target = _safe_device_path(params.get("path"), "path", default="/switch/agent/push.nsp")
+        return f"PUSH {nsp_url} {target}", {"path": target}
+    if action == "note":
+        return "", {}
+    if action == "reboot":
+        return "REBOOT", {}
+    if action == "shutdown":
+        return "PWR OFF", {}
+    if action == "power_info":
+        return "PWR", {}
+    if action == "app_list":
+        return "APP LIST", {}
+    if action == "app_uninstall":
+        if not _TITLE_ID_PATTERN.fullmatch(title_id):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "app_uninstall 须提供 16 位十六进制 TitleID")
+        return f"APP DEL {title_id}", {}
+    if action in ("fs_list", "album_list"):
+        default = "/emuMMC/SD00/Nintendo/Album" if action == "album_list" else "/switch"
+        path = _safe_device_path(params.get("path"), "path", default=default)
+        return f"LS {path}", {"path": path}
+    if action == "fs_tree":
+        path = _safe_device_path(params.get("path"), "path", default="/switch")
+        try:
+            depth = int(params.get("depth") or 2)
+        except (TypeError, ValueError) as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "depth 须为整数") from cause
+        depth = max(1, min(depth, 4))
+        return f"TREE {path} {depth}", {"path": path, "depth": depth}
+    if action == "fs_delete":
+        path = _safe_device_path(params.get("path"), "path")
+        return f"DEL {path}", {"path": path}
+    if action == "fs_mkdir":
+        path = _safe_device_path(params.get("path"), "path")
+        return f"MKDIR {path}", {"path": path}
+    if action == "fs_move":
+        src = _safe_device_path(params.get("source"), "source")
+        dst = _safe_device_path(params.get("target"), "target")
+        return f"MV {src} {dst}", {"source": src, "target": dst}
+    if action == "screenshot":
+        return "SHOT", {}
+    raise ApiError(400, "TSB_INVALID_REQUEST", f"action 须为 { '/'.join(_ACTIONS) }")
+
+
 class DeviceService:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, tasks: Any | None = None) -> None:
         self.settings = settings
+        self.tasks = tasks
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -525,30 +603,45 @@ class DeviceService:
         title_id: str = "",
         title: str = "",
         nsp_url: str = "",
+        params: Any = None,
+        confirmed: Any = False,
     ) -> dict[str, Any]:
         device_id = _clean_text(device_id, 64, "device_id")
         action = str(action or "install").strip()
         if action not in _ACTIONS:
             raise ApiError(400, "TSB_INVALID_REQUEST", f"action 须为 { '/'.join(_ACTIONS) }")
+        if action in _CONFIRM_ACTIONS and not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", f"{action} 为危险操作，须二次确认（confirmed=true）")
+        if params is None:
+            params = {}
+        if not isinstance(params, Mapping):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "params 须为对象")
         title_id = _clean_text(title_id, 32, "title_id").lower()
         title = _clean_text(title, _MAX_TEXT, "title")
         nsp_url = _clean_text(nsp_url, _MAX_URL, "nsp_url")
-        if action == "install":
-            if not nsp_url:
-                raise ApiError(400, "TSB_INVALID_REQUEST", "install 任务须提供 nsp_url")
-            if not (nsp_url.startswith("http://") or nsp_url.startswith("https://")):
-                raise ApiError(400, "TSB_INVALID_REQUEST", "nsp_url 须为 http/https 直链")
+        if title_id and not _TITLE_ID_PATTERN.fullmatch(title_id):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "title_id 须为 16 位十六进制 TitleID")
+        command, norm_params = _build_device_command(action, title_id, nsp_url, params)
+        params_text = json.dumps(norm_params, ensure_ascii=False)
         conn = self._connect()
         try:
             exists = conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (device_id,)).fetchone()
             if exists is None:
                 raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备未注册")
             now = _now()
-            cur = conn.execute(
-                "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, state, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, 'dispatched', ?, ?)",
-                (device_id, action, title_id, title, nsp_url, now, now),
-            )
+            if action == "note":
+                cur = conn.execute(
+                    "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
+                    " state, result_msg, created_at, updated_at, reported_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, '', 'done', ?, ?, ?, ?)",
+                    (device_id, action, title_id, title, nsp_url, params_text, nsp_url or title, now, now, now),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
+                    " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?)",
+                    (device_id, action, title_id, title, nsp_url, params_text, command, now, now),
+                )
             conn.commit()
             return self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
         finally:
@@ -579,12 +672,14 @@ class DeviceService:
             raise ApiError(400, "TSB_INVALID_REQUEST", f"state 须为 { '/'.join(_STATES) }")
         if not isinstance(result_code, int):
             raise ApiError(400, "TSB_INVALID_REQUEST", "result_code 须为整数")
-        result_msg = _clean_text(result_msg, _MAX_TEXT, "result_msg")
+        result_msg = str(result_msg or "").strip()
+        if len(result_msg) > _MAX_RESULT_MSG:
+            result_msg = result_msg[:_MAX_RESULT_MSG]
         detail_text = ""
         if detail is not None:
             detail_text = json.dumps(detail, ensure_ascii=False)
-            if len(detail_text) > _MAX_CAP_LEN:
-                raise ApiError(400, "TSB_INVALID_REQUEST", "detail 过长")
+            if len(detail_text) > _MAX_DETAIL_TEXT:
+                detail_text = detail_text[:_MAX_DETAIL_TEXT]
         conn = self._connect()
         try:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
@@ -601,8 +696,311 @@ class DeviceService:
                 "UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?",
                 (now, device_id),
             )
+            if state in _TERMINAL_STATES:
+                job_state = "done" if state == "done" else "failed"
+                conn.execute(
+                    "UPDATE device_download_jobs SET state = ?, error = CASE WHEN ? = 'failed' THEN ? ELSE error END, updated_at = ?"
+                    " WHERE device_task_id = ?",
+                    (job_state, job_state, result_msg[:_MAX_TEXT], now, task_pk),
+                )
             conn.commit()
             return self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
+        finally:
+            conn.close()
+
+    # —— 磁力链 -> 平台下载 -> 推送 Switch 安装 ——
+
+    def queue_magnet_job(self, device_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        device_id = _clean_text(device_id, 64, "device_id")
+        if self.tasks is None:
+            raise ApiError(500, "TSB_DEVICE_PIPELINE_UNAVAILABLE", "平台任务服务不可用")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备未注册")
+        finally:
+            conn.close()
+        title = _clean_text(payload.get("title"), _MAX_TEXT, "title")
+        title_id = _clean_text(payload.get("title_id"), 32, "title_id").lower()
+        if title_id and not _TITLE_ID_PATTERN.fullmatch(title_id):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "title_id 须为 16 位十六进制 TitleID")
+        task_payload: dict[str, Any] = {}
+        if payload.get("game_id") not in (None, ""):
+            raw_game_id = payload.get("game_id")
+            task_payload["game_id"] = int(raw_game_id) if isinstance(raw_game_id, str) and raw_game_id.isdigit() else raw_game_id
+            if payload.get("variant_id") not in (None, ""):
+                task_payload["variant_id"] = payload.get("variant_id")
+        else:
+            magnet = _clean_text(payload.get("magnet"), _MAX_URL, "magnet")
+            if not magnet.lower().startswith("magnet:?"):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "须提供 magnet 磁力链接或 game_id")
+            task_payload["magnet"] = magnet
+            if title:
+                task_payload["title"] = title
+        torrent_task, duplicate = self.tasks.create_task(task_payload)
+        job_title = title or str(torrent_task.get("title") or torrent_task.get("btih") or "")
+        now = _now()
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO device_download_jobs (device_id, torrent_task_id, title, title_id, state, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, 'downloading', ?, ?)",
+                (device_id, int(torrent_task["id"]), job_title, title_id, now, now),
+            )
+            conn.commit()
+            job_id = int(cur.lastrowid)
+        finally:
+            conn.close()
+        return {
+            "job": self._download_job_view(job_id),
+            "torrent_task": torrent_task,
+            "duplicate": duplicate,
+        }
+
+    def _download_job_row(self, job_id: int) -> Any:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT j.*, t.state AS torrent_state,"
+                " t.downloaded_bytes AS torrent_downloaded, t.total_size AS torrent_total,"
+                " t.error AS torrent_error, t.save_path AS torrent_save_path"
+                " FROM device_download_jobs j LEFT JOIN tasks t ON t.id = j.torrent_task_id WHERE j.id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DOWNLOAD_JOB_NOT_FOUND", "下载任务不存在")
+            return row
+        finally:
+            conn.close()
+
+    def _download_job_view(self, job_id: int) -> dict[str, Any]:
+        row = self._download_job_row(job_id)
+        torrent_state = str(row["torrent_state"] or "")
+        downloaded = int(row["torrent_downloaded"] or 0)
+        total = int(row["torrent_total"] or 0)
+        if torrent_state == "seeding":
+            progress = 1.0
+        elif total > 0:
+            progress = min(1.0, downloaded / total)
+        elif torrent_state in ("downloading", "fetching_metadata", "queued") and row["state"] == "downloading":
+            progress = 0.0
+        else:
+            progress = 1.0 if row["state"] in ("dispatching", "dispatched", "done") else 0.0
+        return {
+            "id": row["id"],
+            "device_id": row["device_id"],
+            "torrent_task_id": row["torrent_task_id"],
+            "title": row["title"],
+            "title_id": row["title_id"],
+            "state": row["state"],
+            "torrent_state": torrent_state,
+            "progress": progress,
+            "downloaded_bytes": downloaded,
+            "total_size": total,
+            "dl_rate": 0,
+            "device_task_id": row["device_task_id"],
+            "file_name": row["file_name"],
+            "error": row["error"] or row["torrent_error"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_download_jobs(self, device_id: str | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if device_id:
+                rows = conn.execute(
+                    "SELECT id FROM device_download_jobs WHERE device_id = ? ORDER BY id DESC LIMIT 100",
+                    (device_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT id FROM device_download_jobs ORDER BY id DESC LIMIT 100").fetchall()
+        finally:
+            conn.close()
+        return [self._download_job_view(int(r["id"])) for r in rows]
+
+    def _find_nsp(self, torrent_task_id: int) -> tuple[Path, str]:
+        """在 torrent 任务的保存目录中定位要推给 Switch 的 NSP 文件（返回绝对路径、相对数据根路径）。"""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (torrent_task_id,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise ApiError(404, "TSB_TASK_NOT_FOUND", "下载任务不存在")
+        root = self.settings.data_root.resolve()
+        save_rel = str(row["save_path"] or f"data/{row['btih']}").strip()
+        save_dir = (root / save_rel).resolve()
+        if root not in save_dir.parents and save_dir != root:
+            raise ApiError(500, "TSB_TASK_PATH_INVALID", "任务保存路径越界")
+        selected = str(row["selected_file"] or "").strip()
+        if selected:
+            candidate = (save_dir / selected).resolve()
+            if root in candidate.parents and candidate.is_file() and candidate.suffix.lower() == ".nsp":
+                return candidate, candidate.relative_to(root).as_posix()
+        if save_dir.is_file() and save_dir.suffix.lower() == ".nsp":
+            return save_dir, save_dir.relative_to(root).as_posix()
+        candidates: list[Path] = []
+        if save_dir.is_dir():
+            for path in save_dir.rglob("*"):
+                try:
+                    if path.is_file() and path.suffix.lower() == ".nsp":
+                        resolved = path.resolve()
+                        if root in resolved.parents:
+                            candidates.append(resolved)
+                except OSError:
+                    continue
+        if not candidates:
+            raise ApiError(400, "TSB_DEVICE_NO_NSP", "下载完成但未找到可安装的 .nsp 文件")
+        best = max(candidates, key=lambda item: item.stat().st_size)
+        return best, best.relative_to(root).as_posix()
+
+    def sync_download_jobs(self) -> dict[str, int]:
+        """后台推进磁力流水线：下载完成 -> 生成下载票据 -> 下发 install 任务；同步设备任务终态。"""
+        if self.tasks is None:
+            return {"dispatched": 0, "done": 0, "failed": 0}
+        conn = self._connect()
+        try:
+            jobs = conn.execute(
+                "SELECT * FROM device_download_jobs WHERE state IN ('downloading','dispatching','dispatched') ORDER BY id ASC LIMIT 50"
+            ).fetchall()
+        finally:
+            conn.close()
+        stats = {"dispatched": 0, "done": 0, "failed": 0}
+        for job in jobs:
+            job_id = int(job["id"])
+            device_id = str(job["device_id"])
+            state = str(job["state"])
+            now = _now()
+            if state == "dispatched":
+                conn = self._connect()
+                try:
+                    task_row = conn.execute(
+                        "SELECT state, result_msg FROM device_tasks WHERE id = ?", (job["device_task_id"],)
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if task_row is None:
+                    self._set_job_failed(job_id, "设备安装任务不存在")
+                    stats["failed"] += 1
+                elif task_row["state"] == "done":
+                    conn = self._connect()
+                    try:
+                        conn.execute("UPDATE device_download_jobs SET state = 'done', updated_at = ? WHERE id = ?", (now, job_id))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    stats["done"] += 1
+                elif task_row["state"] == "failed":
+                    self._set_job_failed(job_id, str(task_row["result_msg"] or "设备安装失败"))
+                    stats["failed"] += 1
+                continue
+            if state == "downloading":
+                try:
+                    torrent = self.tasks.get_task(int(job["torrent_task_id"]))
+                except ApiError:
+                    self._set_job_failed(job_id, "下载任务已被删除")
+                    stats["failed"] += 1
+                    continue
+                torrent_state = str(torrent.get("state") or "")
+                if torrent_state == "error":
+                    self._set_job_failed(job_id, str(torrent.get("error") or "平台下载失败"))
+                    stats["failed"] += 1
+                    continue
+                ready = (
+                    torrent_state == "seeding"
+                    or float(torrent.get("progress") or 0.0) >= 1.0
+                    or torrent.get("completed_at") is not None
+                )
+                if not ready:
+                    continue
+                try:
+                    _abs_path, rel_path = self._find_nsp(int(job["torrent_task_id"]))
+                except ApiError as exc:
+                    self._set_job_failed(job_id, exc.message)
+                    stats["failed"] += 1
+                    continue
+                ticket = secrets.token_urlsafe(24)
+                size = (self.settings.data_root / rel_path).stat().st_size
+                file_name = Path(rel_path).name
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "INSERT INTO device_download_tickets (ticket, device_id, file_path, file_name, size, expires_at, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (ticket, device_id, rel_path, file_name, size, now + _TICKET_TTL_SEC, now),
+                    )
+                    conn.execute(
+                        "UPDATE device_download_jobs SET state = 'dispatching', ticket = ?, file_name = ?, updated_at = ? WHERE id = ?",
+                        (ticket, file_name, now, job_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                state = "dispatching"
+            if state == "dispatching":
+                conn = self._connect()
+                try:
+                    fresh = conn.execute("SELECT * FROM device_download_jobs WHERE id = ?", (job_id,)).fetchone()
+                finally:
+                    conn.close()
+                try:
+                    ticket_value = str(fresh["ticket"] or "")
+                    if not ticket_value:
+                        raise ApiError(500, "TSB_DOWNLOAD_TICKET_MISSING", "下载票据缺失")
+                    nsp_url = f"{self.settings.public_base_url.rstrip('/')}/api/device-downloads/{ticket_value}"
+                    task = self.dispatch(
+                        device_id=device_id,
+                        action="install",
+                        title_id=str(fresh["title_id"] or ""),
+                        title=str(fresh["title"] or ""),
+                        nsp_url=nsp_url,
+                    )
+                except ApiError as exc:
+                    self._set_job_failed(job_id, exc.message)
+                    stats["failed"] += 1
+                    continue
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "UPDATE device_download_jobs SET state = 'dispatched', device_task_id = ?, updated_at = ? WHERE id = ?",
+                        (int(task["id"]), _now(), job_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                stats["dispatched"] += 1
+        return stats
+
+    def _set_job_failed(self, job_id: int, error: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET state = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                (error[:_MAX_TEXT], _now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def ticket_file(self, ticket: str) -> tuple[Path, str, int]:
+        if not _TICKET_PATTERN.fullmatch(ticket or ""):
+            raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "下载链接无效")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM device_download_tickets WHERE ticket = ?", (ticket,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "下载链接无效")
+            if int(row["expires_at"]) < _now():
+                conn.execute("DELETE FROM device_download_tickets WHERE ticket = ?", (ticket,))
+                conn.commit()
+                raise ApiError(410, "TSB_DOWNLOAD_TICKET_EXPIRED", "下载链接已过期")
+            root = self.settings.data_root.resolve()
+            path = (root / str(row["file_path"])).resolve()
+            if root not in path.parents or not path.is_file():
+                raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "文件不存在")
+            return path, str(row["file_name"] or path.name), int(row["size"] or path.stat().st_size)
         finally:
             conn.close()
 
@@ -792,6 +1190,11 @@ class DeviceService:
             detail = json.loads(row["detail"]) if row["detail"] else {}
         except (ValueError, TypeError):
             detail = {}
+        keys = set(row.keys())
+        try:
+            params = json.loads(row["params"]) if "params" in keys and row["params"] else {}
+        except (ValueError, TypeError):
+            params = {}
         return {
             "id": row["id"],
             "device_id": row["device_id"],
@@ -799,6 +1202,8 @@ class DeviceService:
             "title_id": row["title_id"],
             "title": row["title"],
             "nsp_url": row["nsp_url"],
+            "params": params,
+            "command": row["command"] if "command" in keys else "",
             "state": row["state"],
             "result_code": row["result_code"],
             "result_msg": row["result_msg"],

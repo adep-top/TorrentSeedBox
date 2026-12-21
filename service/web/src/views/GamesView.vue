@@ -239,6 +239,16 @@
                 >
                   {{ addingId === game.id ? '加入中…' : game.has_task ? '已加入' : '加入任务' }}
                 </button>
+                <button
+                  v-if="canWrite"
+                  type="button"
+                  class="cat-btn push"
+                  :disabled="!game.magnet"
+                  title="平台下载后自动推送到 Switch 安装"
+                  @click="openPush(game)"
+                >
+                  推送 Switch
+                </button>
               </div>
             </div>
           </article>
@@ -301,6 +311,16 @@
                     @click="addTask(game)"
                   >
                     {{ addingId === game.id ? '加入中…' : game.has_task ? '已加入' : '加入任务' }}
+                  </button>
+                  <button
+                    v-if="canWrite"
+                    type="button"
+                    class="cat-btn push"
+                    :disabled="!game.magnet"
+                    title="平台下载后自动推送到 Switch 安装"
+                    @click="openPush(game)"
+                  >
+                    推送 Switch
                   </button>
                 </div>
               </div>
@@ -384,6 +404,15 @@
                   @click="addTask(detail.game, variant)"
                 >
                   加入任务
+                </n-button>
+                <n-button
+                  v-if="canWrite"
+                  size="small"
+                  secondary
+                  :disabled="!(variant.magnet || detail.game.magnet)"
+                  @click="openPush(detail.game, variant)"
+                >
+                  推送 Switch
                 </n-button>
               </div>
             </div>
@@ -491,6 +520,15 @@
           >
             {{ detail.game.has_task ? '已在任务列表' : '加入下载任务' }}
           </n-button>
+          <n-button
+            v-if="canWrite"
+            type="primary"
+            secondary
+            :disabled="!detail.game.magnet"
+            @click="openPush(detail.game)"
+          >
+            下载并推送 Switch
+          </n-button>
           <n-button secondary @click="toggleFavorite(detail.game)">
             {{ isFavorite(detail.game.id) ? '★ 已收藏' : '☆ 收藏' }}
           </n-button>
@@ -498,6 +536,8 @@
         </div>
       </template>
     </n-modal>
+
+    <PushSwitchModal v-model:show="pushShow" :payload="pushPayload" />
   </div>
 </template>
 
@@ -507,6 +547,7 @@ import { useRoute } from 'vue-router'
 import { apiGet, apiPost, copyText, mediaUrl } from '../api'
 import { auth, canWrite } from '../auth'
 import { message } from '../ui'
+import PushSwitchModal from '../components/PushSwitchModal.vue'
 
 const route = useRoute()
 const initialQuery = typeof route.query.q === 'string' ? route.query.q : ''
@@ -520,6 +561,29 @@ const page = ref(1)
 const loading = ref(false)
 const error = ref('')
 const addingId = ref(null)
+
+const pushShow = ref(false)
+const pushPayload = ref(null)
+
+function openPush(game, variant = null) {
+  if (!canWrite.value) {
+    message.warning('仅管理员可推送 Switch')
+    return
+  }
+  if (!game || !game.magnet) {
+    message.warning('该条目缺少合法磁力链接，无法推送 Switch')
+    return
+  }
+  const baseTitle = game.title || displayTitle(game)
+  const payload = {
+    game_id: game.id,
+    title: variant && (variant.label || variant.id) ? `${baseTitle} (${variant.label || variant.id})` : baseTitle,
+  }
+  if (game.title_id) payload.title_id = String(game.title_id)
+  if (variant && variant.id !== undefined && variant.id !== null) payload.variant_id = variant.id
+  pushPayload.value = payload
+  pushShow.value = true
+}
 const coverStage = reactive({})
 const similarCoverStage = reactive({})
 const similarItems = ref([])

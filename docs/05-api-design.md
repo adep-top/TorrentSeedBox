@@ -350,3 +350,12 @@ WebSocket 消息示例：
   ```
 - 动作键（主要）：`auth.login`、`auth.logout`、`settings.update`、`publish.settings`、`publish.rebuild`、`publish.token.rotate`、`publish.rollback`、`task.create/import/import_batch/update/pause/resume/recheck/delete`、`share.create/revoke`、`source.create/update/delete/test/sync`、`catalog.sync`、`collections.refresh`、`library.upload.start/complete/cancel`、`library.game.create/update/delete/image.add/image.remove`、`library.publish`、`alerts.check`，未登记接口兜底 `api.write`。
 - 前端：`/audit`「操作日志」页（导航「操作日志」）支持按操作类型 / 结果 / 操作人邮箱筛选，展示时间、操作人、角色、操作、对象与状态码；只读账号同样可查看。`/settings`、`/publish`、`/sources`、`/library` 统一使用 `ReadonlyBanner` 组件提示只读；`web/src/permission.js` 集中 `canWrite` 状态，`api.js` 在请求层对只读账号的非会话写请求（除登录/退出）直接拦截，作为新页面默认兜底；`web/e2e/readonly-audit.mjs`（`bun run e2e:readonly`）对只读/管理员的全部配置页做控件级回归。
+
+
+## 设备远程控制与磁力推送（B7，2026-12-22）
+
+- `POST /api/devices/{device_id}/dispatch`：`{action, title_id?, title?, nsp_url?, params?, confirmed?}`，`action` 见 `012_device_remote_actions.sql` 白名单；`reboot/shutdown/app_uninstall/fs_delete` 须 `confirmed=true`。
+- `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
+- `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`。
+- `GET /api/device-downloads/{ticket}`（公开读）：按 24 h 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。
+- 设备端任务：`GET /api/devices/me/tasks` 返回项新增 `params` 与 `command`（sysmodule 8099 文本命令）；`POST /api/devices/me/tasks/{id}/report` 回传多行 `result_msg`（上限 12000 字符）与结构化 `detail`（上限 60000 字符）。
