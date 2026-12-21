@@ -561,3 +561,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **问题**：生产 `https://box.adep.top/api/devices/me/heartbeat` 带 `X-Device-Token` 请求被 Hub 网关 `isBoxPublicPath` 拦截，返回 401 `BOX_UNAUTHORIZED`（请求未到达 TSB Service）。
 - **修复**：adep 网关 `isBoxPublicPath` 放行设备自鉴权通道：`POST /api/devices/me/heartbeat`、`GET /api/devices/me/tasks`、`POST /api/devices/me/tasks/{数字}/report`（方法/形状精确匹配；`POST /api/devices/register` 与 `/api/devices` 管理端点仍需 Hub 登录，身份由 Service 的 `X-Device-Token` 校验）；`server/domains/gateway/__tests__/box.test.ts` 26 passed。adep 提交 `f29ea997` 推送 Gitea main，经 CI 部署生产（`/api/v1/health` commit `40123f1e` 已包含该提交）。
 - **生产验证**：用页面预配设备 `客厅 Switch`（`sw-qodznsrvkt`）的 token 发心跳，`idle` 与 `in_game`（PICO PARK）均返回 200 `{"ok":true}`，`GET /api/devices/me/tasks` 200；管理页 `/devices` 显示「已连接」「游戏中 · PICO PARK」、电量 86%、SD 剩余 42.1 GiB、运行 1h03m、最近心跳数秒前；再次发 `idle` 心跳后显示「已连接」「空闲」。
+
+### 设备端 S2 心跳真机上线（sysmodule v29，2026-12-22）
+
+- **sysmodule v29**：新增 `pollThread` 读取 `sdmc:/switch/agent/remote.conf`（无配置保持原内网 8099 模式），经 devkitPro 容器 libcurl + mbedtls 出站 HTTPS 调 `POST /api/devices/me/heartbeat`；上报 `idle` / `in_game`（pmdmnt 前台 TitleID）、`storage_free`、`uptime_s`、`firmware=v29`、`capabilities=["install"]`；`PING` 输出追加 `hb=ok/err hbcode=`；`Makefile.sysmodule` 链接 `-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx`。PoC 暂关闭 curl 证书校验。
+- **构建**：`bash device-agent/tools/build_in_docker.sh sysmodule` 产出 `tseed-sys.nsp` 511,241 B（sha256 `2f1697ed…`）；`device-agent/dist/` 同步为 v29 并更新 `manifest.json` / `SHA256SUMS.txt`。
+- **真机部署（FTP 10.0.99.229:5000，sdmc 根）**：备份旧 `exefs.nsp` 后上传 `atmosphere/contents/010000000000bda2/exefs.nsp`、`switch/tseed-bridge.nro`、`switch/agent/remote.conf`、`switch/agent/awake.flag`（`boot2.flag` 原已存在）；重启后约 20 s `PING` 返回 `PONG v29`。
+- **验收**：`PING` 显示 `hb=… hbcode=200`；管理页 `/devices` 显示「客厅 Switch」「已连接」「空闲」、固件 v29、SD 剩余 33.4 GiB、运行时长与「最近心跳 1 秒前」，由真实 Switch 出站心跳点亮。
+- **未做**：设备端任务拉取（`GET /api/devices/me/tasks`）与进度回写；`curl` 证书校验待正式版开启；电量/充电上报。

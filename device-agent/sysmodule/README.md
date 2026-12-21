@@ -1,7 +1,14 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v14**。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v29**（2026-12-22，新增 `remote.conf` 出站心跳）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
+
+## 平台远程接入（v29）
+
+- 启动 5 s 后读取 `sdmc:/switch/agent/remote.conf`（`platform_url`/`device_id`/`token`/`poll_interval_s`），缺失则保持纯内网 8099 模式。
+- `pollThread` 经 libcurl + mbedtls 每 `poll_interval_s` 出站 `POST {platform_url}/api/devices/me/heartbeat`，上报 `idle`/`in_game`（pmdmnt 前台 TitleID）、`storage_free`、`uptime_s`、`firmware=v29`；`PING` 多返回 `hb=ok/err hbcode=`。
+- 链接：`Makefile.sysmodule` 的 `LIBS` 加 `-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx`。
+- PoC 暂关闭 TLS 证书校验；任务拉取/进度回写尚未接入。
 
 ## 部署形态
 

@@ -741,6 +741,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
   2. `in_game` / `idle`：查前台应用 TitleID。现有 sysmodule 未验证可行路径（§2.3 启动/前台查询存在权限墙），阶段 2 先做探针，验证通过才点亮；探针失败时报 `unknown`，页面显示「未知」，不谎报空闲；
   3. 电量/充电沿用 `PWR`（psm），SD 剩余沿用 `fsFsGetFreeSpace`，固件版本编译期常量，运行时长取 `svcGetSystemTick`/boot 时间差。
 - 真机验收清单：配置读取成功 → 首次心跳 → 平台变「已连接」；断网 45 s → 平台「离线」；重启 Switch → 自动回「已连接」；下发 install 任务 → 状态从 `安装中` 到完成；游戏中 TitleID 上报（若探针通过）。
+- **v29 实装（2026-12-22）**：`pollThread` 启动后等 5 s 读 `remote.conf`，用 libcurl 静态库（`-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx`）每 `poll_interval_s` 发心跳，body 含 `machine_state`（pmdmnt 有前台应用为 `in_game` + `foreground_title_id`，否则 `idle`）、`storage_free`、`uptime_s`、`firmware=v29`、`capabilities=["install"]`；token 仅从 SD 读。设备端任务拉取/`report` 待后续补齐，PoC 暂关闭 curl 证书校验。
 
 ### 13.8 安全与隐私
 
@@ -755,7 +756,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
 | S1（平台侧，可独立交付）✅ 2026-12-22 | `011_device_provisioning.sql`；`DeviceService` 新增 create/rename/rotate/delete/config/bundle/heartbeat 与 `link_state`/机器状态视图；`device_assets_dir` 配置与 `/api/device-assets*`；重做 `DevicesView`（教程卡、添加入口、创建结果弹窗、token 复制/下载配置/下载部署包、状态徽标、重命名/重置/删除）；`tools/install_sdcard.py` 识别并部署 `remote.conf` | 无任何设备时页面可见教程与添加入口；添加设备得到 token + 可复制/下载 `remote.conf`；用 `curl` 带该 token 调 `/api/devices/me/heartbeat` 后页面变「已连接」并显示电量/空闲；停发心跳 45 s 变「离线」；部署包 ZIP 可解压且 `install_sdcard.py` 能识别；单测覆盖预配/鉴权/重置/删除/越权只读；前端 build + 只读 e2e 通过（均已满足，见 13.11） |
-| S2（设备端） | sysmodule `remote.conf` 解析 + `pollThread`（心跳/拉任务/回写）+ TLS；容器构建 | 真机按 13.7 验收清单逐项实测；`PING boot=/up_s=` 验证重启后自动上线 |
+| S2（设备端）✅ 心跳/状态 2026-12-22（任务拉取回写待做） | sysmodule v29：读 `/switch/agent/remote.conf`（缺省保持纯内网 8099），`pollThread` 经 libcurl+mbedtls 出站 HTTPS `POST /api/devices/me/heartbeat`（15 s），上报 `idle/in_game`（pmdmnt 前台 TitleID）、SD 剩余、运行时长、固件 v29；`PING` 增加 `hb=ok/err hbcode=`；PoC 暂关闭证书校验 | 真机 `10.0.99.229` 已验：上传后重启回 `PONG v29`，`hbcode=200`，平台页面 1 s 内显示「已连接」「空闲」、固件 v29、SD 剩余、运行时长；设备端任务拉取/进度回写尚未接入 |
 | S3（状态精细化） | 前台应用探测探针；通过后接入 `in_game/idle` | 真机进游戏页面显示「游戏中 · 游戏名」，退出显示「空闲」；探针失败保持 `unknown` 并在文档回写结论 |
 
 **依赖关系**：S1 不依赖任何设备端改动，也不依赖 S2 真机；S2 依赖 S1 的心跳接口（先按本文契约定稿再编码）；S3 依赖探针结论，未验证前不写入设备端正式逻辑。

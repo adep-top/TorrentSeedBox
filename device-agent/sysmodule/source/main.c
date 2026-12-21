@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <curl/curl.h>
 
 #define HEAP_SIZE (4 * 1024 * 1024)
 #define QSIZE (48 * 1024)
@@ -19,6 +20,7 @@
 #define STACK_WRITER 0x8000
 #define STACK_TCP 0x8000
 #define STACK_WORKER 0x20000
+#define STACK_POLL 0x10000
 #define QDEPTH 4
 
 u32 __nx_applet_type = AppletType_None;
@@ -34,6 +36,7 @@ void __libnx_initheap(void) {
 static u8 g_stack_writer[STACK_WRITER] __attribute__((aligned(0x1000)));
 static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
+static u8 g_stack_poll[STACK_POLL] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
 static const char* LOG_PATH = "/switch/agent/sys25.log";
@@ -52,6 +55,8 @@ static char g_lastcmd[96] = "-";
 static u64 g_t0 = 0;
 static int g_udperr = 0;
 static volatile u64 g_dl_done = 0, g_dl_total = 0; static volatile int g_dl_state = 0;
+/* 平台远程接入（remote.conf 出站心跳） */
+static volatile u32 g_hb_ok = 0, g_hb_err = 0, g_hb_code = 0;
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
 static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
@@ -546,10 +551,11 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[300]; int n = snprintf(r, sizeof(r),
-            "PONG v28 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s\n",
+            "PONG v29 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
-            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg);
+            (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
+            (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code);
         tseed_send(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -802,6 +808,163 @@ static void tcpThread(void* arg) {
     }
 }
 
+/* ---------------- v29：平台远程接入（remote.conf 出站心跳，libcurl + mbedtls） ---------------- */
+
+#define REMOTE_CONF_PATH "/switch/agent/remote.conf"
+
+static char g_platform_url[160] = "";
+static char g_device_token[160] = "";
+static char g_device_id[64] = "";
+static int  g_poll_interval = 15;
+
+static void trimValue(char* s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ' || s[n-1] == '\t')) s[--n] = 0;
+    char* p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static bool loadRemoteConf(void) {
+    FsFileSystem sd; FsFile f;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;
+    if (R_FAILED(fsFsOpenFile(&sd, REMOTE_CONF_PATH, FsOpenMode_Read, &f))) { fsFsClose(&sd); return false; }
+    s64 sz = 0; if (R_FAILED(fsFileGetSize(&f, &sz)) || sz <= 0 || sz > 2047) { fsFileClose(&f); fsFsClose(&sd); return false; }
+    char buf[2048]; size_t got = 0;
+    Result rc = fsFileRead(&f, 0, buf, (u64)sz, FsReadOption_None, &got);
+    fsFileClose(&f); fsFsClose(&sd);
+    if (R_FAILED(rc) || got == 0) return false;
+    buf[got] = 0;
+    char* line = buf;
+    while (line && *line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        trimValue(line);
+        if (*line && *line != '#' && *line != ';') {
+            char* eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char* k = line; char* v = eq + 1;
+                trimValue(k); trimValue(v);
+                if (!strcmp(k, "platform_url")) { snprintf(g_platform_url, sizeof(g_platform_url), "%s", v); }
+                else if (!strcmp(k, "token")) { snprintf(g_device_token, sizeof(g_device_token), "%s", v); }
+                else if (!strcmp(k, "device_id")) { snprintf(g_device_id, sizeof(g_device_id), "%s", v); }
+                else if (!strcmp(k, "poll_interval_s")) { int iv = atoi(v); if (iv < 5) iv = 5; if (iv > 300) iv = 300; g_poll_interval = iv; }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    /* 去掉 platform_url 末尾斜杠 */
+    size_t ul = strlen(g_platform_url);
+    while (ul > 0 && g_platform_url[ul-1] == '/') g_platform_url[--ul] = 0;
+    return g_platform_url[0] && g_device_token[0];
+}
+
+typedef struct { char body[256]; size_t len; } HbResp;
+static size_t hbWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    HbResp* r = (HbResp*)userdata;
+    size_t n = size * nmemb;
+    if (r->len + n < sizeof(r->body)) {
+        memcpy(r->body + r->len, ptr, n);
+        r->len += n;
+        r->body[r->len] = 0;
+    }
+    return n;
+}
+
+static bool sendHeartbeat(CURL* curl) {
+    u64 pid = 0, tid = 0;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid)
+            pmdmntGetProgramId(&tid, pid);
+        pmdmntExit();
+    }
+    u64 sd_free = 0;
+    {
+        FsFileSystem sdi;
+        if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sdi))) {
+            s64 tv = 0, fv = 0;
+            fsFsGetFreeSpace(&sdi, "/", &fv);
+            if (fv > 0) sd_free = (u64)fv;
+            (void)tv;
+            fsFsClose(&sdi);
+        }
+    }
+    u64 up_s = (armGetSystemTick() - g_t0) / 19200000ULL;
+    char body[512];
+    if (tid) {
+        snprintf(body, sizeof(body),
+            "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v29\",\"capabilities\":[\"install\"]}",
+            (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s);
+    } else {
+        snprintf(body, sizeof(body),
+            "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
+            "\"firmware\":\"v29\",\"capabilities\":[\"install\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s);
+    }
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/devices/me/heartbeat", g_platform_url);
+    char hdr_token[220];
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, hdr_token);
+    HbResp resp; memset(&resp, 0, sizeof(resp));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, hbWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v29");
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    g_hb_code = (u32)code;
+    bool ok = (rc == CURLE_OK && code == 200);
+    if (ok) { g_hb_ok++; }
+    else {
+        g_hb_err++;
+        logf_("remote: hb fail rc=%d http=%ld resp=%.80s", (int)rc, code, resp.body); flushQ();
+    }
+    curl_slist_free_all(headers);
+    /* 重置 POST 选项，避免下次沿用失效指针 */
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    return ok;
+}
+
+static void pollThread(void* arg) {
+    (void)arg;
+    svcSleepThread(5ULL * 1000000000ULL);
+    if (!loadRemoteConf()) {
+        logf_("remote: 无 remote.conf 或缺少 platform_url/token，保持内网模式");
+        flushQ();
+        return;
+    }
+    logf_("remote: conf ok device_id=%s url=%s token_len=%u interval=%d",
+          g_device_id, g_platform_url, (unsigned)strlen(g_device_token), g_poll_interval);
+    flushQ();
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { logf_("remote: curl_global_init failed"); flushQ(); return; }
+    CURL* curl = curl_easy_init();
+    if (!curl) { logf_("remote: curl_easy_init failed"); flushQ(); return; }
+    while (true) {
+        bool ok = sendHeartbeat(curl);
+        if (ok && ((g_hb_ok % 8) == 1 || g_hb_ok <= 2)) {
+            logf_("remote: hb ok #%u state=%s code=%u", (unsigned)g_hb_ok,
+                  g_hb_code == 200 ? "posted" : "?", (unsigned)g_hb_code);
+            flushQ();
+        }
+        svcSleepThread((u64)g_poll_interval * 1000000000ULL);
+    }
+}
+
 static void netHeal(void) {
     g_reopen++;
     if (g_sock >= 0) { close(g_sock); g_sock = -1; }
@@ -827,18 +990,20 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v28 boot ====");
+    logf_("==== tseed-sys v29 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
 
-    Thread tw, tt, tk;
+    Thread tw, tt, tk, tp;
     if (R_SUCCEEDED(threadCreate(&tw, writerThread, NULL, g_stack_writer, sizeof(g_stack_writer), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tw)))
         logf_("writer thread ok"); else logf_("writer thread FAILED");
     if (R_SUCCEEDED(threadCreate(&tk, workerThread, NULL, g_stack_worker, sizeof(g_stack_worker), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tk)))
         logf_("worker thread ok"); else logf_("worker thread FAILED");
     if (R_SUCCEEDED(threadCreate(&tt, tcpThread, NULL, g_stack_tcp, sizeof(g_stack_tcp), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tt)))
         logf_("tcp thread ok"); else logf_("tcp thread FAILED");
+    if (R_SUCCEEDED(threadCreate(&tp, pollThread, NULL, g_stack_poll, sizeof(g_stack_poll), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tp)))
+        logf_("poll thread ok"); else logf_("poll thread FAILED");
     flushQ();
 
     /* 开机自愈：卡上存在 awake.flag 时，起来 3 s 后自动关闭自动休眠。 */
