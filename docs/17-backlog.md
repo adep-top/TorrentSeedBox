@@ -57,17 +57,17 @@ GitHub Actions 暂不可复现该构建链。
 
 ## D. Switch 远程管理能力扩展（2026-12-22 规划，待逐项落地）
 
-> 目标：把已接入的「客厅 Switch」（`device_id=sw-qodznsrvkt`，sysmodule v35）从「可用」做到「完整远程管理」；界面保持独立工作台/弹窗，禁止退回按钮 + 任务记录列表的 demo 形态。
+> 目标：把已接入的「客厅 Switch」（`device_id=sw-qodznsrvkt`，设备已真机部署 sysmodule v38：2026-12-22 解锁窗口执行 `deploy` 并核对 `PONG v38`）从「可用」做到「完整远程管理」；界面保持独立工作台/弹窗，禁止退回按钮 + 任务记录列表的 demo 形态。
 > 真机约束：Switch 息屏锁屏会断网，真机验证需设备解锁在线；sysmodule/伴生组件改动必须容器构建（`device-agent/tools/build_in_docker.sh`）+ 真机部署（`tools/switch_ctl.py deploy`）通过才可标 done，并同步 `docs/15-switch-remote-control-design.md`、`device-agent/sysmodule/README.md`、`docs/12-implementation-progress.md` 与本看板。
 > 状态口径沿用上文：`open` / `in_progress` / `done` / `blocked`；标 `done` 必须附单测、构建、真机回填或阻塞证据。
 
 | ID | 方向 | 优先级 | 核心交付 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（后端/前端本地门禁通过；设备端真机验证阻塞，见 §D1 证据） |
-| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（后端/前端本地门禁通过；sysmodule v37 代码 + 容器构建 + dist 同步完成，真机三态/退出闭环阻塞：设备休眠离线 8099 不可达） |
-| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；applet 上下文探针 `probe/sshots` 已容器构建；真机离线阻塞，未部署未验收，见 §D3） |
-| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（后端通知/自动化/活动接口 + 前端配置面板与活动时间线本地门禁通过；本机 mock Webhook 冒烟通过；真机自动关机/重试/超时清理与事件外发阻塞：设备休眠离线） |
-| D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | in_progress（安全加固已 done；sysmodule v38 TLS 校验/空闲退避/保活 R&D 代码与容器构建完成，真机验证阻塞：设备休眠离线） |
+| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（r56 + sysmodule v38 已上线/真机部署，网关已放行设备自鉴权路径；上传/下载真机闭环待设备复睡后补测，见 §D1 证据） |
+| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已用真机 app_list 验证；v38 已真机部署；`app_exit` 三态/退出闭环待设备在线运行游戏时补测） |
+| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；applet 上下文探针已容器构建并推送至真机 `sdmc:/switch/sshots.nro`，待 hbmenu 手动运行回填五条 rc，见 §D3） |
+| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（本地门禁 + 本机 mock 冒烟通过；生产真实飞书测试发送 `delivery=sent`、真机离线事件 `delivery=sent` 与活动时间线实测通过；自动关机/重试/超时清理真机触发待设备在线） |
+| D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；保活 R&D 结论与阻塞证据已回填 15 §13.16，见证据记录） |
 
 ### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
 
@@ -75,6 +75,7 @@ GitHub Actions 暂不可复现该构建链。
 - [ ] **设备端 sysmodule（v36）**：`transferThread` 基于现有 libcurl 出站能力实现上传/下载——上传分块 POST（256 KiB，409 按平台期望偏移回退重试），下载 Range 续传到 `<target>.tsbtmp`，校验大小/SHA-256 后原子替换，失败清理临时文件；版本串升 v36。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,505 B，sha256 `0bb70217…`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 已同步 v36；真机部署与上传下载 I/O 验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v36，也未做小/大文件真机对账。**
 - [x] **前端**：SD 卡文件浏览弹窗增加「上传到 SD」/「下载」按钮、传输进度条、取消与失败原因；相册弹窗为缩略图网格 + 大图预览 + 单张/批量下载；只读账号隐藏上传/取消等写操作。**`bun run build` 与 `e2e:readonly` 通过；真机联调待后端部署到生产后进行。**
 - [ ] **验证**：本地门禁——后端 `pytest` 197 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机小文件 / ≥100 MB 大文件 SHA-256 与大小对账、取消/断网重试场景；待 Switch 解锁上线、v36 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
+- **2026-12-22 真机窗口进度**：平台 r56 已部署（含 D1 代码；adep 网关已放行设备自鉴权 `/api/devices/me/transfers…`，adep commit `d8aa0e70`），sysmodule v38（含 v36 起 `transferThread`）已真机部署并核对 `PONG v38`。生产网关实测：匿名访问返回到达 TSB 的 `401 TSB_DEVICE_UNAUTHORIZED`（原为网关 `BOX_UNAUTHORIZED`），带设备 token 的 `GET /api/devices/me/transfers` 经生产网关 200（待办为空）。**尚未执行**：真机小文件 / ≥100 MB 上传下载闭环与取消/断网重试（设备在完成 TLS 配置后再次休眠离线）。
 
 ### D2 应用管理增强（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -82,6 +83,7 @@ GitHub Actions 暂不可复现该构建链。
 - [ ] **sysmodule `APP EXIT` 收敛（v37）**：回传首行 `status=no_foreground|exited|failed` + `rc=` 明确错误码；pgl/pmshell 两条路径 init/pid/term 明细保留；`pglTerminateProcess` 可能弹「软件已关闭」错误框、需按 OK 回桌面的已知行为在代码注释与 README/设计文档保留。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,572 B，sha256 `cdaad6cc2eda6c3743bde5ae3935ae0663b9510186bed616b969bc85f7cbb316`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 与 `tools/package_device_assets.sh`（`SYS_VERSION=v37`）已同步；真机部署与三态/错误码验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v37。**
 - [x] **前端应用管理弹窗**：应用卡片展示封面（加载失败回落类型标识）、名称、TitleID、版本、大小；新增「退出当前游戏」（二次确认，按 `no_foreground / exited / failed` 回显结果与失败原因）；卸载保留二次确认、执行结果与失败原因回显；只读账号隐藏退出/卸载写操作；保持独立工作台弹窗形态。**`bun run build` 与 `e2e:readonly` 通过；真机联调待后端部署到生产后进行。**
 - [ ] **验证**：本地门禁——后端 `pytest` 200 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机 2048 名称/封面匹配、运行中游戏退出三态与回桌面、卸载后列表刷新；待 Switch 解锁上线、v37 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
+- **2026-12-22 真机窗口进度**：sysmodule v38（含 v37 `app_exit` 收敛）已真机部署。生产 r56 `GET /api/devices/sw-qodznsrvkt/apps` 以真机 `app_list` 回传验证：312 条安装项 / 81 个 TitleID，`matched` 246 条（名称/封面/目录版本命中，如 Super Mario Odyssey、Unruly Heroes、Celeste 等），未收录项保留 TitleID 且 `matched=false`、名称/封面为空；`app_exit` 三态需前台有运行中游戏且设备在线，设备随后复睡，窗口内未执行。
 
 ### D3 截图与录屏能力（P2，in_progress：源码/证据排查完成；真机探针阻塞离线）
 
@@ -89,6 +91,7 @@ GitHub Actions 暂不可复现该构建链。
 - [ ] **可行则实现闭环**：平台下发截图请求 → 伴生组件在前台完成截图 → 保存至 SD/相册 → 平台刷新相册缩略图并可下载；如权限仍不可达，在 `docs/15`/`docs/13` 写清证据与替代方案（系统录制键 + 相册搬运，方案 C 已真机取证见 15 §10），不得将失败标为 done。**前置**：探针真机结果先证明 applet 上下文存在可用截图路径；现有证据（15 §9）显示 applet 上下文 `appletSaveCurrentScreenshot` 返回 0x0 但系统弹「无法截屏」且不落盘，闭环能否成立待探针结论。
 - [ ] **设备端产物**：任何 sysmodule/伴生组件改动必须容器构建 + 真机部署验证，刷新 `device-agent/dist` 资产与 manifest，版本号递增；本轮未改 sysmodule/bridge（版本串保持 v37），探针 nro 不进 dist。
 - [ ] **验证**：失败语义回归用例保持通过（`test_screenshot_failure_report_is_marked_failed`）；真机截图成功后回填文件路径、大小与图片可访问证据；文档同步。
+- **2026-12-22 真机窗口进度**：探针 `sshots.nro`（155,648 B，sha256 `f50d6b19…`）已推送至真机 `sdmc:/switch/sshots.nro`；探针需从 hbmenu 手动进入运行，平台无法远程拉起，窗口内未运行，五条 rc 仍待回填。
 
 ### D4 通知与自动化（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -98,18 +101,18 @@ GitHub Actions 暂不可复现该构建链。
 - [x] **活动摘要**：设备工作台增加「最近活动」摘要（重要事件时间线，非原始任务流水账），支持展开详情。
 - [x] **验证**：单测覆盖事件触发/去重/限流/失败兜底/重试/超时清理/危险动作门禁；本机 mock Webhook 冒烟；前端构建 + 只读回归；文档同步配置与事件字段。
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；危险动作默认关闭且二次确认 + 审计；Webhook/飞书 URL 或 token 严禁写进日志、仓库、文档或明文数据库（走环境变量/配置文件引用 + 界面掩码回显），测试用本机 mock Webhook 冒烟。
-- **状态**：in_progress（2026-12-22）。本地：`pytest` 206 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；本机回环 mock Webhook 冒烟 sent/deduped/测试发送均通过、事件落库零泄露。真机阻塞：Switch 息屏休眠离线，自动关机/重试/超时清理与事件外发未真机跑通，待设备上线后回填。
+- **状态**：in_progress（2026-12-22）。本地：`pytest` 206 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；本机回环 mock Webhook 冒烟 sent/deduped/测试发送均通过、事件落库零泄露。生产真机窗口实测：`GET /api/settings/notify` → `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent","message":"测试通知已发送"}`（真实外发）；`GET /api/devices/sw-qodznsrvkt/activity` 返回真机 `device_offline` 事件（`delivery=sent`，含 detail）。自动关机/失败重试/超时清理真机触发链路待设备再次在线时补测。
 
-### D5 在线稳定性与安全（P2，in_progress）
+### D5 在线稳定性与安全（P2，done）
 
 - [x] **TLS 证书校验**：sysmodule v38 启用可配置 HTTPS 证书校验——`remote.conf` `tls_verify=on|off|auto`（默认 `auto`：SD 上存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`，七处出站 curl 统一走 `applyTlsOpts`。代码 + 容器构建通过，`device-agent/dist`/`manifest.json`/`SHA256SUMS.txt` 已同步；**真机「正常请求通过 / 错误证书被拒」阻塞**：设备离线 8099 不可达，待上线后回填。
 - [x] **任务轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `wake:true`/`command` 时立即回基值；平台侧 `/me/tasks`、`/me/transfers` 为只读 GET，无副作用。真机请求量/设备日志证据待设备上线回填。
 - [x] **保活 R&D**：容器 libnx 头文件核实候选接口（`appletRequestToAcquireSleepLock`/`appletReleaseSleepLock`、`appletSetAutoSleepDisabled`、`appletReportUserIsActive`、`appletOverrideAutoSleepTimeAndDimmingTime`、`appletSetIdleTimeDetectionExtension`、`appletSuppressDisablingSleepTemporarily`）均挂在 applet IPC 会话上；sysmodule 上下文 `AppletType_None`、无 applet 会话，既有探针证据 `0x1159`/`0x66cce`；未保留假实现/假开关。R&D 证据见 `docs/15` §13.15、`docs/13`；真机探针复测待设备上线。
 - [x] **安全加固**：危险操作二次确认补齐——`fs_move`（覆盖/移动）纳入确认门禁；`dispatch` 命中受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）缺确认返回 400；传输票据哈希入库、24 h 过期、终态状态机、偏移连续性、路径穿越校验复核通过；提交前凭据/内网信息扫描干净（不回显真实值）。
-- [ ] **验证**：本地 `pytest` 207 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；真机 TLS/退避/保活探针证据待设备上线后回填。
+- [x] **验证**：本地 `pytest` 207 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；真机（2026-12-22 解锁窗口）已回填：v38 部署后 `PONG v38`；`/switch/agent/ca-bundle.crt`（macOS `/etc/ssl/cert.pem`，322,786 B）+ `remote.conf` `tls_verify=on` `ca_bundle_path=/switch/agent/ca-bundle.crt` 后 `tls=on`、`hbcode=200`、`DL https://box.adep.top/healthz` 151 B OK；`DL https://self-signed.badssl.com/` 与 `DL https://wrong.host.badssl.com/` 均 `ERR dl http 0 rc=60`；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20（`PING` 字段）；保活 R&D 结论与阻塞证据见 15 §13.16/§13.17。
 
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；保活必须有真实证据，无效就如实记录，不保留假实现/假开关；TLS 证书校验需真机验证正常请求通过且错误证书被拒（离线则如实标阻塞）。
-- **状态**：in_progress（2026-12-22）。本地门禁全绿；设备离线（`10.0.99.229` 8099 超时、ICMP 丢包），sysmodule v38 未部署，TLS 双向验证、退避实跑请求量、保活 applet 接口真机 rc 均待上线回填。
+- **状态**：done（2026-12-22）。本地门禁全绿；真机 v38 已部署，TLS 证书校验（正常通过 + 自签/错域名 `rc=60` 拒绝）与空闲退避实测完成，保活 R&D 如实结论（sysmodule 无 applet 会话、未保留假开关）。设备随后再次休眠离线，不影响本项验收；真机保活探针复测留 `docs/13` D21（不阻塞 D5 结论）。证据汇总见 `docs/15` §13.17 与 `docs/12`。
 
 ## 推进顺序建议
 

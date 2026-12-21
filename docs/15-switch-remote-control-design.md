@@ -885,3 +885,32 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **遗留风险**：R&D 仅到头文件级，未做真机 IPC 复测；设备休眠断网期间远程无法下发任何保活指令，保活诉求本质受系统自动休眠策略约束。
 
 **录屏口径（沿用方案 C，不变）**：不做主动 `REC START/STOP` 协议；SysDVR 式 hook 显示链路属单独立项，工程量与风险均不在本轮范围。
+
+### 13.17 真机解锁窗口验收记录（2026-12-22：v38 部署、TLS 校验、空闲退避，及 D1/D2/D3/D4 窗口进度）
+
+**窗口背景**：用户解锁 Switch 后（`10.0.99.229:8099`、心跳 `hbcode=200`）立即执行 `python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`；部署后 `PING` 回 `PONG v38`，生产 `/api/devices` 心跳 `firmware=v38`。窗口期间设备多次短暂断连并最终再次息屏离线（`8099 TimeoutError / Network unreachable`），以下为实际完成与未完成项。
+
+**D5 TLS 证书校验（done）**
+- 设备 SD 写入 CA bundle：`/etc/ssl/cert.pem`（macOS 系统根证书，322,786 B）→ 真机 `/switch/agent/ca-bundle.crt`；`/switch/agent/remote.conf` 追加 `tls_verify=on`、`ca_bundle_path=/switch/agent/ca-bundle.crt`，重启 sysmodule 后 sys 日志 `conf ok ... tls=on ca=/switch/agent/ca-bundle.crt`。
+- 正常请求通过：`PING` → `tls=on ... hb=1/7 hbcode=200`；`DL https://box.adep.top/healthz /switch/agent/h_test.json` → 成功 151 B。
+- 错误证书/域名被拒：`DL https://self-signed.badssl.com/` → `ERR dl http 0 rc=60`（CURLE_PEER_FAILED_VERIFICATION）；`DL https://wrong.host.badssl.com/` → 同样 `rc=60`。
+- 对照实验：把 bundle 临时换成自签测试 CA（981 B，`ca_bundle_path=/switch/agent/ca-bundle-bad.crt`）后，`self-signed.badssl.com` 仍 `rc=60`，`box.adep.top` 仍 200——推测 Horizon ssl 服务内置 CA 库与 `sslContextImportServerPki` 导入的 CA 为叠加信任，因此不能用「换错 CA」证明失败，改用不可信站点验证拒绝语义（已通过）；随后已恢复正确 bundle 与配置。
+- 运维提示：CA bundle 不随 NSO 打包；`tls_verify=off` 可回退；设备 RTC 偏差会触发证书有效期校验失败。
+
+**D5 空闲退避（done）**
+- 同一次运行中 `PING` 观测：启动 `ti=4 tri=5` → 空闲后 `ti=8 tri=5` → `ti=16` → `ti=32 tri=20`（任务线程 4→8→16→32 s，传输线程 5→…→20 s，均按指数翻倍、上限 60 s）；重启后回到 `ti=4 tri=5`。平台 `/api/devices/me/tasks`、`/api/devices/me/transfers` 复核为只读 GET，无副作用。
+- 保活 R&D 结论不变（§13.16）：sysmodule 无 applet 会话，未保留假开关；真机 IPC 探针复测留 `docs/13` D21。
+
+**D2 应用目录关联（部分真机验证）**
+- 生产 r56 `GET /api/devices/sw-qodznsrvkt/apps`（真机最近一次 `app_list` 回传）：312 条安装项 / 81 个 TitleID，`matched=true` 246 条（名称/封面/目录版本命中，如 Super Mario Odyssey、Unruly Heroes、Celeste 等），未收录项保留 TitleID 且 `matched=false`、名称/封面为空；`app_exit` 三态要求前台运行游戏，窗口内未执行。
+
+**D4 通知与活动（部分生产/真机验证）**
+- `GET /api/settings/notify` → `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent","message":"测试通知已发送"}`（真实飞书外发）；`GET /api/devices/sw-qodznsrvkt/activity` → 真机 `device_offline` 事件（`level=warning`、`delivery=sent`、带 detail）。自动关机/失败重试/超时清理的真机触发链路未及执行。
+
+**D1 文件传输（平台/网关就绪，真机闭环待补测）**
+- r56 已上线；adep 网关放行设备自鉴权 `/api/devices/me/transfers...` 后，匿名请求返回到达 TSB 的 `401 TSB_DEVICE_UNAUTHORIZED`（管理端点仍 `401 BOX_UNAUTHORIZED`）；带设备 token 的 `GET /api/devices/me/transfers` 经生产网关 200（待办为空）。上传/下载小文件及 ≥100 MB 闭环、取消/断网重试未执行（设备复睡离线）。
+
+**D3 截图探针（已推送，待手动运行）**
+- `sshots.nro`（155,648 B，sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`）已写入真机 `sdmc:/switch/sshots.nro`；需从相册 → hbmenu 手动运行后读 `sdmc:/switch/agent/shot_probe.txt`，窗口内未运行。
+
+**设备复睡证据**：完成 TLS 配置与验证后约数分钟，`10.0.99.229:8099` 出现 `ConnectionRefusedError / OSError [Errno 51] Network is unreachable / TimeoutError`，后台等待 480 s 未恢复；生产群组心跳超时生成 `device_offline` 活动事件。后续补测清单见 `docs/17` §D1–§D4。
