@@ -15,7 +15,8 @@
 # 输出（device-agent/dist/）：
 #   tseed-sysmodule.nsp   常驻后台服务（部署到 atmosphere/contents/010000000000bda2/exefs.nsp）
 #   tseed-bridge.nro      applet 伴生程序（部署到 /switch/tseed-bridge.nro）
-#   SHA256SUMS.txt        上述资产的 sha256 校验和
+#   install_sdcard.py     一键 SD 卡部署脚本（随产物同目录分发，可不放仓库克隆）
+#   SHA256SUMS.txt        上述二进制资产的 sha256 校验和
 #   manifest.json         资产来源、大小、哈希与版本元信息
 
 set -euo pipefail
@@ -41,8 +42,10 @@ mkdir -p "$DIST"
 
 cp "$SYS_SRC"    "$DIST/tseed-sysmodule.nsp"
 cp "$BRIDGE_SRC" "$DIST/tseed-bridge.nro"
+# 一键安装脚本随资产分发：小白把 Release 里的脚本与产物放同一目录即可直接运行
+cp "tools/install_sdcard.py" "$DIST/install_sdcard.py"
 
-# 校验和（在 dist 目录内生成，文件名不带路径前缀）
+# 校验和（在 dist 目录内生成，文件名不带路径前缀；只覆盖二进制产物，脚本不纳入）
 ( cd "$DIST" && shasum -a 256 tseed-sysmodule.nsp tseed-bridge.nro > SHA256SUMS.txt )
 
 # manifest.json：记录来源与哈希，便于核对 Release 资产与本地产物一致
