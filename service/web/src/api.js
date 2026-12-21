@@ -61,6 +61,57 @@ export const apiPut = (path, body) => api(path, { method: 'PUT', body: body === 
 export const apiPatch = (path, body) => api(path, { method: 'PATCH', body: body === undefined ? {} : body })
 export const apiDelete = (path, body) => api(path, { method: 'DELETE', body: body === undefined ? undefined : body })
 
+function _throwHttp(resp, data) {
+  if (resp.ok) return
+  if (resp.status === 401) window.dispatchEvent(new CustomEvent('tsb-auth-required'))
+  const envelope = data && data.error ? data.error : null
+  const text = envelope && envelope.message ? envelope.message : `HTTP ${resp.status}`
+  const code = envelope && envelope.code ? `（${envelope.code}）` : ''
+  const error = new Error(text + code)
+  error.status = resp.status
+  error.code = envelope ? envelope.code : null
+  throw error
+}
+
+// 二进制下载（设备已上传到平台的文件）：返回 Blob，由调用侧触发浏览器保存。
+export async function apiFetchBlob(path) {
+  const resp = await fetch(path, { credentials: 'same-origin' })
+  const data = await resp.json().catch(() => null)
+  _throwHttp(resp, data)
+  return resp.blob()
+}
+
+// 原始字节分片上传（平台→设备暂存）：绕过 JSON 序列化，只读账号在请求侧拦截。
+export async function apiPutRaw(path, body) {
+  if (permissionState.known && !permissionState.canWrite) {
+    const error = new Error('当前账号为只读，仅管理员可执行写操作（TSB_FORBIDDEN_READONLY）')
+    error.status = 403
+    error.code = 'TSB_FORBIDDEN_READONLY'
+    throw error
+  }
+  const resp = await fetch(path, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  })
+  const data = await resp.json().catch(() => null)
+  _throwHttp(resp, data)
+  return data
+}
+
+// 触发浏览器保存 Blob。
+export function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export function fmtBytes(value) {
   let amount = Number(value || 0)
   if (!Number.isFinite(amount) || amount < 0) amount = 0

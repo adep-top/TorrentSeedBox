@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 from pathlib import Path
@@ -605,3 +606,205 @@ def test_screenshot_failure_report_is_marked_failed(client: TestClient) -> None:
     assert rep.json()["state"] == "failed"
     assert rep.json()["result_code"] == 1
     assert "applet_rc=0x00001159" in rep.json()["result_msg"]
+
+
+# —— D1：设备文件传输票据 ——
+
+
+def _device_transfer(client: TestClient, device_id: str, direction: str, path: str, **extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"direction": direction, "device_path": path}
+    body.update(extra)
+    resp = client.post(
+        f"/api/devices/{device_id}/transfers",
+        json=body,
+        headers=_signed("POST", f"/api/devices/{device_id}/transfers"),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["transfer"]
+
+
+def test_transfer_upload_then_admin_download(client: TestClient) -> None:
+    reg = _register(client, "switch-tr")
+    token = reg["token"]
+    payload = b"HELLO-SD-CARD-" * 20
+    sha = hashlib.sha256(payload).hexdigest()
+
+    t = _device_transfer(client, "switch-tr", "upload", "/switch/agent/note.txt")
+    tid = t["id"]
+    assert t["ticket"].startswith("tsbt_")
+    assert "ticket_hash" not in t
+
+    pending = client.get("/api/devices/me/transfers", headers={"X-Device-Token": token}).json()["items"]
+    assert any(x["id"] == tid for x in pending)
+
+    up = client.post(
+        f"/api/devices/me/transfers/{tid}/upload?offset=0",
+        content=payload,
+        headers={"X-Device-Token": token},
+    )
+    assert up.status_code == 200, up.text
+    assert up.json()["transfer"]["progress"] == len(payload)
+
+    rep = client.post(
+        f"/api/devices/me/transfers/{tid}/report",
+        json={"state": "done", "progress": len(payload), "size": len(payload), "sha256": sha},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200
+    assert rep.json()["transfer"]["state"] == "done"
+
+    dl = client.get(
+        f"/api/devices/switch-tr/transfers/{tid}/download",
+        headers=_signed("GET", f"/api/devices/switch-tr/transfers/{tid}/download"),
+    )
+    assert dl.status_code == 200
+    assert dl.content == payload
+
+
+def test_transfer_download_stage_then_device_pulls(client: TestClient) -> None:
+    reg = _register(client, "switch-dl")
+    token = reg["token"]
+    payload = b"PUSH-TO-SD-" * 16
+    sha = hashlib.sha256(payload).hexdigest()
+
+    t = _device_transfer(
+        client, "switch-dl", "download", "/switch/agent/recv.bin", file_name="recv.bin"
+    )
+    tid = t["id"]
+
+    # 暂存未落位前，设备待办不可见
+    pending = client.get("/api/devices/me/transfers", headers={"X-Device-Token": token}).json()["items"]
+    assert not [x for x in pending if x["id"] == tid]
+
+    chunk_a = payload[:40]
+    stage_path = f"/api/devices/switch-dl/transfers/{tid}/staging"
+    stage_p1 = f"{stage_path}?offset=0"
+    s1 = client.put(stage_p1, content=chunk_a, headers=_signed("PUT", stage_p1))
+    assert s1.status_code == 200, s1.text
+    stage_p2 = f"{stage_path}?offset=40"
+    s2 = client.put(stage_p2, content=payload[40:], headers=_signed("PUT", stage_p2))
+    assert s2.status_code == 200, s2.text
+
+    complete = client.post(
+        f"/api/devices/switch-dl/transfers/{tid}/stage/complete",
+        headers=_signed("POST", f"/api/devices/switch-dl/transfers/{tid}/stage/complete"),
+    )
+    assert complete.status_code == 200
+    staged = complete.json()["transfer"]
+    assert staged["size"] == len(payload)
+    assert staged["sha256"] == sha
+
+    pending = client.get("/api/devices/me/transfers", headers={"X-Device-Token": token}).json()["items"]
+    assert any(x["id"] == tid for x in pending)
+
+    full = client.get(f"/api/devices/me/transfers/{tid}/file", headers={"X-Device-Token": token})
+    assert full.status_code == 200
+    assert full.content == payload
+
+    partial = client.get(
+        f"/api/devices/me/transfers/{tid}/file",
+        headers={"X-Device-Token": token, "Range": "bytes=0-9"},
+    )
+    assert partial.status_code == 206
+    assert partial.content == payload[:10]
+
+    rep = client.post(
+        f"/api/devices/me/transfers/{tid}/report",
+        json={"state": "done", "progress": len(payload), "size": len(payload), "sha256": sha},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200
+    assert rep.json()["transfer"]["state"] == "done"
+
+
+def test_transfer_protected_path_requires_confirmation(client: TestClient) -> None:
+    _register(client, "switch-prot")
+    p = "/api/devices/switch-prot/transfers"
+    denied = client.post(
+        p, json={"direction": "upload", "device_path": "/switch/prod.keys"}, headers=_signed("POST", p)
+    )
+    assert denied.status_code == 400
+    confirmed = client.post(
+        p,
+        json={"direction": "upload", "device_path": "/switch/prod.keys", "confirmed": True},
+        headers=_signed("POST", p),
+    )
+    assert confirmed.status_code == 201, confirmed.text
+
+
+def test_transfer_readonly_account_forbidden(client: TestClient) -> None:
+    _register(client, "switch-ro")
+    p = "/api/devices/switch-ro/transfers"
+    guest = sign_headers(method="POST", path=p, email="guest@example.com")
+    resp = client.post(
+        p, json={"direction": "upload", "device_path": "/switch/agent/x.txt"}, headers=guest
+    )
+    assert resp.status_code == 403
+
+    transfer = _device_transfer(client, "switch-ro", "upload", "/switch/agent/x.txt")
+    cancel_path = f"/api/devices/switch-ro/transfers/{transfer['id']}/cancel"
+    guest_cancel = sign_headers(method="POST", path=cancel_path, email="guest@example.com")
+    denied_cancel = client.post(cancel_path, json={"confirmed": True}, headers=guest_cancel)
+    assert denied_cancel.status_code == 403
+
+    # 只读身份可查看传输记录（读操作不拦）
+    guest_get = sign_headers(method="GET", path=p, email="guest@example.com")
+    listed = client.get(p, headers=guest_get)
+    assert listed.status_code == 200
+    assert isinstance(listed.json()["items"], list)
+
+
+def test_transfer_offset_mismatch_rejected(client: TestClient) -> None:
+    reg = _register(client, "switch-off")
+    token = reg["token"]
+    t = _device_transfer(client, "switch-off", "upload", "/switch/agent/x")
+    bad = client.post(
+        f"/api/devices/me/transfers/{t['id']}/upload?offset=99",
+        content=b"x",
+        headers={"X-Device-Token": token},
+    )
+    assert bad.status_code == 409
+    assert bad.json()["progress"] == 0
+
+    # 写入首个分片后，偏移错位的 409 需回传平台期望偏移（当前已落盘字节数）
+    first = client.post(
+        f"/api/devices/me/transfers/{t['id']}/upload?offset=0",
+        content=b"abc",
+        headers={"X-Device-Token": token},
+    )
+    assert first.status_code == 200
+    second = client.post(
+        f"/api/devices/me/transfers/{t['id']}/upload?offset=1",
+        content=b"d",
+        headers={"X-Device-Token": token},
+    )
+    assert second.status_code == 409
+    assert second.json()["progress"] == 3
+
+
+def test_transfer_sha_mismatch_marked_failed(client: TestClient) -> None:
+    reg = _register(client, "switch-sha")
+    token = reg["token"]
+    payload = b"abcdef"
+    t = _device_transfer(client, "switch-sha", "upload", "/switch/agent/x")
+    client.post(
+        f"/api/devices/me/transfers/{t['id']}/upload?offset=0",
+        content=payload,
+        headers={"X-Device-Token": token},
+    )
+    rep = client.post(
+        f"/api/devices/me/transfers/{t['id']}/report",
+        json={"state": "done", "progress": len(payload), "size": len(payload), "sha256": "0" * 64},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200
+    failed = rep.json()["transfer"]
+    assert failed["state"] == "failed"
+    assert "SHA-256" in failed["error"]
+
+
+def test_transfer_device_auth_required(client: TestClient) -> None:
+    no_token = client.get("/api/devices/me/transfers")
+    assert no_token.status_code == 401
+    bad = client.get("/api/devices/me/transfers", headers={"X-Device-Token": "wrong"})
+    assert bad.status_code == 401

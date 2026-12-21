@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote
 
@@ -238,7 +239,11 @@ _DEVICE_SELF_PATHS = frozenset({
     "/api/devices/register",
     "/api/devices/me/tasks",
     "/api/devices/me/heartbeat",
+    "/api/devices/me/transfers",
 })
+_DEVICE_SELF_TRANSFER_RE = re.compile(
+    r"/api/devices/me/transfers/(\d+)/(report|upload|file)"
+)
 
 
 def _is_device_self_path(method: str, path: str) -> bool:
@@ -246,7 +251,13 @@ def _is_device_self_path(method: str, path: str) -> bool:
     if path in _DEVICE_SELF_PATHS:
         return True
     report = re.fullmatch(r"/api/devices/me/tasks/\d+/report", path)
-    return bool(report and method.upper() == "POST")
+    if report and method.upper() == "POST":
+        return True
+    transfer = _DEVICE_SELF_TRANSFER_RE.fullmatch(path)
+    if not transfer:
+        return False
+    action = transfer.group(2)
+    return method.upper() == ("GET" if action == "file" else "POST")
 
 
 def _is_public_api_read(method: str, path: str) -> bool:
@@ -519,7 +530,11 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
-        return _error_response(exc.status, exc.code, exc.message, exc.headers or None)
+        return JSONResponse(
+            status_code=exc.status,
+            content=exc.payload(),
+            headers=exc.headers or None,
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -1387,6 +1402,162 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             confirmed=payload.get("confirmed", False),
         )
         return {"task": task}
+
+    # —— D1：设备文件传输（upload=设备→平台，download=平台→设备） ——
+    # 注意：设备自鉴权路径（/me/...）须声明在 {device_id} 形参路由之前，避免被泛化路由截获。
+
+    @app.get("/api/devices/me/transfers")
+    def api_device_pending_transfers(request: Request) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        return {"items": svc.device_pending_transfers(dev["device_id"])}
+
+    @app.post("/api/devices/me/transfers/{transfer_id}/report")
+    async def api_device_transfer_report(transfer_id: int, request: Request) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        payload = await _json_body(request)
+        return svc.report_transfer(
+            transfer_id=transfer_id,
+            device_id=dev["device_id"],
+            state=payload.get("state", ""),
+            progress=payload.get("progress", 0),
+            size=payload.get("size", 0),
+            sha256=str(payload.get("sha256") or ""),
+            result_msg=str(payload.get("result_msg") or ""),
+        )
+
+    @app.post("/api/devices/me/transfers/{transfer_id}/upload")
+    async def api_device_transfer_upload_chunk(
+        transfer_id: int, request: Request
+    ) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        raw_offset = request.query_params.get("offset", "")
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError) as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数") from cause
+        body = await _read_limited_body(
+            request,
+            MAX_CHUNK_BYTES,
+            "TSB_TRANSFER_CHUNK_TOO_LARGE",
+            "单个分片不能超过 16 MiB",
+        )
+        return svc.append_transfer_chunk(transfer_id, dev["device_id"], offset, body)
+
+    @app.get("/api/devices/me/transfers/{transfer_id}/file")
+    def api_device_transfer_file(transfer_id: int, request: Request) -> Response:
+        svc, dev = _authenticate_device(request)
+        path, file_name, _size = svc.transfer_staged_file(transfer_id, dev["device_id"])
+        return _stream_file(path, file_name, request.headers.get("range") or "")
+
+    def _stream_file(
+        path: Path, file_name: str, range_header: str
+    ) -> Response:
+        size = path.stat().st_size
+        start = 0
+        end = max(0, size - 1)
+        status_code = 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match and size > 0:
+            raw_start, raw_end = match.group(1), match.group(2)
+            if raw_start:
+                start = int(raw_start)
+                if raw_end:
+                    end = min(int(raw_end), size - 1)
+            else:
+                suffix = int(raw_end or "0")
+                start = max(0, size - suffix)
+            if start >= size or start > end:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            status_code = 206
+        length = end - start + 1
+
+        def _iter() -> Iterator[bytes]:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+
+        headers = {
+            "Content-Length": str(length),
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{file_name}"',
+            "Cache-Control": "no-store",
+        }
+        if status_code == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return StreamingResponse(
+            _iter(), status_code=status_code, media_type="application/octet-stream", headers=headers
+        )
+
+    @app.get("/api/devices/{device_id}/transfers")
+    def api_device_transfers(device_id: str, request: Request) -> dict[str, Any]:
+        # 只读身份可查看传输记录（与设备任务历史同口径）；创建/取消/暂存写操作另走 _require_admin。
+        return {"items": request.app.state.devices.list_transfers(device_id)}
+
+    @app.post("/api/devices/{device_id}/transfers", status_code=201)
+    async def api_device_transfer_create(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        identity = getattr(request.state, "identity", None)
+        created_by = str(
+            getattr(identity, "email", "") or getattr(identity, "user_id", "") or ""
+        )
+        return svc.create_transfer(
+            device_id=device_id,
+            direction=payload.get("direction", ""),
+            device_path=payload.get("device_path", ""),
+            file_name=str(payload.get("file_name") or ""),
+            confirmed=payload.get("confirmed", False),
+            created_by=created_by,
+        )
+
+    @app.put("/api/devices/{device_id}/transfers/{transfer_id}/staging")
+    async def api_device_transfer_stage_chunk(
+        device_id: str, transfer_id: int, request: Request
+    ) -> dict[str, Any]:
+        _require_admin(request)
+        raw_offset = request.query_params.get("offset", "")
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError) as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数") from cause
+        body = await _read_limited_body(
+            request,
+            MAX_CHUNK_BYTES,
+            "TSB_TRANSFER_CHUNK_TOO_LARGE",
+            "单个分片不能超过 16 MiB",
+        )
+        svc: DeviceService = request.app.state.devices
+        return svc.stage_download_file(transfer_id, device_id, offset, body)
+
+    @app.post("/api/devices/{device_id}/transfers/{transfer_id}/stage/complete")
+    def api_device_transfer_stage_complete(
+        device_id: str, transfer_id: int, request: Request
+    ) -> dict[str, Any]:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.complete_download_stage(transfer_id, device_id)
+
+    @app.post("/api/devices/{device_id}/transfers/{transfer_id}/cancel")
+    async def api_device_transfer_cancel(device_id: str, transfer_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.cancel_transfer(transfer_id, device_id, payload.get("confirmed", False))
+
+    @app.get("/api/devices/{device_id}/transfers/{transfer_id}/download")
+    def api_device_transfer_download(device_id: str, transfer_id: int, request: Request) -> Response:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        path, file_name, _size = svc.transfer_uploaded_file(transfer_id, device_id)
+        _audit_device_download(request, "device.transfer.download", f"{device_id}/{transfer_id}")
+        return _stream_file(path, file_name, request.headers.get("range") or "")
 
     @app.get("/api/device-download-jobs")
     def api_device_download_jobs(request: Request) -> dict[str, Any]:

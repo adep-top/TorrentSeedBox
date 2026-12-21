@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <curl/curl.h>
+#include <mbedtls/sha256.h>
 
 #define HEAP_SIZE (4 * 1024 * 1024)
 #define QSIZE (48 * 1024)
@@ -38,6 +39,7 @@ static u8 g_stack_tcp[STACK_TCP] __attribute__((aligned(0x1000)));
 static u8 g_stack_worker[STACK_WORKER] __attribute__((aligned(0x1000)));
 static u8 g_stack_poll[STACK_POLL] __attribute__((aligned(0x1000)));
 static u8 g_stack_tasks[STACK_POLL] __attribute__((aligned(0x1000)));
+static u8 g_stack_tr[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
 static const char* LOG_PATH = "/switch/agent/sys25.log";
@@ -65,6 +67,9 @@ static char g_task_last[64] = "-";
 static char g_task_resp[16384];
 static int g_rep_pending_id = 0;
 static int g_rep_pending_ok = 0;
+/* v36：平台文件传输（upload=设备→平台，download=平台→设备） */
+static volatile u32 g_tr_ok = 0, g_tr_err = 0;
+static volatile int g_tr_busy = 0;
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
 static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
@@ -557,7 +562,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -744,7 +749,7 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v35 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
+            "PONG v36 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
@@ -1111,18 +1116,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v35\",%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v36\",%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v35\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v36\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v35\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v36\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     }
     char url[256];
@@ -1146,7 +1151,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1361,7 +1366,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1393,7 +1398,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1484,6 +1489,344 @@ static void taskThread(void* arg) {
     }
 }
 
+/* ---------------- v36：平台文件传输（分片/续传/临时文件原子替换） ---------------- */
+
+#define TR_CHUNK_SIZE (256 * 1024)
+
+typedef struct {
+    int id;
+    char direction[16];
+    char device_path[260];
+    char file_name[128];
+    long long size;
+    char sha256[65];
+} TrTask;
+
+static bool jsonParseInt(const char* p, long long* out) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    char* end = NULL;
+    long long v = strtoll(p, &end, 10);
+    if (end == p) return false;
+    *out = v;
+    return true;
+}
+
+static bool trParseOne(const char* begin, const char* end, TrTask* t) {
+    memset(t, 0, sizeof(*t));
+    const char* p = strstr(begin, "\"id\"");
+    if (!p || p >= end) return false;
+    long long id = 0;
+    if (!jsonParseInt(p + 4, &id)) return false;
+    t->id = (int)id;
+    p = strstr(begin, "\"direction\"");
+    if (p && p < end) jsonParseString(p + 11, t->direction, sizeof(t->direction));
+    p = strstr(begin, "\"device_path\"");
+    if (p && p < end) jsonParseString(p + 13, t->device_path, sizeof(t->device_path));
+    p = strstr(begin, "\"file_name\"");
+    if (p && p < end) jsonParseString(p + 11, t->file_name, sizeof(t->file_name));
+    p = strstr(begin, "\"size\"");
+    if (p && p < end) jsonParseInt(p + 6, &t->size);
+    p = strstr(begin, "\"sha256\"");
+    if (p && p < end) jsonParseString(p + 9, t->sha256, sizeof(t->sha256));
+    return t->id > 0;
+}
+
+static void trRemoveFile(FsFileSystem* sd, const char* path) {
+    FsDirEntryType t;
+    if (R_SUCCEEDED(fsFsGetEntryType(sd, path, &t)) && t == FsDirEntryType_File)
+        fsFsDeleteFile(sd, path);
+}
+
+static bool trFileSize(FsFileSystem* sd, const char* path, s64* out) {
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &f))) { *out = -1; return false; }
+    s64 sz = 0;
+    Result rc = fsFileGetSize(&f, &sz);
+    fsFileClose(&f);
+    if (R_FAILED(rc)) { *out = -1; return false; }
+    *out = sz;
+    return true;
+}
+
+static bool trSha256File(FsFileSystem* sd, const char* path, char* hex, size_t hexsz) {
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &f))) return false;
+    s64 sz = 0;
+    if (R_FAILED(fsFileGetSize(&f, &sz))) { fsFileClose(&f); return false; }
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    unsigned char buf[65536];
+    s64 off = 0;
+    bool ok = true;
+    while (off < sz) {
+        size_t got = 0;
+        u32 want = (u32)sizeof(buf);
+        if (sz - off < (s64)want) want = (u32)(sz - off);
+        Result rc = fsFileRead(&f, off, buf, want, FsReadOption_None, &got);
+        if (R_FAILED(rc) || got == 0) { ok = false; break; }
+        mbedtls_sha256_update(&ctx, buf, got);
+        off += (s64)got;
+    }
+    unsigned char digest[32];
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    fsFileClose(&f);
+    if (!ok) return false;
+    for (int i = 0; i < 32 && (size_t)(i * 2 + 2) < hexsz; i++)
+        snprintf(hex + i * 2, hexsz - i * 2, "%02x", digest[i]);
+    return true;
+}
+
+/* 平台→设备：下载到 <target>.tsbtmp，校验大小/哈希后原子替换；失败不留临时文件。 */
+static bool trDownloadFile(CURL* curl, int id, const char* target, const char* expect_sha,
+                           long long expect_size, char* msg, size_t msgl) {
+    (void)curl;
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
+    char temp[270];
+    snprintf(temp, sizeof(temp), "%s.tsbtmp", target);
+
+    s64 have = 0;
+    trFileSize(&sd, temp, &have);
+    if (have < 0) have = 0;
+
+    char url[300];
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/file", g_platform_url, id);
+
+    char dlmsg[160];
+    bool ok = httpDownload(url, temp, (s64)have, dlmsg, sizeof(dlmsg));
+    if (!ok) {
+        snprintf(msg, msgl, "下载失败: %.80s", dlmsg);
+        trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+    }
+
+    s64 final_size = 0;
+    if (!trFileSize(&sd, temp, &final_size) || final_size <= 0) {
+        snprintf(msg, msgl, "临时文件缺失"); trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+    }
+    if (expect_size > 0 && final_size != expect_size) {
+        snprintf(msg, msgl, "大小不一致 本地=%lld 期望=%lld", (long long)final_size, (long long)expect_size);
+        trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+    }
+    if (expect_sha[0]) {
+        char actual_sha[65] = "";
+        if (!trSha256File(&sd, temp, actual_sha, sizeof(actual_sha))) {
+            snprintf(msg, msgl, "哈希计算失败"); trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+        }
+        if (strcmp(actual_sha, expect_sha) != 0) {
+            snprintf(msg, msgl, "SHA-256 不一致");
+            trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+        }
+    }
+    /* 校验通过后原子替换：SD 卡 rename 不覆盖已存在文件，先删旧目标再改名。 */
+    FsDirEntryType t;
+    if (R_SUCCEEDED(fsFsGetEntryType(&sd, target, &t))) fsFsDeleteFile(&sd, target);
+    Result rc = fsFsRenameFile(&sd, temp, target);
+    if (R_FAILED(rc)) {
+        snprintf(msg, msgl, "改名 0x%08x", (unsigned)rc);
+        trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
+    }
+    snprintf(msg, msgl, "ok %lld B", (long long)final_size);
+    fsFsClose(&sd);
+    return true;
+}
+
+/* 设备→平台：分块 POST 到 /upload?offset=，409 按平台期望偏移回退重试。 */
+static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_sha, size_t shasz,
+                         s64* out_size, char* msg, size_t msgl) {
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
+    s64 total = 0;
+    if (!trFileSize(&sd, local_path, &total) || total <= 0) {
+        snprintf(msg, msgl, "本地文件不存在或为空"); fsFsClose(&sd); return false;
+    }
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(&sd, local_path, FsOpenMode_Read, &f))) {
+        snprintf(msg, msgl, "本地文件打开失败"); fsFsClose(&sd); return false;
+    }
+    char* buf = (char*)malloc(TR_CHUNK_SIZE);
+    if (!buf) { fsFileClose(&f); fsFsClose(&sd); snprintf(msg, msgl, "nomem"); return false; }
+
+    s64 offset = 0;
+    int attempts = 0;
+    bool ok = false;
+    while (offset < total && attempts < 4) {
+        u32 want = TR_CHUNK_SIZE;
+        if (total - offset < (s64)want) want = (u32)(total - offset);
+        size_t got = 0;
+        Result rc = fsFileRead(&f, offset, buf, want, FsReadOption_None, &got);
+        if (R_FAILED(rc) || got == 0) {
+            snprintf(msg, msgl, "读文件 0x%08x @%lld", (unsigned)rc, (long long)offset); break;
+        }
+        char url[300];
+        snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/upload?offset=%lld",
+                 g_platform_url, id, (long long)offset);
+        char hdr_token[220];
+        snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+        struct curl_slist* headers = NULL;
+        headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+        headers = curl_slist_append(headers, hdr_token);
+        HbResp resp; memset(&resp, 0, sizeof(resp));
+        curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, buf);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)got);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, capWriteCb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+        CURLcode crc = curl_easy_perform(curl);
+        long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+        curl_slist_free_all(headers);
+
+        if (crc == CURLE_OK && code == 200) {
+            offset += (s64)got;
+            attempts = 0;
+        } else if (code == 409) {
+            long long expect = 0;
+            const char* p = strstr(resp.body, "\"progress\"");
+            if (p && jsonParseInt(p + 10, &expect) && expect >= 0 && expect < total) offset = expect;
+            attempts++;
+            svcSleepThread(1000000000ULL);
+        } else {
+            snprintf(msg, msgl, "上传 http=%ld rc=%d", code, (int)crc);
+            attempts++;
+            svcSleepThread(1000000000ULL);
+        }
+    }
+    if (offset >= total) {
+        if (!trSha256File(&sd, local_path, out_sha, shasz)) out_sha[0] = 0;
+        *out_size = total;
+        ok = true;
+    } else {
+        snprintf(msg, msgl, "上传未完成 @%lld/%lld", (long long)offset, (long long)total);
+    }
+    free(buf); fsFileClose(&f); fsFsClose(&sd);
+    return ok;
+}
+
+static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s64 size, const char* msg) {
+    char url[300];
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/report", g_platform_url, t->id);
+    char hdr_token[220];
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    char* esc = (char*)malloc(strlen(msg) * 2 + 8);
+    if (!esc) return false;
+    jsonEscape(msg, esc, strlen(msg) * 2 + 8);
+    char body[600];
+    snprintf(body, sizeof(body),
+        "{\"state\":\"%s\",\"progress\":%lld,\"size\":%lld,\"sha256\":\"%s\",\"result_msg\":\"%s\"}",
+        ok ? "done" : "failed", (long long)size, (long long)size, sha256, esc);
+    free(esc);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, hdr_token);
+    HbResp resp; memset(&resp, 0, sizeof(resp));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, capWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_slist_free_all(headers);
+    bool rok = (rc == CURLE_OK && code == 200);
+    if (rok) g_tr_ok++; else g_tr_err++;
+    logf_("tr: report #%d ok=%d http=%ld", t->id, (int)rok, code); flushQ();
+    return rok;
+}
+
+static bool trFetch(CURL* curl, char** out_body) {
+    char url[280];
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers", g_platform_url);
+    char hdr_token[220];
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, hdr_token);
+    BigResp br; memset(&br, 0, sizeof(br));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, bigWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &br);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v36");
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_slist_free_all(headers);
+    if (rc != CURLE_OK || code != 200) { free(br.data); return false; }
+    if (!br.data) br.data = (char*)calloc(1, 1);
+    *out_body = br.data;
+    return true;
+}
+
+static void transferThread(void* arg) {
+    (void)arg;
+    svcSleepThread(10ULL * 1000000000ULL);
+    if (!g_platform_url[0] || !g_device_token[0]) {
+        logf_("tr: remote.conf 未就绪，传输线程退出"); flushQ(); return;
+    }
+    CURL* curl = curl_easy_init();
+    if (!curl) { logf_("tr: curl init failed"); flushQ(); return; }
+    logf_("tr: thread start"); flushQ();
+    while (true) {
+        char* body = NULL;
+        if (trFetch(curl, &body)) {
+            const char* p = body;
+            while ((p = strstr(p, "\"id\"")) != NULL) {
+                const char* next = strstr(p + 4, "\"id\"");
+                TrTask t;
+                if (trParseOne(p, next ? next : body + strlen(body), &t)) {
+                    g_tr_busy = 1;
+                    char msg[256]; msg[0] = 0;
+                    bool ok = false;
+                    char sha[65] = ""; s64 size = 0;
+                    if (!strcmp(t.direction, "upload")) {
+                        ok = trUploadFile(curl, t.id, t.device_path, sha, sizeof(sha), &size, msg, sizeof(msg));
+                    } else if (!strcmp(t.direction, "download")) {
+                        ok = trDownloadFile(curl, t.id, t.device_path, t.sha256, t.size, msg, sizeof(msg));
+                        if (ok) size = t.size;
+                    } else {
+                        snprintf(msg, sizeof(msg), "未知方向 %s", t.direction);
+                    }
+                    trReport(curl, &t, ok, sha, size, msg);
+                    g_tr_busy = 0;
+                }
+                p = next ? next : body + strlen(body);
+            }
+            free(body);
+        }
+        svcSleepThread(5ULL * 1000000000ULL);
+    }
+}
+
 static void netHeal(void) {
     g_reopen++;
     if (g_sock >= 0) { close(g_sock); g_sock = -1; }
@@ -1510,7 +1853,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v35 boot ====");
+    logf_("==== tseed-sys v36 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
@@ -1526,6 +1869,9 @@ int main(int argc, char** argv) {
         logf_("poll thread ok"); else logf_("poll thread FAILED");
     if (R_SUCCEEDED(threadCreate(&tq, taskThread, NULL, g_stack_tasks, sizeof(g_stack_tasks), 0x2C, -2)) && R_SUCCEEDED(threadStart(&tq)))
         logf_("task thread ok"); else logf_("task thread FAILED");
+    Thread ttr;
+    if (R_SUCCEEDED(threadCreate(&ttr, transferThread, NULL, g_stack_tr, sizeof(g_stack_tr), 0x2C, -2)) && R_SUCCEEDED(threadStart(&ttr)))
+        logf_("transfer thread ok"); else logf_("transfer thread FAILED");
     flushQ();
 
     /* 开机自愈：卡上存在 awake.flag 时，起来 3 s 后自动关闭自动休眠。 */

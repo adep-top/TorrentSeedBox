@@ -14,12 +14,16 @@ class ApiError(Exception):
         code: str,
         message: str,
         headers: dict[str, str] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.headers = headers or {}
+        self.extra = extra or {}
 
     def payload(self) -> dict[str, Any]:
-        return {"error": {"code": self.code, "message": self.message}}
+        body: dict[str, Any] = {"error": {"code": self.code, "message": self.message}}
+        body.update(self.extra)
+        return body

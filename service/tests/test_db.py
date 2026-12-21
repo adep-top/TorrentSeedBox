@@ -37,6 +37,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "010_devices",
         "011_device_provisioning",
         "012_device_remote_actions",
+        "013_device_transfers",
     ]
     for directory in (
         settings.config_dir,
@@ -66,6 +67,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "010_devices",
             "011_device_provisioning",
             "012_device_remote_actions",
+            "013_device_transfers",
         ]
         names = table_names(settings.db_path)
         assert {

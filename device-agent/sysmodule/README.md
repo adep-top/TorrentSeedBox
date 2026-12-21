@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v29**（2026-12-22，新增 `remote.conf` 出站心跳）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v36**（2026-12-22，D1 文件上传/下载传输；代码 + 容器构建通过，真机验收阻塞，见文末 v36 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -276,3 +276,12 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - 心跳 CURL 超时收紧为 8 s / 连接 5 s；`pollThread` 发送失败后 3 s 重试（成功维持 `poll_interval_s` 默认 15 s），避免单次抖动叠加周期越过平台 45 s 离线 TTL。
 - 真机部署（`tools/switch_ctl.py deploy`，517,501 B，sha1 `bb493e7eae8b8b5b2f60c78628c5a16dbed7b679`）重启后返回 `PONG v35`；平台设备接口显示 `firmware=v35`、`battery=100`、`charging=true`、`status=online`；远程 `power_info` 任务 #21 回传 done。
 - 仍未解决：`awake.flag`/`AWAKE ON` 不能阻止息屏休眠断网（原因见 v27 段落更正）；长期保活方案待定。
+
+## v36：SD 卡 / 相册文件上传下载（D1，2026-12-22，**未真机验收**）
+
+- **传输线程**：新增 `transferThread`（独立栈 `g_stack_tr`），周期出站 `GET /api/devices/me/transfers` 领取本设备未终态任务；不再走 8099 `PULL` 命令回传大文件。协议与负载字段见 `docs/15` §3 v36 补充、`docs/05`「设备文件传输」。
+- **upload（设备→平台）**：读本地文件按 256 KiB 分片 `POST /me/transfers/{id}/upload?offset=`（原始字节）；收到 409 偏移不连续时按平台回传期望偏移回退重试（上限 4 次）；完成后从本地文件重算 SHA-256 并 `report` 上报 `size/sha256`。
+- **download（平台→设备）**：`GET /me/transfers/{id}/file`（复用 `httpDownload`，HTTPS + Range 续传）写到 `<target>.tsbtmp`；下载完成校验大小与 SHA-256，删旧目标后 `fsFsRenameFile` 原子替换；任一步失败回滚并删除临时文件，不在用户目录残留 `.tsbtmp`。
+- **版本串**：心跳 `firmware`、四处 User-Agent、`PONG`、boot log 由 v35 升至 v36；`PING` 返回 `PONG v36 ...`。
+- **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 525,505 B，sha256 `0bb70217d15c6168cc9fc34d356f807b69c31e4048ca854e6918bc1af7ea671f`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v36`）同步。
+- **阻塞证据**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v36 未部署，上传/下载 I/O、小文件与 ≥100 MB 大文件 SHA-256 对账、取消/断网重试均未真机跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v36` 与心跳 `firmware=v36`，再跑传输闭环并把大小/哈希/耗时回填 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。

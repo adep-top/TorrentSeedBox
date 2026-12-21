@@ -99,6 +99,10 @@
 
 - **v35 协议补充（2026-12-22）**：`POST /api/devices/me/heartbeat` 的 payload 新增 `battery`（0-100 或 null）与 `charging`（bool 或 null），由 `psm` 读取；`firmware=v35`；`PING` 返回 `PONG v35 ...`。心跳请求 `CURLOPT_TIMEOUT=8s`、`CONNECTTIMEOUT=5s`，失败后 3 s 快速重试（成功仍按 `remote.conf` 的 `poll_interval_s`）。`spsm` 命令 2 经核对 SwIPC 为 `Unknown2`，不是开关自动休眠的接口，`AWAKE ON/OFF` 与 `awake.flag` 不产生实际保活效果，锁屏休眠仍会断网。
 
+- **v36 文件传输协议补充（D1，2026-12-22，待真机验收）**：设备不再经 8099 `PULL` 命令回传大文件，改为平台建 `device_transfers` 记录、设备周期轮询 `/api/devices/me/transfers` 领取任务：
+  - 待办负载 `{id, direction:"upload"|"download", device_path, file_name, size?, ticket?}`；`upload` 设备读本地文件按 256 KiB 分片 `POST /me/transfers/{id}/upload?offset=`（原始字节），完成后上报 `sha256/size`；`download` 平台暂存就绪后设备 `GET /me/transfers/{id}/file`（支持 Range）续传到 `<target>.tsbtmp`，校验大小与 SHA-256 后删旧目标并 `fsFsRenameFile` 原子替换，失败清理临时文件、不在用户目录留残留。
+  - 上报 `POST /me/transfers/{id}/report`：`{state, progress?, size?, sha256?, result_msg?}`；状态 `queued/downloading/uploading/done/failed/canceled`；平台在 `done` 时复核大小/哈希，不一致置 `failed`；票据 24 h 过期、重放偏移不连续 409。`firmware=v36`，`PING` 返回 `PONG v36 ...`。
+
 ## 4. 控制台（Web）信息架构
 
 ```
@@ -796,3 +800,12 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **2026-12-22 v35 心跳电量与掉线澄清**：真机解锁后部署 v35（517,501 B，sha1 `bb493e7e…`），`switch_ctl.py deploy` 经 8099 上传并重启成功；`PONG v35 ... hb=2/5 hbcode=200`，平台 `GET /api/devices` 立即显示 `firmware=v35`、`battery=100`、`charging=true`、`status=online`；远程 `power_info` 任务 #21 执行回传 done。排查确认前序离线原因是 Switch 息屏进入休眠后 Wi-Fi 断开（平台日志 03:17:52–03:21:33 等约 4 分钟无心跳、本地 8099/ping 不可达，而设备解锁后恢复）；`awake.flag` 虽存在但 `spsm` cmd 2 非关休眠接口，因此不能靠它阻止锁屏掉线，需保持设备解锁或后续另寻系统级保活方案。
 
 - **2026-12-22 截图失败语义**：平台 `report_task` 对 `screenshot` 回传解析 `applet_rc/capssu_rc`，两者均非 0 时强制落 `failed` + `result_code=1`，不再把权限拒绝显示为完成；截图本身仍受 sysmodule 无 applet/caps:su 权限限制，需后续伴生 applet 方案。
+
+### 13.12 D1 文件传输落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
+
+- **数据模型**：迁移 `013_device_transfers.sql` 建 `device_transfers`（id/device_id/direction/upload·download/ticket_hash/device_path/file_name/size/progress/sha256/state/error/created_by/staged_path/created_at/updated_at/expires_at），索引 `device_id+id` 与 `state`；下一迁移编号 013。票据 `tsbt_<32 位 urlsafe>`，库内只存 SHA-256 哈希，明文仅创建响应与设备待办负载下发一次；TTL 24 h；单文件上限 512 MiB、分片上限 16 MiB。
+- **平台接口**：admin 侧创建/列表/取消/暂存分片/暂存完成/下载已上传文件；设备自鉴权侧领取待办/上报/上传分片/拉取暂存文件（详见 `docs/05`「设备文件传输」）。受保护路径前缀（`/switch/prod.keys`、`/switch/title.keys`、`/switch/dev.keys`、`/switch/agent/remote.conf`、sysmodule 自身 `exefs.nsp`、`/bootloader/`、`/Nintendo/Contents/registered/`）触碰须 `confirmed=true` 并写审计；只读账号创建/取消 403；审计动作 `device.transfer.create / device.transfer.cancel / device.transfer.download`，逐分片暂存写入不入审计。
+- **设备端（sysmodule v36，代码 + 容器构建，未真机部署）**：`transferThread` 周期拉取 `/me/transfers`；`upload` 读本地文件 256 KiB 分片 POST，409 按平台回传期望偏移回退重试（上限 4 次），完成时从本地文件重算 SHA-256；`download` 复用 `httpDownload`（HTTPS + Range 续传）写 `<target>.tsbtmp`，校验大小/哈希后删旧目标、`fsFsRenameFile` 原子替换，失败回滚并删临时文件，不在用户目录留 `.tsbtmp`。版本串 v35→v36（心跳 firmware、四处 User-Agent、PONG、boot log）。devkitPro 容器构建通过：`tseed-sys.nsp` 525,505 B，sha256 `0bb70217d15c6168cc9fc34d356f807b69c31e4048ca854e6918bc1af7ea671f`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 已随 `tools/package_device_assets.sh`（`SYS_VERSION=v36`）同步。
+- **前端**：`SwitchRemotePanel.vue` 传输进度面板（文件名/状态/进度条/取消/失败原因，15 s 轮询、120 s 超时）；相册缩略图网格 + 大图预览弹窗 + 单张/批量下载；文件列表行下载按钮；上传/取消等写操作按 `canWrite` 对只读账号隐藏。
+- **本地门禁**：`pytest` 197 passed（`test_devices.py` 新增 upload→admin 下载闭环、download 暂存分片→设备拉取 + Range 206、受保护路径缺确认 400、只读 403、偏移不连续 409、哈希不匹配 failed、设备 token 缺失/错误 401 共 7 例；`test_db.py` 迁移断言补 013）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
+- **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v36 未部署，上传/下载 I/O、小文件与 ≥100 MB 大文件 SHA-256 对账、取消/断网重试均未真机跑通。待设备解锁在线后：`tools/switch_ctl.py deploy` 推 v36，核对 `PONG v36`/心跳 firmware=v36，再跑小/大文件上传下载闭环并把大小、SHA-256、耗时回填本节与 `docs/12`/`docs/17`。

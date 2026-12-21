@@ -262,6 +262,25 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 `link_state`（`pending/online/offline`，TTL `max(45s, 3×poll_interval_s)`）与 `machine_state`（`idle/in_game/installing/sleeping/unknown`）分离；详情见 `docs/15` §13.2–13.5。
 
+### 设备文件传输（D1，2026-12-22；实现见 `docs/17` §D1）
+
+> 方向：`upload` = 设备 → 平台（从 SD/相册拉到平台，admin 再下载到本机）；`download` = 平台 → 设备（admin 选本机文件暂存后，设备下载到 SD）。传输票据 `tsbt_<32 位>` 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发一次；有效期 24 h，过期/终态拒绝继续写入。设备端点走 `X-Device-Token` 自鉴权；管理端点沿用 admin/只读身份，只读账号创建/取消返回 403。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/devices/{device_id}/transfers` | admin/只读 | 本设备最近 100 条传输记录（方向/路径/大小/进度/SHA-256/状态/错误/过期） |
+| POST | `/api/devices/{device_id}/transfers` | admin | 创建传输 `{direction:"upload"\|"download", device_path, file_name?, confirmed?}`；未注册设备 404；路径含 `..`/分隔符/控制字符 400；受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）须 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED` |
+| PUT | `/api/devices/{device_id}/transfers/{id}/staging?offset=` | admin | 平台→设备暂存分片追加（原始字节，单分片 ≤16 MiB，总量 ≤512 MiB）；偏移不连续 409 `TSB_TRANSFER_OFFSET`；逐分片不入审计 |
+| POST | `/api/devices/{device_id}/transfers/{id}/stage/complete` | admin | 暂存分片写满后校验大小/SHA-256 并原子落位，设备待办随即可见 |
+| POST | `/api/devices/{device_id}/transfers/{id}/cancel` | admin | 取消传输，请求体 `{"confirmed": true}`；终态不可再写；清理暂存分片 |
+| GET | `/api/devices/{device_id}/transfers/{id}/download` | admin | 下载已完成的设备→平台文件（`Range` 206，`no-store`，写审计 `device.transfer.download`） |
+| GET | `/api/devices/me/transfers` | 设备 | `X-Device-Token` 鉴权，返回本设备未终态、未过期且（download 方向）暂存就绪的待办 |
+| POST | `/api/devices/me/transfers/{id}/report` | 设备 | 回写 `{state, progress?, size?, sha256?, result_msg?}`；`state ∈ queued/downloading/uploading/done/failed/canceled`；`done` 时平台复核大小/SHA-256，不一致置 `failed`；过期 410 |
+| POST | `/api/devices/me/transfers/{id}/upload?offset=` | 设备 | 设备→平台分片追加（原始字节，≤16 MiB）；偏移不连续 409，响应体 `progress` 为平台期望偏移（已落盘字节数）供设备回退重试 |
+| GET | `/api/devices/me/transfers/{id}/file` | 设备 | 平台→设备暂存文件流式下发（`Range` 206/416），设备侧续传到临时文件并校验后原子替换 |
+
+**网关白名单说明**：设备自鉴权路径（`/api/devices/me/transfers...`）与现有 `/me/tasks`、`/me/heartbeat` 同口径，由 Service 内独立设备 token 校验，不套用用户会话/网关签名；adep 网关只需把这些 `/api/devices/me/...` 路径随现有设备出站路径一并转发（本轮未改动 adep 仓库）。管理端点 `/api/devices/{id}/transfers...` 沿用现有已鉴权 `/api/devices/*` 路由，网关无需新增匿名放行；公开读不开放传输文件下载。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |

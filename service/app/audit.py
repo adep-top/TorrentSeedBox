@@ -65,10 +65,15 @@ ACTION_LABELS: dict[str, str] = {
     "device.dispatch": "向设备下发任务",
     "device.config.download": "下载设备配置",
     "device.bundle.download": "下载设备部署包",
+    "device.transfer.create": "创建设备文件传输",
+    "device.transfer.cancel": "取消设备文件传输",
+    "device.transfer.download": "下载设备已上传文件",
     "api.write": "写操作",
 }
 
-_SKIP_AUDIT_RE = re.compile(r"^/api/library/uploads/[^/]+/chunk$")
+_SKIP_AUDIT_RE = re.compile(
+    r"^(?:/api/library/uploads/[^/]+/chunk|/api/devices/[^/]+/transfers/\d+/staging)$"
+)
 
 # (method, path 正则) → (动作键, target 组号或 None)
 _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
@@ -118,6 +123,9 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("POST", re.compile(r"^/api/devices/([^/]+)/dispatch$"), "device.dispatch", 1),
     ("GET", re.compile(r"^/api/devices/([^/]+)/config$"), "device.config.download", 1),
     ("GET", re.compile(r"^/api/devices/([^/]+)/bundle$"), "device.bundle.download", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/transfers$"), "device.transfer.create", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/cancel$"), "device.transfer.cancel", 2),
+    ("GET", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/download$"), "device.transfer.download", 2),
 ]
 
 

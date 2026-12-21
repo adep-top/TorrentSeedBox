@@ -312,7 +312,18 @@
             </template>
           </div>
           <n-button size="small" secondary :loading="fileLoading" @click="loadFileList(filePath)">刷新</n-button>
+          <n-button v-if="canWrite" size="small" type="primary" secondary :loading="transferBusy" @click="pickUpload">上传到 SD</n-button>
+          <n-button
+            v-if="fileMode === 'album' && checkedNames.size"
+            size="small"
+            secondary
+            :loading="transferBusy"
+            @click="downloadChecked"
+          >
+            下载所选（{{ checkedNames.size }}）
+          </n-button>
           <n-button v-if="canWrite" size="small" type="primary" secondary @click="startMkdir">新建文件夹</n-button>
+          <input ref="fileInput" type="file" class="fm-file-input" @change="onPickFile" />
         </div>
         <div class="fm-filter-row">
           <div class="rc-seg">
@@ -339,6 +350,31 @@
 
       <div v-if="fileNotice" class="rc-alert" :class="fileNotice.type">{{ fileNotice.text }}</div>
       <div v-if="fileError" class="rc-alert warn">{{ fileError }}</div>
+
+      <div v-if="transfers.length" class="transfer-list">
+        <div v-for="t in transfers" :key="t.id" class="transfer-item" :class="t.state">
+          <div class="transfer-main">
+            <strong :title="t.device_path">{{ t.file_name || t.device_path }}</strong>
+            <span class="muted">{{ transferStateLabel(t.state) }}</span>
+          </div>
+          <div class="transfer-progress">
+            <div class="transfer-bar" :style="{ width: transferPct(t) }"></div>
+          </div>
+          <div class="transfer-actions">
+            <span class="transfer-size">{{ fmtBytes(t.progress) }} / {{ fmtBytes(t.size) }}</span>
+            <button
+              v-if="canWrite && !['done', 'failed', 'canceled'].includes(t.state)"
+              type="button"
+              class="danger"
+              title="取消传输"
+              @click="cancelTransfer(t)"
+            >
+              取消
+            </button>
+          </div>
+          <div v-if="t.state === 'failed' && t.error" class="transfer-error">{{ t.error }}</div>
+        </div>
+      </div>
 
       <div v-if="fileAction" class="fm-action-bar">
         <div class="fm-action-label">
@@ -374,9 +410,12 @@
           v-for="entry in filteredEntries"
           :key="entry.name"
           class="album-card"
-          :class="{ selected: selectedEntry?.name === entry.name }"
-          @click="selectEntry(entry)"
+          :class="{ selected: checkedNames.has(entry.name) }"
+          @click="entry.kind === 'dir' ? enterEntry(entry) : openPreview(entry)"
         >
+          <label v-if="entry.kind !== 'dir'" class="album-check" @click.stop>
+            <input type="checkbox" :checked="checkedNames.has(entry.name)" @change="toggleCheck(entry)" />
+          </label>
           <div class="album-thumb" :class="entry.kind === 'dir' ? 'folder' : entry.kind">
             <span v-if="entry.kind === 'dir'">📁</span>
             <span v-else>{{ entry.ext || 'FILE' }}</span>
@@ -389,9 +428,10 @@
               <span v-else>{{ entry.kind === 'image' ? '图片' : entry.kind === 'video' ? '视频' : '文件' }} · {{ fmtBytes(entry.size) }}</span>
             </div>
           </div>
-          <div v-if="canWrite" class="album-card-actions" @click.stop>
-            <button type="button" title="重命名" @click="startRename(entry)">✎</button>
-            <button v-if="entry.kind !== 'dir'" type="button" class="danger" title="删除" @click="confirmDelete(entry)">✕</button>
+          <div class="album-card-actions" @click.stop>
+            <button v-if="entry.kind !== 'dir'" type="button" title="下载到本机" @click="downloadEntry(entry)">⤓</button>
+            <button v-if="canWrite" type="button" title="重命名" @click="startRename(entry)">✎</button>
+            <button v-if="canWrite && entry.kind !== 'dir'" type="button" class="danger" title="删除" @click="confirmDelete(entry)">✕</button>
           </div>
         </article>
       </div>
@@ -422,6 +462,7 @@
           <div class="fm-row-actions" @click.stop>
             <n-button v-if="entry.kind === 'dir'" size="tiny" tertiary @click="enterEntry(entry)">打开</n-button>
             <template v-else>
+              <n-button size="tiny" tertiary @click="downloadEntry(entry)">下载</n-button>
               <n-button v-if="canWrite" size="tiny" tertiary @click="startRename(entry)">重命名</n-button>
               <n-button v-if="canWrite" size="tiny" tertiary type="error" @click="confirmDelete(entry)">删除</n-button>
             </template>
@@ -450,6 +491,32 @@
         <summary>查看设备原始回传</summary>
         <pre>{{ fileSnap.msg }}</pre>
       </details>
+    </div>
+  </n-modal>
+
+  <!-- 相册大图预览 -->
+  <n-modal
+    v-model:show="previewShow"
+    preset="card"
+    :bordered="false"
+    :title="`预览 · ${previewEntry?.name || ''}`"
+    :mask-closable="false"
+    style="width: 880px; max-width: 95vw"
+  >
+    <div class="preview-body">
+      <div v-if="previewLoading" class="rc-empty">正在从 Switch 拉取文件…</div>
+      <video
+        v-else-if="previewUrl && previewEntry?.kind === 'video'"
+        :src="previewUrl"
+        controls
+        class="preview-img"
+      />
+      <img v-else-if="previewUrl" :src="previewUrl" :alt="previewEntry?.name" class="preview-img" />
+      <div v-else class="rc-empty">文件暂不可预览</div>
+      <div class="preview-actions">
+        <n-button size="small" secondary @click="previewShow = false">关闭</n-button>
+        <n-button size="small" type="primary" :disabled="!previewUrl" @click="downloadEntry(previewEntry)">下载原图</n-button>
+      </div>
     </div>
   </n-modal>
 
@@ -595,7 +662,17 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue'
-import { apiGet, apiPost, copyText, fmtBytes, fmtDuration, fmtTime } from '../api'
+import {
+  apiFetchBlob,
+  apiGet,
+  apiPost,
+  apiPutRaw,
+  copyText,
+  fmtBytes,
+  fmtDuration,
+  fmtTime,
+  saveBlob,
+} from '../api'
 import { dialog, message } from '../ui'
 
 const props = defineProps({
@@ -964,6 +1041,222 @@ const fileActionBusy = ref(false)
 const fileNotice = ref(null)
 const selectedEntry = ref(null)
 
+// ---------- D1 文件传输（上传到 SD / 下载到本机 / 相册预览与批量下载） ----------
+const transfers = ref([])
+const transferBusy = ref(false)
+const checkedNames = ref(new Set())
+const previewShow = ref(false)
+const previewEntry = ref(null)
+const previewUrl = ref('')
+const previewLoading = ref(false)
+const fileInput = ref(null)
+
+function transferPath(t) {
+  return `/api/devices/${encodeURIComponent(deviceId.value)}/transfers/${t.id}`
+}
+
+function transferStateLabel(state) {
+  return (
+    {
+      queued: '排队中',
+      downloading: '下载到设备',
+      uploading: '上传到平台',
+      done: '完成',
+      failed: '失败',
+      canceled: '已取消',
+    }[state] || state
+  )
+}
+
+function transferPct(t) {
+  if (!t.size) return t.state === 'done' ? '100%' : '0%'
+  return `${Math.min(100, Math.round((t.progress / t.size) * 100))}%`
+}
+
+// 与后端 `_PROTECTED_PATH_PREFIXES` 同口径：密钥/配置/系统模块/boot 目录，触碰须二次确认。
+const PROTECTED_PATH_PREFIXES = [
+  '/switch/prod.keys',
+  '/switch/title.keys',
+  '/switch/dev.keys',
+  '/switch/agent/remote.conf',
+  '/atmosphere/contents/010000000000bda2/exefs.nsp',
+  '/bootloader/',
+  '/Nintendo/Contents/registered/',
+]
+function isProtectedPath(p) {
+  return PROTECTED_PATH_PREFIXES.some((x) => p === x || p.startsWith(x))
+}
+
+async function loadTransfers() {
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/transfers`)
+    transfers.value = (data.items || []).slice(0, 30)
+  } catch {
+    /* 传输列表刷新失败不打断工作台 */
+  }
+}
+
+async function pollTransfer(transferId, { timeoutMs = 120000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await sleep(1500)
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/transfers`)
+    const fresh = (data.items || []).find((x) => x.id === transferId)
+    if (fresh) {
+      const idx = transfers.value.findIndex((x) => x.id === transferId)
+      if (idx >= 0) transfers.value[idx] = fresh
+      else transfers.value.unshift(fresh)
+      if (['done', 'failed', 'canceled'].includes(fresh.state)) return fresh
+    }
+  }
+  return transfers.value.find((x) => x.id === transferId) || null
+}
+
+// 从设备拉取文件到平台，返回 Blob；失败返回 null。
+async function pullEntry(entry) {
+  const devicePath = joinPath(filePath.value, entry.name)
+  const created = await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/transfers`, {
+    direction: 'upload',
+    device_path: devicePath,
+    file_name: entry.name,
+  })
+  const t = created.transfer
+  transfers.value.unshift(t)
+  const fresh = await pollTransfer(t.id)
+  if (fresh?.state !== 'done') {
+    message.error(fresh?.error || '拉取失败')
+    return null
+  }
+  return apiFetchBlob(`${transferPath(fresh)}/download`)
+}
+
+async function downloadEntry(entry) {
+  if (transferBusy.value) {
+    message.warning('已有传输进行中，请稍候')
+    return
+  }
+  transferBusy.value = true
+  try {
+    const blob = await pullEntry(entry)
+    if (blob) saveBlob(blob, entry.name)
+  } catch (cause) {
+    message.error(cause.message || '下载失败')
+  } finally {
+    transferBusy.value = false
+  }
+}
+
+async function downloadChecked() {
+  const entries = fileEntries.value.filter((e) => checkedNames.value.has(e.name))
+  if (!entries.length || transferBusy.value) return
+  transferBusy.value = true
+  try {
+    for (const entry of entries) {
+      const blob = await pullEntry(entry)
+      if (blob) saveBlob(blob, entry.name)
+    }
+    checkedNames.value = new Set()
+    message.success('批量下载完成')
+  } catch (cause) {
+    message.error(cause.message || '批量下载失败')
+  } finally {
+    transferBusy.value = false
+  }
+}
+
+function toggleCheck(entry) {
+  const set = new Set(checkedNames.value)
+  if (set.has(entry.name)) set.delete(entry.name)
+  else set.add(entry.name)
+  checkedNames.value = set
+}
+
+function pickUpload() {
+  fileInput.value?.click()
+}
+
+async function onPickFile(event) {
+  const list = event.target.files || []
+  if (!list.length) return
+  const file = list[0]
+  event.target.value = ''
+  if (transferBusy.value) {
+    message.warning('已有传输进行中，请稍候')
+    return
+  }
+  const devicePath = joinPath(filePath.value, file.name)
+  if (isProtectedPath(devicePath)) {
+    dialog.warning({
+      title: '危险路径确认',
+      content: `目标位于受保护路径（密钥/配置/系统模块），覆盖将影响设备运行。确定上传到 ${devicePath} 吗？`,
+      positiveText: '确认上传',
+      negativeText: '关闭',
+      onPositiveClick: () => startUpload(file, devicePath, true),
+    })
+    return
+  }
+  startUpload(file, devicePath, false)
+}
+
+async function startUpload(file, devicePath, confirmed) {
+  transferBusy.value = true
+  let t = null
+  try {
+    const created = await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/transfers`, {
+      direction: 'download',
+      device_path: devicePath,
+      file_name: file.name,
+      confirmed,
+    })
+    t = created.transfer
+    transfers.value.unshift(t)
+    const CHUNK = 16 * 1024 * 1024
+    const arr = await file.arrayBuffer()
+    let offset = 0
+    while (offset < arr.byteLength) {
+      const chunk = arr.slice(offset, Math.min(offset + CHUNK, arr.byteLength))
+      await apiPutRaw(`${transferPath(t)}/staging?offset=${offset}`, chunk)
+      offset += chunk.byteLength
+    }
+    await apiPost(`${transferPath(t)}/stage/complete`, {})
+    const fresh = await pollTransfer(t.id)
+    if (fresh?.state === 'done') message.success(`已上传到 ${devicePath}`)
+    else if (fresh?.state === 'failed') message.error(fresh.error || '上传失败')
+  } catch (cause) {
+    message.error(cause.message || '上传失败')
+  } finally {
+    transferBusy.value = false
+  }
+}
+
+function cancelTransfer(t) {
+  dialog.warning({
+    title: '取消传输',
+    content: `确定取消「${t.file_name || t.device_path}」吗？已传输的分片将被清理。`,
+    positiveText: '确认取消',
+    negativeText: '关闭',
+    onPositiveClick: async () => {
+      try {
+        await apiPost(`${transferPath(t)}/cancel`, { confirmed: true })
+        await loadTransfers()
+        message.success('已取消传输')
+      } catch (cause) {
+        message.error(cause.message || '取消失败')
+      }
+    },
+  })
+}
+
+async function openPreview(entry) {
+  previewEntry.value = entry
+  previewShow.value = true
+  previewLoading.value = true
+  previewUrl.value = ''
+  const blob = await pullEntry(entry)
+  previewLoading.value = false
+  if (blob) previewUrl.value = URL.createObjectURL(blob)
+}
+
 const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif']
 const VIDEO_EXT = ['mp4', 'mov', 'mkv', 'avi']
 
@@ -1057,6 +1350,7 @@ async function loadFileList(path, { silent = false } = {}) {
   fileKind.value = 'all'
   fileAction.value = ''
   selectedEntry.value = null
+  checkedNames.value = new Set()
   const key = `files:${fileMode.value}:${targetPath}`
   const cached = readSnapshot(key)
   fileSnap.value = cached || null
@@ -1212,6 +1506,7 @@ function openFileBrowser(mode) {
   fileError.value = ''
   fileShow.value = true
   loadFileList(filePath.value)
+  loadTransfers()
 }
 
 // ---------- 安装 NSP ----------
@@ -2071,6 +2366,133 @@ function openTile(id) {
 .album-card-actions button.danger:hover {
   border-color: rgba(255, 140, 140, 0.7);
   color: #ffb3b3;
+}
+.fm-file-input {
+  display: none;
+}
+.album-check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: rgba(10, 14, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  cursor: pointer;
+}
+.album-check input {
+  accent-color: #4f8cff;
+  margin: 0;
+  cursor: pointer;
+}
+
+/* ---- D1 文件传输进度 ---- */
+.transfer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+}
+.transfer-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.03);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 12px;
+}
+.transfer-item.done {
+  border-color: rgba(111, 214, 164, 0.3);
+}
+.transfer-item.failed,
+.transfer-item.canceled {
+  border-color: rgba(255, 140, 140, 0.28);
+}
+.transfer-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.transfer-main strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-main .muted {
+  font-size: 11px;
+  flex: none;
+}
+.transfer-progress {
+  grid-column: 1 / -1;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.transfer-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4f8cff, #6fd6a4);
+  transition: width 0.25s ease;
+}
+.transfer-item.failed .transfer-bar,
+.transfer-item.canceled .transfer-bar {
+  background: rgba(255, 140, 140, 0.7);
+}
+.transfer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.transfer-size {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.transfer-actions button {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(10, 14, 20, 0.78);
+  color: #d7e2ee;
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.transfer-actions button.danger:hover {
+  border-color: rgba(255, 140, 140, 0.7);
+  color: #ffb3b3;
+}
+.transfer-error {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: #ffb3b3;
+}
+
+/* ---- 相册大图预览 ---- */
+.preview-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.preview-img {
+  max-width: 100%;
+  max-height: 64vh;
+  border-radius: 12px;
+  object-fit: contain;
+  background: rgba(0, 0, 0, 0.35);
+}
+.preview-actions {
+  display: flex;
+  gap: 10px;
 }
 .fm-list {
   border-radius: 12px;

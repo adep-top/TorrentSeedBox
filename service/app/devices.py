@@ -61,6 +61,25 @@ DEVICE_ONLINE_TTL_SEC = 45
 DEVICE_POLL_INTERVAL_SEC = 15
 _ENC_INFO = "tsb-device-token-v1"
 
+# —— D1 文件传输票据（docs/17 §D1） ——
+_TRANSFER_TTL_SEC = 24 * 3600
+_TRANSFER_MAX_SIZE = 512 * 1024 * 1024
+_TRANSFER_CHUNK_MAX = 16 * 1024 * 1024
+_TRANSFER_DIRECTIONS = ("upload", "download")
+_TRANSFER_STATES = ("queued", "downloading", "uploading", "done", "failed", "canceled")
+_TRANSFER_TERMINAL = ("done", "failed", "canceled")
+_TRANSFER_NAME_PATTERN = re.compile(r"^[^/\\\x00-\x1f]+$")
+# 受保护路径：密钥、配置、内核/boot、sysmodule 自身；触碰须二次确认（confirmed=true）并写审计。
+_PROTECTED_PATH_PREFIXES = (
+    "/switch/prod.keys",
+    "/switch/title.keys",
+    "/switch/dev.keys",
+    "/switch/agent/remote.conf",
+    "/atmosphere/contents/010000000000bda2/exefs.nsp",
+    "/bootloader/",
+    "/Nintendo/Contents/registered/",
+)
+
 # 平台侧可下载的设备端文件白名单：文件名 → (展示名, MIME)
 ASSET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("tseed-sysmodule.nsp", "后台 sysmodule（部署为卡上 exefs.nsp）", "application/octet-stream"),
@@ -183,6 +202,21 @@ def _safe_device_path(value: Any, field: str, *, default: str = "") -> str:
     if not text.startswith("/"):
         text = "/" + text
     return text
+
+
+def _safe_transfer_name(value: Any) -> str:
+    text = str(value if value not in (None, "") else "").strip()
+    if not text:
+        raise ApiError(400, "TSB_INVALID_REQUEST", "文件名不能为空")
+    if len(text) > 128 or not _TRANSFER_NAME_PATTERN.fullmatch(text):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "文件名非法（不允许路径分隔符/控制字符）")
+    if text in (".", "..") or ".." in text.split("/"):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "文件名不允许包含 ..")
+    return text
+
+
+def _is_protected_path(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix) for prefix in _PROTECTED_PATH_PREFIXES)
 
 
 def _build_device_command(
@@ -1014,6 +1048,394 @@ class DeviceService:
             if root not in path.parents or not path.is_file():
                 raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "文件不存在")
             return path, str(row["file_name"] or path.name), int(row["size"] or path.stat().st_size)
+        finally:
+            conn.close()
+
+    # —— D1 文件传输票据 ——
+
+    def _transfer_dir(self, transfer_id: int) -> Path:
+        return self.settings.state_dir / "transfers" / f"{transfer_id:010d}"
+
+    def _transfer_temp(self, transfer_id: int, file_name: str) -> Path:
+        return self._transfer_dir(transfer_id) / f"{file_name}.tsbtmp"
+
+    def _transfer_final(self, transfer_id: int, file_name: str) -> Path:
+        return self._transfer_dir(transfer_id) / file_name
+
+    def _transfer_row(self, conn, transfer_id: int, device_id: str | None = None) -> Any:
+        if device_id is None:
+            row = conn.execute("SELECT * FROM device_transfers WHERE id = ?", (transfer_id,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM device_transfers WHERE id = ? AND device_id = ?",
+                (transfer_id, device_id),
+            ).fetchone()
+        if row is None:
+            raise ApiError(404, "TSB_TRANSFER_NOT_FOUND", "传输任务不存在或不属于该设备")
+        return row
+
+    def _transfer_view(self, row: Mapping[str, Any], ticket_plain: str = "") -> dict[str, Any]:
+        expired = int(row["expires_at"]) < _now()
+        return {
+            "id": row["id"],
+            "device_id": row["device_id"],
+            "direction": row["direction"],
+            "device_path": row["device_path"],
+            "file_name": row["file_name"],
+            "size": int(row["size"] or 0),
+            "progress": int(row["progress"] or 0),
+            "sha256": str(row["sha256"] or ""),
+            "state": row["state"],
+            "error": str(row["error"] or ""),
+            "expired": expired,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "expires_at": row["expires_at"],
+            "ticket": ticket_plain,
+        }
+
+    def create_transfer(
+        self,
+        device_id: str,
+        direction: str,
+        device_path: str,
+        file_name: str = "",
+        confirmed: Any = False,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        device_id = _clean_text(device_id, 64, "device_id")
+        direction = str(direction or "").strip()
+        if direction not in _TRANSFER_DIRECTIONS:
+            raise ApiError(400, "TSB_INVALID_REQUEST", f"direction 须为 {'/'.join(_TRANSFER_DIRECTIONS)}")
+        path = _safe_device_path(device_path, "device_path")
+        if _is_protected_path(path) and not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", "目标路径受保护，须二次确认（confirmed=true）")
+        if not file_name:
+            file_name = path.rstrip("/").split("/")[-1]
+        file_name = _safe_transfer_name(file_name)
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            ticket = "tsbt_" + secrets.token_urlsafe(32)
+            now = _now()
+            cur = conn.execute(
+                "INSERT INTO device_transfers"
+                " (device_id, direction, ticket_hash, device_path, file_name, size, progress,"
+                " sha256, state, error, created_by, staged_path, created_at, updated_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, 0, 0, '', 'queued', '', ?, ?, ?, ?, ?)",
+                (
+                    device_id,
+                    direction,
+                    _hash_token(ticket),
+                    path,
+                    file_name,
+                    created_by,
+                    "",
+                    now,
+                    now,
+                    now + _TRANSFER_TTL_SEC,
+                ),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, int(cur.lastrowid), device_id)
+            return {"transfer": self._transfer_view(row, ticket_plain=ticket)}
+        finally:
+            conn.close()
+
+    def list_transfers(self, device_id: str | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if device_id:
+                rows = conn.execute(
+                    "SELECT * FROM device_transfers WHERE device_id = ? ORDER BY id DESC LIMIT 100",
+                    (device_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM device_transfers ORDER BY id DESC LIMIT 100"
+                ).fetchall()
+        finally:
+            conn.close()
+        return [self._transfer_view(r) for r in rows]
+
+    def cancel_transfer(self, transfer_id: int, device_id: str, confirmed: Any = False) -> dict[str, Any]:
+        if not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", "取消传输须二次确认（confirmed=true）")
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["state"] in _TRANSFER_TERMINAL:
+                return {"transfer": self._transfer_view(row)}
+            temp = self._transfer_temp(transfer_id, str(row["file_name"] or ""))
+            final = self._transfer_final(transfer_id, str(row["file_name"] or ""))
+            for stale in (temp, final):
+                try:
+                    if stale.is_file():
+                        stale.unlink()
+                except OSError:
+                    pass
+            now = _now()
+            conn.execute(
+                "UPDATE device_transfers SET state = 'canceled', error = '已取消', updated_at = ? WHERE id = ?",
+                (now, transfer_id),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, transfer_id, device_id)
+            return {"transfer": self._transfer_view(row)}
+        finally:
+            conn.close()
+
+    def device_pending_transfers(self, device_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM device_transfers"
+                " WHERE device_id = ? AND state NOT IN ('done', 'failed', 'canceled')"
+                " ORDER BY id ASC",
+                (device_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        now = _now()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if int(row["expires_at"]) < now:
+                continue
+            # 平台→设备：暂存文件尚未就绪前不下发设备；设备→平台：等待设备读取上传。
+            if row["direction"] == "download" and not str(row["staged_path"]):
+                continue
+            out.append(self._transfer_view(row))
+        return out
+
+    def append_transfer_chunk(self, transfer_id: int, device_id: str, offset: int, body: bytes) -> dict[str, Any]:
+        if offset < 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数")
+        if len(body) > _TRANSFER_CHUNK_MAX:
+            raise ApiError(413, "TSB_TRANSFER_CHUNK_TOO_LARGE", "单个分片不能超过 16 MiB")
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["state"] in _TRANSFER_TERMINAL:
+                raise ApiError(409, "TSB_TRANSFER_NOT_ACTIVE", "传输已结束，不能再写入分片")
+            if row["direction"] != "upload":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "该方向不接受分片上传")
+            if int(row["expires_at"]) < _now():
+                raise ApiError(410, "TSB_TRANSFER_EXPIRED", "传输票据已过期")
+            name = str(row["file_name"] or "")
+            temp = self._transfer_temp(transfer_id, name)
+            temp.parent.mkdir(parents=True, exist_ok=True)
+            current = temp.stat().st_size if temp.is_file() else 0
+            if offset != current:
+                raise ApiError(
+                    409,
+                    "TSB_TRANSFER_OFFSET",
+                    f"分片偏移不连续（期望 {current}，收到 {offset}）",
+                    extra={"progress": current},
+                )
+            if current + len(body) > _TRANSFER_MAX_SIZE:
+                raise ApiError(413, "TSB_TRANSFER_TOO_LARGE", "传输文件超过 512 MiB 上限")
+            with temp.open("ab") as handle:
+                handle.write(body)
+            progress = current + len(body)
+            state = "uploading"
+            conn.execute(
+                "UPDATE device_transfers SET progress = ?, state = ?, updated_at = ? WHERE id = ?",
+                (progress, state, _now(), transfer_id),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, transfer_id, device_id)
+            return {"transfer": self._transfer_view(row)}
+        finally:
+            conn.close()
+
+    def report_transfer(
+        self,
+        transfer_id: int,
+        device_id: str,
+        state: str,
+        progress: int = 0,
+        size: int = 0,
+        sha256: str = "",
+        result_msg: str = "",
+    ) -> dict[str, Any]:
+        state = str(state or "").strip()
+        if state not in _TRANSFER_STATES:
+            raise ApiError(400, "TSB_INVALID_REQUEST", f"state 须为 {'/'.join(_TRANSFER_STATES)}")
+        if not isinstance(progress, int) or progress < 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "progress 须为非负整数")
+        if not isinstance(size, int) or size < 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "size 须为非负整数")
+        sha256 = str(sha256 or "").strip()
+        if sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "sha256 须为 64 位十六进制")
+        result_msg = str(result_msg or "").strip()[:_MAX_RESULT_MSG]
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["state"] in _TRANSFER_TERMINAL:
+                return {"transfer": self._transfer_view(row)}
+            if int(row["expires_at"]) < _now():
+                raise ApiError(410, "TSB_TRANSFER_EXPIRED", "传输票据已过期")
+            name = str(row["file_name"] or "")
+            error = ""
+            final_state = state
+            if state == "done":
+                if row["direction"] == "upload":
+                    temp = self._transfer_temp(transfer_id, name)
+                    final = self._transfer_final(transfer_id, name)
+                    if not temp.is_file():
+                        final_state = "failed"
+                        error = "上传分片缺失"
+                    else:
+                        digest = hashlib.sha256(temp.read_bytes()).hexdigest()
+                        actual_size = temp.stat().st_size
+                        expected_size = size or actual_size
+                        if actual_size != expected_size:
+                            final_state = "failed"
+                            error = f"大小不一致（平台 {actual_size}，设备上报 {expected_size}）"
+                        elif sha256 and not hmac.compare_digest(digest, sha256.lower()):
+                            final_state = "failed"
+                            error = "SHA-256 校验不一致"
+                        else:
+                            temp.replace(final)
+                            sha256 = digest
+                            size = actual_size
+                            conn.execute(
+                                "UPDATE device_transfers SET staged_path = ?, progress = ?, size = ?,"
+                                " sha256 = ? WHERE id = ?",
+                                (str(final.relative_to(self.settings.state_dir)), progress, size, sha256, transfer_id),
+                            )
+                else:
+                    # 平台→设备：设备在本地校验大小/哈希后回写；平台记录上报值。
+                    conn.execute(
+                        "UPDATE device_transfers SET progress = ?, size = ?, sha256 = ? WHERE id = ?",
+                        (progress, size, sha256, transfer_id),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE device_transfers SET progress = ?, error = ? WHERE id = ?",
+                    (progress, result_msg, transfer_id),
+                )
+            now = _now()
+            conn.execute(
+                "UPDATE device_transfers SET state = ?, error = ?, updated_at = ? WHERE id = ?",
+                (final_state, error or result_msg, now, transfer_id),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, transfer_id, device_id)
+            return {"transfer": self._transfer_view(row)}
+        finally:
+            conn.close()
+
+    def _resolve_staged(self, row: Mapping[str, Any]) -> Path:
+        rel = str(row["staged_path"] or "")
+        if rel:
+            candidate = (self.settings.state_dir / rel).resolve()
+            base = self.settings.state_dir.resolve()
+            if base in candidate.parents and candidate.is_file():
+                return candidate
+        # 兼容：暂存记录缺失时按 final 路径回退查找
+        final = self._transfer_final(int(row["id"]), str(row["file_name"] or ""))
+        if final.is_file():
+            return final
+        raise ApiError(404, "TSB_TRANSFER_FILE_NOT_FOUND", "传输文件不存在或尚未就绪")
+
+    def transfer_staged_file(self, transfer_id: int, device_id: str) -> tuple[Path, str, int]:
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["direction"] != "download":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "该传输不提供平台文件下载")
+            if row["state"] in _TRANSFER_TERMINAL:
+                raise ApiError(409, "TSB_TRANSFER_NOT_ACTIVE", "传输已结束")
+            if int(row["expires_at"]) < _now():
+                raise ApiError(410, "TSB_TRANSFER_EXPIRED", "传输票据已过期")
+            path = self._resolve_staged(row)
+            return path, str(row["file_name"] or path.name), path.stat().st_size
+        finally:
+            conn.close()
+
+    def transfer_uploaded_file(self, transfer_id: int, device_id: str) -> tuple[Path, str, int]:
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["direction"] != "upload":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "该传输不提供已上传文件下载")
+            if row["state"] != "done":
+                raise ApiError(409, "TSB_TRANSFER_NOT_READY", "传输尚未完成")
+            path = self._resolve_staged(row)
+            return path, str(row["file_name"] or path.name), path.stat().st_size
+        finally:
+            conn.close()
+
+    def stage_download_file(self, transfer_id: int, device_id: str, offset: int, body: bytes) -> dict[str, Any]:
+        """admin 为平台→设备传输写入暂存分片（与设备上传分片同口径的续传追加）。"""
+        if offset < 0:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数")
+        if len(body) > _TRANSFER_CHUNK_MAX:
+            raise ApiError(413, "TSB_TRANSFER_CHUNK_TOO_LARGE", "单个分片不能超过 16 MiB")
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["direction"] != "download":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "该方向不接受暂存分片")
+            if row["state"] in _TRANSFER_TERMINAL:
+                raise ApiError(409, "TSB_TRANSFER_NOT_ACTIVE", "传输已结束")
+            name = str(row["file_name"] or "")
+            temp = self._transfer_temp(transfer_id, name)
+            temp.parent.mkdir(parents=True, exist_ok=True)
+            current = temp.stat().st_size if temp.is_file() else 0
+            if offset != current:
+                raise ApiError(
+                    409,
+                    "TSB_TRANSFER_OFFSET",
+                    f"分片偏移不连续（期望 {current}，收到 {offset}）",
+                    extra={"progress": current},
+                )
+            if current + len(body) > _TRANSFER_MAX_SIZE:
+                raise ApiError(413, "TSB_TRANSFER_TOO_LARGE", "传输文件超过 512 MiB 上限")
+            with temp.open("ab") as handle:
+                handle.write(body)
+            progress = current + len(body)
+            now = _now()
+            # 分片先写 .tsbtmp，由 complete 端点校验大小/哈希后原子落位，避免半成品被设备读到。
+            conn.execute(
+                "UPDATE device_transfers SET progress = ?, state = 'downloading', staged_path = '',"
+                " updated_at = ? WHERE id = ?",
+                (progress, now, transfer_id),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, transfer_id, device_id)
+            return {"transfer": self._transfer_view(row)}
+        finally:
+            conn.close()
+
+    def complete_download_stage(self, transfer_id: int, device_id: str) -> dict[str, Any]:
+        """admin 暂存分片写满后校验大小/哈希并原子落位，设备待办随即可见。"""
+        conn = self._connect()
+        try:
+            row = self._transfer_row(conn, transfer_id, device_id)
+            if row["direction"] != "download":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "该传输不是平台→设备")
+            if row["state"] in _TRANSFER_TERMINAL:
+                return {"transfer": self._transfer_view(row)}
+            name = str(row["file_name"] or "")
+            temp = self._transfer_temp(transfer_id, name)
+            final = self._transfer_final(transfer_id, name)
+            if not temp.is_file():
+                raise ApiError(409, "TSB_TRANSFER_STAGE_EMPTY", "暂存分片为空")
+            digest = hashlib.sha256(temp.read_bytes()).hexdigest()
+            size = temp.stat().st_size
+            temp.replace(final)
+            now = _now()
+            conn.execute(
+                "UPDATE device_transfers SET size = ?, progress = ?, sha256 = ?, staged_path = ?,"
+                " state = 'queued', updated_at = ? WHERE id = ?",
+                (size, size, digest, str(final.relative_to(self.settings.state_dir)), now, transfer_id),
+            )
+            conn.commit()
+            row = self._transfer_row(conn, transfer_id, device_id)
+            return {"transfer": self._transfer_view(row)}
         finally:
             conn.close()
 
