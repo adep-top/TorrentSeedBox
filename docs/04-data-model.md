@@ -179,6 +179,7 @@
 | traffic_bytes | INTEGER | 出站流量累计 |
 | password_hash | TEXT NULL | 可选访问密码（PBKDF2-HMAC-SHA256 加盐哈希 `pbkdf2_sha256$<iter>$<salt>$<hash>`，明文不入库） |
 | download_limit | INTEGER | 单分享下载限速（字节/秒，迁移 003 新增）；0 跟随 `share.global_download_limit`，两者均非零取较小值 |
+| max_concurrent | INTEGER | 单分享下载并发上限（迁移 008 新增）；0 跟随全局 `share.max_concurrent_downloads`，都为 0 不限 |
 | enabled | INTEGER | 撤销置 0 |
 | last_access_at | INTEGER | 最近访问 |
 
@@ -207,6 +208,7 @@
 | publish.auto_publish | `true` | 聚合结果变化后自动重新发布 |
 | share.default_expire_days | `0` | 0 永不过期 |
 | share.global_download_limit | `0` | 分享总限速（字节/秒） |
+| share.max_concurrent_downloads | `0` | 全局分享下载并发上限（0 不限）；单分享 `max_concurrent` 非 0 时覆盖全局 |
 | auth.gateway_max_skew_sec | `60` | Hub 网关签名时间窗校验 |
 
 - Service 的网关共享密钥（`ADEP_GATEWAY_SECRET`）与 `TSB_*` 敏感项通过 Agent 注入的环境变量/secret 文件提供，不写进 SQLite 明文，不入仓库。管理端不能再直接登录 Service，所有 `/api/*` 请求必须带有效 Hub 网关签名头。Phase 1a 的签名密钥即共享密钥，无按 Service 轮换（清债 D1 验收项之一）。

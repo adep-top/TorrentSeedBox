@@ -1260,6 +1260,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                         yield chunk
             finally:
                 share_service.record_traffic(plan.share_id, sent)
+                share_service.release(plan.token)
 
         return StreamingResponse(
             stream(), status_code=plan.status, headers=plan.headers, media_type=None

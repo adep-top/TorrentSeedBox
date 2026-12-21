@@ -631,3 +631,75 @@ def test_share_password_success_resets_failure_count(
         resp = client.post(path, json={"password": "wrong"})
         assert resp.status_code == 401
     assert _PASSWORD_MAX_ATTEMPTS > 2
+
+
+def test_share_concurrency_limit_rejects_excess_and_releases_slot(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    task = _setup_task(client, settings, engine, files={"conc.bin": b"0123456789"})
+    share = _create_share(client, task["id"])
+    token = share["token"]
+    service = ShareService(settings, client.app.state.tasks)
+
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'share.max_concurrent_downloads'",
+            ("2",),
+        )
+    finally:
+        conn.close()
+
+    # 两个并发槽被占用
+    service.build_download_plan(token, "conc.bin", {}, count_download=True)
+    service.build_download_plan(token, "conc.bin", {}, count_download=True)
+    assert service.active_downloads(token) == 2
+
+    # 第三个下载请求被并发上限拒绝
+    with pytest.raises(ApiError) as exc:
+        service.build_download_plan(token, "conc.bin", {}, count_download=True)
+    assert exc.value.status == 429
+    assert exc.value.code == "TSB_SHARE_CONCURRENCY_LIMIT"
+
+    # 释放槽位后可再次占用
+    service.release(token)
+    service.release(token)
+    assert service.active_downloads(token) == 0
+    service.build_download_plan(token, "conc.bin", {}, count_download=True)
+    assert service.active_downloads(token) == 1
+    service.release(token)
+
+
+def test_share_per_share_concurrent_overrides_global(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    task = _setup_task(client, settings, engine, files={"conc.bin": b"0123456789"})
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'share.max_concurrent_downloads'",
+            ("5",),
+        )
+    finally:
+        conn.close()
+
+    scoped = _create_share(client, task["id"], {"max_concurrent": 1})
+    service = ShareService(settings, client.app.state.tasks)
+    scoped_row, _ = service.resolve_share(scoped["token"])
+    assert service.effective_max_concurrent(scoped_row) == 1
+
+    unlimited = _create_share(client, task["id"])
+    unlimited_row, _ = service.resolve_share(unlimited["token"])
+    assert service.effective_max_concurrent(unlimited_row) == 5
+
+
+def test_share_concurrent_value_validation(client: TestClient, engine: FakeTorrentEngine, settings: Settings) -> None:
+    task = _setup_task(client, settings, engine, files={"conc.bin": b"x"})
+    path = f"/api/tasks/{task['id']}/share"
+    bad = client.post(path, json={"max_concurrent": -1}, headers=_signed("POST", path))
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+    bad_bool = client.post(path, json={"max_concurrent": True}, headers=_signed("POST", path))
+    assert bad_bool.status_code == 400
+

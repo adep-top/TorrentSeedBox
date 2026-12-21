@@ -96,6 +96,10 @@
           <n-input-number v-model:value="form.shareLimitKiB" :min="0" :show-button="false" placeholder="0 = 不限" />
         </div>
         <div class="form-row">
+          <span class="form-label">分享全局同时下载人数上限（0 = 不限）</span>
+          <n-input-number v-model:value="form.shareMaxConcurrent" :min="0" :max="1000" :show-button="false" placeholder="0 = 不限" />
+        </div>
+        <div class="form-row">
           <span class="form-label">目录发布历史保留版本数（1–20）</span>
           <n-input-number v-model:value="form.keepReleases" :min="1" :max="20" :show-button="false" placeholder="如 5" />
         </div>
@@ -174,6 +178,7 @@ const form = reactive({
   syncIntervalHours: 12,
   shareDefaultExpireDays: 0,
   shareLimitKiB: 0,
+  shareMaxConcurrent: 0,
 })
 
 function apply(settings) {
@@ -196,6 +201,7 @@ function apply(settings) {
   form.syncIntervalHours = Number(settings['catalog.sync_interval_hours'] ?? 12)
   form.shareDefaultExpireDays = Number(settings['share.default_expire_days'] ?? 0)
   form.shareLimitKiB = Math.round((settings['share.global_download_limit'] || 0) / 1024)
+  form.shareMaxConcurrent = Number(settings['share.max_concurrent_downloads'] ?? 0)
 }
 
 async function loadAlerts() {
@@ -241,6 +247,7 @@ async function save() {
         'catalog.sync_interval_hours': Math.max(1, Math.round(Number(form.syncIntervalHours || 12))),
         'share.default_expire_days': Math.max(0, Math.round(Number(form.shareDefaultExpireDays || 0))),
         'share.global_download_limit': Math.max(0, Math.round(Number(form.shareLimitKiB || 0) * 1024)),
+        'share.max_concurrent_downloads': Math.max(0, Math.round(Number(form.shareMaxConcurrent || 0))),
         'publish.keep_releases': Math.max(1, Math.round(Number(form.keepReleases || 5))),
         'alert.enabled': Boolean(form.alertEnabled),
         'alert.cooldown_minutes': Math.max(1, Math.round(Number(form.alertCooldownMinutes || 15))),

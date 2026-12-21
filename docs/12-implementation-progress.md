@@ -486,3 +486,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **前端**：`auth.js` 派生 `canWrite`；Tasks/Shares/Sources/Publish/Library/Settings/Games 各视图按 `canWrite` 隐藏新增/编辑/删除/发布/同步/创建分享/暂停/恢复/重校验等写入口，复制磁力/下载种子等只读操作保留。
 - **测试**：新增 `test_admin_access.py`（只读可读、写 403、admin 可写、邮箱归一化）；`test_config.py` 补默认/覆盖断言；`test_api.py`/`test_auth.py` 同步新身份与 permissions 断言。全量 **142 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
 - **部署/生产验证**：已上线（2026-12-21）。经 Hub 构建 API 打包源码 tar → 镜像 `adep/torrentseedbox:r34`（BUILD_COMMIT `3c413f4`）→ 声明 revision 80 → deploy，服务 running。线上 `/healthz` 返回 `build.ref=r34`、`commit=3c413f4`；公开目录 `/api/catalog/games` 200，受保护接口（`/api/tasks`、`/api/settings`、`/api/shares`、`/api/sources`）无身份 401；前端 bundle 为本次新构建（hash 与本地 `dist/assets/index-BPWASHgQ.js` 一致，含 `can_write/readonly`）。**待补线上 403 实机抽查**：非 admin 账号经网关签名写任务/删分享/改设置应返回 `TSB_FORBIDDEN_READONLY`、`/api/me` 为 `readonly`——需在带网关身份的浏览器环境闭环；本机无网关签名 secret，未盲打。
+
+### 分享下载并发上限（A3，2026-12-21）
+
+- **需求**：单分享在下载并发数上限，超出拒绝；与既有 `download_limit`（单连接限速）互补。
+- **后端**：迁移 `008_share_concurrency.sql` 给 `share_links` 加 `max_concurrent` 列；全局设置 `share.max_concurrent_downloads`（默认 0 不限）；`ShareService` 内存计数 token → 活跃下载会话，`try_acquire/release`，超限 429 `TSB_SHARE_CONCURRENCY_LIMIT`；`build_download_plan` 占用槽位，后续步骤异常回滚，响应结束在 `main.py` 流 finally 释放；单分享列非 0 覆盖全局。
+- **测试**：`test_shares.py` 补并发超限拒绝、释放后复用、单分享覆盖全局、非法值校验；`test_db.py` 迁移列表补 008。全量 **146 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **部署/生产验证**：尚未随镜像上线；待下一批构建 deploy 后抽查：同分享并发达上限返回 429，释放后可再下。前端分享创建表单暂未暴露 `max_concurrent` 输入项（后端字段已就绪），可后置补充。

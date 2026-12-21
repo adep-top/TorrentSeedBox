@@ -91,6 +91,7 @@ def default_settings(settings: Settings) -> dict[str, Any]:
         "alert.cooldown_minutes": 15,
         "share.default_expire_days": 0,
         "share.global_download_limit": 0,
+        "share.max_concurrent_downloads": 0,
         "auth.gateway_max_skew_sec": settings.gateway_max_skew_sec,
     }
 

@@ -34,6 +34,7 @@ _MAX_SHARE_DAYS = 3650
 _MAX_SHARE_DOWNLOADS = 1_000_000_000
 _MAX_SHARE_LIMIT_BPS = 1_000_000_000
 _MAX_SHARE_PASSWORD_LEN = 128
+_MAX_SHARE_CONCURRENT = 1_000
 _PASSWORD_MAX_ATTEMPTS = 5
 _PASSWORD_LOCK_WINDOW_SEC = 600
 _RANGE_PATTERN = re.compile(r"^(?P<start>\d*)-(?P<end>\d*)$")
@@ -82,6 +83,8 @@ class ShareService:
         self.tasks = tasks
         # 分享密码失败尝试的内存计数：token -> 失败时间戳列表（窗口外自动清理）
         self._pwd_attempts: dict[str, list[int]] = {}
+        # 当前在下载会话计数：token -> 活跃下载数（与密码尝试同为内存口径，单 Worker 有效）
+        self._active: dict[str, int] = {}
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -128,6 +131,7 @@ class ShareService:
             "expires_at": row["expires_at"],
             "max_downloads": row["max_downloads"],
             "download_limit": int(row["download_limit"] or 0),
+            "max_concurrent": int(row["max_concurrent"] or 0),
             "download_count": int(row["download_count"] or 0),
             "traffic_bytes": int(row["traffic_bytes"] or 0),
             "password_required": bool(row["password_hash"]),
@@ -204,6 +208,20 @@ class ShareService:
                 "TSB_INVALID_REQUEST",
                 f"download_limit 须为 0~{_MAX_SHARE_LIMIT_BPS} 的整数（字节/秒，0 跟随全局）",
             )
+        max_concurrent = payload.get("max_concurrent")
+        if max_concurrent is None:
+            max_concurrent = 0
+        if (
+            isinstance(max_concurrent, bool)
+            or not isinstance(max_concurrent, int)
+            or max_concurrent < 0
+            or max_concurrent > _MAX_SHARE_CONCURRENT
+        ):
+            raise ApiError(
+                400,
+                "TSB_INVALID_REQUEST",
+                f"max_concurrent 须为 0~{_MAX_SHARE_CONCURRENT} 的整数（0 跟随全局并发上限）",
+            )
         conn = self._connect()
         try:
             task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -222,9 +240,9 @@ class ShareService:
             now = _now()
             cursor = conn.execute(
                 "INSERT INTO share_links "
-                "(task_id, token, created_at, expires_at, max_downloads, password_hash, download_limit) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (task_id, token, now, expires_at, max_downloads, password_hash, download_limit),
+                "(task_id, token, created_at, expires_at, max_downloads, password_hash, download_limit, max_concurrent) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, token, now, expires_at, max_downloads, password_hash, download_limit, max_concurrent),
             )
             share_id = int(cursor.lastrowid)
             conn.execute("UPDATE tasks SET share_enabled = 1, updated_at = ? WHERE id = ?", (now, task_id))
@@ -343,6 +361,50 @@ class ShareService:
             return min(global_limit, share_limit)
         return max(global_limit, share_limit)
 
+    def global_max_concurrent(self) -> int:
+        """全局下载并发上限（0 = 不限）。"""
+        conn = self._connect()
+        try:
+            value = read_setting(conn, "share.max_concurrent_downloads")
+        finally:
+            conn.close()
+        try:
+            return max(0, min(_MAX_SHARE_CONCURRENT, int(value or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def effective_max_concurrent(self, share: Mapping[str, Any]) -> int:
+        """单分享并发上限：分享列非 0 用它，否则跟随全局；都为 0 表示不限。"""
+        try:
+            share_limit = max(0, int(share.get("max_concurrent") or 0))
+        except (TypeError, ValueError):
+            share_limit = 0
+        if share_limit > 0:
+            return min(_MAX_SHARE_CONCURRENT, share_limit)
+        return self.global_max_concurrent()
+
+    def try_acquire(self, share: Mapping[str, Any]) -> bool:
+        """占用一个下载并发槽；上限为 0（不限）时恒成功。返回是否成功。"""
+        token = str(share["token"])
+        limit = self.effective_max_concurrent(share)
+        current = self._active.get(token, 0)
+        if limit > 0 and current >= limit:
+            return False
+        self._active[token] = current + 1
+        return True
+
+    def release(self, token: str) -> None:
+        """释放一个下载并发槽；归零后清理键，避免内存累积。"""
+        current = self._active.get(token, 0)
+        if current <= 1:
+            self._active.pop(token, None)
+        else:
+            self._active[token] = current - 1
+
+    def active_downloads(self, token: str) -> int:
+        """诊断/测试用：当前活跃下载会话数。"""
+        return self._active.get(token, 0)
+
     def resolve_share(self, token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         if not _TOKEN_PATTERN.fullmatch(token):
             raise ApiError(404, "TSB_SHARE_NOT_FOUND", "分享不存在")
@@ -429,56 +491,71 @@ class ShareService:
                 "TSB_SHARE_PASSWORD_REQUIRED",
                 "该分享需要访问密码，请先打开分享页输入密码",
             )
-        file_path = self.resolve_download_path(task, raw_path)
-        stat = file_path.stat()
-        size = stat.st_size
-        etag = f'"{size:x}-{stat.st_mtime_ns:x}"'
-        last_modified = email.utils.formatdate(stat.st_mtime, usegmt=True)
-        filename = file_path.name
-
-        range_header = self._header(headers, "range")
-        if_range = self._header(headers, "if-range")
-        use_range = range_header is not None
-        if use_range and if_range is not None and if_range.strip() != etag and if_range.strip() != last_modified:
-            use_range = False
-        start, end, partial = 0, size - 1, False
-        if use_range and range_header is not None:
-            parsed = self._parse_range(range_header, size)
-            if parsed == "unsatisfiable":
-                raise ApiError(
-                    416,
-                    "TSB_RANGE_NOT_SATISFIABLE",
-                    "请求范围无法满足",
-                    headers={"Content-Range": f"bytes */{size}"},
-                )
-            if parsed is not None:
-                start, end = parsed
-                partial = True
-        length = 0 if size == 0 else max(0, end - start + 1)
-        base_headers = {
-            "Accept-Ranges": "bytes",
-            "ETag": etag,
-            "Last-Modified": last_modified,
-            "Content-Type": "application/octet-stream",
-            "Content-Disposition": f"attachment; filename*=UTF-8''{_quote_filename(filename)}",
-            "Cache-Control": "no-store",
-            "Content-Length": str(length),
-        }
-        if partial:
-            base_headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        # 下载会话占用并发槽（HEAD / 列表探测不占）；超限拒绝，避免单分享打满出口带宽。
+        acquired = False
         if count_download:
-            self.record_download_start(int(share["id"]), int(task["id"]), size=0)
-        return DownloadPlan(
-            status=206 if partial else 200,
-            headers=base_headers,
-            path=file_path,
-            start=start,
-            end=end,
-            length=length,
-            share_id=int(share["id"]),
-            token=token,
-            download_limit=self.effective_download_limit(share),
-        )
+            if not self.try_acquire(share):
+                raise ApiError(
+                    429,
+                    "TSB_SHARE_CONCURRENCY_LIMIT",
+                    "该分享下载并发已满，请稍后再试",
+                )
+            acquired = True
+        try:
+            file_path = self.resolve_download_path(task, raw_path)
+            stat = file_path.stat()
+            size = stat.st_size
+            etag = f'"{size:x}-{stat.st_mtime_ns:x}"'
+            last_modified = email.utils.formatdate(stat.st_mtime, usegmt=True)
+            filename = file_path.name
+
+            range_header = self._header(headers, "range")
+            if_range = self._header(headers, "if-range")
+            use_range = range_header is not None
+            if use_range and if_range is not None and if_range.strip() != etag and if_range.strip() != last_modified:
+                use_range = False
+            start, end, partial = 0, size - 1, False
+            if use_range and range_header is not None:
+                parsed = self._parse_range(range_header, size)
+                if parsed == "unsatisfiable":
+                    raise ApiError(
+                        416,
+                        "TSB_RANGE_NOT_SATISFIABLE",
+                        "请求范围无法满足",
+                        headers={"Content-Range": f"bytes */{size}"},
+                    )
+                if parsed is not None:
+                    start, end = parsed
+                    partial = True
+            length = 0 if size == 0 else max(0, end - start + 1)
+            base_headers = {
+                "Accept-Ranges": "bytes",
+                "ETag": etag,
+                "Last-Modified": last_modified,
+                "Content-Type": "application/octet-stream",
+                "Content-Disposition": f"attachment; filename*=UTF-8''{_quote_filename(filename)}",
+                "Cache-Control": "no-store",
+                "Content-Length": str(length),
+            }
+            if partial:
+                base_headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            if count_download:
+                self.record_download_start(int(share["id"]), int(task["id"]), size=0)
+            return DownloadPlan(
+                status=206 if partial else 200,
+                headers=base_headers,
+                path=file_path,
+                start=start,
+                end=end,
+                length=length,
+                share_id=int(share["id"]),
+                token=token,
+                download_limit=self.effective_download_limit(share),
+            )
+        except Exception:
+            if acquired:
+                self.release(token)
+            raise
 
     def _header(self, headers: Mapping[str, str], name: str) -> str | None:
         value = headers.get(name)

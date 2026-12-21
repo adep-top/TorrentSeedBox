@@ -215,6 +215,10 @@
             <span class="form-label">单分享下载限速（KiB/s，0 = 跟随全局）</span>
             <n-input-number v-model:value="shareForm.downloadKiB" :min="0" :show-button="false" />
           </div>
+          <div class="form-row">
+            <span class="form-label">同时下载人数上限（0 = 跟随全局/不限）</span>
+            <n-input-number v-model:value="shareForm.maxConcurrent" :min="0" :max="1000" :show-button="false" />
+          </div>
         </div>
         <div class="actions-row" style="margin-top: 16px">
           <n-button type="primary" :loading="sharing" @click="createShare">创建分享</n-button>
@@ -318,7 +322,7 @@ const shareShow = ref(false)
 const shareTarget = ref(null)
 const sharing = ref(false)
 const shareResult = ref(null)
-const shareForm = reactive({ expires: 0, maxDownloads: null, password: '', downloadKiB: 0 })
+const shareForm = reactive({ expires: 0, maxDownloads: null, password: '', downloadKiB: 0, maxConcurrent: 0 })
 
 const deleteShow = ref(false)
 const deleteTarget = ref(null)
@@ -457,6 +461,7 @@ function openShare(task) {
   shareForm.maxDownloads = null
   shareForm.password = ''
   shareForm.downloadKiB = 0
+  shareForm.maxConcurrent = 0
   shareResult.value = null
   shareShow.value = true
 }
@@ -477,6 +482,9 @@ async function createShare() {
     }
     if (shareForm.downloadKiB !== null && shareForm.downloadKiB !== undefined && Number(shareForm.downloadKiB) > 0) {
       body.download_limit = Math.round(Number(shareForm.downloadKiB) * 1024)
+    }
+    if (shareForm.maxConcurrent !== null && shareForm.maxConcurrent !== undefined && Number(shareForm.maxConcurrent) > 0) {
+      body.max_concurrent = Number(shareForm.maxConcurrent)
     }
     shareResult.value = await apiPost(`/api/tasks/${shareTarget.value.id}/share`, body)
     message.success('分享已创建')
