@@ -212,7 +212,7 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 
 | 命令 | 返回 | 真机结论 |
 | --- | --- | --- |
-| `AWAKE ON/OFF` | `AWAKE set_rc=0x… disabled=0/1` | ✅ **能生效**：`spsm` 命令 2 用 u8/u32/u64 入参都回 `0x0`；只有「查询」用的命令 3 回 `0xf601`（这版没有该查询命令），所以显示 `disabled=0` 是假象 |
+| `AWAKE ON/OFF` | `AWAKE set_rc=0x… disabled=0/1` | ❌ **实际无效**：`spsm` 命令 2 经核对 SwIPC 为 `Unknown2`（返回 u32），不是关闭自动休眠接口；返回 `0x0` 只是空操作。2026-12-22 真机复核：`awake.flag` 存在且日志打印“已关闭自动休眠”，Switch 息屏后仍休眠断网 |
 | `TREE <path> [depth]` | 每目录一行 `D <path> files=n dirs=m` + `TREE END lines=n` | ✅ 靠它定位到相册真实位置（见 `docs/15`） |
 | `RUN <tid>` | `RUN tid=… rc=0x… pid=… via=sd\|nand` | ❌ 后台启动应用被系统拦（见下 `RUN2` 扫描） |
 | `RUN2 <tid>` | `RUN2 st=<存储> fl=<标志> rc=…` 逐个试 | ❌ 18 组全失败 |
@@ -233,13 +233,11 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 - **强杀遗留现象**：`pglTerminateProcess` 为直接终止进程，Switch 按「软件异常关闭」弹「由于发生错误，软件已关闭」错误框（感叹号 + OK），点 OK 后先闪游戏画面再回桌面；属强制退出，非干净退出。
 - 旧 README 记的 `KILL [tid]` 未实装，由本探针承接其意图。
 
-**开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠，
-日志实证 `boot: 已关闭自动休眠`，连续三次开机都成功——这条已经生效，远程重启后不会再因为锁屏睡眠掉网。
+**开机自愈（已证伪）**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后仍会调 `spsm` 并打印
+`boot: 已关闭自动休眠`，但 2026-12-22 真机复核发现该命令只是 `Unknown2` 空操作，**不能阻止系统自动休眠**；
+Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需要保持设备解锁或在后续版本另找系统级保活方案。
 
-**命令与 flag 解耦（已知边界）**：运行期 `AWAKE ON/OFF` 只调 `spsm` 改当前会话的休眠策略，**不写也不删**
-`awake.flag`；重启后是否自动关休眠以卡上 flag 是否存在为准。即运行期 `AWAKE OFF` 不会清 flag，重启后自愈
-仍会关休眠；要持久恢复休眠需手动移除 flag。运行期设置与持久化开关尚未同步，属后续可选改进（改动需部署 nsp
-+ 重启复测 + 静置观测闭环）。
+**命令与 flag 现状**：运行期 `AWAKE ON/OFF` 与 `awake.flag` 都只走 `spsm` cmd 2，而该命令并非自动休眠开关，因此两者都**没有实际保活效果**；`awake.flag` 仅作为历史兼容文件保留，后续若找到真正的系统级保活接口再重做（改动需部署 nsp + 重启复测 + 静置锁屏观测闭环）。
 
 ### `RUN2` 扫描结果：后台启动应用这条路走不通
 
@@ -270,3 +268,11 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 - v31→v34 修复：adep 网关代理的下载响应为 `Transfer-Encoding: chunked`、没有 `Content-Length`，`dlCurlWriteCb` 现按需 `fsFileSetSize` 扩展文件（1 MiB 起步、倍增、单次上限 +64 MiB）后再以 ≤32 KiB 分块写入，失败时回缩到实际写入值，解决 `fsFileWrite 0x00307202 @0` 与 `ERR push dl http 200 rc=23`；Range 返回 416（本地 `push.nsp` 已完整）或 200 时自动从偏移 0 重下，失败/中断也回缩以保持续传偏移准确。
 - v34 真机验收：331,480 B 的 2048 NSP 执行 `PUSH` 返回 `install rc=0 id=0x01179E9B38A60000`，`APP NAME` 返回 `2048 (nx.js)`；`/switch/agent/awake.flag` 补建后重启保留，已执行 `AWAKE ON`。
 - 线程：新增 `taskThread`（独立静态栈 `g_stack_tasks`，与心跳线程各用独立 curl 句柄，安装阻塞心跳）。
+
+
+## v35：心跳电量/充电上报与失败快速重试（2026-12-22 真机验证）
+
+- `sendHeartbeat` 调 `psmGetBatteryChargePercentage` / `psmIsBatteryChargingEnabled`，payload 新增 `battery`（0-100 或 null）与 `charging`（bool/null），`firmware=v35`；`PING`/User-Agent 同步升到 v35。
+- 心跳 CURL 超时收紧为 8 s / 连接 5 s；`pollThread` 发送失败后 3 s 重试（成功维持 `poll_interval_s` 默认 15 s），避免单次抖动叠加周期越过平台 45 s 离线 TTL。
+- 真机部署（`tools/switch_ctl.py deploy`，517,501 B，sha1 `bb493e7eae8b8b5b2f60c78628c5a16dbed7b679`）重启后返回 `PONG v35`；平台设备接口显示 `firmware=v35`、`battery=100`、`charging=true`、`status=online`；远程 `power_info` 任务 #21 回传 done。
+- 仍未解决：`awake.flag`/`AWAKE ON` 不能阻止息屏休眠断网（原因见 v27 段落更正）；长期保活方案待定。

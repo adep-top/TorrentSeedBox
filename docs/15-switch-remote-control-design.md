@@ -97,6 +97,8 @@
 
 协议约定沿用 v21：一行命令 + 明细走后续行，job 内串行；`PING` 永远可打断查询状态。
 
+- **v35 协议补充（2026-12-22）**：`POST /api/devices/me/heartbeat` 的 payload 新增 `battery`（0-100 或 null）与 `charging`（bool 或 null），由 `psm` 读取；`firmware=v35`；`PING` 返回 `PONG v35 ...`。心跳请求 `CURLOPT_TIMEOUT=8s`、`CONNECTTIMEOUT=5s`，失败后 3 s 快速重试（成功仍按 `remote.conf` 的 `poll_interval_s`）。`spsm` 命令 2 经核对 SwIPC 为 `Unknown2`，不是开关自动休眠的接口，`AWAKE ON/OFF` 与 `awake.flag` 不产生实际保活效果，锁屏休眠仍会断网。
+
 ## 4. 控制台（Web）信息架构
 
 ```
@@ -297,7 +299,7 @@ Web 侧对应 `/api/launch`：
 | --- | --- | --- |
 | 装机/卸载/传文件/删改 SD/NAND | ✅ | sysmodule，已验 |
 | 重启设备、看电量与剩余空间 | ✅ | sysmodule，已验 |
-| 重启后不睡眠掉网 | ✅ | `awake.flag` 开机自愈，日志实证 |
+| 重启后不睡眠掉网 | ❌ | 系统锁屏休眠后 Wi-Fi 断开；`spsm` 命令 2 并非关自动休眠接口，`awake.flag` 实际无效（2026-12-22 真机复核） |
 | 锁屏 → 桌面那一下 | ❌ 要人按 3 下 A | 那是系统选择用户界面，在 sysmodule 之前 |
 | 启动某个游戏 | ✅（条件：bridge 在前台） | `appletRequestLaunchApplication` |
 | 游戏运行中由 Web 切下一个游戏/截图/录屏 | ❌ | applet 与 application 互斥，游戏一起来 bridge 就被系统关掉；系统截图接口只给 qlaunch |
@@ -653,7 +655,7 @@ tsb-switch-<device_id>/
 SD:/atmosphere/contents/010000000000bda2/exefs.nsp
 SD:/atmosphere/contents/010000000000bda2/flags/boot2.flag   （空文件）
 SD:/switch/agent/remote.conf
-SD:/switch/agent/awake.flag                                   （空文件，保活）
+SD:/switch/agent/awake.flag                                   （历史兼容文件；当前 v35 仍无法阻止自动休眠，不保证保活）
 SD:/switch/tseed-bridge.nro                                   （可选）
 ```
 
@@ -790,3 +792,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **2026-12-22 真机验证补记**：v30 解析修复（按 `"id"` 扫描，`6a01fa1`，`sha256=4087b636…`）经 r47 镜像部署并内置；Switch 因 FTP 5000 不可达改由 `switch_ctl.py deploy` 走 8099 写入 exefs 并重启，`PONG v30`、`hbcode=200`；真机 `power_info`（电量 76、充电中、SD 总量/剩余）、`app_list`（12000 字符）、`album_list`（重试后返回相册年份目录）、`fs_list /switch`（829 字符）均 done；`screenshot` 返回 `SHOT applet_rc=0x00001159 capssu_rc=0x00000001`，受系统 applet/capssu 权限限制未真正落盘。adep 网关生产探针已从 401 变为 TSB 404 `TSB_DOWNLOAD_TICKET_NOT_FOUND`。`/games` 推送 2048（2.4 MB）已建 `device_download_jobs#1`，下载中断待 Switch 重连后验收自动 install/PUSH；另 `/switch/agent/awake.flag` 当前缺失，需上线后补建。
 - **后续**：相册缩略图/预览下载、SD 卡文件上传/下载与更友好的文件管理 UI、应用名称解析与一键卸载、电量/充电上报、TLS 证书校验开启；截图任务失败语义明确化与系统级截屏替代方案；Switch 端 `awake.flag` 补建与断网/休眠排查。
 - **2026-12-22 v34 PUSH 闭环补充**：adep 网关代理响应为 chunked、无 `Content-Length`，原 `fsFileWrite @0` 返回 `0x00307202` 导致 `rc=23`；v34 `curlDownload` 写回调按需 `fsFileSetSize` 动态增长（1 MiB 起倍增、单次 +64 MiB 上限，失败/中断回缩），支持 ≤32 KiB 分块写，并在 Range 返回 416/200 时回到偏移 0 重试。v34 真机（任务 #10 与磁力自动任务 #12）均成功：`PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`（2048 nx.js），`APP NAME` 校验通过；`awake.flag` 已补建并在重启后保留。`switch_ctl.py deploy` 改为暂存+改名校验+保留旧版回滚，规避覆盖运行中 `exefs.nsp` 的 `0xd401`。生产平台 r48（`BUILD_COMMIT=773e52d`，Hub build `ff6cb6a7-…`，imageId `sha256:cd020d99…`）已构建并部署 release rev 108 成功，`/healthz` 返回 r48，平台 `device-assets` 为 v34；Switch 真机 `PING` 显示 `v34 hbcode=200 busy=0`。
+
+- **2026-12-22 v35 心跳电量与掉线澄清**：真机解锁后部署 v35（517,501 B，sha1 `bb493e7e…`），`switch_ctl.py deploy` 经 8099 上传并重启成功；`PONG v35 ... hb=2/5 hbcode=200`，平台 `GET /api/devices` 立即显示 `firmware=v35`、`battery=100`、`charging=true`、`status=online`；远程 `power_info` 任务 #21 执行回传 done。排查确认前序离线原因是 Switch 息屏进入休眠后 Wi-Fi 断开（平台日志 03:17:52–03:21:33 等约 4 分钟无心跳、本地 8099/ping 不可达，而设备解锁后恢复）；`awake.flag` 虽存在但 `spsm` cmd 2 非关休眠接口，因此不能靠它阻止锁屏掉线，需保持设备解锁或后续另寻系统级保活方案。

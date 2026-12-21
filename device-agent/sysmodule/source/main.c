@@ -557,7 +557,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -744,7 +744,7 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v34 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
+            "PONG v35 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
@@ -1066,6 +1066,20 @@ static size_t hbWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return n;
 }
 
+static void getPowerBrief(int* out_battery, int* out_charging) {
+    *out_battery = -1;
+    *out_charging = -1;
+    if (R_SUCCEEDED(psmInitialize())) {
+        u32 pct = 0xFFFFFFFFu;
+        bool charging_enabled = false;
+        psmGetBatteryChargePercentage(&pct);
+        psmIsBatteryChargingEnabled(&charging_enabled);
+        psmExit();
+        if (pct <= 100) *out_battery = (int)pct;
+        *out_charging = charging_enabled ? 1 : 0;
+    }
+}
+
 static bool sendHeartbeat(CURL* curl) {
     u64 pid = 0, tid = 0;
     if (R_SUCCEEDED(pmdmntInitialize())) {
@@ -1085,23 +1099,31 @@ static bool sendHeartbeat(CURL* curl) {
         }
     }
     u64 up_s = (armGetSystemTick() - g_t0) / 19200000ULL;
+    int battery = -1, charging = -1;
+    getPowerBrief(&battery, &charging);
+    char power_part[64];
+    if (battery >= 0) {
+        snprintf(power_part, sizeof(power_part), "\"battery\":%d,\"charging\":%d,", battery, charging < 0 ? 0 : charging);
+    } else {
+        snprintf(power_part, sizeof(power_part), "\"battery\":null,\"charging\":null,");
+    }
     char body[512];
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v34\","
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v35\",%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s);
+            (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v34\",\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)sd_free, (unsigned long long)up_s);
+            "\"firmware\":\"v35\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v34\",\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)sd_free, (unsigned long long)up_s);
+            "\"firmware\":\"v35\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     }
     char url[256];
     snprintf(url, sizeof(url), "%s/api/devices/me/heartbeat", g_platform_url);
@@ -1118,13 +1140,13 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, hbWriteCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1161,7 +1183,8 @@ static void pollThread(void* arg) {
                   g_hb_code == 200 ? "posted" : "?", (unsigned)g_hb_code);
             flushQ();
         }
-        svcSleepThread((u64)g_poll_interval * 1000000000ULL);
+        /* 失败后 3 秒快速重试，避免一次网络抖动叠加 15 秒周期后越过 45 秒离线判定 */
+        svcSleepThread(ok ? (u64)g_poll_interval * 1000000000ULL : 3000000000ULL);
     }
 }
 
@@ -1338,7 +1361,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1370,7 +1393,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v35");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1487,7 +1510,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v34 boot ====");
+    logf_("==== tseed-sys v35 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
