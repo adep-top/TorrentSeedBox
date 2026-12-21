@@ -29,7 +29,7 @@ docker build \
 | `volumes` | `torrentseedbox-data -> /var/lib/torrentseedbox` | 持久化数据根（SQLite、下载与做种数据、fastresume、导出目录） |
 | `resources` | `cpu: 1`, `memoryMb: 1024` | 同步目录后常驻内存约 40–130 MiB，按目录规模调整 |
 | `healthcheck` | `httpGet: /healthz`, `intervalSec: 5` | 存活检查，无需鉴权 |
-| `env` | `TSB_AUTH_MODE=gateway`、`TSB_PUBLIC_BASE_URL=https://<你的盒子域名>` | 外部地址用于分享链接与目录发布 |
+| `env` | `TSB_AUTH_MODE=gateway`、`TSB_PUBLIC_BASE_URL=https://<你的盒子域名>`；可选 `TSB_ADMIN_EMAILS=<逗号分隔管理员邮箱>` | 外部地址用于分享链接与目录发布；白名单外的已登录账号只读（默认仅 `adep@foxmail.com` 可写） |
 | `secretRefs` | `["ADEP_GATEWAY_SECRET"]` | 由 adep Agent 注入网关共享密钥；**不要把密钥写进 `env`** |
 | `placement` | 如 `labels: ["arch=amd64"]` | 按节点架构调度 |
 
