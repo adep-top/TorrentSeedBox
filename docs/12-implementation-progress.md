@@ -465,3 +465,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **分享密码尝试限速（A2）**：`app/shares.py` 新增内存计数 `_pwd_attempts`（token → 窗口内失败时间戳），常量 `_PASSWORD_MAX_ATTEMPTS=5`、`_PASSWORD_LOCK_WINDOW_SEC=600`；`pwd_is_locked/pwd_record_failure/pwd_reset`。`app/main.py` verify 路由：锁定时 JSON 429 `TSB_SHARE_PASSWORD_LOCKED`、HTML 429 锁定提示页；失败记录计数，成功验证清零。`web/share.py` 表单渲染加 `locked` 文案分支。计数为内存态，服务重启复位。
 - **测试**：`test_tasks.py` 新增 3 例（批量成功/跳过/重复/越界）；`test_shares.py` 新增 2 例（达阈值 429 双分支、成功清零后不锁定）；全量 **139 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
 - **部署/生产验证**：**当前环境未上线**。本机无 adep CLI、平台仓（`packages/cli`）不在本机，Hub 管理 API 的会话认证链路（`encodedToken`/authType）未在本机复现，无法可靠打包源码 tar → Hub build → deploy；盲猜认证头打生产 API 已停止。生产当前版本（2026-12-21 抽查 `/healthz`）：`build.ref=r33`、`commit=6a83a28`，即本批 A1/A2 之前的版本。待在具备 adep CLI 的环境执行：打包 `service/` 源码 tar → `POST /api/v1/projects/torrentseedbox/builds`（新镜像 `adep/torrentseedbox:r34`）→ `adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r34 --wait` → 回填 `/healthz` ref/commit 与生产抽查（批量导入端点、429 锁定、前端批量入口）结果。
+
+### Web 端走查评审与修复（18 评审文档，2026-12-21）
+
+- **背景**：对管理端 / 访客目录做完整走查（主要功能、页面细节、交互、异常场景、响应式、视觉），分级问题与修复建议见 `docs/18-web-ui-review.md`。本环境浏览器截图通道不可用，证据为 AX 树 + DOM 几何/文案 + 网络/日志 + curl 实测；视觉像素项以样式推断为准。
+- **修复项**：
+  - **登录提交重入与错误反馈（R1/R2）**：`LoginView.vue` 增加提交中重入守卫，移除密码框 `@keyup.enter`（避免与表单原生 submit 双触发）；catch 兜底明确中文文案，失败时保留已填密码。
+  - **界面文案中文化（R3）**：5 处封面占位 `NO COVER` →「暂无封面」；`SettingsView` 13 个 `n-input-number` 补中文占位；`LibraryView` 新建/编辑弹窗空输入框补中文占位，消除 naive 默认英文 `Please Input`。
+  - **引擎异常脱敏（R4）**：`engine.py` 新增 `ENGINE_UNAVAILABLE_MSG` 对外友好文案；`LibtorrentEngine` 导入失败与 `UnavailableEngine` 抛出的错误不再拼接 Python 模块名/异常串，原始原因保留在 `__cause__` 与服务端日志；任务卡片错误行展示友好文案。
+  - **详情弹窗内部字段收敛（R5）**：`GamesView` 详情把 `topic_id`/`btih`/`语言字段`/`title_id` 等技术标识移入「技术信息（排障用）」折叠区，标签中文化（话题 ID / 磁力哈希（BTIH）/ 语言标签 / 标题 ID · 版本）。
+  - **任务标题过渡态与引擎文案（R6/R7）**：任务在排队/获取元数据/下载中且标题退化为 btih 哈希时显示「正在获取元数据…」；引擎状态值由「不可用」改为「未就绪」，状态与监听端口文案分组。
+- **测试**：`test_tasks.py` 更新引擎不可用断言（对外文案为友好常量、不含原始 reason）；全量 **139 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。本地复测：新任务落库错误为友好中文、封面/占位中文化、详情折叠区标签正确、窄视口无横向溢出。
+- **待复测**：R1 登录错误/空密码的可见提示与单次提交，需在具备真实键盘 + 截图能力的浏览器环境闭环复测；本地评审环境键盘输入与截图通道受限，未做像素级截图归档。
+- **部署/生产验证**：延续 A4 blocked——本机无 adep CLI / 平台仓 / Hub 认证链路，未盲打生产 API；生产仍 `r33/6a83a28`，待具备 CLI 的环境随下一批一起打包上线并回填抽查结果。
