@@ -120,11 +120,11 @@ shasum -a 256 -c SHA256SUMS.txt
   - borealis 头 `_external/borealis/` → `/app/works/_external/borealis`
 - **一条命令**：`bash device-agent/tools/build_in_docker.sh [bridge|sysmodule|agent|all]`
   - `bridge` → `tseed-bridge.nro`（纯 C，仅链 libnx）
-  - `sysmodule` → `tseed-sys.nsp`（C++，仅链 libnx；npdm/nso/nsp 由 libnx `switch_rules` 模式规则生成）
+  - `sysmodule` → `tseed-sys.nsp`（C++，仅链 libnx；nso/nsp 由 libnx `switch_rules` 模式规则生成，**npdm 预置复用基线 964B 文件** `tseed-sys.npdm`，不再由 npdmtool 按 json 重新生成——后者产物会被 atmosphere 静默拒绝）
   - `agent` → `tseed-agent.nro`（需上游 TSNX 树 + borealis 头 + portlibs）
 - **实测结果**：三目标在容器内均编译打包成功产出 nro/nsp；bridge nro 与随附 v2 真机产物同大小（221184 B），
-  sysmodule nsp 结构为 `main.npdm` + `main`。产物哈希与真机验证版不一致属预期（源码尚未回填对齐 v27/v2），
-  设备端产物仍需 Switch 真机验证后才纳入 Release。
+  sysmodule nsp 结构为 `main.npdm` + `main`。sysmodule 源码已回填 v27 并真机闭环（2026-12-21，见 §5）；
+  bridge 源码已对齐 v2、待真机链路复测。设备端产物纳入 Release 前仍需 Switch 真机复验。
 - **网络备注**：Docker Hub 直连被墙，sjtu/ustc 镜像 TLS 不通；可用源为华为云 SWR 同步镜像，
   第三方代理（1ms.run / dockerproxy）manifest 可达但大镜像层下载受限。
 
@@ -134,11 +134,10 @@ shasum -a 256 -c SHA256SUMS.txt
 
 | 资产 | 产物版本 | 说明 |
 | --- | --- | --- |
-| `tseed-sysmodule.nsp` | v26 | 对应 `sysmodule/source/main.c` 的 PING 版本串；含文件/应用管理/电源/NAND 相册读取等命令 |
-| `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准 |
+| `tseed-sysmodule.nsp` | v27 | 源码已回填 v27（AWAKE 保活、TREE 目录树、PING `fg=` 前台 TitleID、awake.flag 开机自愈）；2026-12-21 容器构建 + 真机闭环，产物 `v27-preset.nsp`（201400B，sha1 `7676e3399cdd2fd1ca02e9d2d6a69635bcad766e`），真机回 `PONG v27`、`fg=` 在位、TREE 可用 |
+| `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准；源码已对齐 v2，待真机链路复测 |
 
-> **已知分叉**：`docs/15` 与控制台文档记录的 v27（AWAKE 保活、TREE 目录树、前台 TitleID 核对）、
-> v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，
+> **已知分叉**：`docs/15` 与控制台文档记录的 v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，
 > 磁盘上对应产物为真机验证版。把这部分源码补齐并重新真机验证属单独任务，不在 CI/CD 改动范围内。
 > 发版前请以 `manifest.json` 的实际版本为准，勿按文档最新能力推断随附产物版本。
 
