@@ -548,7 +548,7 @@ function machineType(state) {
 
 function actionHint(action) {
   const hints = {
-    install: '让 Switch 从 NSP 直链下载并安装；https 链接由 sysmodule v30 的 libcurl 下载。',
+    install: '让 Switch 从 NSP 直链下载并安装；https 链接由 sysmodule v30+ 的 libcurl 下载。',
     note: '只记录一条备注，不会在设备上执行命令。',
     reboot: 'Switch 将立即重启（约 1 分钟后重新上线）。',
     shutdown: 'Switch 将进入关机状态，之后需要手动开机。',

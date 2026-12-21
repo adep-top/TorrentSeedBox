@@ -580,3 +580,30 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **设备端 v30**：`taskThread` 拉取任务 -> 本机 8099 执行 -> 回写；`curlDownload` 支持 HTTPS + Range 续传；`PING` 版本 v30 + `tq/rep/busy/last`；静态栈 + 并发 curl 句柄；容器构建 `tseed-sys.nsp` 517,105 B。
 - **验证**：`pytest` 全量通过（新增远程动作/确认/磁力流水线/公开票据 Range/回写联动用例）；`ruff` 通过；`bun run build` 成功；`readonly-audit.mjs` 通过。
 - **待办**：dist/manifest v30 同步与生产 r46 部署、真机 FTP 上传 v30 与端到端任务/远程控制实测（详见本轮交付记录）。
+
+### B7 修复部署与 v30 真机验证（2026-12-22）
+
+- **sysmodule v30 解析修复**：服务端任务 JSON 字段顺序为 `id ... params(object) ... command ...`，原解析从 `"command"` 往前找最近 `{` 会落入 `params` 子对象导致取不到 id；改为按 `"id"` 顺序扫描并限定 `command` 属于当前任务（`6a01fa1`）。重建 `tseed-sys.nsp` 517,021 B，`sha256=4087b6360db923fd687263364fa232fc3f12c15490cfe6f8ab5e25a1ff08b7d8`，同步 `device-agent/dist/` 与生产 r47 镜像内 `device-assets/`。
+- **平台 r47 / rev 106**：镜像 `adep/torrentseedbox:r47`（`sha256:6c8d223459902f26db28d776a16264367e77e6f134df7c0f3bb72d1f44b9d015`）部署成功；`https://box.adep.top/healthz` 返回 `build.ref=r47, commit=6a01fa1`；浏览器 `/devices` 页面 `/api/device-assets` 返回 v30 修复版 `sha256=4087b636…`（首次刷新前页面缓存曾显示旧 SHA，硬刷新后一致）。
+- **adep 网关**：下载票据放行改动已合入 main 并推 Gitea；2026-12-22 01:58 生产探针 `GET https://box.adep.top/api/device-downloads/aaaa…（32 位）` 已从 401 `BOX_UNAUTHORIZED` 变为 TSB 的 404 `TSB_DOWNLOAD_TICKET_NOT_FOUND`，说明 Hub 网关已匿名放行票据路径并转发到 TSB Service。
+- **真机 v30 上传/重启**：Switch 的 FTP 5000 端口当时拒绝连接，改用 `tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp` 经 8099 暂存、sha1 校验、CPY 到 `atmosphere/contents/010000000000bda2/exefs.nsp` 并触发重启；回来后 `PING` 返回 `PONG v30`，随后 `hbcode=200`、`tq=…`、`busy=0` 正常。
+- **真机远程动作验收（8 个安全动作）**：
+  - `power_info` → `PWR psm=0x00000000 … battery=76 raw=75.52 charger=2 chg_en=1 sd_total=996512038912 sd_free=35883057152 ip=10.0.99.229`，任务 done。
+  - `app_list` → 12000 字符（设备端响应缓冲 16 KB、平台 `_MAX_RESULT_MSG=12000`），含 SD 应用 TitleID/版本/类型，任务 done。
+  - `album_list`（默认 `/emuMMC/SD00/Nintendo/Album`）首次因瞬时 `ERR open 0x0000d401` 失败，重试后 done，返回 `2021/2022/2023/2000/2024/2026` 目录；证实该机相册位于文件版 emuMMC 路径。
+  - `fs_list /switch` → done，返回 829 字符目录清单（含 `/switch/agent` 等）。
+  - `screenshot` → 返回 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；sysmodule 上下文无前台 applet/capssu 权限，实际未落相册（页面操作说明已注明受系统权限限制，后续可改为显式 failed 或走系统截屏方案）。
+  - `power_info`、`app_list`、`album_list`、`fs_list`、`screenshot` 在任务记录与“查看结果”弹窗中均可查看完整回传。
+- **磁力链→下载→推送排队**：在 `/games` 搜索「2048（nxjs…）」→「推送 Switch」→「开始下载并推送」创建 `device_download_jobs#1`（torrent_task#39，2.4 MB）；平台下载下载中（02:03 时约 42%），此时 Switch 再次离线（最后一次 8099 可达约 01:57，WiFi/休眠导致），install 任务尚未下发，待 Switch 重新上线后继续验收自动安装与票据下载。另检查 `/switch/agent` 未发现 `awake.flag`，下次上线需补建以防休眠。
+- **未闭环**：Switch 网络不稳定/休眠导致磁力下载完成后的自动 install→PUSH→ticket Range 下载真机链路尚未完成；SD 文件/相册的下载、上传、缩略图预览 UI 仍属后续优化。
+
+### B7 磁力 PUSH 修复与 v34 真机闭环（2026-12-22）
+
+- **根因**：adep 网关到 TSB 的 `/api/device-downloads/{ticket}` 响应经代理为 `Transfer-Encoding: chunked`，没有 `Content-Length`；`curlDownload` 初始文件大小 0，`dlCurlWriteCb` 直接 `fsFileWrite` 返回 `0x00307202 @0`，任务报 `ERR push dl http 200 rc=23`。另本地遗留等长 `push.nsp` 时 Range 返回 416，旧逻辑未从 0 重下。
+- **设备端（sysmodule v34）**：`CurlDlCtx` 增加 `alloc`，写回调按需 `fsFileSetSize` 增长（1 MiB 起倍增、单次上限 +64 MiB）后再分块（≤32 KiB）写入，失败/中断回缩到实际写入大小以保持续传偏移准确；`curlDownload` 在 `base>0` 且响应 416/200 时回到偏移 0 重试；`PING`/心跳版本串升为 `v34`。容器构建 `tseed-sys.nsp` 517,249 B，`sha256=e9354a78e8582979c68b152fd61bcfcebb6ebc28a2d691f86eb0ca857611e5d5`，`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 同步 v34。
+- **部署工具**：`tools/switch_ctl.py deploy` 改为先传暂存并校验，`CPY` 到 `exefs.nsp.new`（避开覆盖已存在 `exefs.nsp` 的 `0xd401`），再把旧版 `MV` 为 `exefs.old.nsp`、新版 `MV` 为 `exefs.nsp` 并校验后重启；CPY/MV/校验带重试，旧版保留可回滚。已通过该脚本部署 v31→v32→v33→v34；补建 `/switch/agent/awake.flag`（2 B）并执行 `AWAKE ON` 关闭自动休眠。
+- **真机验收**：
+  - v33（任务 #10）`PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`，`APP NAME` 确认 `2048 (nx.js)`；`/switch/agent/push.nsp` 331,480 B，`awake.flag` 重启后仍在。
+  - 复测磁力全链路时旧文件完整触发 416 失败（job #2 / task #11 `ERR push dl http 416 rc=0`）；升级 v34 后 job #3（torrent_task#39，2048 2.4 MB）自动下发 task #12 并 `done`，结果同 `PUSH dl=331480 331480 install rc=0 ...`，页面任务/下载任务闭环。
+  - 模拟/真机页面文案同步为「sysmodule v30+ 的 libcurl 下载」，devices 页展示 v34 固件。
+- **验证命令**：`pytest` 189 项全通过、`ruff check app` 通过、`device-agent` 容器构建成功、`bun run build` 成功；`tools/package_service_tar.py` 打包 r48 构建上下文 1,781,760 B（68 文件 + 5 个 device-assets）。

@@ -260,11 +260,13 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 **atmosphere 根本不拉起进程**：不开端口、不写日志、也不产生 crash report——最难查的那种「静默不启动」。
 判据是 964 B 那份 npdm 里进程名是 `tseed-hF`，1,096 B 那份是 `tseed-sys`。
 
-## 平台远程接入与任务执行（v30，2026-12-22）
+## 平台远程接入与任务执行（v30–v34，2026-12-22）
 
 - 启动 5 s 后加载 `sdmc:/switch/agent/remote.conf`；`pollThread` 每 `poll_interval_s` 出站 `POST /api/devices/me/heartbeat`，上报 `idle` / `in_game`（pmdmnt 前台 TitleID）/ `installing`（任务执行中）、`storage_free`、`uptime_s`、`firmware=v30`、`capabilities=["install","remote"]`。
 - `taskThread` 启动 8 s 后每 4 s 出站 `GET /api/devices/me/tasks`，取 `id` 与 `command`，连接本机 `127.0.0.1:8099` 执行并把回传（最多 16 KB）`POST /api/devices/me/tasks/{id}/report`（`done`/`failed`）。回写失败保留待回写状态重试，不重复执行设备动作；`REBOOT` / `PWR OFF` 应答后等待 1.2 s，留给任务线程完成回写。
 - 支持的全部平台动作经同一 8099 命令通道：`PUSH`、`REBOOT`、`PWR`、`PWR OFF`、`APP LIST`、`APP DEL`、`LS`、`TREE`、`DEL`、`MKDIR`、`MV`、`SHOT`。
 - `PUSH https://...` 走 `curlDownload`（libcurl + mbedtls）：支持 Range 续传，服务端返回 200 时自动从 0 重写；`g_dl_done/g_dl_total` 供 `PING` 的 `dl=` 与页面进度读取。PoC 仍关闭 TLS 证书校验。
-- `PING` 返回 `PONG v30 ... hb=ok/err hbcode= tq=polls/ok rep= busy= last=<recent command>`。
+- `PING` 返回 `PONG v34 ... hb=ok/err hbcode= tq=polls/ok rep= busy= last=<recent command>`（`firmware` 心跳字段同为 `v34`）。
+- v31→v34 修复：adep 网关代理的下载响应为 `Transfer-Encoding: chunked`、没有 `Content-Length`，`dlCurlWriteCb` 现按需 `fsFileSetSize` 扩展文件（1 MiB 起步、倍增、单次上限 +64 MiB）后再以 ≤32 KiB 分块写入，失败时回缩到实际写入值，解决 `fsFileWrite 0x00307202 @0` 与 `ERR push dl http 200 rc=23`；Range 返回 416（本地 `push.nsp` 已完整）或 200 时自动从偏移 0 重下，失败/中断也回缩以保持续传偏移准确。
+- v34 真机验收：331,480 B 的 2048 NSP 执行 `PUSH` 返回 `install rc=0 id=0x01179E9B38A60000`，`APP NAME` 返回 `2048 (nx.js)`；`/switch/agent/awake.flag` 补建后重启保留，已执行 `AWAKE ON`。
 - 线程：新增 `taskThread`（独立静态栈 `g_stack_tasks`，与心跳线程各用独立 curl 句柄，安装阻塞心跳）。

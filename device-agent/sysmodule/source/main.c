@@ -58,7 +58,7 @@ static int g_udperr = 0;
 static volatile u64 g_dl_done = 0, g_dl_total = 0; static volatile int g_dl_state = 0;
 /* 平台远程接入（remote.conf 出站心跳） */
 static volatile u32 g_hb_ok = 0, g_hb_err = 0, g_hb_code = 0;
-/* v30：平台任务拉取/执行/回写 */
+/* v34：平台任务拉取/执行/回写 */
 static volatile u32 g_task_polls = 0, g_task_ok = 0, g_task_err = 0, g_task_rep = 0;
 static volatile int g_task_busy = 0;
 static char g_task_last[64] = "-";
@@ -425,7 +425,7 @@ static bool httpDownload(const char* url, const char* path, s64 off, char* msg, 
     return false;
 }
 
-/* ---------------- v30：libcurl 下载（支持 HTTPS，PUSH 走平台票据链接时用） ---------------- */
+/* ---------------- v34：libcurl 下载（支持 HTTPS，PUSH 走平台票据链接时用） ---------------- */
 
 typedef struct {
     FsFile f;
@@ -434,19 +434,42 @@ typedef struct {
     long long clen;
     long long total;
     long long written;
+    long long alloc;
 } CurlDlCtx;
 
 static size_t dlCurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     CurlDlCtx* d = (CurlDlCtx*)userdata;
     size_t n = size * nmemb;
     if (n == 0) return 0;
-    Result rc = fsFileWrite(&d->f, d->base + (s64)d->written, ptr, n, 0);
-    if (R_FAILED(rc)) {
-        logf_("cdl: write fail 0x%08x @%lld", (unsigned)rc, (long long)(d->base + d->written));
-        flushQ();
-        return 0;
+    /* 代理可能用 chunked 编码、没有 Content-Length：写入前按需扩展文件大小，块内增长。 */
+    long long need = d->base + d->written + (long long)n;
+    if (need > d->alloc) {
+        long long grow = d->alloc > 0 ? d->alloc * 2 : 1024 * 1024;
+        long long cap = d->alloc > 0 ? d->alloc + 64LL * 1024 * 1024 : 1024 * 1024;
+        if (grow > cap) grow = cap;
+        if (grow < need) grow = need;
+        Result rc = fsFileSetSize(&d->f, (s64)grow);
+        if (R_FAILED(rc)) {
+            logf_("cdl: setsize fail 0x%08x need=%lld", (unsigned)rc, need);
+            flushQ();
+            return 0;
+        }
+        d->alloc = grow;
     }
-    d->written += (long long)n;
+    size_t done = 0;
+    while (done < n) {
+        size_t chunk = (n - done) > 32768 ? 32768 : (n - done);
+        Result rc = fsFileWrite(&d->f, d->base + (s64)d->written, ptr + done, chunk, 0);
+        if (R_FAILED(rc)) {
+            logf_("cdl: write fail 0x%08x @%lld chunk=%u n=%u", (unsigned)rc,
+                  (long long)(d->base + d->written), (unsigned)chunk, (unsigned)n);
+            fsFileSetSize(&d->f, (s64)(d->base + d->written));
+            flushQ();
+            return 0;
+        }
+        d->written += (long long)chunk;
+        done += chunk;
+    }
     g_dl_done = (u64)(d->base + d->written);
     int pct = d->total > 0 ? (int)((d->base + d->written) * 100 / d->total) : 0;
     if (pct >= 100 && d->total > 0) pct = 99;
@@ -478,12 +501,24 @@ static size_t dlCurlHeaderCb(char* buffer, size_t size, size_t nitems, void* use
         d->clen = atoll(line + 15);
         if (d->total <= 0) d->total = d->base + (d->clen > 0 ? d->clen : 0);
         g_dl_total = (u64)(d->total > 0 ? d->total : 0);
+        if (d->total > 0) {
+            Result sr = fsFileSetSize(&d->f, (s64)d->total);
+            if (R_SUCCEEDED(sr)) d->alloc = d->total;
+            logf_("cdl: clen=%lld total=%lld setsize rc=0x%08x", d->clen, d->total, (unsigned)sr);
+            flushQ();
+        }
     } else if (!strncasecmp(line, "Content-Range:", 14)) {
         const char* sl = strchr(line, '/');
         if (sl) {
             long long tot = atoll(sl + 1);
             if (tot > 0) d->total = tot;
             g_dl_total = (u64)(tot > 0 ? tot : 0);
+            if (d->total > 0) {
+                Result sr = fsFileSetSize(&d->f, (s64)d->total);
+                if (R_SUCCEEDED(sr)) d->alloc = d->total;
+                logf_("cdl: crange total=%lld setsize rc=0x%08x", d->total, (unsigned)sr);
+                flushQ();
+            }
         }
     }
     return size * nitems;
@@ -503,7 +538,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         if (R_FAILED(rc_open)) { snprintf(msg, msgl, "open 0x%08x", (unsigned)rc_open); break; }
         CurlDlCtx ctx;
         memset(&ctx, 0, sizeof(ctx));
-        ctx.f = f; ctx.base = base; ctx.status = 0; ctx.clen = -1; ctx.total = base > 0 ? base : -1; ctx.written = 0;
+        ctx.f = f; ctx.base = base; ctx.status = 0; ctx.clen = -1; ctx.total = base > 0 ? base : -1; ctx.written = 0; ctx.alloc = base;
         g_dl_done = (u64)(base > 0 ? base : 0);
         g_dl_total = (u64)(base > 0 ? base : 0);
         g_dl_state = 1;
@@ -522,14 +557,14 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         u64 written_now = (u64)(ctx.base + ctx.written);
-        if (base > 0 && attempt == 0 && (crc == CURLE_RANGE_ERROR || (crc == CURLE_OK && code == 200))) {
+        if (base > 0 && attempt == 0 && (crc == CURLE_RANGE_ERROR || code == 416 || (crc == CURLE_OK && code == 200))) {
             /* Range 不被支持或服务端返回 200：从 0 重来 */
             fsFileClose(&f);
             logf_("cdl: range retry base=%ld code=%ld crc=%d", (long)base, code, (int)crc); flushQ();
@@ -538,6 +573,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         if (crc != CURLE_OK || (code != 200 && code != 206)) {
             snprintf(msg, msgl, "http %ld rc=%d", code, (int)crc);
             g_dl_state = 3;
+            fsFileSetSize(&f, (s64)(ctx.base + ctx.written));
             fsFileClose(&f);
             logf_("cdl: fail %s", msg); flushQ();
             break;
@@ -547,6 +583,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         if (expect >= 0 && got != expect) {
             snprintf(msg, msgl, "short %lld/%lld", got, expect);
             g_dl_state = 3;
+            fsFileSetSize(&f, (s64)(ctx.base + ctx.written));
             fsFileClose(&f);
             logf_("cdl: %s", msg); flushQ();
             break;
@@ -707,7 +744,7 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v30 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
+            "PONG v34 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
@@ -1052,18 +1089,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v30\","
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v34\","
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v30\",\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v34\",\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v30\",\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v34\",\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s);
     }
     char url[256];
@@ -1087,7 +1124,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1128,7 +1165,7 @@ static void pollThread(void* arg) {
     }
 }
 
-/* ---------------- v30：平台任务拉取 -> 本机 8099 执行 -> 回写结果 ---------------- */
+/* ---------------- v34：平台任务拉取 -> 本机 8099 执行 -> 回写结果 ---------------- */
 
 static void jsonEscape(const char* in, char* out, size_t outsz) {
     size_t j = 0;
@@ -1301,7 +1338,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1333,7 +1370,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v30");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v34");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1450,7 +1487,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v30 boot ====");
+    logf_("==== tseed-sys v34 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

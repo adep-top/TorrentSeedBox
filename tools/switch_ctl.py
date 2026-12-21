@@ -143,12 +143,69 @@ def deploy(local, restart=True):
         return False
     print("暂存校验 OK")
 
-    print("安装 :", retry(lambda: raw("CPY %s %s/exefs.nsp" % (stage, CONTENT_DIR), 180)).decode(errors="replace").strip())
-    back, hdr = retry(lambda: get(CONTENT_DIR + "/exefs.nsp", 120))
-    if not back or hashlib.sha1(back).hexdigest() != want:
+    # 直接向已存在的 exefs.nsp 写入会返回 0xd401；先写新文件再原子改名，旧版留作回滚。
+    tmp = CONTENT_DIR + "/exefs.nsp.new"
+    old = CONTENT_DIR + "/exefs.old.nsp"
+    dst = CONTENT_DIR + "/exefs.nsp"
+    def _copy_tmp():
+        try:
+            raw("DEL " + tmp, 20)
+        except OSError:
+            pass
+        out = raw("CPY %s %s" % (stage, tmp), 180).decode(errors="replace").strip()
+        if out.startswith("ERR"):
+            raise OSError(out)
+        return out
+    print("安装 :", retry(_copy_tmp, n=5, delay=2))
+    def _get_file(path):
+        data, hdr = get(path, 120)
+        if data is None:
+            raise OSError(hdr.decode(errors="replace"))
+        return data
+    try:
+        back = retry(lambda: _get_file(tmp), n=5, delay=2)
+    except OSError as exc:
+        print("安装校验读取失败，未重启：%s" % exc)
+        return False
+    if hashlib.sha1(back).hexdigest() != want:
         print("安装校验失败，未重启（旧版仍在运行）")
         return False
     print("安装校验 OK")
+
+    def _del_old():
+        out = raw("DEL " + old, 20).decode(errors="replace").strip()
+        if out.startswith("DEL rc=0x00000000") or "rc=0x00000202" in out:
+            return out
+        raise OSError(out)
+    try:
+        retry(_del_old, n=8, delay=2)
+    except OSError as exc:
+        print("清理旧备份失败，继续：%s" % exc)
+    def _mv_old():
+        out = raw("MV %s %s" % (dst, old), 30).decode(errors="replace").strip()
+        if not out.startswith("MV rc=0x00000000"):
+            raise OSError(out)
+        return out
+    print("备份旧版 :", retry(_mv_old, n=8, delay=2))
+    def _mv_new():
+        out = raw("MV %s %s" % (tmp, dst), 30).decode(errors="replace").strip()
+        if not out.startswith("MV rc=0x00000000"):
+            raise OSError(out)
+        return out
+    print("切换新版 :", retry(_mv_new, n=5, delay=2))
+    try:
+        back = retry(lambda: _get_file(dst), n=5, delay=2)
+    except OSError as exc:
+        print("切换校验读取失败，尝试恢复旧版：%s" % exc)
+        raw("MV %s %s.keep" % (dst, dst), 30)
+        raw("MV %s %s" % (old, dst), 30)
+        return False
+    if hashlib.sha1(back).hexdigest() != want:
+        print("切换校验失败，尝试恢复旧版，未重启")
+        raw("MV %s %s.keep" % (dst, dst), 30)
+        raw("MV %s %s" % (old, dst), 30)
+        return False
+    print("切换校验 OK")
 
     if restart:
         print("重启 :", raw("REBOOT", 10).decode(errors="replace").strip())
