@@ -42,14 +42,14 @@ GitHub Actions 暂不可复现该构建链。
 
 | ID | 事项 | 归属 |
 | --- | --- | --- |
-| C1 | 多节点调度（标签/资源/亲和/cordon-drain）、多 Agent 扩容、离线对账增强 | adep 平台仓 |
+| C1 | 多节点调度（标签/资源/亲和/cordon-drain）、多 Agent 扩容、离线对账增强 | adep 平台仓。**2026-12-21 adep main 验收**：partial——cordon/uncordon/drain 运维动作、离线读时对账 offline 事件、调度候选纯函数（标签/资源/亲和/排除不可调度态）已落地，nodes 15 passed、nodes+services 59 passed；调度候选尚未接入真实调度器消费者、多 Agent 扩容阻塞多节点真机编排（见 adep `docs/plans/phase2-multi-node-backlog.md` C1） |
 | C2 | BT TCP 中转实验项转正评估（peer 发现机制、单端口多 Service 映射、L4 端口池、UDP/WSS 数据报封装，后续评估 QUIC） | adep 平台仓（E1） |
 | C3 | IPv6 自动 DDNS / 变化上报、端口可达性探测与告警；独立大带宽 relay 安装包 | adep 平台仓 |
-| C4 | Volume driver 增强（project quota、ZFS/btrfs 快照、扩容、回收站策略、用量与快照恢复） | adep 平台仓 |
+| C4 | Volume driver 增强（project quota、ZFS/btrfs 快照、扩容、回收站策略、用量与快照恢复） | adep 平台仓。**2026-12-21 adep main 验收**：partial——回收站保留期定时清理 + 平台超期对账已落地，配额/快照/扩容待真实文件系统闭环 |
 | C5 | Service Bridge（项目 DB、realtime、secrets、日志、`service.invoke`）；指标面板与告警 | adep 平台仓 |
 | C6 | 计费/配额（节点资源、卷、Hub 中转流量限速与预算） | adep 平台仓 / Phase 3 |
 | C7 | 镜像分发增强（跨节点 save/load 或外部/自建 registry、rootless BuildKit、构建出网白名单） | adep 平台仓 |
-| C8 | 控制台「工作节点/服务/存储卷/构建」管理面板（D11 后置部分） | adep 平台仓 |
+| C8 | 控制台「工作节点/服务/存储卷/构建」管理面板（D11 后置部分） | adep 平台仓。**2026-12-21 adep main 验收 done**：节点封锁/解封/驱逐动作 + 事件时间线，存储卷（summary/筛选/清单）与镜像构建（最近 50 条）只读面板；E2E `nodes-console.spec.ts` 6 passed，后端复用既有只读 API、无 schema 变更 |
 | C9 | 安全加固：per-Service secret 生成/轮换（E2）、容器隔离 gVisor/Kata、审计、socket-proxy 收敛 | adep 平台仓 |
 
 ## 推进顺序建议
