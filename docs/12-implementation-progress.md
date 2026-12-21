@@ -485,6 +485,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **后端**：`config.py` 新增 `admin_emails`（默认 `{adep@foxmail.com}`，环境变量 `TSB_ADMIN_EMAILS` 逗号分隔、`[auth].admin_emails` 可覆盖；邮箱大小写/空白不敏感）与 `is_admin_email()`；`main.py` 网关模式按 `X-Adep-Email` 判定 `request.state.is_admin`，写方法（POST/PUT/PATCH/DELETE）非管理员兜底 403 `TSB_FORBIDDEN_READONLY`；`/api/me` 暴露 `permissions={can_write, role}`；standalone 密码登录即管理员。
 - **前端**：`auth.js` 派生 `canWrite`；Tasks/Shares/Sources/Publish/Library/Settings/Games 各视图按 `canWrite` 隐藏新增/编辑/删除/发布/同步/创建分享/暂停/恢复/重校验等写入口，复制磁力/下载种子等只读操作保留。
 - **测试**：新增 `test_admin_access.py`（只读可读、写 403、admin 可写、邮箱归一化）；`test_config.py` 补默认/覆盖断言；`test_api.py`/`test_auth.py` 同步新身份与 permissions 断言。全量 **142 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **前端守卫补齐（r38，commit `63f4036`）**：复查 6 个视图写入口时发现 `LibraryView` 的「制作磁力」发布流程（上传/本地目录/制种按钮）此前未按 `canWrite` 隐藏，只读账号可见并可触发写接口（后端 403 兜底，前端入口与其他视图不一致）；改为无写权限时默认落到自建游戏列表、不渲染发布面板，「制作磁力」tab 一并隐藏。线上 bundle `index-4IiYt_H5.js`。
 - **部署/生产验证**：已上线（2026-12-21）。经 Hub 构建 API 打包源码 tar → 镜像 `adep/torrentseedbox:r34`（BUILD_COMMIT `3c413f4`）→ 声明 revision 80 → deploy，服务 running。线上 `/healthz` 返回 `build.ref=r34`、`commit=3c413f4`；公开目录 `/api/catalog/games` 200，受保护接口（`/api/tasks`、`/api/settings`、`/api/shares`、`/api/sources`）无身份 401；前端 bundle 为本次新构建（hash 与本地 `dist/assets/index-BPWASHgQ.js` 一致，含 `can_write/readonly`）。**待补线上 403 实机抽查**：非 admin 账号经网关签名写任务/删分享/改设置应返回 `TSB_FORBIDDEN_READONLY`、`/api/me` 为 `readonly`——需在带网关身份的浏览器环境闭环；本机无网关签名 secret，未盲打。
 
 ### 分享下载并发上限（A3，2026-12-21）
