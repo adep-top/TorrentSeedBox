@@ -21,14 +21,13 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .catalog import (
-    CUSTOM_GAME_ID_BASE,
     CatalogService,
     clean_title,
-    parse_size_text,
 )
 from .config import Settings
 from .db import connect, read_setting
@@ -37,9 +36,9 @@ from .media import process_image
 from .publish import PublishService
 from .tasks import TaskService, parse_btih
 from .torrent_builder import (
+    BuiltTorrent,
     TorrentBuildCancelled,
     TorrentBuildError,
-    BuiltTorrent,
     build_torrent,
     format_size_text,
 )
@@ -239,7 +238,6 @@ class LibraryService:
         }
 
     def _scan_source(self, resolved: Path) -> dict[str, Any]:
-        data_dir = self._data_dir()
         library_dir = self._library_dir().resolve()
         if resolved == library_dir or library_dir in resolved.parents:
             # 不允许把上传缓存或媒体目录本身做成种子。
@@ -757,10 +755,7 @@ class LibraryService:
         for key in _TEXT_FIELD_LIMITS:
             fields[key] = ""
         # title 先校验再处理 titles（titles 会与 title 去重）
-        if "titles" in payload:
-            payload_titles = payload.get("titles")
-        else:
-            payload_titles = None
+        payload_titles = payload.get("titles") if "titles" in payload else None
         ordered = dict(payload)
         if "title" not in ordered or not str(ordered.get("title") or "").strip():
             raise ApiError(400, "TSB_INVALID_REQUEST", "title 不能为空")

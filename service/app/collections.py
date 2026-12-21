@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 COLLECTIONS_BASE_URL_DEFAULT = (
     "https://raw.githubusercontent.com/Langegen/switch-game-collection/refs/heads/main/"
@@ -261,7 +262,8 @@ def has_switch_nro_format(title: str, image_format: str) -> bool:
         i = match.start()
         before = f[i - 1] if i > 0 else ""
         after = f[i + 3] if i + 3 < len(f) else ""
-        word = lambda ch: ch.isalnum() or ch == "_"
+        def word(ch: str) -> bool:
+            return ch.isalnum() or ch == "_"
         if (not before or not word(before)) and (not after or not word(after)):
             return True
     return False
@@ -299,6 +301,4 @@ def is_port_game(title: str, image_format: str, genre: str, topic_id: str) -> bo
         return True
     if _has_word(lg, "порт") and "спорт" not in lg:
         return True
-    if tid == "5799905":
-        return True
-    return False
+    return tid == "5799905"

@@ -20,9 +20,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from PIL import Image, ImageOps
 
@@ -347,7 +348,7 @@ class MediaProxy:
 
     @staticmethod
     def _cache_key(url: str, width: int) -> str:
-        return hashlib.sha256(f"{url}\n{width}".encode("utf-8")).hexdigest()
+        return hashlib.sha256(f"{url}\n{width}".encode()).hexdigest()
 
     def _cache_paths(self, key: str) -> tuple[Path, Path]:
         return self.cache_dir / f"{key}.webp", self.cache_dir / f"{key}.json"
@@ -507,9 +508,7 @@ class MediaProxy:
                 if event is None:
                     event = threading.Event()
                     self._inflight[key] = event
-                    owner = True
                     break
-                owner = False
             if not event.wait(timeout=FETCH_TIMEOUT_SEC + 3):
                 raise MediaError(504, "TSB_MEDIA_TIMEOUT", "等待图片抓取超时")
             cached = self._read_cache(key, if_none_match)

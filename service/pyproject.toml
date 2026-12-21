@@ -30,7 +30,9 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["E501"]
+# E501：行长不在本次约束内；SIM105：try/except/pass 是有意的容错兜底（libtorrent/文件操作容错边界），
+# 不强行改成 contextlib.suppress，避免把刻意的静默异常处理扁平化。
+ignore = ["E501", "SIM105"]
 
 [tool.mypy]
 python_version = "3.11"

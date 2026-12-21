@@ -11,16 +11,17 @@ fail loud（进程退出非 0），不会接受任何请求。导入模块本身
 from __future__ import annotations
 
 import asyncio
-import threading
 import json
 import logging
-import os
 import mimetypes
+import os
 import re
+import threading
 import time
-from urllib.parse import parse_qs
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Iterator
+from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -47,13 +48,13 @@ from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
 from .engine import TorrentEngine, create_engine
+from .errors import ApiError
 from .library import (
     MAX_CHUNK_BYTES,
     MAX_CUSTOM_SIZE_BYTES,
     LibraryService,
 )
 from .media import MediaError, MediaProxy
-from .errors import ApiError
 from .passwords import verify_password
 from .publish import PublishService
 from .settings import SettingsService
@@ -68,7 +69,7 @@ from .web.share import (
 _SHARE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CHUNK_SIZE = 64 * 1024
 _SCHEDULER_TICK_SEC = 60
-_scheduler_logger = logging.getLogger("tsb.catalog.scheduler")
+_catalog_scheduler_logger = logging.getLogger("tsb.catalog.scheduler")
 _ACCESS_TOKEN_PATH_RE = re.compile(r"(/(?:c|s)/)[^/\s\"'?]+")
 
 

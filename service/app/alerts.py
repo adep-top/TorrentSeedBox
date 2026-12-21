@@ -12,7 +12,8 @@ import sqlite3
 import threading
 import time
 import urllib.request
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from .config import Settings
 from .db import connect, read_setting, write_settings

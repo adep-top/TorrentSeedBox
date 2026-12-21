@@ -4,6 +4,7 @@ DB 为唯一真源（`tasks` 表），实时状态从注入的 `TorrentEngine` �
 `<data-root>/data/<btih>/`，以相对数据根路径 `data/<btih>` 记录在 `tasks.save_path`。
 """
 
+# ruff: noqa: SIM118 —— 这里的 row 是 sqlite3.Row，列名判断必须用 row.keys()，不能用 `key in row`
 from __future__ import annotations
 
 import base64
@@ -13,12 +14,13 @@ import re
 import shutil
 import sqlite3
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .config import Settings
 from .db import connect, read_setting
-from .engine import EngineError, TorrentSnapshot, TorrentEngine
+from .engine import EngineError, TorrentEngine, TorrentSnapshot
 from .errors import ApiError
 
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -523,11 +525,10 @@ class TaskService:
             return None
         now = _now()
         updates: dict[str, Any] = {}
-        if snapshot.state and snapshot.state != row["state"]:
-            # 下载队列中的任务引擎为暂停态，不被引擎快照覆盖为 paused；
-            # 其它恢复/暂停态以引擎为准；错误态保留引擎 errmsg
-            if not (row["state"] == "queued" and snapshot.state == "paused"):
-                updates["state"] = snapshot.state
+        # 下载队列中的任务引擎为暂停态，不被引擎快照覆盖为 paused；
+        # 其它恢复/暂停态以引擎为准；错误态保留引擎 errmsg
+        if snapshot.state and snapshot.state != row["state"] and not (row["state"] == "queued" and snapshot.state == "paused"):
+            updates["state"] = snapshot.state
         title = str(snapshot.name or "").strip()
         if title and (not row["title"] or row["title"] == row["btih"]):
             updates["title"] = title[: _TITLE_MAX]
@@ -1099,7 +1100,7 @@ class TaskService:
             raise ApiError(400, "TSB_INVALID_REQUEST", "没有可更新的字段")
         conn = self._connect()
         try:
-            row = self._find(conn, task_id)
+            self._find(conn, task_id)
             updates["updated_at"] = _now()
             columns = ", ".join(f"{name} = ?" for name in updates)
             conn.execute(f"UPDATE tasks SET {columns} WHERE id = ?", [*updates.values(), task_id])
@@ -1232,19 +1233,18 @@ class TaskService:
                                 healed_resume += 1
                         except Exception:
                             pass
-                if snapshot is not None and row["selected_file"] and not row["selection_applied"]:
-                    if int(snapshot.total_size or 0) > 0:
-                        selector = getattr(self.engine, "select_files", None)
-                        if callable(selector):
-                            try:
-                                if int(selector(btih, str(row["selected_file"]))) > 0:
-                                    conn.execute(
-                                        "UPDATE tasks SET selection_applied = 1, updated_at = ? WHERE id = ?",
-                                        (now, int(row["id"])),
-                                    )
-                                    selections += 1
-                            except Exception:
-                                pass
+                if snapshot is not None and row["selected_file"] and not row["selection_applied"] and int(snapshot.total_size or 0) > 0:
+                    selector = getattr(self.engine, "select_files", None)
+                    if callable(selector):
+                        try:
+                            if int(selector(btih, str(row["selected_file"]))) > 0:
+                                conn.execute(
+                                    "UPDATE tasks SET selection_applied = 1, updated_at = ? WHERE id = ?",
+                                    (now, int(row["id"])),
+                                )
+                                selections += 1
+                        except Exception:
+                            pass
                 if snapshot is not None and snapshot.state == "seeding" and row["seeding_since"] is None:
                     conn.execute(
                         "UPDATE tasks SET seeding_since = COALESCE(completed_at, ?) WHERE id = ?",

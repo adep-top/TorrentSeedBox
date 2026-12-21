@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Iterable
+from typing import Any
 
 _TAG_RE = re.compile(r"\[[^\]]*\]")
 _APOSTROPHE_RE = re.compile(r"['’`]")

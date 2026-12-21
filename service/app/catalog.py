@@ -26,19 +26,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from concurrent.futures import ThreadPoolExecutor
 from .collections import (
     COLLECTION_BY_ID,
     COLLECTION_DEFS,
-    COLLECTIONS_BASE_URL_DEFAULT,
-    COLLECTIONS_TTL_SEC,
     COLLECTION_FETCH_ATTEMPTS,
     COLLECTION_FETCH_TIMEOUT_SEC,
     COLLECTION_FETCH_WORKERS,
+    COLLECTIONS_BASE_URL_DEFAULT,
+    COLLECTIONS_TTL_SEC,
     MAX_COLLECTION_BYTES,
     PORTS_COLLECTION_ID,
     REMOTE_COLLECTION_IDS,
@@ -195,9 +196,8 @@ def _fill_missing(target: dict[str, Any], source: Mapping[str, Any]) -> None:
     for key, value in source.items():
         if key == "topic_id":
             continue
-        if key not in target or _is_empty_value(target.get(key)):
-            if not _is_empty_value(value):
-                target[key] = value
+        if (key not in target or _is_empty_value(target.get(key))) and not _is_empty_value(value):
+            target[key] = value
 
 
 def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -583,9 +583,8 @@ class CatalogService:
         if not isinstance(enabled, bool):
             raise ApiError(400, "TSB_INVALID_REQUEST", "enabled 须为布尔值")
         interval = base["sync_interval_hours"]
-        if interval is not None:
-            if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1 or interval > 720:
-                raise ApiError(400, "TSB_INVALID_REQUEST", "sync_interval_hours 须为 1~720 的整数或 null")
+        if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval < 1 or interval > 720):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "sync_interval_hours 须为 1~720 的整数或 null")
         headers_raw = base["headers"]
         if headers_raw is None:
             headers_raw = {}
@@ -1315,7 +1314,7 @@ class CatalogService:
                     version = old_version + 1 if changed else old_version
                     built_at = now if changed else old_built_at
                     content_hash = hashlib.sha256(
-                        f"{upstream_hash}:{custom_hash}".encode("utf-8")
+                        f"{upstream_hash}:{custom_hash}".encode()
                     ).hexdigest()
                     source_counts_json = (
                         str(meta["source_counts_json"] or "{}") if meta is not None else "{}"
@@ -1503,7 +1502,7 @@ class CatalogService:
                 or 0
             )
             content_hash = hashlib.sha256(
-                f"{upstream_hash}:{custom_hash}".encode("utf-8")
+                f"{upstream_hash}:{custom_hash}".encode()
             ).hexdigest()
             item_count = len(groups) + custom_count
             meta_row = conn.execute("SELECT * FROM catalog_meta WHERE id = 1").fetchone()
@@ -1615,7 +1614,6 @@ class CatalogService:
             "description": row["description"] or "",
             "titles": titles,
             "languages": raw.get("languages", ""),
-            "title_id": raw.get("title_id", ""),
             "update_version": raw.get("update_version"),
             "version": raw.get("version", ""),
             "is_romset": raw.get("is_romset", False),

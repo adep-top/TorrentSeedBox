@@ -14,9 +14,10 @@ from __future__ import annotations
 import os
 import secrets
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .passwords import hash_password, is_password_hash
 
@@ -285,10 +286,7 @@ def load_settings(
                 break
         if not secret_raw and isinstance(auth_section.get("session_secret"), str):
             secret_raw = str(auth_section.get("session_secret")).strip()
-        if secret_raw:
-            session_secret = secret_raw
-        else:
-            session_secret = _load_or_create_session_secret(resolved_root / "config")
+        session_secret = secret_raw or _load_or_create_session_secret(resolved_root / "config")
         if len(session_secret) < 16:
             raise ConfigError("TSB_SESSION_SECRET 过短（至少 16 个字符）")
         ttl_raw, ttl_source = _env_or_toml(

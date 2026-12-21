@@ -17,15 +17,16 @@ import hmac
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .auth import verify_direct_base
 from .config import Settings
 from .db import connect, read_setting
-from .passwords import hash_password, verify_password
 from .errors import ApiError
+from .passwords import hash_password, verify_password
 from .tasks import TaskService
 
 _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -167,16 +168,15 @@ class ShareService:
                 )
             if expires_in_days > 0:
                 expires_at = _now() + expires_in_days * 86400
-        if max_downloads is not None:
-            if (
-                isinstance(max_downloads, bool)
-                or not isinstance(max_downloads, int)
-                or max_downloads < 1
-                or max_downloads > _MAX_SHARE_DOWNLOADS
-            ):
-                raise ApiError(
-                    400, "TSB_INVALID_REQUEST", f"max_downloads 须为 1~{_MAX_SHARE_DOWNLOADS} 的整数"
-                )
+        if max_downloads is not None and (
+            isinstance(max_downloads, bool)
+            or not isinstance(max_downloads, int)
+            or max_downloads < 1
+            or max_downloads > _MAX_SHARE_DOWNLOADS
+        ):
+            raise ApiError(
+                400, "TSB_INVALID_REQUEST", f"max_downloads 须为 1~{_MAX_SHARE_DOWNLOADS} 的整数"
+            )
         password_hash: str | None = None
         if password not in (None, ""):
             if not isinstance(password, str) or len(password) > _MAX_SHARE_PASSWORD_LEN:
@@ -281,7 +281,7 @@ class ShareService:
     # —— 公开访问 ——
 
     def share_cookie_value(self, token: str, password_hash: str) -> str:
-        message = f"share-auth:v1:{token}:{password_hash}".encode("utf-8")
+        message = f"share-auth:v1:{token}:{password_hash}".encode()
         return hmac.new(
             self.settings.app_secret.encode("utf-8"), message, hashlib.sha256
         ).hexdigest()
@@ -415,9 +415,8 @@ class ShareService:
         range_header = self._header(headers, "range")
         if_range = self._header(headers, "if-range")
         use_range = range_header is not None
-        if use_range and if_range is not None:
-            if if_range.strip() != etag and if_range.strip() != last_modified:
-                use_range = False
+        if use_range and if_range is not None and if_range.strip() != etag and if_range.strip() != last_modified:
+            use_range = False
         start, end, partial = 0, size - 1, False
         if use_range and range_header is not None:
             parsed = self._parse_range(range_header, size)

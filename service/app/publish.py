@@ -27,9 +27,10 @@ import sqlite3
 import threading
 import time
 import uuid
-from datetime import timezone
+from collections.abc import Mapping
+from datetime import UTC
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .config import Settings
 from .db import connect, read_setting, write_settings
@@ -191,7 +192,7 @@ def _parse_http_date(value: str) -> int | None:
     if parsed is None:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return int(parsed.timestamp())
 
 
@@ -256,10 +257,7 @@ class PublishService:
         items: list[dict[str, Any]] = []
         for lang in publish_settings["languages"]:
             file_name = catalog_file_name(lang)
-            if token_enabled and token:
-                base_path = f"/c/{token}/{lang}/"
-            else:
-                base_path = f"/catalog/{lang}/"
+            base_path = f"/c/{token}/{lang}/" if token_enabled and token else f"/catalog/{lang}/"
             catalog_path = base_path + file_name
             diff_path = base_path + DIFF_FILE_NAME
             row = rows.get(lang)
@@ -898,7 +896,7 @@ class PublishService:
                 try:
                     catalog_items = json.loads(snapshot_catalog.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError) as exc:
-                    raise ApiError(410, "TSB_RELEASE_SNAPSHOT_MISSING", f"发布快照无法读取：{exc}")
+                    raise ApiError(410, "TSB_RELEASE_SNAPSHOT_MISSING", f"发布快照无法读取：{exc}") from exc
                 if isinstance(catalog_items, list):
                     topic_ids = sorted(
                         {
