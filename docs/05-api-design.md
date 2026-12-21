@@ -279,7 +279,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/me/transfers/{id}/upload?offset=` | 设备 | 设备→平台分片追加（原始字节，≤16 MiB）；偏移不连续 409，响应体 `progress` 为平台期望偏移（已落盘字节数）供设备回退重试 |
 | GET | `/api/devices/me/transfers/{id}/file` | 设备 | 平台→设备暂存文件流式下发（`Range` 206/416），设备侧续传到临时文件并校验后原子替换 |
 
-**网关白名单说明**：设备自鉴权路径（`/api/devices/me/transfers...`）与现有 `/me/tasks`、`/me/heartbeat` 同口径，由 Service 内独立设备 token 校验，不套用用户会话/网关签名；adep 网关只需把这些 `/api/devices/me/...` 路径随现有设备出站路径一并转发（本轮未改动 adep 仓库）。管理端点 `/api/devices/{id}/transfers...` 沿用现有已鉴权 `/api/devices/*` 路由，网关无需新增匿名放行；公开读不开放传输文件下载。
+**网关白名单说明**：设备自鉴权路径（`/api/devices/me/transfers...`）与现有 `/me/tasks`、`/me/heartbeat` 同口径，由 Service 内独立设备 token 校验，不套用用户会话/网关签名；adep 网关已在 `isBoxPublicPath` 放行这些 `/api/devices/me/...` 设备出站路径（adep commit `d8aa0e701f30c4fa25ad77c8ff243eba9e9382f3`，Gitea main 经 CI 部署生产 Hub）：`GET /me/transfers`、`POST /me/transfers/{数字}/report`、`POST /me/transfers/{数字}/upload`、`GET/HEAD /me/transfers/{数字}/file`（file 端点保留 Range/206/416 透传，查询串按 pathname 精确匹配）。管理端点 `/api/devices/{id}/transfers...` 沿用现有已鉴权 `/api/devices/*` 路由，网关未新增匿名放行；公开读不开放传输文件下载。
 
 ### 设备端稳定性与安全（D5，2026-12-22；设计见 `docs/15` §13）
 
