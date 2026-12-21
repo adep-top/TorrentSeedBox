@@ -478,3 +478,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **测试**：`test_tasks.py` 更新引擎不可用断言（对外文案为友好常量、不含原始 reason）；全量 **139 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。本地复测：新任务落库错误为友好中文、封面/占位中文化、详情折叠区标签正确、窄视口无横向溢出。
 - **待复测**：R1 登录错误/空密码的可见提示与单次提交，需在具备真实键盘 + 截图能力的浏览器环境闭环复测；本地评审环境键盘输入与截图通道受限，未做像素级截图归档。
 - **部署/生产验证**：延续 A4 blocked——本机无 adep CLI / 平台仓 / Hub 认证链路，未盲打生产 API；生产仍 `r33/6a83a28`，待具备 CLI 的环境随下一批一起打包上线并回填抽查结果。
+
+### 管理员邮箱白名单与只读隔离（2026-12-21，紧急）
+
+- **需求**：OIDC/网关登录后，仅 `adep@foxmail.com` 账号具备管理（写）权限，其余已登录账号只读。
+- **后端**：`config.py` 新增 `admin_emails`（默认 `{adep@foxmail.com}`，环境变量 `TSB_ADMIN_EMAILS` 逗号分隔、`[auth].admin_emails` 可覆盖；邮箱大小写/空白不敏感）与 `is_admin_email()`；`main.py` 网关模式按 `X-Adep-Email` 判定 `request.state.is_admin`，写方法（POST/PUT/PATCH/DELETE）非管理员兜底 403 `TSB_FORBIDDEN_READONLY`；`/api/me` 暴露 `permissions={can_write, role}`；standalone 密码登录即管理员。
+- **前端**：`auth.js` 派生 `canWrite`；Tasks/Shares/Sources/Publish/Library/Settings/Games 各视图按 `canWrite` 隐藏新增/编辑/删除/发布/同步/创建分享/暂停/恢复/重校验等写入口，复制磁力/下载种子等只读操作保留。
+- **测试**：新增 `test_admin_access.py`（只读可读、写 403、admin 可写、邮箱归一化）；`test_config.py` 补默认/覆盖断言；`test_api.py`/`test_auth.py` 同步新身份与 permissions 断言。全量 **142 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **部署/生产验证**：仍受 A4 blocked 限制——本机无 adep CLI / 平台仓 / Hub 认证链路；待具备 CLI 的环境随本批打包上线，上线后抽查：非 admin 账号写任务/删分享/改设置返回 403，`/api/me` 为 `readonly`，admin 账号可正常写。

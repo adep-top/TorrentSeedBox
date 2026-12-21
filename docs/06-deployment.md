@@ -9,7 +9,7 @@
 | 数据根 | NAS 宿主机 `/vol1/adep/`（可配；当前实测可用约 395 GB），挂载到 Agent 容器 `/adep`；Service Volume 映射到容器 `/var/lib/torrentseedbox` |
 | 公网入口 | `https://adep.top`（控制台，已代理 `127.0.0.1:3000`）与 `https://box.adep.top`（TorrentSeedBox）由现有 OpenResty 提供 TLS；安全组 80/443 已放行；`16881/tcp` 历史已放行并实测可达，但 BT 中转已降级为**默认关闭的实验项**（不在默认 compose 中监听，仅保留开关）；两张通配证书均已于 2026-12-18 续期成功（`*.jajabjbj.top` 18:02、`adep.top`/`*.adep.top` 18:34），有效期至 **2027-03-18** 并外部验证；**服务域名定为 `https://box.adep.top`**（已解析到 Hub，由 `*.adep.top` 覆盖；`box.jajabjbj.top` 现解析到家庭 IPv4，不可用，需删除或改指向 Hub） |
 | BT | IPv6 直连为主（Phase 0 已通过，默认 `ipv6_direct=true`；**路由器动态 IPv6 放行已安装**；Agent 心跳周期采集默认路由接口全局 IPv6 上报已实现，节点 IPv6 变化记 `ipv6_changed` 事件）；阿里云固定 TCP 中转降级为**默认关闭的实验项**（`16881/tcp`、`max_kbps=1024`、`monthly_budget_gb=100`，不属 Phase 1 验收）；UDP 中转 Phase 2；**IPv4-only 用户接受仅出站做种**（无 HTTP 分享兜底、无 BT 入站兜底） |
-| 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头（Phase 1a 共享密钥 `BOX_GATEWAY_SECRET` = `ADEP_GATEWAY_SECRET`） |
+| 管理登录 | 统一走 Hub 登录（OIDC/管理员白名单）；Service 无独立管理员密码，校验 Hub 网关签名头（Phase 1a 共享密钥 `BOX_GATEWAY_SECRET` = `ADEP_GATEWAY_SECRET`）。网关模式下仅白名单邮箱可写，默认 `adep@foxmail.com`，其余已登录账号只读；白名单可用 `TSB_ADMIN_EMAILS`（逗号分隔）覆盖，详见 `docs/05-api-design.md`「管理员白名单与只读账号」 |
 | 镜像构建 | Agent 容器内 docker CLI + buildx，经宿主机 Docker 通道构建 Service 镜像并 `--load` 到本机（Phase 0 实测 0.85 s）；**构建上下文由 adep CLI/脚本打包成 tar 提交到 Hub 构建 API**，不依赖 Hub 拉取源码；**D9 已实测（2026-12-19）：NAS 基础镜像 `python:3.11-slim-bookworm` + 清华 pip（libtorrent 2.1.3 轮子 2–4s 可装可 import）+ npmmirror + `oven/bun:1.3.14-alpine` 前端 builder，两阶段 buildx 构建 16s 成功，不需预构建基础镜像兜底** |
 | 磁盘保护 | Volume 剩余低于 `50 GB` 暂停新任务并提示，不自动删数据 |
 | 开发机 | Mac mini（arm64）仅用于开发、单测与 Phase 0 测试；不再作为生产主节点 |

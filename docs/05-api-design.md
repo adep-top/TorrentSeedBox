@@ -97,6 +97,7 @@ X-Adep-Signature: hex(HMAC-SHA256(gateway_secret, METHOD + "\n" + PATH + "\n" + 
 
 - Service 对 `/api/*` 校验时间窗（默认 ±60s）与 HMAC；任一缺失/无效返回 401。公开路由不注入身份 `X-Adep-*` 头、不校验身份签名。**匿名只读目录白名单**（与网关一致，仅 GET/HEAD）：`/api/catalog/games`、`/api/catalog/games/{数字id}`、`/api/catalog/collections`、`/api/media/image`；无任何 `X-Adep-*` 头按匿名处理，携带任一头则仍严格验签（篡改/残缺 401）。匿名响应裁剪任务归属字段 `has_task/task_id/task_state`、详情 `task=null`、忽略 `has_task` 筛选；带有效签名时返回完整字段。其余 `/api/*` 仍必须带有效签名。
 - 签名口径：`METHOD` 为大写 HTTP 方法；`PATH` 为 origin-form 请求目标 `pathname + search`（含 query）；`X-Adep-Service` 为 `<项目 slug>/<service>`；`X-Adep-Ts` 为 Unix 秒（十进制字符串）。
+- **管理员白名单与只读账号（2026-12-21 新增）**：网关模式下，仅白名单邮箱具备管理（写）权限，其余已登录账号只读。白名单默认 `adep@foxmail.com`，可用环境变量 `TSB_ADMIN_EMAILS`（逗号分隔，大小写/空白不敏感）或 `config.toml [auth].admin_emails` 覆盖。判定依据网关注入的 `X-Adep-Email`。写方法（`POST`/`PUT`/`PATCH`/`DELETE`）且身份邮箱不在白名单时，Service 兜底返回 403 `TSB_FORBIDDEN_READONLY`「当前账号为只读，仅管理员可执行写操作」；GET/HEAD 读接口对已登录账号正常返回。`/api/me` 的 `permissions` 暴露 `can_write`（布尔）与 `role`（`admin` / `readonly`）；独立部署（standalone）密码登录身份即管理员，`can_write=true`。前端按 `can_write` 隐藏写入口按钮，后端 403 为硬隔离兜底。
 - Phase 1a 共享密钥由部署配置提供：Hub `BOX_GATEWAY_SECRET`（或 `BOX_GATEWAY_SECRET_FILE`）与 Service 容器环境变量 `ADEP_GATEWAY_SECRET` 必须同值（Agent 侧支持 `ADEP_GATEWAY_SECRET` 或 `ADEP_GATEWAY_SECRET_FILE`；Service 声明用 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 引用，不写进 `env`；Agent 仅在 `secretRefs` 含该名时注入，未知 ref 或缺密钥时该 Service 对账失败且不创建容器，文件不可读/为空时 Agent 启动 fail loud）；不写日志、不入库明文、不进前端；Phase 1a 不做按 Service 生成/轮换（Phase 2）。
 
 **直连基地址短签名（公开路由也注入，2026-12-19 新增，清债 D1/D1b）**：
@@ -148,7 +149,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout`。S1 实现返回 `{authenticated,user_id,email,service,permissions}` |
+| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout`。返回 `{authenticated,user_id,email,service,permissions}`，其中 `permissions = {can_write: bool, role: "admin"|"readonly"}` |
 
 - 浏览器登录/登出由 Hub 负责；Service 不设置独立会话 Cookie，不做密码校验。
 
