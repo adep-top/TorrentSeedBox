@@ -377,6 +377,13 @@ async function main() {
     log('只读 /shares：撤销按钮隐藏，保留复制，无写请求')
 
     writes = []
+    await gotoPage('/devices', '/api/devices')
+    controls = await collectControls()
+    assertNoWriteButtons(controls, ['下发'], '/devices')
+    assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /devices：分发表单隐藏，无写请求')
+
+    writes = []
     await gotoPage('/games', '/api/catalog/games')
     controls = await collectControls()
     assertNoWriteButtons(controls, ['加入任务', '加入下载任务'], '/games')

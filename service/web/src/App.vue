@@ -321,6 +321,7 @@ const allNavItems = [
   { path: '/shares', label: '分享', badge: '享' },
   { path: '/sources', label: '上游源', badge: '源' },
   { path: '/publish', label: '目录发布', badge: '布' },
+  { path: '/devices', label: '设备接入', badge: '机' },
   { path: '/settings', label: '设置', badge: '设' },
   { path: '/audit', label: '操作日志', badge: '志' },
 ]

@@ -538,11 +538,14 @@ Web 侧对应 `/api/launch`：
 - 拉到 `install` 任务后：解析 NSP 直链 → 走既有 `tseed_install_nsp`（`PUSH` 等价路径）→ 回写结果。
 - 边界：出站 HTTPS 超时/重试/退避；设备 token 存 SD 配置文件，不硬编码；不突破 §9 启动权限墙；不加载 nro。
 - **必须容器编译 + 真机验证后才算落地**（TLS 根证书、出站连通、轮询退避、安装回写逐项实测）；在此之前设备端只定协议草案，不写未验证命令。
+- **源码现状核实（2026-12-21）**：`sysmodule/source/main.c` 现有网络栈为明文 HTTP/1.1（`httpConnect` 仅 `AF_INET`/`inet_addr`，`httpDownload` 支持 Range 续传），**无 TLS 客户端、无 JSON 解析**；线程模型为 `writerThread`/`workerThread`（命令队列 `g_job_*`）/`tcpThread`（8099 入站）+ 5 s 主循环 tick。阶段 2 接入点：新增一个 `pollThread` 周期出站 HTTPS 拉取待办，`install` 任务投递进现有 worker 队列复用 `PUSH`/`tseed_install_nsp` 路径，再经出站回写；TLS 走 devkitPro 容器已带的 mbedtls/curl portlib（见 `build_in_docker.sh` 头注）；C 侧 JSON 解析需引入轻量库或手写最小解析；设备身份与平台 base URL 从 SD 配置文件读取（不硬编码）。
 
 ### 12.7 NSZ→NSP 转换边界
 
 - 内置安装器 `tseed_install_nsp` 解析 PFS0 头、流式写 NCA；源码无 NSZ/zstd 解包分支。NSZ 须在平台侧（Python）解压为标准 NSP 后再分享。
 - 解压产物须过 `NSPI`/内置安装器校验；合集内选片主包 `010081a00ee62000`，补丁/DLC 按需要随附。
+- **格式调研结论（2026-12-21，只读未写实现）**：NSZ 外层仍是 PFS0，内部条目为 NCZ（压缩 NCA）。NCZ 前 `0x4000` 字节与原 NCA 头一致（仍加密）；`0x4000` 起为 NCZ Header，含若干 `NCZSECTN` 段（offset/size/cryptoType/cryptoKey/cryptoCounter）与可选 `NCZBLOCK` 块压缩头；其后是 zstd 流，解压回 `0x4000` 偏移。解压不是单纯 zstd：NCA 当初是先解密再压缩，解压后须按段密钥/计数器**重新加密**回标准 NCA，再重建 PFS0 头（更新各文件大小）打包成 NSP。
+- **密钥依赖（待选型确认）**：重加密需要 `prod.keys` / `title.keys`（现仅在真机 SD `/switch/prod.keys`、`/switch/title.keys`）。密钥属敏感凭据，禁止入库/进提示词；平台侧解压若需密钥，只经环境变量或 NAS 本地配置文件注入，不外泄。备选：复用现成 Python 转换器（如 `nsz` 工具链）而非自研 AES 段处理；最终以真实样本校准。
 - 无真实 NSZ 样本前不写解压实现；块/结构解析以样本校准，不臆造格式。
 
 ### 12.8 分期与阻塞前置

@@ -1352,6 +1352,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def spa_settings() -> HTMLResponse:
         return _spa_index()
 
+    @app.get("/devices", response_class=HTMLResponse)
+    def spa_devices() -> HTMLResponse:
+        return _spa_index()
+
     @app.get("/audit", response_class=HTMLResponse)
     def spa_audit() -> HTMLResponse:
         return _spa_index()
