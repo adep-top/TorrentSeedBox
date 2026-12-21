@@ -555,3 +555,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **部署**：`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r44 --wait` → Release rev 100，`running`。
 - **生产验证**：`https://box.adep.top/healthz` → `build.ref=r44, commit=268ac0b`；`/games` bundle `assets/index-Dp_kqSyc.js`（与本地构建一致，含「添加 Switch 设备」「接入教程」「下载 sysmodule」「重置 Token」「已连接」「游戏中」文案）；只读账号 `ops@jajabjbj.top`（Bearer 会话）`/api/me` 200 readonly、`GET /api/devices` 200 `{"items":[]}`、`GET /api/device-assets` 403 `TSB_FORBIDDEN_READONLY`（新端点已上线且 admin 门禁生效）。管理员账号的添加设备/下载部署包页面实测需管理员浏览器登录态抽查（本机无管理员凭据）。
 - **部署补齐**：Dockerfile 内置 `device-assets` 并设置 `TSB_DEVICE_ASSETS_DIR=/app/device-assets`，线上无需额外挂载宿主 `device-agent/dist` 即可下载设备端文件（挂载 `./device-agent/dist:/app/device-assets:ro` 仅用于本地 compose 覆盖）。
+
+### 设备出站心跳打通生产（Hub 网关修复，2026-12-22）
+
+- **问题**：生产 `https://box.adep.top/api/devices/me/heartbeat` 带 `X-Device-Token` 请求被 Hub 网关 `isBoxPublicPath` 拦截，返回 401 `BOX_UNAUTHORIZED`（请求未到达 TSB Service）。
+- **修复**：adep 网关 `isBoxPublicPath` 放行设备自鉴权通道：`POST /api/devices/me/heartbeat`、`GET /api/devices/me/tasks`、`POST /api/devices/me/tasks/{数字}/report`（方法/形状精确匹配；`POST /api/devices/register` 与 `/api/devices` 管理端点仍需 Hub 登录，身份由 Service 的 `X-Device-Token` 校验）；`server/domains/gateway/__tests__/box.test.ts` 26 passed。adep 提交 `f29ea997` 推送 Gitea main，经 CI 部署生产（`/api/v1/health` commit `40123f1e` 已包含该提交）。
+- **生产验证**：用页面预配设备 `客厅 Switch`（`sw-qodznsrvkt`）的 token 发心跳，`idle` 与 `in_game`（PICO PARK）均返回 200 `{"ok":true}`，`GET /api/devices/me/tasks` 200；管理页 `/devices` 显示「已连接」「游戏中 · PICO PARK」、电量 86%、SD 剩余 42.1 GiB、运行 1h03m、最近心跳数秒前；再次发 `idle` 心跳后显示「已连接」「空闲」。
