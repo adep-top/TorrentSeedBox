@@ -240,6 +240,7 @@ sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），
 | `wait` | 固定等待 N 秒，或等到设备上线 | `seconds` / `until=online` |
 | `pull_album` | 把相册目录收进素材库并写 manifest 骨架 | `path`、`tag`、`day`、`filter` |
 | `compose` | 对指定素材组合成竖版 mp4，回填 manifest `output` | `group`、`mode` |
+| `exit_app` | 发 `APP EXIT` 经 pgl 强杀当前前台应用（真机闭环见 13 D17）；桌面无前台应用时提示未终止 | 无参数 |
 | `note` | 写一条标注进运行记录（有素材组时追加到 manifest `notes`） | `text` |
 
 - 失败策略：`abort`（默认）任一步失败即中止，后续步骤留 `pending`；`continue` 失败步标 `skip` 继续。
@@ -251,4 +252,4 @@ sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），
 每组素材目录下一份 `manifest.json`（schema 见 `docs/15` §11.5）：`pull_album` 入库时写骨架
 （`scene`/`device`/`captured_at`/`source`/`spec`/`inputs`，图片 `duration_sec=null`，视频尽力读时长、读不到留 `null`）；
 `compose` 成功后回填 `output`（`file`/`mode`/`seconds`/`bytes`/`inputs`）。素材库每行有「manifest」按钮只读查看。
-`exit_app` 为探针可选动作，本轮未进白名单；主动截屏/连拍/录屏按 §11.3 边界不做。
+`exit_app` 为 pgl 强制退出（强杀后系统可能弹「软件已关闭」错误框，需按 OK 关弹窗；非干净退出）；主动截屏/连拍/录屏按 §11.3 边界不做。

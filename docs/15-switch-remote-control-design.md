@@ -374,13 +374,10 @@ Web 侧对应 `/api/launch`：
 | `wait` | 等待固定秒数，或等到设备上线 | `seconds`（二选一）/ `until: "online"` | 现有 `ping()` 上线探测 | 纯等待，不触发采集 |
 | `pull_album` | 把相册某目录（或最新一天）收进素材库，产出一个 group | `path?`、`day?`、`tag`、`filter?`（扩展名/图片视频过滤） | `asset_pull()` | 目录取真实相册路径（emuMMC 优先，见 §10）；网络读不到时回传明确错误，不静默 |
 | `compose` | 对指定素材组合成竖版 mp4 | `group`、`mode?`（`auto`/`slideshow`/`concat`/`mix`） | `asset_compose()` | 输出规格固定 1080×1920 / 30 fps / yuv420p / AAC 48k，见 §10 混剪规格 |
+| `exit_app` | 发 `APP EXIT` 经 pgl 强杀当前前台应用 | 无参数 | `dev_app_exit()` 发命令并解析 pgl/pid/term rc | 强杀非干净退出：系统可能弹「软件已关闭」错误框需按 OK；桌面无前台应用提示未终止；pmshell 取不到 pid 不可用（真机闭环见 13 D17） |
 | `note` | 仅写一条标注到运行记录（不操作设备） | `text` | 事件日志 | 便于在素材归档时留创作备注 |
 
-**探针/降级动作（默认不进主流程，标为可选）：**
-
-| `type` | 说明 | 现状 |
-| --- | --- | --- |
-| `exit_app` | 关闭当前应用 | **API 层（2026-12-21）**：`pmdmnt` 服务无终止进程接口（只能 `GetApplicationProcessId` 读 pid）；终止前台应用只能走 `pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)` / `pmshellTerminateProgram(tid)`。**真机闭环（v28 `APP EXIT`，PICO PARK 前台，fg=`01004EA00DF70000`）**：pgl 路径 `init=0x0`、`pid=0x86`、`term=0x00000000`，游戏进程被终止、`fg=0` 回桌面；pmshell 路径 `init=0x0` 但取不到 pid（`psh_pid=0`），不可用。**权限墙不对称**：§9 `pmshellLaunchProgram`（启动）18 组全拒，但 `pglTerminateProcess`（终止）经 pgl 服务可用。**退出方式为强杀**：`pglTerminateProcess` 直接终止进程，Switch 按「软件异常关闭」弹「由于发生错误，软件已关闭」错误框（感叹号 + OK），点 OK 后先闪游戏画面再回桌面；非游戏自身干净退出。场景定位：技术上可落地为强制退出收尾动作，步骤需标注「强杀后可能需按 OK 关弹窗」；不承诺干净退出，仍保留「提示用户按 HOME」的人工兜底。台账见 13 D17 |
+**退出应用路径的真机结论（2026-12-21，v28 `APP EXIT`，PICO PARK 前台，fg=`01004EA00DF70000`）**：`pmdmnt` 无终止接口；终止只能走 `pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)` / `pmshellTerminateProgram(tid)`。实测 pgl 路径 `init=0x0`、`pid=0x86`、`term=0x00000000`，游戏进程被终止、`fg=0` 回桌面；pmshell `init=0x0` 但取不到 pid，不可用。**权限墙不对称**：§9 `pmshellLaunchProgram`（启动）18 组全拒，但 `pglTerminateProcess`（终止）经 pgl 服务可用。退出为强杀，不承诺干净退出，保留「提示用户按 HOME」的人工兜底。台账见 13 D17。
 
 **明确不做（不进白名单）：**
 

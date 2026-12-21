@@ -704,7 +704,7 @@ def asset_compose(group, mode="auto"):
 # ---------------------------------------------------------------- 场景编排（P8）
 # 动作白名单见 docs/15 §11.3；不新增设备端命令，被否掉的截屏/连拍/录屏不进表。
 
-SCENE_STEP_TYPES = ("launch", "wait", "pull_album", "compose", "note")
+SCENE_STEP_TYPES = ("launch", "wait", "pull_album", "compose", "note", "exit_app")
 SCENE_MODES = ("auto", "slideshow", "concat", "mix")
 TID_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
 
@@ -774,6 +774,8 @@ def validate_scene(body):
         elif t == "note":
             if not str(params.get("text") or "").strip():
                 return None, "第 %d 步 note 需要 text" % (i + 1)
+        elif t == "exit_app":
+            pass  # 无参数：关闭当前前台应用（pgl 强杀，见 15 §11.3）
         steps.append({"id": str(st.get("id") or "s%d" % (i + 1)),
                       "type": t, "params": params})
     scene = {
@@ -949,6 +951,18 @@ def exec_step(scene, rstep, ctx):
                 "bytes": comp["bytes"], "inputs": comp.get("inputs"),
                 "mode": comp.get("mode")}, "成片 %s" % comp["name"]
 
+    if t == "exit_app":
+        if not ping(ip, timeout=3.0, tries=1):
+            raise StepFail("设备离线：%s" % ip)
+        res = dev_app_exit(ip)
+        pid = res.get("pgl_pid", 0)
+        term = res.get("pgl_term", -1)
+        if pid and term == 0:
+            return res, "pgl 强杀成功 pid=0x%x（强杀后可能需按 OK 关「软件已关闭」错误框）" % pid
+        if not pid:
+            return res, "桌面无前台应用（pgl_pid=0），未终止"
+        raise StepFail("pgl 终止失败：pgl_term=0x%x" % term)
+
     raise StepFail("未知动作类型：%s" % t)
 
 
@@ -1069,6 +1083,18 @@ def dev_apps(ip, timeout=90):
         out.append(g)
     out.sort(key=lambda g: (g["name"] or "~", g["tid"]))
     return out, None
+
+
+def dev_app_exit(ip, timeout=20):
+    """发 APP EXIT，解析 pgl/pmshell 两路径 init/pid/term rc（真机闭环见 13 D17）。"""
+    txt = talk(ip, "APP EXIT", timeout=timeout) or ""
+    d = {"raw": txt.strip()}
+    for k in ("pgl_init", "pgl_pid", "pgl_term", "psh_init", "psh_pid", "psh_term"):
+        m = re.search(r"\b%s=(0x[0-9a-fA-F]+|\d+)\b" % k, txt)
+        if m:
+            v = m.group(1)
+            d[k] = int(v, 16) if v.lower().startswith("0x") else int(v)
+    return d
 
 
 def dev_power(ip, timeout=20):

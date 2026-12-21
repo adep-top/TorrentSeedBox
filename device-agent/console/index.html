@@ -558,7 +558,7 @@ async function assetCompose(group) {
 
 
 // ---------------------------------------------------------------- 自动化 · 场景
-const STEP_TYPES = { launch:'启动游戏', wait:'等待', pull_album:'收回相册素材', compose:'合成成片', note:'备注' };
+const STEP_TYPES = { launch:'启动游戏', wait:'等待', pull_album:'收回相册素材', compose:'合成成片', exit_app:'退出应用', note:'备注' };
 let SCENES = [];
 let EDIT = null;
 let ACTIVE_RUN = null;
@@ -587,6 +587,7 @@ function stepParamsHtml(i, st) {
     <select onchange="EDIT.steps[${i}].params.mode=this.value">
       ${['auto','slideshow','concat','mix'].map(m => `<option value="${m}" ${p.mode===m?'selected':''}>${m}</option>`).join('')}
     </select>`;
+  if (st.type === 'exit_app') return `<span class="muted">关闭当前前台应用（pgl 强杀；可能需按 OK 关「软件已关闭」错误框）</span>`;
   return `<input placeholder="备注文字" value="${v('text')}" oninput="EDIT.steps[${i}].params.text=this.value" size="36">`;
 }
 
