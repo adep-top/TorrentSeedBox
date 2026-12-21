@@ -60,3 +60,25 @@ def test_admin_email_is_case_and_whitespace_insensitive(client: TestClient) -> N
     headers["X-Adep-Email"] = mixed
     created = client.post("/api/tasks", json={"magnet": _MAGNET}, headers=headers)
     assert created.status_code in (200, 201), created.text
+
+
+def test_readonly_identity_blocked_on_all_write_endpoints(client: TestClient) -> None:
+    """中间件兜底应覆盖其余写接口类别：只读身份一律 403，不触达业务逻辑。"""
+    writes = [
+        ("DELETE", "/api/shares/1", {}),
+        ("POST", "/api/catalog/sources", {}),
+        ("PUT", "/api/catalog/sources/1", {}),
+        ("DELETE", "/api/catalog/sources/1", {}),
+        ("POST", "/api/library/games", {}),
+        ("PUT", "/api/library/games/1", {}),
+        ("DELETE", "/api/library/games/1", {}),
+        ("PUT", "/api/publish/settings", {}),
+        ("POST", "/api/publish/access-token/rotate", {}),
+        ("POST", "/api/system/alerts/check", {}),
+        ("POST", "/api/tasks/1/pause", {}),
+        ("POST", "/api/tasks/1/share", {}),
+    ]
+    for method, path, body in writes:
+        response = client.request(method, path, json=body, headers=_headers(method, path, _GUEST))
+        assert response.status_code == 403, f"{method} {path}: {response.text}"
+        assert response.json()["error"]["code"] == "TSB_FORBIDDEN_READONLY", f"{method} {path}"

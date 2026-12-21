@@ -502,3 +502,8 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **前端 SPA**：`web/src/App.vue` 在 `<router-view/>` 后新增全局 `.app-footer`（GitHub mark + 「源码已开源 · GitHub」链接，指向 `https://github.com/adep-top/TorrentSeedBox`）；`web/src/styles.css` 补页脚布局与移动端折叠（≤900px 去左侧边距），与内容区对齐。
 - **独立页面**：`app/web/share.py` 的统一骨架 `_page` 抽出 `_REPO_URL` 与 `_FOOTER`，landing / 密码验证 / 分享三页同源带源码链接；`_STYLE` 补 `.page-footer` 样式。
 - **测试**：`test_shares.py` 分享页 HTML 断言补 footer 文案与仓库地址；新增 `test_public_pages_carry_open_source_footer` 直渲染三类独立页面断言源码链接齐备。全量 **147 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+
+### 只读身份写接口 403 覆盖测试加固（2026-12-21）
+
+- **背景**：A6 白名单只读隔离的中间件兜底（写方法 + 有身份 + 非 admin → 403 `TSB_FORBIDDEN_READONLY`）此前单测只覆盖 tasks/settings/collections 三类；复核其余写接口类别（shares 撤销、sources 增改删、library 游戏增改删、publish 设置/令牌轮换、alerts 检查、任务暂停/建分享）在中间件统一兜底下应同样 403。
+- **测试**：`test_admin_access.py` 新增 `test_readonly_identity_blocked_on_all_write_endpoints`，参数化覆盖 12 个代表性写端点，只读身份一律 403 且错误码为 `TSB_FORBIDDEN_READONLY`。全量 **148 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
