@@ -1383,20 +1383,20 @@ static void taskThread(void* arg) {
         char* body = NULL;
         if (taskFetch(curl, &body)) {
             const char* p = body;
-            while ((p = strstr(p, "\"command\"")) != NULL) {
-                const char* ob = p;
-                while (ob > body && *ob != '{') ob--;
-                const char* idp = (*ob == '{') ? strstr(ob, "\"id\"") : NULL;
-                int id = 0;
-                if (idp && idp < p) {
-                    const char* cp = strchr(idp, ':');
-                    if (cp) id = atoi(cp + 1);
-                }
+            /* 服务端对象字段顺序：id ... params(object) ... command ...；不能从 command
+             * 往前找最近的 '{'（会落进 params 的子对象导致取不到 id），改为按 id 顺序扫描。 */
+            while ((p = strstr(p, "\"id\"")) != NULL) {
+                const char* idp = p;
+                p += 4;
+                const char* cp = strchr(idp, ':');
+                int id = cp ? atoi(cp + 1) : 0;
+                const char* next = strstr(p, "\"id\"");
+                const char* ck = strstr(p, "\"command\"");
+                if (id <= 0 || !ck || (next && ck > next)) continue;
                 char cmd[900];
                 cmd[0] = 0;
-                jsonParseString(p + 9, cmd, sizeof(cmd));
-                p += 9;
-                if (id <= 0 || !cmd[0]) continue;
+                jsonParseString(ck + 9, cmd, sizeof(cmd));
+                if (!cmd[0]) continue;
                 /* 与待重试回写相比避免刚执行过又拿到旧列表（理论上回写成功后不会再返回） */
                 g_task_busy = 1;
                 snprintf(g_task_last, sizeof(g_task_last), "%s", cmd);
