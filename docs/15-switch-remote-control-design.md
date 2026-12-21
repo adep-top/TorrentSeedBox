@@ -478,3 +478,77 @@ Web 侧对应 `/api/launch`：
 - 本节模型只覆盖 console 侧编排与归档；设备端协议见 §3，真机能力定性见 §9/§10。
 - 场景动作不新增 sysmodule/bridge 命令；若后续要主动录屏，需另立设备端探针并先在真机验证。
 - 本定稿落地后，`17-backlog` B4 的前置「场景动作模型先在 §6 定稿」即转为已满足。
+
+## 12. 平台→Switch 远程安装流水线（B6 设计稿，2026-12-21）
+
+> 目标：从平台目录选游戏 → 平台 BT 下载 → 转换/分享 → 下发 Switch → 远程执行安装，替代手动拷 NSP；先跑通 Boomerang Fu（`010081a00ee62000`，见 17 B5）。本节是设计与边界定稿，实现按 §12.8 分期；未验证项不写假实现。
+
+### 12.1 目标与触发场景
+
+平台 Web 上对某台已接入 Switch 下发「安装某游戏」；设备拉到任务后自行下载并安装，结果回写平台可查。不要求人拿起手柄，也不要求在 hbmenu 手动选安装器。
+
+### 12.2 现状链路与分段
+
+| 段 | 现状 | 说明 |
+| --- | --- | --- |
+| ① 目录选游戏 | ✅ | 线上 catalog 聚合 7387 条；Boomerang Fu 为 NSZ 合集（主包+补丁+3 DLC），仅 magnet，无 HTTP 直链 |
+| ② BT 下载 | 🟡 | 平台 service 已有 libtorrent 2.1.3 引擎/任务/做种/分享；生产建任务需 admin 登录（只读 `ops@jajabjbj.top` 403、匿名 401） |
+| ③ 格式转换 | ❌ | 内置安装器只认 PFS0/NSP，不吃 NSZ；平台/本机/上游 TSNX 树均无现成解压工具 |
+| ④ HTTP 分享 | ✅ | `/s/{token}/{path}`；无密码分享靠路径 token 裸 GET，Switch 裸 httpDownload 不带 cookie/自定义头，故分享不能设访问密码 |
+| ⑤ 下发通道 | ❌ | service 现无设备/回调模型，与 Switch 8099 无互通代码 |
+| ⑥ 远程安装 | ✅ | `PUSH <url> <path>` 一条龙下载+内置安装，DLC 实证 `rc=0`；主包 type80 待实证 |
+
+### 12.3 已核实的硬约束（2026-12-21，不可绕过）
+
+- **网络（E1）：平台无法入站回连 Switch。** 平台在阿里云公网 `47.119.137.242`；Switch 在家内网 `10.0.99.229`（网关 `192.168.2.2`，bridge100），`INFO` 仅回内网 IPv4、无 IPv6 字段；本机在 headscale tailnet `100.64.0.1`，但 Switch 未入网、无公网 IPv6、无穿透。**下发只能走「设备主动出站连平台」的反向通道**（Switch 出站公网 443 可达，`PUSH/DL` 本就主动 GET 外部 URL）。平台侧不做入站回连设计。
+- **安装器（E2）：第三方 nro 安装器不能远程拉起。** DBI/Awoo-Installer/Goldleaf/tinwoo 在卡上全部是 hbmenu nro（非已装 application）。§9 权限墙：`pmshellLaunchProgram` 18 组全拒；bridge 仅 `appletRequestLaunchApplication` 按 TitleID 启动已装 application。**远程无法加载 nro 安装器直装 NSZ**，全自动闭环必须 NSZ→NSP 后走内置安装器；第三方安装器仅保留人工 hbmenu 手动兜底。
+
+### 12.4 目标架构（反向出站 + 内置安装器）
+
+```
+[平台 box.adep.top]
+  catalog 选游戏 → libtorrent 下载 NSZ → 解压 NSP → 无密码分享直链
+  设备注册表（device_id / token 哈希 / 心跳 / 能力 / 版本）
+  下发任务队列（task_id / device_id / 动作 install / NSP 直链 / 状态机 / 结果）
+        ▲ HTTPS 设备主动出站轮询（非平台入站）
+[Switch sysmodule]
+  周期拉取本设备待办 → 复用既有 PUSH/内置安装 → 回写进度与结果
+```
+
+- 设备身份与用户会话/网关签名隔离：独立设备 token，注册时下发，后续请求携带；平台存 token 哈希。
+- 平台不主动连设备；所有指令经设备出站建立的连接下发。
+
+### 12.5 平台侧：设备注册表 + 下发任务队列（API 草案，实现时定稿）
+
+鉴权：设备端端点用设备 token；平台管理端点沿用现有 admin/只读会话与网关签名。
+
+| 方法 | 路径 | 角色 | 语义 |
+| --- | --- | --- | --- |
+| `POST` | `/api/devices/register` | 设备 | 注册（device_id/hostname/能力/固件版本），平台签发设备 token |
+| `GET` | `/api/devices/me/tasks` | 设备 | token 鉴权，拉取本设备待下发任务（含 NSP 直链、任务参数） |
+| `POST` | `/api/devices/me/tasks/{id}/report` | 设备 | 回写进度/结果（状态、rc、msg、output、时间戳） |
+| `POST` | `/api/tasks/{id}/dispatch` | admin | 把已完成下载/转换的 NSP 分发给指定设备 |
+| `GET` | `/api/devices`、`/api/devices/{id}/tasks` | admin/只读 | 设备列表与任务历史 |
+
+下发任务状态机：`queued → dispatched → downloading → installing → done / failed`；设备逐步回写，失败带错误原因。危险动作（卸载等）不在本流水线内；安装动作沿用既有二次确认/审计口径。
+
+### 12.6 设备端：sysmodule 主动出站轮询协议（待真机验证）
+
+- 复用 sysmodule 现有 HTTP/网络栈，新增周期出站轮询（建议 15 s，可退避）；不新增入站监听端口。
+- 拉到 `install` 任务后：解析 NSP 直链 → 走既有 `tseed_install_nsp`（`PUSH` 等价路径）→ 回写结果。
+- 边界：出站 HTTPS 超时/重试/退避；设备 token 存 SD 配置文件，不硬编码；不突破 §9 启动权限墙；不加载 nro。
+- **必须容器编译 + 真机验证后才算落地**（TLS 根证书、出站连通、轮询退避、安装回写逐项实测）；在此之前设备端只定协议草案，不写未验证命令。
+
+### 12.7 NSZ→NSP 转换边界
+
+- 内置安装器 `tseed_install_nsp` 解析 PFS0 头、流式写 NCA；源码无 NSZ/zstd 解包分支。NSZ 须在平台侧（Python）解压为标准 NSP 后再分享。
+- 解压产物须过 `NSPI`/内置安装器校验；合集内选片主包 `010081a00ee62000`，补丁/DLC 按需要随附。
+- 无真实 NSZ 样本前不写解压实现；块/结构解析以样本校准，不臆造格式。
+
+### 12.8 分期与阻塞前置
+
+- **阶段 1（service 本机可单测）**：设备表 + 下发队列 + 回写 API + 设备 token 鉴权；用假引擎/无真机，单测覆盖注册、轮询、状态机、鉴权拒绝、越权隔离。
+- **阶段 2（真机环节）**：sysmodule 出站轮询客户端，容器编译 + 真机验证；NSZ 解压模块（样本校准后）。
+- **阶段 3（生产前置）**：admin 登录态建任务、种子 peer 可达性确认、端到端联调主包安装 `rc=0` 且启动不报错。
+
+阻塞前置：① admin 生产登录态（建任务/分享）；② rutracker 种子当前网络有 peer 可下；③ 真机验证 sysmodule 出站（TLS/连通/退避）；④ NSZ 样本校准解压路径。sysmodule/bridge 改动须真机验证，不新增未验证设备端协议。

@@ -231,6 +231,21 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 - 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）及访客只读目录 API（`GET /api/catalog/games`、`GET /api/catalog/games/{id}`、`GET /api/catalog/collections`、`GET /api/media/image`，匿名响应已裁剪任务字段）；其余 `/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。
 
+### 设备接入与远程下发（B6 阶段 1）
+
+> 设备主动出站注册与拉取任务，独立设备 token（`X-Device-Token`）鉴权，不套用用户会话/网关签名；管理端点沿用现有 admin/只读身份。架构、网络边界与真机验证口径见 `docs/15-switch-remote-control-design.md` §12。阶段 1 仅平台侧骨架（注册/队列/回写/单测），设备端轮询客户端待容器编译 + 真机验证后落地。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/devices/register` | 设备 | 注册 `{device_id, hostname?, firmware?, capabilities?}`，返回 `{device_id, token, registered}`；token 明文仅首次注册返回一次，库内只存 SHA-256 哈希；已存在则保留原 token，仅刷新展示信息与心跳 |
+| GET | `/api/devices/me/tasks` | 设备 | `X-Device-Token` 鉴权，返回本设备 `dispatched` 待办（`action/title_id/title/nsp_url`）；token 无效/缺失 401 `TSB_DEVICE_UNAUTHORIZED` |
+| POST | `/api/devices/me/tasks/{id}/report` | 设备 | 回写 `{state, result_code?, result_msg?, detail?}`；`state ∈ dispatched/downloading/installing/done/failed`，终态记 `reported_at`；任务归属校验，跨设备回写 404 |
+| GET | `/api/devices` | admin/只读 | 已注册设备列表（hostname/firmware/capabilities/status/心跳） |
+| GET | `/api/devices/{device_id}/tasks` | admin/只读 | 设备任务历史（倒序） |
+| POST | `/api/devices/{device_id}/dispatch` | admin | 分发 `{action:"install"|"note", title_id?, title?, nsp_url?}`；`install` 须 http/https 直链；未注册设备 404 `TSB_DEVICE_NOT_FOUND` |
+
+任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |

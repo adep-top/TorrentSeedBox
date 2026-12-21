@@ -52,6 +52,7 @@ from .auth import (
 from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
+from .devices import DeviceService
 from .engine import TorrentEngine, create_engine
 from .errors import ApiError
 from .library import (
@@ -220,6 +221,20 @@ def _is_write_method(method: str) -> bool:
     return method.upper() in _WRITE_METHODS
 
 
+_DEVICE_SELF_PATHS = frozenset({
+    "/api/devices/register",
+    "/api/devices/me/tasks",
+})
+
+
+def _is_device_self_path(method: str, path: str) -> bool:
+    """设备主动出站的自服务端点：独立设备 token 鉴权，不走用户会话/网关签名。"""
+    if path in _DEVICE_SELF_PATHS:
+        return True
+    report = re.fullmatch(r"/api/devices/me/tasks/\d+/report", path)
+    return bool(report and method.upper() == "POST")
+
+
 def _is_public_api_read(method: str, path: str) -> bool:
     if method.upper() not in ("GET", "HEAD"):
         return False
@@ -317,6 +332,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.settings_service = settings_service
         app.state.alerts = alert_service
         app.state.library = library_service
+        app.state.devices = DeviceService(resolved)
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         ops_task: asyncio.Task[None] | None = None
@@ -384,6 +400,11 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
         path = request.url.path
         if _is_protected_api_path(path):
+            if _is_device_self_path(request.method, path):
+                # 设备自服务：独立 token 在路由内校验，不套用用户会话/网关身份
+                request.state.identity = None
+                request.state.is_admin = False
+                return await call_next(request)
             request.state.auth_mode = resolved.auth_mode
             if standalone:
                 identity = _session_identity(request)
@@ -465,6 +486,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             not _is_protected_api_path(path)
             or not _is_write_method(method)
             or should_skip_audit(method, path)
+            or _is_device_self_path(method, path)
         ):
             return await call_next(request)
         try:
@@ -1179,6 +1201,65 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             result=request.query_params.get("result"),
             actor=request.query_params.get("actor"),
         )
+
+    # —— 设备接入与远程下发（B6 阶段 1；协议见 docs/15 §12）——
+
+    def _authenticate_device(request: Request) -> tuple[DeviceService, dict[str, Any]]:
+        svc: DeviceService = request.app.state.devices
+        dev = svc.authenticate(request.headers.get("x-device-token"))
+        if dev is None:
+            raise ApiError(401, "TSB_DEVICE_UNAUTHORIZED", "设备 token 无效或缺失")
+        return svc, dev
+
+    @app.post("/api/devices/register", status_code=201)
+    async def api_device_register(request: Request) -> dict[str, Any]:
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.register(
+            device_id=payload.get("device_id", ""),
+            hostname=payload.get("hostname", ""),
+            firmware=payload.get("firmware", ""),
+            capabilities=payload.get("capabilities", []),
+        )
+
+    @app.get("/api/devices/me/tasks")
+    def api_device_pending(request: Request) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        return {"items": svc.pending_tasks(dev["device_id"])}
+
+    @app.post("/api/devices/me/tasks/{task_id}/report")
+    async def api_device_report(task_id: int, request: Request) -> dict[str, Any]:
+        svc, dev = _authenticate_device(request)
+        payload = await _json_body(request)
+        return svc.report_task(
+            device_id=dev["device_id"],
+            task_pk=task_id,
+            state=payload.get("state", ""),
+            result_code=payload.get("result_code", 0),
+            result_msg=payload.get("result_msg", ""),
+            detail=payload.get("detail"),
+        )
+
+    @app.get("/api/devices")
+    def api_list_devices(request: Request) -> dict[str, Any]:
+        return {"items": request.app.state.devices.list_devices()}
+
+    @app.get("/api/devices/{device_id}/tasks")
+    def api_device_history(device_id: str, request: Request) -> dict[str, Any]:
+        return {"items": request.app.state.devices.device_tasks(device_id)}
+
+    @app.post("/api/devices/{device_id}/dispatch", status_code=201)
+    async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        task = svc.dispatch(
+            device_id=device_id,
+            action=payload.get("action", "install"),
+            title_id=payload.get("title_id", ""),
+            title=payload.get("title", ""),
+            nsp_url=payload.get("nsp_url", ""),
+        )
+        return {"task": task}
 
     # —— 页面与公开分享 ——
 
