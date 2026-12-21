@@ -142,6 +142,21 @@
   </section>
 
   <section>
+    <h2>自动化 · 场景</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button onclick="sceneNew()">＋ 新建场景</button>
+      <button class="ghost" onclick="loadScenes(true)">刷新</button>
+      <span class="muted" id="sceneInfo">有序动作序列：启动游戏 → 等待 → 收回相册 → 合成成片；每步结果写进运行记录与日志</span>
+    </div>
+    <div id="sceneEditor"></div>
+    <table>
+      <thead><tr><th>场景</th><th>设备 / 游戏</th><th>步骤</th><th>失败策略</th><th></th></tr></thead>
+      <tbody id="sceneList"><tr><td colspan="5" class="empty">还没有场景，点「新建场景」编排一条</td></tr></tbody>
+    </table>
+    <div id="sceneRuns" style="margin-top:12px"></div>
+  </section>
+
+  <section>
     <h2>已安装应用</h2>
     <div class="row" style="margin-bottom:10px">
       <select id="appDev" style="max-width:180px"></select>
@@ -524,6 +539,7 @@ async function assets(hit) {
       <td>${fmt(g.bytes)}</td>
       <td style="white-space:nowrap">
         <button class="ghost" onclick="assetCompose('${esc(g.group)}')">拼竖版视频</button>
+        <button class="ghost" onclick="assetManifest('${esc(g.group)}')">manifest</button>
       </td>
     </tr>`).join('') : '<tr><td colspan="4" class="empty">还没有素材，去相册面板点「收集到素材库」</td></tr>';
 }
@@ -540,6 +556,191 @@ async function assetCompose(group) {
     <video src="${url}" controls style="max-width:420px;border-radius:8px"></video>`;
 }
 
+
+// ---------------------------------------------------------------- 自动化 · 场景
+const STEP_TYPES = { launch:'启动游戏', wait:'等待', pull_album:'收回相册素材', compose:'合成成片', note:'备注' };
+let SCENES = [];
+let EDIT = null;
+let ACTIVE_RUN = null;
+
+function stepParamsHtml(i, st) {
+  const p = st.params || {};
+  const v = x => esc(p[x] ?? '');
+  if (st.type === 'launch') return `
+    <input placeholder="TitleID 16位" value="${v('title_id')}" oninput="EDIT.steps[${i}].params.title_id=this.value" size="18">
+    <input placeholder="游戏名（可选）" value="${v('name')}" oninput="EDIT.steps[${i}].params.name=this.value" size="16">`;
+  if (st.type === 'wait') {
+    const online = p.until === 'online';
+    return `
+      <select onchange="EDIT.steps[${i}].params.until=this.value;renderEditor()">
+        <option value="fixed" ${online ? '' : 'selected'}>固定等待</option>
+        <option value="online" ${online ? 'selected' : ''}>等到设备上线</option>
+      </select>
+      ${online ? '' : `<input type="number" min="0" step="1" placeholder="秒数" value="${p.seconds ?? ''}" oninput="EDIT.steps[${i}].params.seconds=this.value" size="8">`}`;
+  }
+  if (st.type === 'pull_album') return `
+    <input placeholder="相册目录，如 /emuMMC/SD00/Nintendo/Album/2026/12/21" value="${v('path')}" oninput="EDIT.steps[${i}].params.path=this.value" size="30">
+    <input placeholder="素材组名 tag" value="${v('tag')}" oninput="EDIT.steps[${i}].params.tag=this.value" size="14">
+    <input placeholder="过滤（可选，扩展名）" value="${v('filter')}" oninput="EDIT.steps[${i}].params.filter=this.value" size="10">`;
+  if (st.type === 'compose') return `
+    <input placeholder="素材组（留空用本场景上一步收回的组）" value="${v('group')}" oninput="EDIT.steps[${i}].params.group=this.value" size="20">
+    <select onchange="EDIT.steps[${i}].params.mode=this.value">
+      ${['auto','slideshow','concat','mix'].map(m => `<option value="${m}" ${p.mode===m?'selected':''}>${m}</option>`).join('')}
+    </select>`;
+  return `<input placeholder="备注文字" value="${v('text')}" oninput="EDIT.steps[${i}].params.text=this.value" size="36">`;
+}
+
+function stepRowHtml(i, st) {
+  const opts = Object.entries(STEP_TYPES).map(([k,label]) => `<option value="${k}" ${st.type===k?'selected':''}>${label}</option>`).join('');
+  return `<div class="row" style="margin:6px 0;padding:8px;background:#131922;border-radius:8px">
+    <span class="muted">#${i+1}</span>
+    <select onchange="stepTypeChange(${i}, this.value)">${opts}</select>
+    ${stepParamsHtml(i, st)}
+    <span style="margin-left:auto;white-space:nowrap">
+      <button class="ghost" onclick="stepMove(${i},-1)" ${i===0?'disabled':''}>↑</button>
+      <button class="ghost" onclick="stepMove(${i},1)" ${i===EDIT.steps.length-1?'disabled':''}>↓</button>
+      <button class="ghost" onclick="stepDel(${i})">删</button>
+    </span>
+  </div>`;
+}
+
+function renderEditor() {
+  const box = $('#sceneEditor');
+  if (!EDIT) { box.innerHTML = ''; return; }
+  const d = EDIT;
+  const devOpts = DEVICES.map(x => `<option value="${x.ip}" ${d.ip===x.ip?'selected':''}>${esc(x.name)}${x.online?'':'（离线）'}</option>`).join('');
+  box.innerHTML = `<div style="border:1px solid #232b36;border-radius:10px;padding:12px;margin-bottom:12px">
+    <div class="row" style="margin-bottom:8px">
+      <input placeholder="场景名" value="${esc(d.name)}" oninput="EDIT.name=this.value" size="22">
+      <select onchange="EDIT.ip=this.value;EDIT.alias=(DEVICES.find(x=>x.ip===this.value)||{}).name||''">
+        <option value="">（不指定设备）</option>${devOpts}
+      </select>
+      <input placeholder="TitleID（可选）" value="${esc(d.title_id)}" oninput="EDIT.title_id=this.value" size="18">
+      <input placeholder="游戏名（可选）" value="${esc(d.game)}" oninput="EDIT.game=this.value" size="16">
+      <select onchange="EDIT.on_error=this.value">
+        <option value="abort" ${d.on_error==='abort'?'selected':''}>失败即中止</option>
+        <option value="continue" ${d.on_error==='continue'?'selected':''}>失败跳过继续</option>
+      </select>
+    </div>
+    <div class="muted" style="margin-bottom:6px">步骤（按顺序执行）：</div>
+    ${d.steps.map((st,i)=>stepRowHtml(i,st)).join('')}
+    <div class="row" style="margin-top:8px">
+      <button class="ghost" onclick="stepAdd()">＋ 添加步骤</button>
+      <button onclick="sceneSave()">保存场景</button>
+      <button class="ghost" onclick="EDIT=null;renderEditor();loadScenes()">取消</button>
+    </div>
+  </div>`;
+}
+
+function stepTypeChange(i, t) {
+  EDIT.steps[i].type = t;
+  EDIT.steps[i].params = {};
+  if (t === 'wait') EDIT.steps[i].params.until = 'fixed';
+  if (t === 'pull_album') EDIT.steps[i].params.tag = '';
+  if (t === 'compose') EDIT.steps[i].params.mode = 'auto';
+  renderEditor();
+}
+function stepAdd() { EDIT.steps.push({id:'s'+(EDIT.steps.length+1), type:'note', params:{text:''}}); renderEditor(); }
+function stepMove(i, dir) { const j=i+dir; if(j<0||j>=EDIT.steps.length) return; [EDIT.steps[i],EDIT.steps[j]]=[EDIT.steps[j],EDIT.steps[i]]; renderEditor(); }
+function stepDel(i) { EDIT.steps.splice(i,1); renderEditor(); }
+
+function sceneNew() {
+  EDIT = { id:'', name:'', ip:(DEVICES[0]||{}).ip||'', alias:(DEVICES[0]||{}).name||'',
+           title_id:'', game:'', on_error:'abort', steps:[{id:'s1',type:'note',params:{text:''}}] };
+  renderEditor();
+}
+function sceneEdit(id) {
+  const s = SCENES.find(x=>x.id===id); if (!s) return;
+  EDIT = { id:s.id, name:s.name, ip:(s.device||{}).ip||'', alias:(s.device||{}).alias||'',
+           title_id:s.title_id||'', game:s.game||'', on_error:s.on_error||'abort',
+           steps:(s.steps||[]).map(st=>({id:st.id,type:st.type,params:Object.assign({},st.params)})) };
+  renderEditor();
+}
+
+async function sceneSave() {
+  if (!EDIT.name.trim()) { alert('场景名不能为空'); return; }
+  const body = {
+    id: EDIT.id || undefined,
+    name: EDIT.name,
+    device: { ip: EDIT.ip, alias: EDIT.alias },
+    title_id: EDIT.title_id, game: EDIT.game, on_error: EDIT.on_error,
+    steps: EDIT.steps,
+  };
+  const r = await api('/api/scenes', body, 30000);
+  if (r.error) { alert(r.error); return; }
+  EDIT = null; renderEditor(); loadScenes();
+}
+
+async function loadScenes(hit) {
+  if (!hit && BUSY.scenes) return; BUSY.scenes = 1;
+  const d = await api('/api/scenes', null, 20000);
+  BUSY.scenes = 0;
+  if (d.error) return;
+  SCENES = d;
+  const tb = $('#sceneList');
+  if (!SCENES.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">还没有场景，点「新建场景」编排一条</td></tr>'; return; }
+  tb.innerHTML = renderSceneRows(SCENES);
+  loadRuns();
+}
+function renderSceneRows(list) {
+  return list.map(s => {
+    const dev = s.device || {};
+    const g = [dev.alias||dev.ip, s.game||s.title_id].filter(Boolean).join(' / ');
+    return `<tr>
+      <td class="name">${esc(s.name)}</td>
+      <td class="muted">${esc(g)||'-'}</td>
+      <td>${(s.steps||[]).length} 步</td>
+      <td>${s.on_error==='continue'?'失败跳过':'失败中止'}</td>
+      <td style="white-space:nowrap">
+        <button class="ghost" onclick="sceneEdit('${s.id}')">编辑</button>
+        <button onclick="sceneRun('${s.id}')">▶ 运行</button>
+        <button class="ghost" onclick="sceneDel('${s.id}')">删除</button>
+      </td></tr>`;
+  }).join('');
+}
+
+async function sceneRun(id) {
+  const r = await api('/api/scenes/'+id+'/run', {}, 30000);
+  if (r.error) { alert(r.error); return; }
+  ACTIVE_RUN = null;
+  loadRuns();
+}
+
+async function sceneDel(id) {
+  if (!confirm('确定删除这条场景吗？')) return;
+  await fetch('/api/scenes/'+id, {method:'DELETE'}).then(x=>x.json()).catch(()=>({}));
+  loadScenes();
+}
+
+const STEP_STATE = { pending:'待运行', running:'进行中', done:'<span class="ok">完成</span>', skip:'<span class="warn">跳过</span>', fail:'<span class="bad">失败</span>' };
+async function loadRuns() {
+  const d = await api('/api/runs', null, 20000);
+  if (d.error) return;
+  if (ACTIVE_RUN) { const r = d.find(x=>x.id===ACTIVE_RUN.id); if (r) ACTIVE_RUN = r; }
+  else if (d.length) ACTIVE_RUN = d[0];
+  const box = $('#sceneRuns');
+  const r = ACTIVE_RUN;
+  if (!r) { box.innerHTML = ''; return; }
+  const rows = (r.steps||[]).map(st => {
+    const out = st.output ? esc(typeof st.output === 'string' ? st.output : JSON.stringify(st.output)) : '';
+    return `<tr>
+      <td class="muted">${esc(st.id)}</td>
+      <td>${STEP_TYPES[st.type]||esc(st.type)}</td>
+      <td>${STEP_STATE[st.state]||esc(st.state)}</td>
+      <td>${esc(st.msg||'')}</td>
+      <td class="muted">${out}</td></tr>`;
+  }).join('');
+  box.innerHTML = `<div class="muted" style="margin-bottom:6px">运行 #${r.id} · ${esc(r.scene_name)} · ${esc(r.state)} · ${esc(r.msg||'')}</div>
+    <table><thead><tr><th>步骤</th><th>动作</th><th>状态</th><th>结果</th><th>输出</th></tr></thead><tbody>${rows}</tbody></table>`;
+  if (r.state === 'running') setTimeout(loadRuns, 3000);
+}
+
+async function assetManifest(group) {
+  const d = await api('/api/assets/'+encodeURIComponent(group)+'/manifest', null, 20000);
+  const box = $('#assetOut');
+  if (d.error) { box.innerHTML = `<p class="muted">${esc(d.error)}</p>`; return; }
+  box.innerHTML = `<pre>${esc(JSON.stringify(d,null,2))}</pre>`;
+}
 
 // ---------------------------------------------------------------- 已安装应用
 function appIp() { return ($('#appDev') || {}).value || ''; }
@@ -653,10 +854,11 @@ async function loadEvents() {
   el.scrollTop = el.scrollHeight;
 }
 
-loadCfg(); loadDevs(); loadLib();
+loadCfg(); loadDevs(); loadLib(); loadScenes();
 setInterval(loadDevs, 5000);
 setInterval(loadJobs, 3000);
 setInterval(loadEvents, 4000);
+setInterval(loadScenes, 5000);
 </script>
 </body>
 </html>

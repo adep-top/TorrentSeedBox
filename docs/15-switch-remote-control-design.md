@@ -444,9 +444,9 @@ Web 侧对应 `/api/launch`：
 
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
-| P8-a | 场景定义持久化 `scenes.json` + 后端白名单校验；前端编辑器（步骤列表、动作参数表单、`on_error` 选择） | 能新建/保存/编辑一条场景，非法动作类型被拒 |
-| P8-b | 场景执行器：复用 job 队列顺序跑 `launch`/`wait`/`pull_album`/`compose`/`note`，步骤状态与事件流回写 | 一条场景按序跑完，每步状态/结果可见，失败按 `on_error` 处理 |
-| P8-c | `manifest.json` 骨架写入 + 合成后回填 `output`；素材组详情接口暴露 manifest；前端只读展示 | 每组素材都有 manifest，字段齐全；成片回填后 output 非空 |
+| P8-a | 场景定义持久化 `scenes.json` + 后端白名单校验；前端编辑器（步骤列表、动作参数表单、`on_error` 选择） | ✅ 已落地（2026-12-21，console 离线自测）：能新建/保存/编辑一条场景，非法动作类型、非法 TitleID、缺必填参数被 400 拒绝；`scenes.json` 与 `devices.json` 同口径 gitignore |
+| P8-b | 场景执行器：复用 job 队列顺序跑 `launch`/`wait`/`pull_album`/`compose`/`note`，步骤状态与事件流回写 | ✅ 已落地：后台线程按序执行，步骤 `pending→running→done/skip/fail`，开始/结束/失败写事件流；`abort` 中止后续、`continue` 失败步标 `skip`；无真机时步骤返回明确错误、线程不崩 |
+| P8-c | `manifest.json` 骨架写入 + 合成后回填 `output`；素材组详情接口暴露 manifest；前端只读展示 | ✅ 已落地：`pull_album` 写骨架、`compose` 回填 `output`；`GET /api/assets/<group>/manifest` 只读暴露；素材库行可查看 manifest；视频时长读不到留 `null` |
 | P8-d（后置） | `exit_app` 真机探针复测；录屏方案（系统采集主路线，不做主动 REC 协议） | 真机证据回填 §9/§10 |
 
 ### 11.8 与现有文档的关系

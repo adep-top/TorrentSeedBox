@@ -15,6 +15,7 @@ Tseed 控制台 —— 集中管理多台 Switch，把 NSP 推送到指定机器
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -31,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_LIB = os.path.join(HERE, "library")
 DEVICES_FILE = os.path.join(HERE, "devices.json")
+SCENES_FILE = os.path.join(HERE, "scenes.json")
 
 PORT = 8099
 LOCK = threading.Lock()
@@ -40,6 +42,10 @@ JOBS = {}             # id -> dict
 JOB_SEQ = [0]
 EVENTS = []           # 最近事件
 LIB_CACHE = {"t": 0, "files": []}
+SCENES = {}           # id -> scene 定义（持久化 scenes.json）
+RUNS = {}             # id -> 场景运行记录（不落盘）
+RUN_SEQ = [0]
+SCENE_SEQ = [0]
 
 CFG = {
     "library": DEFAULT_LIB,
@@ -77,6 +83,30 @@ def load_devices():
                 DEVICES = json.load(f)
         except (OSError, ValueError):
             DEVICES = {}
+
+
+def save_scenes():
+    with LOCK:
+        data = dict(SCENES)
+    try:
+        with open(SCENES_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        log("scenes.json 写入失败: %s" % e)
+
+
+def load_scenes():
+    global SCENES
+    if os.path.exists(SCENES_FILE):
+        try:
+            with open(SCENES_FILE, encoding="utf-8") as f:
+                SCENES = json.load(f)
+        except (OSError, ValueError):
+            SCENES = {}
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def talk(ip, cmd, timeout=15.0, port=PORT):
@@ -671,6 +701,319 @@ def asset_compose(group, mode="auto"):
             "bytes": os.path.getsize(out), "name": os.path.basename(out)}, None
 
 
+# ---------------------------------------------------------------- 场景编排（P8）
+# 动作白名单见 docs/15 §11.3；不新增设备端命令，被否掉的截屏/连拍/录屏不进表。
+
+SCENE_STEP_TYPES = ("launch", "wait", "pull_album", "compose", "note")
+SCENE_MODES = ("auto", "slideshow", "concat", "mix")
+TID_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
+
+
+class StepFail(Exception):
+    """单步失败：带明确错误信息，执行器按 on_error 决定中止还是继续。"""
+
+
+def validate_scene(body):
+    """校验并归一化场景定义，返回 (scene, None) 或 (None, 错误信息)。"""
+    if not isinstance(body, dict):
+        return None, "请求体不是对象"
+    name = str(body.get("name") or "").strip()
+    if not name:
+        return None, "场景名不能为空"
+    dev = body.get("device") or {}
+    if not isinstance(dev, dict):
+        return None, "device 必须是对象"
+    ip = str(dev.get("ip") or "").strip()
+    alias = str(dev.get("alias") or "").strip()
+    on_error = str(body.get("on_error") or "abort").strip()
+    if on_error not in ("abort", "continue"):
+        return None, "on_error 只能是 abort / continue"
+    raw_steps = body.get("steps") or []
+    if not isinstance(raw_steps, list):
+        return None, "steps 必须是数组"
+    steps = []
+    for i, st in enumerate(raw_steps):
+        if not isinstance(st, dict):
+            return None, "第 %d 步不是对象" % (i + 1)
+        t = str(st.get("type") or "").strip()
+        if t not in SCENE_STEP_TYPES:
+            return None, "第 %d 步动作类型非法：%s" % (i + 1, t)
+        params = st.get("params") or {}
+        if not isinstance(params, dict):
+            return None, "第 %d 步 params 必须是对象" % (i + 1)
+        if t == "launch":
+            tid = str(params.get("title_id") or "").strip().upper()
+            if not TID_RE.match(tid):
+                return None, "第 %d 步 TitleID 应为 16 位十六进制" % (i + 1)
+            params["title_id"] = tid
+            params["name"] = str(params.get("name") or "").strip().replace("\n", " ")
+        elif t == "wait":
+            until = str(params.get("until") or "").strip()
+            if until != "online":
+                try:
+                    secs = float(params.get("seconds"))
+                    if secs < 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return None, "第 %d 步 wait 需要 seconds 数字或 until=online" % (i + 1)
+                params["seconds"] = secs
+        elif t == "pull_album":
+            tag = str(params.get("tag") or "").strip()
+            if not tag:
+                return None, "第 %d 步 pull_album 需要 tag" % (i + 1)
+            for k in ("path", "day", "filter"):
+                params[k] = str(params.get(k) or "").strip()
+        elif t == "compose":
+            group = str(params.get("group") or "").strip()
+            if not group:
+                return None, "第 %d 步 compose 需要 group" % (i + 1)
+            mode = str(params.get("mode") or "auto").strip()
+            if mode not in SCENE_MODES:
+                return None, "第 %d 步 compose mode 非法" % (i + 1)
+            params["mode"] = mode
+        elif t == "note":
+            if not str(params.get("text") or "").strip():
+                return None, "第 %d 步 note 需要 text" % (i + 1)
+        steps.append({"id": str(st.get("id") or "s%d" % (i + 1)),
+                      "type": t, "params": params})
+    scene = {
+        "name": name,
+        "device": {"ip": ip, "alias": alias},
+        "title_id": str(body.get("title_id") or "").strip().upper(),
+        "game": str(body.get("game") or "").strip(),
+        "on_error": on_error,
+        "steps": steps,
+    }
+    return scene, None
+
+
+def gen_scene_id():
+    SCENE_SEQ[0] += 1
+    return "scene-%s-%02d" % (time.strftime("%Y%m%d-%H%M%S"), SCENE_SEQ[0])
+
+
+def _probe_video_secs(fp):
+    """尽力读视频时长；ffprobe 不可用或读不到就返回 None，不引新依赖。"""
+    if not os.path.isfile(fp):
+        return None
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1", fp],
+                           capture_output=True, text=True, timeout=15)
+        v = (r.stdout or "").strip()
+        return round(float(v), 2) if v else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def manifest_path(group):
+    return os.path.join(assets_root(), safe_name(group), "manifest.json")
+
+
+def _read_manifest(fp):
+    try:
+        with open(fp, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_manifest(fp, m):
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    with open(fp, "w", encoding="utf-8") as f:
+        json.dump(m, f, ensure_ascii=False, indent=2)
+
+
+def write_manifest_skeleton(scene, album_dir, pulled):
+    group = pulled["group"]
+    inputs = []
+    for f in pulled["files"]:
+        ext = os.path.splitext(f["name"])[1].lower()
+        kind = "image" if ext in IMG_EXT else ("video" if ext in VID_EXT else "file")
+        dur = _probe_video_secs(os.path.join(pulled["dir"], f["name"])) if kind == "video" else None
+        inputs.append({"file": f["name"], "kind": kind, "size": f["size"],
+                       "duration_sec": dur, "source": album_dir})
+    m = {
+        "schema_version": "1",
+        "scene": {"id": scene["id"], "name": scene["name"],
+                  "title_id": scene.get("title_id") or "", "game": scene.get("game") or ""},
+        "device": {"ip": scene["device"].get("ip") or "",
+                   "alias": scene["device"].get("alias") or ""},
+        "captured_at": now_iso(),
+        "source": {"album_dir": album_dir, "transported": "network"},
+        "spec": {"resolution": "1080x1920", "fps": 30, "pix_fmt": "yuv420p",
+                 "audio": "aac 48kHz stereo", "container": "mp4"},
+        "inputs": inputs,
+        "output": None,
+        "notes": "",
+    }
+    _write_manifest(manifest_path(group), m)
+
+
+def backfill_manifest(group, comp):
+    fp = manifest_path(group)
+    m = _read_manifest(fp)
+    if m is None:
+        m = {"schema_version": "1", "scene": {}, "device": {}, "captured_at": now_iso(),
+             "source": {}, "spec": {}, "inputs": [], "output": None, "notes": ""}
+    rel = os.path.relpath(comp["file"], assets_root())
+    m["output"] = {"file": rel, "mode": comp.get("mode"),
+                   "seconds": _probe_video_secs(comp["file"]),
+                   "bytes": comp["bytes"], "inputs": comp.get("inputs")}
+    _write_manifest(fp, m)
+
+
+def append_note_to_manifest(group, text):
+    fp = manifest_path(group)
+    m = _read_manifest(fp)
+    if m is None:
+        return
+    m["notes"] = (m.get("notes") + "\n" + text).strip()
+    _write_manifest(fp, m)
+
+
+def _scene_ip(scene):
+    ip = (scene.get("device") or {}).get("ip") or ""
+    if not ip:
+        raise StepFail("场景没有指定设备")
+    return ip
+
+
+def exec_step(scene, rstep, ctx):
+    t = rstep["type"]
+    p = rstep["params"]
+    if t == "note":
+        text = p["text"]
+        log("[场景备注] %s" % text)
+        if ctx.get("group"):
+            append_note_to_manifest(ctx["group"], text)
+        return {"note": text}, text
+
+    ip = _scene_ip(scene)
+
+    if t == "launch":
+        if not ping(ip, timeout=3.0, tries=1):
+            raise StepFail("设备离线：%s" % ip)
+        tid = p["title_id"]
+        name = p.get("name") or scene.get("game") or tid
+        ok, msg = dev_write_text(ip, QUEUE_PATH, "%s %s\n" % (tid, name))
+        if not ok:
+            raise StepFail("写启动队列失败：%s" % msg)
+        deadline = time.time() + 30
+        last = None
+        while time.time() < deadline:
+            time.sleep(2)
+            last = last_launch(ip)
+            if last and last.get("tid") == tid:
+                if last.get("state") == "ok" or last.get("rc") == "0x0":
+                    break
+                if last.get("state") == "fail":
+                    raise StepFail("启动失败：%s" % (last.get("raw") or "rc 异常"))
+        else:
+            raise StepFail("启动超时：%s" % (last.get("raw") if last else "无 last_launch 记录"))
+        return {"group": None, "video": None}, "last_launch %s" % (last.get("raw") or "")
+
+    if t == "wait":
+        if p.get("until") == "online":
+            deadline = time.time() + CFG.get("wait_device_s", 1800)
+            while time.time() < deadline:
+                if ping(ip, timeout=2.5, tries=1):
+                    return None, "设备已上线"
+                time.sleep(8)
+            raise StepFail("等待设备上线超时")
+        secs = float(p["seconds"])
+        time.sleep(min(secs, 3600))
+        return None, "等待 %s 秒" % secs
+
+    if t == "pull_album":
+        path = p.get("path") or ""
+        if not path:
+            raise StepFail("pull_album 需要相册目录 path")
+        pulled, err = asset_pull(ip, path, p["tag"])
+        if err:
+            raise StepFail(err)
+        write_manifest_skeleton(scene, path, pulled)
+        return pulled, "收回 %d 个文件（%d B）→ %s" % (
+            len(pulled["files"]), pulled["bytes"], pulled["group"])
+
+    if t == "compose":
+        group = p.get("group") or ctx.get("group")
+        if not group:
+            raise StepFail("compose 需要素材组")
+        comp, err = asset_compose(group, p.get("mode") or "auto")
+        if err:
+            raise StepFail(err)
+        backfill_manifest(group, comp)
+        rel = os.path.relpath(comp["file"], assets_root())
+        return {"group": group, "file": rel, "name": comp["name"],
+                "bytes": comp["bytes"], "inputs": comp.get("inputs"),
+                "mode": comp.get("mode")}, "成片 %s" % comp["name"]
+
+    raise StepFail("未知动作类型：%s" % t)
+
+
+def run_scene(scene):
+    with LOCK:
+        RUN_SEQ[0] += 1
+        rid = RUN_SEQ[0]
+        run = {"id": rid, "scene_id": scene["id"], "scene_name": scene["name"],
+               "ip": (scene.get("device") or {}).get("ip") or "",
+               "state": "running", "started_at": now_iso(), "finished_at": "",
+               "msg": "", "steps": []}
+        for st in scene["steps"]:
+            run["steps"].append({"id": st["id"], "type": st["type"], "params": st["params"],
+                                 "state": "pending", "started_at": "", "finished_at": "",
+                                 "msg": "", "output": None})
+        RUNS[rid] = run
+    log("场景「%s」开始运行（%d 步）" % (scene["name"], len(run["steps"])))
+    ctx = {"group": None}
+    aborted = False
+    for rstep in run["steps"]:
+        if aborted:
+            break
+        rstep["state"] = "running"
+        rstep["started_at"] = now_iso()
+        log("[场景] %s / 步 %s（%s）开始" % (scene["name"], rstep["id"], rstep["type"]))
+        try:
+            out, msg = exec_step(scene, rstep, ctx)
+            rstep["state"] = "done"
+            rstep["msg"] = msg
+            rstep["output"] = out
+            if isinstance(out, dict) and out.get("group"):
+                ctx["group"] = out["group"]
+            log("[场景] %s / 步 %s 完成：%s" % (scene["name"], rstep["id"], msg))
+        except StepFail as e:
+            fail_msg = str(e)
+            rstep["msg"] = fail_msg
+            if scene["on_error"] == "abort":
+                rstep["state"] = "fail"
+                aborted = True
+                log("[场景] %s / 步 %s 失败，按 abort 中止：%s" % (
+                    scene["name"], rstep["id"], fail_msg))
+            else:
+                rstep["state"] = "skip"
+                log("[场景] %s / 步 %s 失败，按 continue 跳过：%s" % (
+                    scene["name"], rstep["id"], fail_msg))
+        except Exception as e:  # 兜底：任何意外都不能让线程崩掉
+            fail_msg = "内部错误：%s" % e
+            rstep["msg"] = fail_msg
+            rstep["state"] = "fail"
+            aborted = True
+            log("[场景] %s / 步 %s 异常：%s" % (scene["name"], rstep["id"], fail_msg))
+        rstep["finished_at"] = now_iso()
+    with LOCK:
+        if aborted:
+            run["state"] = "fail"
+            run["msg"] = "场景中止（on_error=abort）"
+        else:
+            run["state"] = "done"
+            run["msg"] = "全部步骤结束"
+        run["finished_at"] = now_iso()
+        for k in sorted(RUNS.keys())[:-50]:  # 只保留最近 50 条运行记录
+            RUNS.pop(k, None)
+    log("场景「%s」结束：%s" % (scene["name"], run["msg"]))
+
+
 def tid_name_map():
     """TitleID -> 可读名字，来自 --library 扫描结果。"""
     m = {}
@@ -1135,6 +1478,49 @@ class Handler(BaseHTTPRequestHandler):
             self._json(CFG)
             return
 
+        parts = [x for x in p.path.split("/") if x]
+
+        if parts == ["api", "scenes"]:
+            with LOCK:
+                self._json(list(SCENES.values()))
+            return
+
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenes":
+            sid = unquote(parts[2])
+            with LOCK:
+                sc = SCENES.get(sid)
+            if not sc:
+                self._json({"error": "没有这个场景"}, 404)
+                return
+            self._json(sc)
+            return
+
+        if parts == ["api", "runs"]:
+            with LOCK:
+                self._json(sorted(RUNS.values(), key=lambda r: -r["id"])[:50])
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "scenes" and parts[3] == "runs":
+            sid = unquote(parts[2])
+            with LOCK:
+                out = [r for r in RUNS.values() if r["scene_id"] == sid]
+            self._json(sorted(out, key=lambda r: -r["id"])[:50])
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "assets" and parts[3] == "manifest":
+            group = unquote(parts[2])
+            fp = manifest_path(group)
+            root = os.path.abspath(assets_root())
+            if not os.path.abspath(fp).startswith(root + os.sep) or not os.path.isfile(fp):
+                self._json({"error": "没有这个素材组的 manifest"}, 404)
+                return
+            m = _read_manifest(fp)
+            if m is None:
+                self._json({"error": "manifest 读取失败"}, 404)
+                return
+            self._json(m)
+            return
+
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -1155,6 +1541,38 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = self._body()
+
+        if p.path == "/api/scenes":
+            scene, err = validate_scene(body)
+            if err:
+                self._json({"error": err}, 400)
+                return
+            sid = (body.get("id") or "").strip()
+            if sid and sid in SCENES:
+                scene["id"] = sid
+                scene["created_at"] = SCENES[sid].get("created_at") or now_iso()
+            else:
+                scene["id"] = gen_scene_id()
+                scene["created_at"] = now_iso()
+            with LOCK:
+                SCENES[scene["id"]] = scene
+            save_scenes()
+            log("场景已保存：%s（%d 步）" % (scene["name"], len(scene["steps"])))
+            self._json({"ok": True, "scene": scene})
+            return
+
+        sparts = [x for x in p.path.split("/") if x]
+        if len(sparts) == 4 and sparts[0] == "api" and sparts[1] == "scenes" and sparts[3] == "run":
+            sid = unquote(sparts[2])
+            with LOCK:
+                scene = SCENES.get(sid)
+            if not scene:
+                self._json({"error": "没有这个场景"}, 404)
+                return
+            threading.Thread(target=run_scene, args=(dict(scene),), daemon=True).start()
+            self._json({"ok": True, "scene_id": sid})
+            return
+
         if p.path == "/api/oneclick":
             ip = (body.get("ip") or "").strip()
             day = (body.get("day") or "").strip() or None
@@ -1333,6 +1751,22 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"error": "not found"}, 404)
 
+    def do_DELETE(self):
+        p = urlparse(self.path)
+        parts = [x for x in p.path.split("/") if x]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenes":
+            sid = unquote(parts[2])
+            with LOCK:
+                sc = SCENES.pop(sid, None)
+            if not sc:
+                self._json({"error": "没有这个场景"}, 404)
+                return
+            save_scenes()
+            log("场景已删除：%s" % sc["name"])
+            self._json({"ok": True})
+            return
+        self._json({"error": "not found"}, 404)
+
 
 def main():
     ap = argparse.ArgumentParser(description="Tseed 控制台")
@@ -1355,6 +1789,7 @@ def main():
     os.makedirs(CFG["library"], exist_ok=True)
 
     load_devices()
+    load_scenes()
     ensure_content_server()
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

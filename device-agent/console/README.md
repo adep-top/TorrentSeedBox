@@ -126,8 +126,16 @@ DLC 数 / 位置（sd、nand），右侧「卸载」。标题栏顺带显示电�
 | GET | `/api/asset/file?path=` | 下载素材或合成好的 mp4（只能访问素材库内） |
 | POST | `/api/asset/pull` | `{"ip","path","tag"}` 把相册目录收进素材库 |
 | POST | `/api/asset/compose` | `{"group","mode"}` 拼 1080×1920 竖版 mp4（`auto`/`mix`/`slideshow`/`concat`） |
+| GET | `/api/scenes` | 场景列表（定义见 `docs/15` §11.2） |
+| GET | `/api/scenes/<id>` | 单条场景完整定义 |
+| POST | `/api/scenes` | 新建/更新场景；带已存在的 `id` 走更新，否则生成 `scene-<时间>-<序号>`；动作类型/TitleID 非法返回 400 |
+| DELETE | `/api/scenes/<id>` | 删除场景 |
+| POST | `/api/scenes/<id>/run` | 后台线程跑一次场景，返回 `{ok, scene_id}` |
+| GET | `/api/runs` | 场景运行记录（最近 50 条），每步含 `state`/`started_at`/`finished_at`/`msg`/`output` |
+| GET | `/api/scenes/<id>/runs` | 单条场景的运行记录 |
+| GET | `/api/assets/<group>/manifest` | 素材组 `manifest.json` 只读（schema 见 `docs/15` §11.5） |
 
-设备表持久化在同目录 `devices.json`。
+场景定义持久化在同目录 `scenes.json`（与 `devices.json` 同口径，不入库）。
 
 ## 实现要点 / 踩过的坑
 
@@ -219,3 +227,28 @@ sysmodule 开不了游戏（见 `../sysmodule/README.md` 的 `RUN2` 扫描），
 
 前提：Switch 上先从相册打开 `tseed-bridge` 并停在前台；游戏一起来 bridge 会被系统关闭，
 退出游戏回桌面后需要再点一次它的图标（这是 applet 与 application 互斥导致的，见 `docs/15`）。
+
+## 场景编排（P8，`docs/15` §11 模型）
+
+「自动化 · 场景」面板：把一次创作任务编排成**有序动作序列**，后台线程按顺序执行，不引入并发步骤。
+
+动作白名单（后端校验，未知类型保存即 400）：
+
+| 类型 | 作用 | 关键参数 |
+| --- | --- | --- |
+| `launch` | 经 bridge 队列拉起游戏，轮询 `last_launch.txt` 判成功 | `title_id`（16hex）、`name` |
+| `wait` | 固定等待 N 秒，或等到设备上线 | `seconds` / `until=online` |
+| `pull_album` | 把相册目录收进素材库并写 manifest 骨架 | `path`、`tag`、`day`、`filter` |
+| `compose` | 对指定素材组合成竖版 mp4，回填 manifest `output` | `group`、`mode` |
+| `note` | 写一条标注进运行记录（有素材组时追加到 manifest `notes`） | `text` |
+
+- 失败策略：`abort`（默认）任一步失败即中止，后续步骤留 `pending`；`continue` 失败步标 `skip` 继续。
+- 每步状态 `pending → running → done/skip/fail`，开始/结束/失败都写进 `/api/events` 同源日志；运行记录只落内存与事件流，不入库。
+- 无真机时动作返回明确错误（如「设备离线」），执行线程不崩。
+
+### 素材 `manifest.json`
+
+每组素材目录下一份 `manifest.json`（schema 见 `docs/15` §11.5）：`pull_album` 入库时写骨架
+（`scene`/`device`/`captured_at`/`source`/`spec`/`inputs`，图片 `duration_sec=null`，视频尽力读时长、读不到留 `null`）；
+`compose` 成功后回填 `output`（`file`/`mode`/`seconds`/`bytes`/`inputs`）。素材库每行有「manifest」按钮只读查看。
+`exit_app` 为探针可选动作，本轮未进白名单；主动截屏/连拍/录屏按 §11.3 边界不做。

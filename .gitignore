@@ -50,4 +50,5 @@ device-agent/**/build-sys/
 device-agent/**/__tsnx/
 device-agent/console/devices.json
 device-agent/console/config.json
+device-agent/console/scenes.json
 device-agent/**/*.log
