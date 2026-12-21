@@ -103,12 +103,30 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ## 4. 为什么设备端二进制不进仓库
 
-- sysmodule / bridge 由 devkitPro（devkitA64 + libnx）工具链在 chroot 环境交叉编译，
-  还依赖上游 TorrentShopNX 源码树与 borealis 头文件，GitHub Actions 难以复现该构建链。
+- sysmodule / bridge / agent 由 devkitPro（devkitA64 + libnx）工具链交叉编译，
+  还依赖上游 TorrentShopNX 源码树与 borealis 头文件；GitHub Actions 难以直接复现该构建链。
 - `.nsp` / `.nro` 是真机二进制，体积与更新频率都不适合进 git；按惯例走 Release 分发。
 - 源码与构建脚本在 `device-agent/`，产物通过 Release 或控制台推送安装；
   构建方法见 `device-agent/sysmodule/README.md`、`device-agent/bridge/README.md` 与
-  `device-agent/tools/build_in_chroot.sh`。
+  `device-agent/tools/build_in_docker.sh`（容器化主路径）；`build_in_chroot.sh` 为 Linux chroot 备选。
+
+### 4.1 容器化构建环境（2026-12-21 本机实证）
+
+- **镜像**：devkitPro 官方 `devkitpro/devkita64:20260219`（本机经华为云 SWR 同步源拉取，
+  镜像含 devkitA64 GCC 15.2.0、libnx、portlibs：switch-curl / mbedtls / zlib / zstd）。
+- **上游挂载**（容器内固定布局，对齐各 Makefile 的 `../works` 相对路径）：
+  - 设备端 `device-agent/` → `/app/agent`
+  - 上游 `TorrentShopNX/` → `/app/works/TorrentShopNX`
+  - borealis 头 `_external/borealis/` → `/app/works/_external/borealis`
+- **一条命令**：`bash device-agent/tools/build_in_docker.sh [bridge|sysmodule|agent|all]`
+  - `bridge` → `tseed-bridge.nro`（纯 C，仅链 libnx）
+  - `sysmodule` → `tseed-sys.nsp`（C++，仅链 libnx；npdm/nso/nsp 由 libnx `switch_rules` 模式规则生成）
+  - `agent` → `tseed-agent.nro`（需上游 TSNX 树 + borealis 头 + portlibs）
+- **实测结果**：三目标在容器内均编译打包成功产出 nro/nsp；bridge nro 与随附 v2 真机产物同大小（221184 B），
+  sysmodule nsp 结构为 `main.npdm` + `main`。产物哈希与真机验证版不一致属预期（源码尚未回填对齐 v27/v2），
+  设备端产物仍需 Switch 真机验证后才纳入 Release。
+- **网络备注**：Docker Hub 直连被墙，sjtu/ustc 镜像 TLS 不通；可用源为华为云 SWR 同步镜像，
+  第三方代理（1ms.run / dockerproxy）manifest 可达但大镜像层下载受限。
 
 ## 5. 设备端产物口径（如实记录）
 

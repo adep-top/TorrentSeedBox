@@ -38,6 +38,10 @@
 devkitPro + libnx：
 
 ```bash
+# 容器化主路径
+bash ../tools/build_in_docker.sh bridge
+
+# 或本机已装 devkitPro：
 export DEVKITPRO=/opt/devkitpro
 make            # 产出 tseed-bridge.nro
 ```

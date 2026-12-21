@@ -46,13 +46,16 @@ UDP 9999 同时回传日志；**对端地址从最近一次 TCP 连接自动学�
 ## 构建
 
 ```bash
-# 在 VM 的 devkitPro chroot 内
+# 容器化主路径（devkitPro 镜像，自动挂载上游树/borealis）
+bash ../tools/build_in_docker.sh sysmodule
+
+# 备选：在 Linux VM 的 devkitPro chroot 内
 cd /tmp/sysv14 && make -f Makefile.sysmodule TARGET=syA \
   CONFIG_JSON=tseed-sys-a.json BUILD=build-A EXTRA_CFLAGS="-DHAVE_BPC" -j4
 ```
 
 `sys_main.c` 与 `Makefile.sysmodule`、`tseed-sys-a.json` 需放在 `source/` 与工程根目录；
-`make` 产出 `syA.nso`，再与 `main.npdm` 手写 PFS0 打包为 `exefs.nsp`。
+容器内 `make` 经 libnx `switch_rules` 规则自动产出 `nso`/`npdm`/`nsp`（`build_pfs0` 打 PFS0）。
 
 ## ⚠️ 打包 nsp 的致命细节（2026-12-21 踩过）
 

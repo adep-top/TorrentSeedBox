@@ -39,6 +39,12 @@ service/state/
 device-agent/**/*.nsp
 device-agent/**/*.nro
 device-agent/dist/
+# 设备端编译中间产物（elf/map/对象目录、__tsnx 上游拷贝），不进仓库
+device-agent/**/*.elf
+device-agent/**/*.map
+device-agent/**/build/
+device-agent/**/build-sys/
+device-agent/**/__tsnx/
 device-agent/console/devices.json
 device-agent/console/config.json
 device-agent/**/*.log

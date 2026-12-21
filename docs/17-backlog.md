@@ -22,15 +22,16 @@
 
 ## B. 阻塞于外部环境（本机 / GA 不可编译、不可真机验证）
 
-设备端二进制由 devkitPro（devkitA64 + libnx）在 Linux chroot 交叉编译，依赖上游 TorrentShopNX 源码树与真机；
-本机 macOS 无 `/opt/devkitpro`、无 `aarch64-none-elf-gcc`，GitHub Actions 也不可复现该构建链（见 [16](16-release-and-ci.md) §4）。
+设备端二进制由 devkitPro（devkitA64 + libnx）交叉编译，依赖上游 TorrentShopNX 源码树与真机；
+本机 macOS 无原生 `/opt/devkitpro`、无 `aarch64-none-elf-gcc`，构建走 devkitPro 容器（见 [16](16-release-and-ci.md) §4.1），
+GitHub Actions 暂不可复现该构建链。
 下列项在补齐构建环境 + 真机前一律保持 `blocked`，不得在仓库里提交未编译验证的设备端源码改动当作完成。
 
 | ID | 事项 | 现状（磁盘事实） | 验收标准 | 前置阻塞 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| B1 | **sysmodule v27 源码回填**：把真机验证过的 v27 能力回填到 `device-agent/sysmodule/source/main.c`——`AWAKE ON/OFF`（spsm 关休眠）、`TREE <path> [depth]` 目录树、`PING` 新增 `fg=<前台 TitleID>`、`awake.flag` 开机 3 s 自愈；版本串升 `v27` | 仓库源码当前为 **v26**（`PONG v26` / `boot v26`）；v27 真机结论见 15「相册真实位置」「远程启动拆开」与 sysmodule README v27 节；随附 Release 产物为真机验证版 | ① 源码命令与 15/README 记录的 v27 行为一一对应；② chroot 编译出 nsp，`PING` 返回 `ver=v27` 且 `fg=` 字段在位；③ 真机验证 `AWAKE`/`TREE`/`fg=` 与 awake.flag 自愈；④ 产物哈希/大小写回 16 §5 与 manifest | devkitPro Linux chroot + TSNX 源码树 + 可联网的 Switch 真机；编译方法见 `device-agent/tools/build_in_chroot.sh` | blocked |
+| B1 | **sysmodule v27 源码回填**：把真机验证过的 v27 能力回填到 `device-agent/sysmodule/source/main.c`——`AWAKE ON/OFF`（spsm 关休眠）、`TREE <path> [depth]` 目录树、`PING` 新增 `fg=<前台 TitleID>`、`awake.flag` 开机 3 s 自愈；版本串升 `v27` | 仓库源码当前为 **v26**（`PONG v26` / `boot v26`）；v27 真机结论见 15「相册真实位置」「远程启动拆开」与 sysmodule README v27 节；随附 Release 产物为真机验证版 | ① 源码命令与 15/README 记录的 v27 行为一一对应；② 容器编译出 nsp，`PING` 返回 `ver=v27` 且 `fg=` 字段在位；③ 真机验证 `AWAKE`/`TREE`/`fg=` 与 awake.flag 自愈；④ 产物哈希/大小写回 16 §5 与 manifest | devkitPro 容器（`device-agent/tools/build_in_docker.sh`）+ TSNX 源码树 + 可联网的 Switch 真机 | blocked |
 | B2 | **bridge 伴生启动源码对齐**：核对/回填 `device-agent/bridge/source/main.c` 与随附 v2 产物一致——读 `switch/agent/queue.txt` 队列消费、`appletRequestLaunchApplication` 启动、每 2 s 心跳 `bridge.beat`、`last_launch.txt` 结果回写 | `bridge/source/main.c` 已含 `LAST_PATH`（last_launch.txt）；需逐命令与 v2 真机产物对齐，确认队列/心跳/启动结果链路完整 | ① 源码与随附 v2 nro 行为一致；② 真机：队列写入 → bridge 消费 → 前台 TitleID 变成目标游戏 → `last_launch.txt` 回写 `rc=0x0`；③ 版本/哈希写回文档 | 同 B1（devkitPro + 真机） | blocked |
-| B3 | **设备端构建链可复现（可选长期项）**：评估在 CI 或脚本中固化 devkitPro 工具链（容器化 devkitPro 镜像），减少对手工 chroot 的依赖 | 当前仅本地 chroot 脚本，GA 不可构建 | ① 一条可重复命令产出 nsp/nro；② 产物可被打包脚本纳入 Release；③ 明确上游 TSNX 源码与 borealis 头文件的获取方式 | devkitPro 容器可行性调研；非阻塞 B1/B2 的回填 | blocked（后置） |
+| B3 | **设备端构建链可复现（可选长期项）**：评估在 CI 或脚本中固化 devkitPro 工具链（容器化 devkitPro 镜像），减少对手工 chroot 的依赖 | 容器化脚本 `device-agent/tools/build_in_docker.sh` 已落地；本机经华为云 SWR 同步源拉取 devkitPro 官方镜像 `devkitpro/devkita64:20260219`（含 devkitA64 GCC 15.2.0 + libnx + portlibs：curl/mbedtls/zlib/zstd），容器内实测编译 **bridge / sysmodule / agent** 三目标均产出 nro/nsp；上游 TSNX 树与 borealis 头经挂载注入容器 | ① 一条可重复命令产出 nsp/nro（`bash tools/build_in_docker.sh all`）✓；② 产物可被打包脚本纳入 Release（待 B1/B2 源码回填后接入）；③ 明确上游 TSNX 源码与 borealis 头文件的获取方式（并列 `../works/TorrentShopNX` + `_external/borealis`） | 容器工具链已就绪；B1/B2 的真机验证仍需可联网的 Switch 真机 | partial（容器编译闭环；Release 打包与真机验证待 B1/B2） |
 
 > 说明：文档里提到的「v28 一键成片」属**平台侧** ffmpeg 合成（`service/app/media.py`，已落地并真机验证），不在设备端回填范围；
 > 设备端 v28 仅剩 bridge 伴生启动链路，归入 B2。

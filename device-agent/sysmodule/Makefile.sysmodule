@@ -16,7 +16,7 @@ BUILD		?=	build-sys
 SOURCES		:=	source
 DATA		:=	data
 INCLUDES	:=	shared
-CONFIG_JSON	?=	tseed-sys.json
+CONFIG_JSON	?=	tseed-sys-a.json
 NO_ICON		:=	1
 NO_NACP		:=	1
 
@@ -96,10 +96,7 @@ DEPENDS	:=	$(OFILES:.o=.d)
 
 all	:	$(OUTPUT).nsp
 
-$(OUTPUT).nsp	:	$(OUTPUT).nso $(OUTPUT).npdm
-
-$(OUTPUT).nso	:	$(OUTPUT).elf
-
+# nso / npdm / nsp 由 libnx switch_rules 的模式规则生成（elf2nso / npdmtool / build_pfs0）。
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
