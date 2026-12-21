@@ -34,7 +34,7 @@
 | E1 | BT TCP 16881 中转 | 实验项，默认关闭；移出 1c 验收；Phase 2 先补 peer 发现机制再评估 | 2026-12-19 决策（见 10 §九） |
 | E2 | per-Service gateway secret 生成与轮换 | Phase 2；Phase 1a 用共享密钥 | 同上 |
 | E3 | 多节点调度、UDP 中转、通用 L4 端口池、计费、Service Bridge、gVisor/Kata | Phase 2/3 | 01/09 既有边界 |
-| E4 | 分享限次/并发控制增强、批量目录扫描导入 | Phase 2（按 01 功能清单）；S4 做种并发上限 `bt.max_active_seeds` 已在 r13 强制实现（`auto_paused` 队列），S4 单任务导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`/目录名 infohash 匹配目录库）已在 r14 实现，S5 访问密码/单分享限速已在 r9 实现；批量目录扫描导入（`POST /api/tasks/import/batch`）、分享密码尝试速率限制（5 次/10 分钟锁定，429）与单分享并发下载控制（迁移 008 `max_concurrent` + 全局 `share.max_concurrent_downloads`，超限 429）均已落地（17 A1/A2/A3，done，A3 已上线 r35） | 01 |
+| E4 | 分享限次/并发控制增强、批量目录扫描导入 | Phase 2（按 01 功能清单）；S4 做种并发上限 `bt.max_active_seeds` 已在 r13 强制实现（`auto_paused` 队列），S4 单任务导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`/目录名 infohash 匹配目录库）已在 r14 实现，S5 访问密码/单分享限速已在 r9 实现；批量目录扫描导入（`POST /api/tasks/import/batch`）、分享密码尝试速率限制（5 次/10 分钟锁定，429）与单分享并发下载控制（迁移 008 `max_concurrent` + 全局 `share.max_concurrent_downloads`，超限 429）均已落地（17 A1/A2/A3，done，A3 已上线 r37 / commit `e7ed32b`） | 01 |
 
 ## 三点五、设备端待回填（blocked，前置 devkitPro + 真机）
 
