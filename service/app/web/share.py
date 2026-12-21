@@ -52,8 +52,18 @@ _STYLE = """
   .upload-file { padding: 8px 0; border-bottom: 1px solid #26303b; }
   .upload-file:last-child { border-bottom: 0; }
   .hidden { display: none; }
+  .page-footer { margin-top: 32px; padding-top: 16px; border-top: 1px solid #26303b; font-size: 13px; }
+  .page-footer a { color: #6cb6ff; text-decoration: none; }
+  .page-footer a:hover { text-decoration: underline; }
   @media (max-width: 640px) { main { padding: 20px 12px 48px; } .meta { gap: 8px; } }
 """
+
+_REPO_URL = "https://github.com/adep-top/TorrentSeedBox"
+_FOOTER = (
+    '<footer class="page-footer">'
+    f'<a href="{_REPO_URL}" target="_blank" rel="noopener">源码已开源 · GitHub</a>'
+    "</footer>"
+)
 
 _LANDING_BODY = """
 <h1>TorrentSeedBox</h1>
@@ -263,6 +273,7 @@ def _page(title: str, body: str, *, script: str = "") -> str:
 <body>
 <main>
 {body}
+{_FOOTER}
 </main>
 {script_block}</body>
 </html>

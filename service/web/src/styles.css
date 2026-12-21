@@ -259,6 +259,25 @@ a:hover {
   max-width: 1500px;
 }
 
+.app-footer {
+  margin-left: 190px;
+  padding: 14px 22px 22px;
+  border-top: 1px solid #26303b;
+}
+
+.footer-repo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #8fa0b3;
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.footer-repo:hover {
+  color: #6cb6ff;
+}
+
 .auth-banner {
   margin-bottom: 14px;
   padding: 10px 14px;
@@ -619,6 +638,10 @@ code {
   .content {
     margin-left: 0;
     padding: 14px 12px 52px;
+  }
+  .app-footer {
+    margin-left: 0;
+    padding: 12px;
   }
   .menu-btn {
     display: inline-flex !important;

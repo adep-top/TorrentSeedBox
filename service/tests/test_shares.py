@@ -188,6 +188,9 @@ def test_share_page_lists_files_with_direct_and_relative_links(
     assert "100.0%" in direct_page.text
     assert f'href="/s/{token}/{encoded}"' in direct_page.text
     assert "10 B" in direct_page.text
+    # 公开落地页需带开源仓库入口（源码链接）
+    assert "源码已开源" in direct_page.text
+    assert "adep-top/TorrentSeedBox" in direct_page.text
 
     relative_page = client.get(f"/s/{token}")
     assert relative_page.status_code == 200
@@ -702,4 +705,22 @@ def test_share_concurrent_value_validation(client: TestClient, engine: FakeTorre
 
     bad_bool = client.post(path, json={"max_concurrent": True}, headers=_signed("POST", path))
     assert bad_bool.status_code == 400
+
+
+def test_public_pages_carry_open_source_footer() -> None:
+    """landing / 密码验证 / 分享三类独立页面都必须带开源源码链接。"""
+    from app.web.share import (
+        render_landing_page,
+        render_share_password_form,
+        render_share_page,
+    )
+
+    pages = {
+        "landing": render_landing_page(),
+        "verify": render_share_password_form("tok"),
+        "share": render_share_page("tok", context={"files": [], "task": {}, "share": {}}),
+    }
+    for name, html_text in pages.items():
+        assert "源码已开源" in html_text, name
+        assert "https://github.com/adep-top/TorrentSeedBox" in html_text, name
 

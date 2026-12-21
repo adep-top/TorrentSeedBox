@@ -495,3 +495,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **测试**：`test_shares.py` 补并发超限拒绝、释放后复用、单分享覆盖全局、非法值校验；`test_db.py` 迁移列表补 008。`test_settings_ws_spa.py` 补全局并发设置可读写与越界校验。全量 **146 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
 - **修复遗漏**：全局设置 `share.max_concurrent_downloads` 需登记进 `EDITABLE_SETTINGS`/`SETTING_DEFAULTS`，否则设置页保存会被判未知键 400；已补并加越界（-1 / 1001）400 断言。
 - **部署/生产验证**：已上线（2026-12-21，最新镜像 `adep/torrentseedbox:r37`，BUILD_COMMIT `e7ed32b`，revision 86）。线上 `/healthz` 返回 `ref=r37`、`version=0.2.0`、`commit=e7ed32b`；公开目录 `/api/catalog/games` 200，受保护接口（`/api/tasks`、`/api/settings`、`/api/shares`）无身份 401；前端 bundle `index-Rzh3H5Ui.js`（含 `max_concurrent`/`shareMaxConcurrent`/「同时下载人数上限」）。期间补一处后端遗漏：全局并发设置未登记进 `EDITABLE_SETTINGS`/`SETTING_DEFAULTS`，会导致设置页保存并发键 400，已修复并随 r36 上线；r37 顺带对齐 `__version__` 与 pyproject/package.json（0.2.0），healthz 测试不再写死版本号。同分享并发达上限返回 429 的实机闭环需在带身份的多并发下载场景下抽查，本机未盲打。
+
+### 开源页脚与公开落地页源码链接补齐（2026-12-21）
+
+- **背景**：复核开源应用页面规范——顶栏「开源 + Star」入口此前已落地（r30–r33），但 SPA 全局底部页脚与三类独立公开页面（最小管理页 `/`、分享密码验证 `/s/{token}`、分享下载页 `/s/{token}`）缺「源码已开源」链接；独立页面不走 SPA assets，此前未纳入顶栏入口覆盖范围。
+- **前端 SPA**：`web/src/App.vue` 在 `<router-view/>` 后新增全局 `.app-footer`（GitHub mark + 「源码已开源 · GitHub」链接，指向 `https://github.com/adep-top/TorrentSeedBox`）；`web/src/styles.css` 补页脚布局与移动端折叠（≤900px 去左侧边距），与内容区对齐。
+- **独立页面**：`app/web/share.py` 的统一骨架 `_page` 抽出 `_REPO_URL` 与 `_FOOTER`，landing / 密码验证 / 分享三页同源带源码链接；`_STYLE` 补 `.page-footer` 样式。
+- **测试**：`test_shares.py` 分享页 HTML 断言补 footer 文案与仓库地址；新增 `test_public_pages_carry_open_source_footer` 直渲染三类独立页面断言源码链接齐备。全量 **147 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
