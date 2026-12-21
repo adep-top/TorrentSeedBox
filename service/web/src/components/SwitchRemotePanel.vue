@@ -49,8 +49,7 @@
     <div class="rc-modal">
       <div class="rc-toolbar">
         <div class="rc-toolbar-info">
-          <span v-if="statusSnap" class="rc-snapshot">更新于 {{ relTime(statusSnap.updated_at) }}</span>
-          <span v-else class="rc-snapshot">尚未读取状态</span>
+          <span class="rc-snapshot">{{ statusFreshText }}</span>
         </div>
         <div class="rc-toolbar-actions">
           <n-button size="small" secondary :loading="statusLoading" @click="loadStatus(true)">刷新状态</n-button>
@@ -674,14 +673,14 @@ async function runTask(action, params = {}, options = {}) {
   return task
 }
 
-function machineText() {
+const machineText = computed(() => {
   const dev = props.dev
   if (dev.machine_state === 'in_game') return `游戏中${dev.foreground_title ? ` · ${dev.foreground_title}` : ''}`
   if (dev.machine_state === 'installing') return '安装中'
   if (dev.machine_state === 'idle') return '空闲'
   if (dev.machine_state === 'sleeping') return '休眠中'
   return '状态未知'
-}
+})
 const machineTagType = computed(() => {
   const s = props.dev.machine_state
   if (s === 'idle') return 'success'
@@ -765,6 +764,13 @@ const batteryOrbStyle = computed(() => {
     background: `conic-gradient(from 180deg, ${props.dev.charging || statusParsed.value.charging ? '#55d187' : '#4f8cff'} ${pct * 3.6}deg, rgba(255,255,255,.08) 0deg)`,
   }
 })
+const statusFreshText = computed(() => {
+  if (statusSnap.value && !online.value) return `缓存于 ${relTime(statusSnap.value.updated_at)} · 设备离线`
+  if (statusSnap.value) return `更新于 ${relTime(statusSnap.value.updated_at)}`
+  if (statusLoading.value) return '正在读取设备状态…'
+  if (!online.value) return '设备离线 · 上线后自动读取'
+  return '尚未读取状态'
+})
 const storageTotal = computed(() => statusParsed.value.sdTotal || null)
 const storageFree = computed(() =>
   statusParsed.value.sdFree || props.dev.storage_free || 0
@@ -791,7 +797,9 @@ function formatTemp(value) {
 
 async function loadStatus(manual = false) {
   if (!online.value) {
-    statusError.value = '设备当前离线，暂时无法读取实时状态。'
+    statusError.value = statusSnap.value
+      ? `设备当前离线，当前显示上次缓存状态（${relTime(statusSnap.value.updated_at)}）。`
+      : '设备当前离线，上线后将自动读取实时状态。'
     return
   }
   if (statusLoading.value) return
