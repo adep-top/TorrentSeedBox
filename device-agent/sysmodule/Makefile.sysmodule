@@ -76,6 +76,13 @@ export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 export APP_JSON := $(TOPDIR)/$(CONFIG_JSON)
 
+# 预置基线 npdm（964B，Title Name tseed-hF，真机验证可启动）。
+# 不再由 npdmtool 按 json 重新生成：npdmtool 产物（tseed-sys，handle 1023、全量 SVC）
+# 会被 atmosphere 静默拒绝——不开端口、不写日志、也不产生 crash report（见 README「打包必踩的坑」）。
+# 文件名与产物 tseed-sys.npdm 区分，避免自引用循环依赖。
+PRESET_NPDM := $(TOPDIR)/preset.npdm
+export PRESET_NPDM
+
 .PHONY: $(BUILD) clean all
 
 all: $(BUILD)
@@ -96,7 +103,10 @@ DEPENDS	:=	$(OFILES:.o=.d)
 
 all	:	$(OUTPUT).nsp
 
-# nso / npdm / nsp 由 libnx switch_rules 的模式规则生成（elf2nso / npdmtool / build_pfs0）。
+# nso / nsp 由 libnx switch_rules 模式规则生成（elf2nso / build_pfs0）；npdm 复用预置基线文件。
+$(OUTPUT).npdm: $(PRESET_NPDM)
+	cp $< $@
+
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
