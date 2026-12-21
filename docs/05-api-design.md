@@ -246,6 +246,22 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
 
+**预配设备与状态心跳（设计稿，见 `docs/15` §13，尚未实现）**：
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/devices` | admin | 预配设备 `{name}`，返回 `{device, token, config}`，初始 `link_state=pending` |
+| PATCH | `/api/devices/{device_id}` | admin | 改显示名 `{name}` |
+| POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token，返回新 `{token, config}`，旧 token 立即失效 |
+| GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计） |
+| GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（配置 + sysmodule + bridge + 安装脚本 + 校验和，`no-store`，写审计） |
+| DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |
+| GET | `/api/devices` | admin/只读 | 视图新增 `name/display_name/link_state/machine_state/foreground_title_id/foreground_title/battery/charging/storage_free/uptime_s/state_updated_at/token_hint/source/has_config` |
+| GET | `/api/device-assets`、`/api/device-assets/{file}` | admin | 设备端部署文件清单与白名单下载 |
+| POST | `/api/devices/me/heartbeat` | 设备 | `X-Device-Token` 鉴权，上报 `{machine_state, foreground_title_id?, battery?, charging?, storage_free?, uptime_s?, firmware?, capabilities?}`，刷新在线状态与机器状态 |
+
+`link_state`（`pending/online/offline`，TTL `max(45s, 3×poll_interval_s)`）与 `machine_state`（`idle/in_game/installing/sleeping/unknown`）分离；详情见 `docs/15` §13.2–13.5。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |

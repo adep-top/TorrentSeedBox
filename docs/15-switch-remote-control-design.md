@@ -556,3 +556,212 @@ Web 侧对应 `/api/launch`：
 - **阶段 3（生产前置）**：admin 登录态建任务、种子 peer 可达性确认、端到端联调主包安装 `rc=0` 且启动不报错。
 
 阻塞前置：① admin 生产登录态（建任务/分享）；② rutracker 种子当前网络有 peer 可下；③ 真机验证 sysmodule 出站（TLS/连通/退避）；④ NSZ 样本校准解压路径。sysmodule/bridge 改动须真机验证，不新增未验证设备端协议。
+
+## 13. 预配设备、配置包下发与设备状态面板（B6 阶段 1.5/2 设计定稿，2026-12-22）
+
+> 本节解决 §12 阶段 1 骨架的可用性缺口：现在必须先有设备调 `POST /api/devices/register`，平台才会出现设备行；
+> 页面空态只有一句「暂无已接入设备」，既没有添加入口，也没有配置文件/固件下载，用户无从下手。
+> 目标是把流程反过来：**平台先建 token 和配置 → 用户把配置与 sysmodule 放到 SD 卡 → Switch 重启后主动出站心跳 → 页面自动变成「已连接」**。
+> 平台仍然不主动回连 Switch（§12.3 E1 不变），所有设备侧动作都是出站。
+
+### 13.1 目标与体验闭环
+
+1. **无设备也能用**：设备列表为空时页面仍展示「三步接入教程 + 下载区 + 添加按钮」，不是空白空态。
+2. **添加设备 = 预配一行 token**：admin 填 Switch 名称 → 平台生成 `device_id` 与专属 token → 行状态 `pending / 待接入`。
+3. **令牌旁两个操作**：`复制配置`（剪贴板拿 `remote.conf` 全文）、`下载配置`（`remote.conf` 文件）；
+   另给 `下载一键部署包`（配置 + sysmodule + bridge + 安装脚本 + 校验和，单个 ZIP）。
+4. **可改名称**：设备卡片上可直接重命名（`PATCH`），设备自报的 hostname 不覆盖用户命名。
+5. **连接状态**：`待接入`（从未心跳）/ `已连接`（心跳在 TTL 内）/ `离线`（超过 TTL 没心跳）。
+6. **机器状态**：`空闲` / `游戏中`（带前台 TitleID，平台反查游戏名）/ `安装中` / `休眠` / `未知`，离线时灰显并标注最后上报时间。
+7. **接入完成判定**：Switch 重启后设备带配置里的 token 首次心跳成功，平台把该行从 `pending` 置为 `online`，页面 15 s 内自动可见（轮询或 WS 推送）。
+
+### 13.2 状态模型
+
+两个**互相独立**的状态字段，避免「离线」把「上次在玩游戏」擦掉：
+
+| 字段 | 取值 | 来源 / 判定 |
+| --- | --- | --- |
+| `link_state`（派生，不入库） | `pending` / `online` / `offline` | 设备 `last_seen_at` 为空 → `pending`；`now - last_seen_at ≤ TTL` → `online`；否则 `offline`。TTL 默认 `max(45s, 3 × poll_interval_s)`（设备 15 s 心跳 → 45 s 判定离线） |
+| `machine_state`（设备上报，入库） | `idle` / `in_game` / `installing` / `sleeping` / `unknown` | 心跳 payload 的 `machine_state`；拿不到前台应用时只报 `unknown`，不猜。`installing` 可由平台按设备有待执行/执行中安装任务叠加覆盖 |
+| 辅助字段 | `foreground_title_id`、`foreground_title`、`battery`、`charging`、`storage_free`、`uptime_s`、`state_updated_at` | 心跳带上；`machine_state=in_game` 时平台按 TitleID 反查游戏名尽量填 `foreground_title` |
+
+- 现有 `devices.status`（`online/offline`）保留供旧接口/旧前端兼容，新逻辑以 `link_state` 为准，写入时同步维护 `status`。
+- 离线设备的机器状态不显示为实时值：卡片显示「离线 · 最后状态：空闲（3 分钟前）」。
+
+### 13.3 数据模型：`011_device_provisioning.sql`
+
+在现有 `devices` 表上扩展（保留自注册链路可用）：
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | TEXT NOT NULL DEFAULT '' | 用户命名（页面可改）；展示名 `name || hostname || device_id` |
+| `source` | TEXT NOT NULL DEFAULT 'self' | `'self'`（设备自注册）/ `'provisioned'`（平台预配） |
+| `token_enc` | TEXT NOT NULL DEFAULT '' | token 明文的 AES-256-GCM 密文（hex：12B nonce + 密文 + 16B tag）；密钥由 `settings.app_secret` 经 HKDF-SHA256(`info="tsb-device-token-v1"`) 派生，不另立配置文件 |
+| `token_hint` | TEXT NOT NULL DEFAULT '' | 掩码展示用，如 `tsbd_ab12…k9x2` |
+| `token_rotated_at` | INTEGER | 上次重置时间 |
+| `machine_state` | TEXT NOT NULL DEFAULT 'unknown' | 见 13.2 枚举 |
+| `foreground_title_id` | TEXT NOT NULL DEFAULT '' | 当前前台应用 TitleID（仅 `in_game` 时有效） |
+| `foreground_title` | TEXT NOT NULL DEFAULT '' | 平台反查得到的游戏名（可空） |
+| `battery` / `charging` / `storage_free` / `uptime_s` | INTEGER | 电量 % / 是否充电 / SD 剩余字节 / 运行秒数，缺失留 NULL |
+| `state_updated_at` | INTEGER | 最近一次心跳上报时间 |
+| `created_by` | TEXT NOT NULL DEFAULT '' | 创建者（admin 标识，仅内部用，不回显） |
+
+- `device_id` 由平台生成：`sw-` + 10 位小写 base32 随机串（如 `sw-7k2m9q4x1c`），符合现有 `^[A-Za-z0-9_-]{1,64}$`。
+- token 由平台生成：`tsbd_` + `secrets.token_urlsafe(32)`。`token_hash` 仍用于鉴权比对；`token_enc` 只用于 admin 再次复制/下载配置。
+- 重置 token：更新 `token_hash` / `token_enc` / `token_hint` / `token_rotated_at`，清空 `last_seen_at`，`link_state` 立即回 `pending`，旧 token 所有请求 401。
+- 删除设备：删 `devices` 行 + 级联删该设备 `device_tasks`（等效吊销 token）。
+- 自注册（`/api/devices/register`）产生的行：`source='self'`，`token_enc` 为空（沿用「明文仅首次返回一次」口径），页面不提供复制/下载配置按钮，只提供「重置 Token 并生成配置」（走 rotate 后即可用预配能力）。
+
+### 13.4 设备端配置文件与 SD 布局
+
+设备端现有 `config.ini` 是 INI 风格，且 sysmodule 是纯 C、无 JSON 解析器（§12.6），新配置沿用 `key=value` 纯文本，避免引入 JSON 依赖：
+
+`sdmc:/switch/agent/remote.conf`（下载文件名固定 `remote.conf`，UTF-8）：
+
+```ini
+# TorrentSeedBox Switch 远程接入配置（由平台生成，请勿外传）
+platform_url=https://box.adep.top
+device_id=sw-7k2m9q4x1c
+token=tsbd_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+device_name=客厅 Switch
+poll_interval_s=15
+```
+
+| 键 | 必填 | 说明 |
+| --- | --- | --- |
+| `platform_url` | 是 | 平台站点根地址，设备出站访问 `<platform_url>/api/devices/me/...`；必须 `https://`（仅内网调试允许 `http://`，页面给黄色风险提示） |
+| `device_id` | 是 | 平台预配的设备 ID |
+| `token` | 是 | 设备专属 token，放请求头 `X-Device-Token` |
+| `device_name` | 否 | 首次注册时上报的展示名（平台不拿它覆盖 `name`） |
+| `poll_interval_s` | 否 | 轮询周期，默认 15，范围 5–300 |
+
+**一键部署包 ZIP（`tsb-switch-<device_id>.zip`）目录结构**（解压后与现有 `tools/install_sdcard.py` 兼容，可直接一条命令装卡）：
+
+```
+tsb-switch-<device_id>/
+├── remote.conf                          # 本设备专属配置
+├── tseed-sysmodule.nsp                  # 后台 sysmodule（取 device-agent/dist 最新构建）
+├── tseed-bridge.nro                     # 伴生程序（远程启动游戏用）
+├── install_sdcard.py                    # 复制/校验/写 flag 的安装脚本（tools/install_sdcard.py）
+├── SHA256SUMS.txt                       # 以上文件的 sha256
+└── 安装说明.txt                          # 解压后执行：python3 install_sdcard.py --source .
+```
+
+安装结果（沿用 GUIDE.md §1 路径）：
+
+```
+SD:/atmosphere/contents/010000000000bda2/exefs.nsp
+SD:/atmosphere/contents/010000000000bda2/flags/boot2.flag   （空文件）
+SD:/switch/agent/remote.conf
+SD:/switch/agent/awake.flag                                   （空文件，保活）
+SD:/switch/tseed-bridge.nro                                   （可选）
+```
+
+- 设备端文件来源：服务配置项 `device_assets_dir`（默认指向 `device-agent/dist/`，Docker 部署时只读挂载），页面读取其中 `tseed-sysmodule.nsp`、`tseed-bridge.nro`、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json` 展示版本/大小/哈希。
+- 包内文件按当前 `dist` 实时打包（约 420 KB，不缓存、`Cache-Control: no-store`）；每个设备的 ZIP 含其专属 token，**只能 admin 下载且写审计日志**，不进静态资源。
+
+### 13.5 API 设计（管理端 + 设备端）
+
+**管理端（沿用 admin 会话；只读账号仅可 `GET /api/devices`，列表里 token 只给 `token_hint`）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/devices` | 预配设备：请求 `{name}`（1~64 字符），返回 `{device, token, config}`；`device.link_state="pending"`，`token` 明文仅此响应 + 后续 admin 配置接口可再取 |
+| `PATCH` | `/api/devices/{device_id}` | 改显示名 `{name}`；404 `TSB_DEVICE_NOT_FOUND` |
+| `POST` | `/api/devices/{device_id}/token/rotate` | 重置 token：返回新 `{token, config}`，旧 token 立即失效、状态回 `pending` |
+| `GET` | `/api/devices/{device_id}/config` | 下载 `remote.conf`（`text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="remote.conf"`，`Cache-Control: no-store`，写审计） |
+| `GET` | `/api/devices/{device_id}/bundle` | 下载一键部署包 ZIP（`application/zip`，`Cache-Control: no-store`，写审计） |
+| `DELETE` | `/api/devices/{device_id}` | 删除/吊销设备；需请求体 `{"confirm": "<device_id>"}`（沿用危险操作二次确认口径），写审计 |
+| `GET` | `/api/devices` | 返回项新增：`name`、`display_name`、`link_state`、`machine_state`、`foreground_title_id`、`foreground_title`、`battery`、`charging`、`storage_free`、`uptime_s`、`state_updated_at`、`token_hint`、`source`、`has_config`（是否可复制配置）；保留旧字段 `hostname/firmware/capabilities/status/last_seen_at` |
+| `GET` | `/api/device-assets` | 部署文件清单：`[{file, label, size, sha256, version, url}]`，从 `device_assets_dir` 读取 |
+| `GET` | `/api/device-assets/{file}` | 白名单文件下载（`tseed-sysmodule.nsp` / `tseed-bridge.nro` / `install_sdcard.py` / `SHA256SUMS.txt`）；路径穿越拒绝、404 未知文件名 |
+
+**设备端（`X-Device-Token` 鉴权，不适用用户会话/网关签名，不计用户审计）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/devices/me/heartbeat` | 心跳 + 状态上报：`{machine_state, foreground_title_id?, battery?, charging?, storage_free?, uptime_s?, firmware?, capabilities?}`；更新 `last_seen_at` / `status=online` / 状态字段，返回 `{ok:true, server_time}`；token 无效 401 `TSB_DEVICE_UNAUTHORIZED` |
+| `GET` | `/api/devices/me/tasks` | 原有：拉取待办，同时刷新 `last_seen_at`（旧固件不发心跳也能保持在线） |
+| `POST` | `/api/devices/me/tasks/{id}/report` | 原有：回写任务状态；回写时同步刷新 `last_seen_at` |
+
+- `POST /api/devices/register` 保留（自注册），新流程不需要它；预配设备首次心跳成功即完成「已连接」，无需再调注册。
+- 心跳与轮询顺序：设备每周期先 `POST /heartbeat`，再 `GET /tasks`；平台按 `last_seen_at` 统一判定在线，旧固件只轮询任务也能显示「已连接」，只是 `machine_state=unknown`。
+- 兼容：`link_state` 由服务端派生后返回，前端无需自己算 TTL；WS `/api/ws` 快照可后续追加 `devices` 摘要（可选，首版页面 10 s 轮询 `/api/devices` 即可）。
+
+### 13.6 页面设计（重做 `DevicesView`，路由 `/devices`）
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ 设备接入                                              [添加 Switch 设备]  │
+│ 把 Switch 接到平台：平台生成配置 → 复制到 SD 卡 → 重启自动上线            │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ▸ 接入教程（无设备时默认展开，有设备时可折叠）                            │
+│  ① 点「添加 Switch 设备」，填名称，得到专属配置（device_id + token）      │
+│  ② 下载一键部署包，或分别下载 sysmodule / bridge / 安装脚本              │
+│  ③ 解压到 SD 卡（或在电脑运行 python3 install_sdcard.py），插卡重启       │
+│  ④ 回到本页，约 15 秒内设备变为「已连接」                                 │
+│  [下载 sysmodule] [下载 tseed-bridge.nro] [下载安装脚本] [SHA256SUMS]     │
+│  当前固件：tseed-sysmodule.nsp  v28 · 197 KB · sha256 3b1fe7fb…           │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ┌ 设备卡：客厅 Switch                                        [空闲] [已连接] │
+│ │ device_id sw-7k2m9q4x1c · 固件 v28 · 最近心跳 8 秒前                   │
+│ │ 电量 100% 充电中 · SD 剩余 42.1 GB · 前台 01004EA00DF70000 PICO PARK    │
+│ │ token tsbd_ab12…k9x2                                                   │
+│ │ [复制配置] [下载配置] [下载部署包] [重置 Token] [重命名] [删除]         │
+│ │ ▾ 下发任务（沿用现有表单：install / note）                              │
+│ └────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+- **添加入口**：页头主按钮「添加 Switch 设备」（admin 可见；只读账号隐藏）。弹窗两步：
+  1. 输入 Switch 名称（默认「我的 Switch」）→「创建」；
+  2. 创建成功页展示 `device_id` + token（默认掩码 `tsbd_ab12…k9x2`，点眼睛显示全文）+ `[复制 Token] [复制配置] [下载 remote.conf] [下载一键部署包]`，并附三行 SD 卡放置说明。关闭后设备卡片操作区仍可随时再复制/下载。
+- **token 旁两个操作**（按需求）：
+  - `复制配置`：把 `remote.conf` 全文写入剪贴板，toast「配置已复制，粘贴到 SD 卡 switch/agent/remote.conf」；
+  - `下载配置`：下载 `remote.conf` 文件。
+  - 另保留 `下载部署包` 满足「下载 Switch sysmodule 相关文件」。
+- **状态展示**：
+  - 连接徽标：`待接入`（黄）/`已连接`（绿）/`离线`（灰）；
+  - 机器状态徽标：`空闲`/`游戏中`（附游戏名或 TitleID）/`安装中`/`休眠`/`未知`；离线时统一灰显为「离线 · 最后状态：…（x 分钟前）」；
+  - 待接入卡片给提示：「把配置放到 SD 卡并重启 Switch，设备会自动出现在这里」。
+- **重命名**：卡片标题旁铅笔图标 → 行内输入/小弹窗，`PATCH` 保存。
+- **重置 Token / 删除**：二次确认弹窗（删除需输入 device_id 或点确认框），成功后刷新列表。
+- 无设备时的空态 = 展开的教程卡 + 添加按钮，不再是一句「暂无已接入设备」。
+
+### 13.7 设备端实现设计（阶段 2，需容器编译 + 真机验证）
+
+- `remote.conf` 读取：启动时读 `sdmc:/switch/agent/remote.conf`，缺失则完全保持现有内网 8099 模式（不影响老用户）。
+- 新增 `pollThread`（§12.6 接入点）：周期 = `poll_interval_s`；失败退避 15→30→60 s，恢复即回正常周期；单次超时 10 s。
+  1. `POST /api/devices/me/heartbeat` 报机器状态；
+  2. `GET /api/devices/me/tasks` 拉待办，`install` 任务投现有 worker 队列走 `PUSH`/`tseed_install_nsp` 路径；
+  3. 安装进度/结果回写 `POST /api/devices/me/tasks/{id}/report`。
+- TLS：走 devkitPro 容器已有的 mbedtls/curl portlib（§12.6），根证书内置或首次校验证书；token 只从 SD 配置读，不硬编码。
+- 机器状态采集优先级：
+  1. `installing`：本进程安装作业队列非空 → 直接报，最可靠；
+  2. `in_game` / `idle`：查前台应用 TitleID。现有 sysmodule 未验证可行路径（§2.3 启动/前台查询存在权限墙），阶段 2 先做探针，验证通过才点亮；探针失败时报 `unknown`，页面显示「未知」，不谎报空闲；
+  3. 电量/充电沿用 `PWR`（psm），SD 剩余沿用 `fsFsGetFreeSpace`，固件版本编译期常量，运行时长取 `svcGetSystemTick`/boot 时间差。
+- 真机验收清单：配置读取成功 → 首次心跳 → 平台变「已连接」；断网 45 s → 平台「离线」；重启 Switch → 自动回「已连接」；下发 install 任务 → 状态从 `安装中` 到完成；游戏中 TitleID 上报（若探针通过）。
+
+### 13.8 安全与隐私
+
+- 设备 token 是 bearer 凭据：DB 只存 `token_hash`（鉴权）+ `token_enc`（AES-GCM 可逆，供 admin 再取）；页面默认掩码，点开才显示全文；审计/日志只记 `token_hint`，不落明文。
+- 配置下载、部署包下载、重置、删除全部要求 admin 会话并写操作审计（`audit_logs`：动作、目标 device_id、结果）；只读账号看不到 token、复制/下载按钮与下发/删除按钮。
+- 配置与部署包响应一律 `Cache-Control: no-store`，不落 CDN/浏览器缓存；ZIP 动态生成，不写静态目录。
+- 传输强制 HTTPS（内网 http 仅调试并页面提示）；平台不主动连 Switch，入站攻击面不增加。
+- 旧 token 重置即失效；删除设备即吊销并清理任务历史。
+
+### 13.9 实施分期与验收
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| S1（平台侧，可独立交付） | `011_device_provisioning.sql`；`DeviceService` 新增 create/rename/rotate/delete/config/bundle/heartbeat 与 `link_state`/机器状态视图；`device_assets_dir` 配置与 `/api/device-assets*`；重做 `DevicesView`（教程卡、添加入口、创建结果弹窗、token 复制/下载配置/下载部署包、状态徽标、重命名/重置/删除） | 无任何设备时页面可见教程与添加入口；添加设备得到 token + 可复制/下载 `remote.conf`；用 `curl` 带该 token 调 `/api/devices/me/heartbeat` 后页面变「已连接」并显示电量/空闲；停发心跳 45 s 变「离线」；部署包 ZIP 可解压且 `install_sdcard.py` 能识别；单测覆盖预配/鉴权/重置/删除/越权只读；前端 build + 只读 e2e 通过 |
+| S2（设备端） | sysmodule `remote.conf` 解析 + `pollThread`（心跳/拉任务/回写）+ TLS；容器构建 | 真机按 13.7 验收清单逐项实测；`PING boot=/up_s=` 验证重启后自动上线 |
+| S3（状态精细化） | 前台应用探测探针；通过后接入 `in_game/idle` | 真机进游戏页面显示「游戏中 · 游戏名」，退出显示「空闲」；探针失败保持 `unknown` 并在文档回写结论 |
+
+**依赖关系**：S1 不依赖任何设备端改动，也不依赖 S2 真机；S2 依赖 S1 的心跳接口（先按本文契约定稿再编码）；S3 依赖探针结论，未验证前不写入设备端正式逻辑。
+
+### 13.10 与现有实现的关系
+
+- 保留 `POST /api/devices/register` 自注册与旧字段，现有 `DevicesView` 的下发表单原样迁入新卡片。
+- `docs/05-api-design.md` 的设备接入章节同步登记本节新增端点（标注「设计稿，S1 实现」）。
+- 设备端协议命令与真机数据仍回写 `device-agent/README.md` 与 `device-agent/console/README.md`（按 `AGENTS.md` 规则）。
