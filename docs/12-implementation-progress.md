@@ -569,3 +569,4 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **真机部署（FTP 10.0.99.229:5000，sdmc 根）**：备份旧 `exefs.nsp` 后上传 `atmosphere/contents/010000000000bda2/exefs.nsp`、`switch/tseed-bridge.nro`、`switch/agent/remote.conf`、`switch/agent/awake.flag`（`boot2.flag` 原已存在）；重启后约 20 s `PING` 返回 `PONG v29`。
 - **验收**：`PING` 显示 `hb=… hbcode=200`；管理页 `/devices` 显示「客厅 Switch」「已连接」「空闲」、固件 v29、SD 剩余 33.4 GiB、运行时长与「最近心跳 1 秒前」，由真实 Switch 出站心跳点亮。
 - **未做**：设备端任务拉取（`GET /api/devices/me/tasks`）与进度回写；`curl` 证书校验待正式版开启；电量/充电上报。
+- **平台产物部署（r45 / rev 102）**：`tools/package_service_tar.py` 打包 1,730,560 B（含 `device-assets/` 5 个文件，manifest `v29`）；Hub build `e7243af0-b26e-4f5d-b976-faaf66243bb5` 构建 `adep/torrentseedbox:r45`（`sha256:4223c4d9…`，`BUILD_REF=r45`、`BUILD_COMMIT=63b5cbb`）；`adep services deploy torrentseedbox --image adep/torrentseedbox:r45 --wait` → rev 102 running；`/healthz` 返回 `ref=r45, commit=63b5cbb`；页面教程显示「下载 sysmodule（v29）」「sha256 2f1697ed…」，真机设备仍为「已连接 / 空闲」、固件 v29、最近心跳数秒前。
