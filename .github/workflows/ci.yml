@@ -38,8 +38,7 @@ jobs:
             "fastapi>=0.115,<1.0" "uvicorn>=0.30,<1.0" websockets==17.4 pillow==11.3.0 \
             "pytest>=8,<10" "httpx>=0.27,<1.0" ruff
 
-      - name: Ruff lint（现状扫描，暂不阻断）
-        continue-on-error: true
+      - name: Ruff lint
         run: .venv/bin/ruff check app
 
       - name: Run tests

@@ -15,14 +15,15 @@
 
 | Job | 环境 | 步骤 | 阻断条件 |
 | --- | --- | --- | --- |
-| `backend` | Ubuntu + Python 3.11 | 装运行/测试依赖（不做 editable 安装、不装 libtorrent）→ `ruff check app`（现状扫描，**非阻断**）→ `pytest -q` | 测试失败即阻断 |
+| `backend` | Ubuntu + Python 3.11 | 装运行/测试依赖（不做 editable 安装、不装 libtorrent）→ `ruff check app` → `pytest -q` | lint 或测试失败即阻断 |
 | `frontend` | Ubuntu + Bun 1.3.14 | `bun install` → `bun run build` | 构建失败即阻断 |
 
 - 后端单测注入 `FakeTorrentEngine`，不依赖真实 libtorrent 会话；libtorrent 仅在真实运行时装。
 - CI 不做 `pip install -e .`：`service/` 是 `app` + `web` 的 flat-layout，setuptools 无法判定单包；
   依赖直接按 pyproject 下限安装，测试经 `pythonpath=["."]` 导入 `app`。
-- **ruff 当前为非阻断**：历史代码尚存一批风格类告警（typing 导入、可折叠 if 等），
-  未纳入本次清理；待单独一次提交把基线清掉后，再把 lint 改成阻断项。
+- **ruff 已纳入阻断**：历史告警已清（未用导入/变量、重复字典键、未定义名、typing 现代导入、
+  可折叠 if、三元等价替换等）；`SIM105`（try/except/pass 容错兜底）在 pyproject 显式忽略，
+  `tasks.py` 内 sqlite3.Row 的列名判断用 `row.keys()`，对 SIM118 做了文件级豁免。
 
 ### 1.2 Release 作业
 
