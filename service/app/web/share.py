@@ -273,7 +273,9 @@ def render_landing_page() -> str:
     return _page("TorrentSeedBox", _LANDING_BODY, script=_LANDING_SCRIPT)
 
 
-def render_share_password_form(token: str, *, error: bool = False) -> str:
+def render_share_password_form(
+    token: str, *, error: bool = False, locked: bool = False
+) -> str:
     """受密码保护的分享未验证时的入口页（不泄露标题/文件列表/下载链接）。"""
     safe_token = quote(token, safe=_TOKEN_PATH_SAFE)
     escaped_token = html.escape(token)
@@ -283,7 +285,11 @@ def render_share_password_form(token: str, *, error: bool = False) -> str:
         f'<p id="share-token">分享令牌：<code>{escaped_token}</code></p>',
         '<p class="muted">该分享受访问密码保护，请输入密码后查看文件列表与下载链接。</p>',
     ]
-    if error:
+    if locked:
+        parts.append(
+            '<p id="share-password-error" class="error">失败尝试过多，请稍后再试。</p>'
+        )
+    elif error:
         parts.append('<p id="share-password-error" class="error">密码不正确，请重试。</p>')
     parts.append(
         f'<form id="share-password-form" method="post" action="{action}">'

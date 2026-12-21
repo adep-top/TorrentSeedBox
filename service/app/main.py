@@ -523,6 +523,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             content={"task": task, "duplicate": duplicate},
         )
 
+    @app.post("/api/tasks/import/batch")
+    async def api_import_batch(request: Request) -> JSONResponse:
+        service: TaskService = request.app.state.tasks
+        payload = await _json_body(request)
+        return JSONResponse(content=service.import_batch(payload))
+
     @app.get("/api/tasks/{task_id}")
     def api_get_task(task_id: int, request: Request) -> dict[str, Any]:
         service: TaskService = request.app.state.tasks
@@ -1155,13 +1161,23 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             if wants_json:
                 return JSONResponse({"verified": True, "password_required": False})
             return RedirectResponse(url=f"/s/{token}", status_code=303)
+        if share_service.pwd_is_locked(token):
+            if wants_json:
+                raise ApiError(429, "TSB_SHARE_PASSWORD_LOCKED", "失败尝试过多，请稍后再试")
+            return HTMLResponse(
+                render_share_password_form(token, locked=True),
+                status_code=429,
+                headers={"Cache-Control": "no-store"},
+            )
         if not share_service.verify_share_password(share_row, password):
+            share_service.pwd_record_failure(token)
             if wants_json:
                 raise ApiError(401, "TSB_SHARE_PASSWORD_INVALID", "访问密码不正确")
             html = render_share_password_form(token, error=True)
             return HTMLResponse(
                 html, status_code=401, headers={"Cache-Control": "no-store"}
             )
+        share_service.pwd_reset(token)
         cookie_name = share_cookie_name(token)
         cookie_value = share_service.share_cookie_value(
             token, str(share_row["password_hash"])

@@ -689,6 +689,100 @@ class TaskService:
         relative = resolved.relative_to(self.settings.data_root.resolve()).as_posix()
         return resolved, relative
 
+    def _resolve_parent_dir(self, raw_path: Any) -> tuple[Path, str]:
+        """批量导入的父目录解析：须在 data/ 内（可为 data/ 本身）且为已存在目录。"""
+        if not isinstance(raw_path, str) or raw_path.strip() == "":
+            raise ApiError(400, "TSB_INVALID_REQUEST", "parent_path 须为非空字符串")
+        text = raw_path.strip()
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = self.settings.data_root / candidate
+        resolved = candidate.resolve(strict=False)
+        data_dir = self.settings.data_dir.resolve()
+        if resolved != data_dir and data_dir not in resolved.parents:
+            raise ApiError(
+                400,
+                "TSB_IMPORT_PATH_INVALID",
+                f"父目录须为数据目录 data/ 下的子目录（parent_path={text}）",
+            )
+        if not resolved.is_dir():
+            raise ApiError(
+                400,
+                "TSB_IMPORT_PATH_INVALID",
+                f"父目录不存在或不是目录（parent_path={text}）",
+            )
+        relative = resolved.relative_to(self.settings.data_root.resolve()).as_posix()
+        return resolved, relative
+
+    @staticmethod
+    def _is_hidden_or_junk(name: str) -> bool:
+        return name.startswith(".") or name == ".DS_Store" or name.startswith("._")
+
+    def import_batch(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """批量扫描父目录下的子目录并逐个导入做种。
+
+        输入：`{parent_path, seed_mode?, recursive?}`。
+        - 复用既有单任务 `import_task` 路径逐项导入；
+        - 无法识别/非法的目录记入 `skipped` 并给原因，不中断整批；
+        - 返回汇总计数与逐项结果：`imported / duplicate / skipped / failed`。
+        """
+        parent_input = payload.get("parent_path")
+        seed_mode_input = payload.get("seed_mode", False)
+        recursive_input = payload.get("recursive", False)
+        if seed_mode_input is not None and not isinstance(seed_mode_input, bool):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "seed_mode 须为布尔值")
+        if recursive_input is not None and not isinstance(recursive_input, bool):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "recursive 须为布尔值")
+        seed_mode = bool(seed_mode_input)
+        recursive = bool(recursive_input)
+
+        parent_dir, parent_rel = self._resolve_parent_dir(parent_input)
+
+        if recursive:
+            candidates = [p for p in parent_dir.rglob("*") if p.is_dir()]
+        else:
+            candidates = [p for p in parent_dir.iterdir() if p.is_dir()]
+        candidates = [p for p in candidates if not self._is_hidden_or_junk(p.name)]
+        # 稳定顺序，便于结果复现
+        candidates.sort(key=lambda p: p.as_posix())
+
+        items: list[dict[str, Any]] = []
+        counts = {"imported": 0, "duplicate": 0, "skipped": 0, "failed": 0}
+        data_root = self.settings.data_root.resolve()
+
+        for directory in candidates:
+            relative = directory.resolve().relative_to(data_root).as_posix()
+            entry: dict[str, Any] = {"path": relative, "status": ""}
+            try:
+                view, duplicate = self.import_task(
+                    {"path": relative, "seed_mode": seed_mode}
+                )
+                entry["btih"] = view.get("btih")
+                entry["title"] = view.get("title")
+                if duplicate:
+                    entry["status"] = "duplicate"
+                    counts["duplicate"] += 1
+                else:
+                    entry["status"] = "imported"
+                    counts["imported"] += 1
+            except ApiError as exc:
+                entry["reason"] = exc.message
+                # 400/404 属目录本身不可导入（空/越界/非法名），记 skipped；其余记 failed
+                if exc.status in (400, 404):
+                    entry["status"] = "skipped"
+                    counts["skipped"] += 1
+                else:
+                    entry["status"] = "failed"
+                    counts["failed"] += 1
+            items.append(entry)
+
+        return {
+            "parent_path": parent_rel,
+            "total": len(items),
+            **counts,
+            "items": items,
+        }
+
     def create_task(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         game_id = payload.get("game_id")
         magnet_input = payload.get("magnet")

@@ -133,24 +133,32 @@
       </p>
       <div class="form-grid">
         <div class="form-row full">
-          <span class="form-label">已有数据目录（相对数据根）</span>
-          <n-input v-model:value="importForm.path" placeholder="data/imports/MyGame" />
+          <span class="form-label">批量扫描父目录</span>
+          <n-switch v-model:value="importForm.batch" />
         </div>
         <div class="form-row full">
-          <span class="form-label">磁力链接（可选，留空按目录名 infohash 匹配）</span>
-          <n-input v-model:value="importForm.magnet" type="textarea" :rows="2" placeholder="magnet:?xt=urn:btih:..." />
+          <span class="form-label">{{ importForm.batch ? '父目录（相对数据根，扫描其下子目录）' : '已有数据目录（相对数据根）' }}</span>
+          <n-input v-model:value="importForm.path" :placeholder="importForm.batch ? 'data/imports' : 'data/imports/MyGame'" />
         </div>
-        <div class="form-row">
-          <span class="form-label">标题（可选）</span>
-          <n-input v-model:value="importForm.title" placeholder="留空则用目录库标题或种子名" />
-        </div>
+        <template v-if="!importForm.batch">
+          <div class="form-row full">
+            <span class="form-label">磁力链接（可选，留空按目录名 infohash 匹配）</span>
+            <n-input v-model:value="importForm.magnet" type="textarea" :rows="2" placeholder="magnet:?xt=urn:btih:..." />
+          </div>
+          <div class="form-row">
+            <span class="form-label">标题（可选）</span>
+            <n-input v-model:value="importForm.title" placeholder="留空则用目录库标题或种子名" />
+          </div>
+        </template>
         <div class="form-row">
           <span class="form-label">快速做种（跳过哈希校验）</span>
           <n-switch v-model:value="importForm.seedMode" />
         </div>
       </div>
       <div class="actions-row" style="margin-top: 16px">
-        <n-button type="primary" :loading="importing" @click="submitImport">导入并做种</n-button>
+        <n-button type="primary" :loading="importing" @click="submitImport">
+          {{ importForm.batch ? '扫描并批量导入' : '导入并做种' }}
+        </n-button>
         <n-button @click="importShow = false">取消</n-button>
       </div>
     </n-modal>
@@ -286,7 +294,7 @@ const priorityOptions = [
 
 const importShow = ref(false)
 const importing = ref(false)
-const importForm = reactive({ path: '', magnet: '', title: '', seedMode: false })
+const importForm = reactive({ path: '', magnet: '', title: '', seedMode: false, batch: false })
 
 const limitShow = ref(false)
 const limitTarget = ref(null)
@@ -353,23 +361,34 @@ function openImport() {
   importForm.magnet = ''
   importForm.title = ''
   importForm.seedMode = false
+  importForm.batch = false
   importShow.value = true
 }
 
 async function submitImport() {
   if (!importForm.path.trim()) {
-    message.warning('请填写已有数据目录')
+    message.warning(importForm.batch ? '请填写父目录' : '请填写已有数据目录')
     return
   }
   importing.value = true
   try {
-    const body = { path: importForm.path.trim() }
-    if (importForm.magnet.trim()) body.magnet = importForm.magnet.trim()
-    if (importForm.title.trim()) body.title = importForm.title.trim()
-    if (importForm.seedMode) body.seed_mode = true
-    const result = await apiPost('/api/tasks/import', body)
-    const task = result.task
-    message.success(result.duplicate ? `任务已存在（#${task.id}）` : `已导入并开始做种（#${task.id}）`)
+    if (importForm.batch) {
+      const body = { parent_path: importForm.path.trim() }
+      if (importForm.seedMode) body.seed_mode = true
+      const result = await apiPost('/api/tasks/import/batch', body)
+      message.success(
+        `扫描 ${result.total} 个：新导入 ${result.imported} · 已存在 ${result.duplicate} · 跳过 ${result.skipped}` +
+        (result.failed ? ` · 失败 ${result.failed}` : '')
+      )
+    } else {
+      const body = { path: importForm.path.trim() }
+      if (importForm.magnet.trim()) body.magnet = importForm.magnet.trim()
+      if (importForm.title.trim()) body.title = importForm.title.trim()
+      if (importForm.seedMode) body.seed_mode = true
+      const result = await apiPost('/api/tasks/import', body)
+      const task = result.task
+      message.success(result.duplicate ? `任务已存在（#${task.id}）` : `已导入并开始做种（#${task.id}）`)
+    }
     importShow.value = false
     await load(true)
   } catch (cause) {

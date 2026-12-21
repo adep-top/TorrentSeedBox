@@ -34,6 +34,8 @@ _MAX_SHARE_DAYS = 3650
 _MAX_SHARE_DOWNLOADS = 1_000_000_000
 _MAX_SHARE_LIMIT_BPS = 1_000_000_000
 _MAX_SHARE_PASSWORD_LEN = 128
+_PASSWORD_MAX_ATTEMPTS = 5
+_PASSWORD_LOCK_WINDOW_SEC = 600
 _RANGE_PATTERN = re.compile(r"^(?P<start>\d*)-(?P<end>\d*)$")
 
 
@@ -78,6 +80,8 @@ class ShareService:
     def __init__(self, settings: Settings, tasks: TaskService) -> None:
         self.settings = settings
         self.tasks = tasks
+        # 分享密码失败尝试的内存计数：token -> 失败时间戳列表（窗口外自动清理）
+        self._pwd_attempts: dict[str, list[int]] = {}
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -307,6 +311,26 @@ class ShareService:
         if not isinstance(password, str) or password == "":
             return False
         return verify_share_password(password, str(stored))
+
+    def _pwd_prune(self, token: str) -> list[int]:
+        """剔除锁定窗口之外的失败记录，返回窗口内剩余时间戳。"""
+        cutoff = _now() - _PASSWORD_LOCK_WINDOW_SEC
+        attempts = [t for t in self._pwd_attempts.get(token, []) if t >= cutoff]
+        self._pwd_attempts[token] = attempts
+        return attempts
+
+    def pwd_is_locked(self, token: str) -> bool:
+        """窗口内失败次数达到阈值即锁定，拒绝继续尝试。"""
+        return len(self._pwd_prune(token)) >= _PASSWORD_MAX_ATTEMPTS
+
+    def pwd_record_failure(self, token: str) -> None:
+        attempts = self._pwd_prune(token)
+        attempts.append(_now())
+        self._pwd_attempts[token] = attempts
+
+    def pwd_reset(self, token: str) -> None:
+        """验证成功后清空该分享的失败计数。"""
+        self._pwd_attempts.pop(token, None)
 
     def effective_download_limit(self, share: Mapping[str, Any]) -> int:
         """下载流限速：全局与单分享均为 0 时不限；仅一个非零用该值；都非零取较小值。"""

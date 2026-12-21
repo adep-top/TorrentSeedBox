@@ -473,3 +473,80 @@ def test_import_task_validation_errors(client: TestClient, settings: Settings) -
         assert response.status_code == status, (body, response.status_code, response.text)
         assert response.json()["error"]["code"] == code, (body, response.text)
     assert _list_tasks(client) == []
+
+
+BATCH_PATH = "/api/tasks/import/batch"
+B_BTIH = "b" * 40
+
+
+def test_import_batch_scans_subdirs_imports_and_skips_invalid(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    # 两个合法 infohash 目录（有数据）→ imported
+    _make_import_dir(settings, f"data/import-batch/{BTIH}", "a.bin")
+    _make_import_dir(settings, f"data/import-batch/{B_BTIH}", "b.bin")
+    # 空目录 → skipped；非法名目录（有数据但名字不是 infohash）→ skipped
+    (settings.data_root / "data/import-batch/emptydir").mkdir(parents=True)
+    junk = settings.data_root / "data/import-batch/random-name"
+    junk.mkdir(parents=True)
+    (junk / "junk.bin").write_bytes(b"junk")
+
+    resp = client.post(
+        BATCH_PATH,
+        json={"parent_path": "data/import-batch", "seed_mode": True},
+        headers=_signed("POST", BATCH_PATH),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 4
+    assert body["imported"] == 2
+    assert body["skipped"] == 2
+    assert body["duplicate"] == 0
+    assert body["failed"] == 0
+
+    by_path = {item["path"]: item for item in body["items"]}
+    assert by_path[f"data/import-batch/{BTIH}"]["status"] == "imported"
+    assert by_path[f"data/import-batch/{B_BTIH}"]["status"] == "imported"
+    assert by_path["data/import-batch/emptydir"]["status"] == "skipped"
+    assert by_path["data/import-batch/random-name"]["status"] == "skipped"
+
+    tasks = _list_tasks(client)
+    assert {t["btih"] for t in tasks} == {BTIH, B_BTIH}
+    assert all(engine.seed_modes[t["btih"]] is True for t in tasks)
+
+
+def test_import_batch_rejects_parent_outside_data(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    resp = client.post(
+        BATCH_PATH,
+        json={"parent_path": "../escape"},
+        headers=_signed("POST", BATCH_PATH),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "TSB_IMPORT_PATH_INVALID"
+
+
+def test_import_batch_duplicate_is_marked(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    _make_import_dir(settings, f"data/import-batch/{BTIH}", "a.bin")
+    # 先单任务导入一次
+    first = client.post(
+        IMPORT_PATH,
+        json={"path": f"data/import-batch/{BTIH}", "seed_mode": True},
+        headers=_signed("POST", IMPORT_PATH),
+    )
+    assert first.status_code == 201
+
+    resp = client.post(
+        BATCH_PATH,
+        json={"parent_path": "data/import-batch"},
+        headers=_signed("POST", BATCH_PATH),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["duplicate"] == 1
+    assert body["imported"] == 0
+    dup = next(i for i in body["items"] if i["status"] == "duplicate")
+    assert dup["btih"] == BTIH

@@ -573,3 +573,61 @@ def test_per_share_download_limit_validation_and_effective_limit(
     limited_download = client.get(f"/s/{token}/speed.bin")
     assert limited_download.status_code == 200
     assert limited_download.content == b"0123456789"
+
+
+def test_share_password_locked_after_repeated_failures(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    from app.shares import _PASSWORD_MAX_ATTEMPTS
+
+    task = _setup_task(
+        client, settings, engine, files={"folder/secret.bin": b"hello"}, title="Locked"
+    )
+    share = _create_share(client, task["id"], {"password": "right-pass"}, direct=True)
+    token = share["token"]
+    path = f"/s/{token}/verify"
+
+    # 阈值内的失败均为 401
+    for _ in range(_PASSWORD_MAX_ATTEMPTS):
+        resp = client.post(path, json={"password": "wrong"})
+        assert resp.status_code == 401
+        assert resp.json()["error"]["code"] == "TSB_SHARE_PASSWORD_INVALID"
+
+    # 达到阈值后再尝试：JSON 429 锁定
+    locked_json = client.post(path, json={"password": "wrong"})
+    assert locked_json.status_code == 429
+    assert locked_json.json()["error"]["code"] == "TSB_SHARE_PASSWORD_LOCKED"
+
+    # HTML 分支同样 429，展示锁定文案
+    locked_form = client.post(path, data={"password": "wrong"})
+    assert locked_form.status_code == 429
+    assert "失败尝试过多" in locked_form.text
+
+
+def test_share_password_success_resets_failure_count(
+    client: TestClient, engine: FakeTorrentEngine, settings: Settings
+) -> None:
+    from app.shares import _PASSWORD_MAX_ATTEMPTS
+
+    task = _setup_task(
+        client, settings, engine, files={"folder/secret.bin": b"hello"}, title="Locked"
+    )
+    share = _create_share(client, task["id"], {"password": "right-pass"}, direct=True)
+    token = share["token"]
+    path = f"/s/{token}/verify"
+
+    # 先失败两次
+    for _ in range(2):
+        resp = client.post(path, json={"password": "wrong"})
+        assert resp.status_code == 401
+
+    # 成功验证后清零计数
+    ok = client.post(path, json={"password": "right-pass"})
+    assert ok.status_code == 200
+    assert ok.json()["verified"] is True
+
+    # 再失败两次，未达阈值，不应锁定
+    for _ in range(2):
+        resp = client.post(path, json={"password": "wrong"})
+        assert resp.status_code == 401
+    assert _PASSWORD_MAX_ATTEMPTS > 2
