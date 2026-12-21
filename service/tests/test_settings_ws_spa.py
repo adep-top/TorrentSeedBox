@@ -54,6 +54,7 @@ def test_settings_get_update_validation_and_global_limits(
     assert settings["catalog.sync_interval_hours"] == 12
     assert settings["share.default_expire_days"] == 0
     assert settings["share.global_download_limit"] == 0
+    assert settings["share.max_concurrent_downloads"] == 0
 
     # 平铺 body 与 {"settings": ...} 两种形态都接受；限速热应用到引擎
     updated = _put(
@@ -78,6 +79,12 @@ def test_settings_get_update_validation_and_global_limits(
     persisted = _get(client, "/api/settings").json()["settings"]
     assert persisted["bt.global_upload_limit"] == 1024
 
+    # 分享并发上限可读写（A3）
+    conc = _put(client, "/api/settings", {"share.max_concurrent_downloads": 3})
+    assert conc.status_code == 200
+    assert conc.json()["settings"]["share.max_concurrent_downloads"] == 3
+    assert _get(client, "/api/settings").json()["settings"]["share.max_concurrent_downloads"] == 3
+
     # 校验失败分支
     assert _put(client, "/api/settings", {}).status_code == 400
     assert _put(client, "/api/settings", {"settings": {}}).status_code == 400
@@ -88,6 +95,8 @@ def test_settings_get_update_validation_and_global_limits(
     assert _put(client, "/api/settings", {"bt.seed_after_download": 1}).status_code == 400
     assert _put(client, "/api/settings", {"catalog.sync_interval_hours": 0}).status_code == 400
     assert _put(client, "/api/settings", {"catalog.sync_interval_hours": 9999}).status_code == 400
+    assert _put(client, "/api/settings", {"share.max_concurrent_downloads": -1}).status_code == 400
+    assert _put(client, "/api/settings", {"share.max_concurrent_downloads": 1001}).status_code == 400
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 1001}).status_code == 400
 
 

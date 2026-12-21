@@ -491,5 +491,6 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - **需求**：单分享在下载并发数上限，超出拒绝；与既有 `download_limit`（单连接限速）互补。
 - **后端**：迁移 `008_share_concurrency.sql` 给 `share_links` 加 `max_concurrent` 列；全局设置 `share.max_concurrent_downloads`（默认 0 不限）；`ShareService` 内存计数 token → 活跃下载会话，`try_acquire/release`，超限 429 `TSB_SHARE_CONCURRENCY_LIMIT`；`build_download_plan` 占用槽位，后续步骤异常回滚，响应结束在 `main.py` 流 finally 释放；单分享列非 0 覆盖全局。
-- **测试**：`test_shares.py` 补并发超限拒绝、释放后复用、单分享覆盖全局、非法值校验；`test_db.py` 迁移列表补 008。全量 **146 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **测试**：`test_shares.py` 补并发超限拒绝、释放后复用、单分享覆盖全局、非法值校验；`test_db.py` 迁移列表补 008。`test_settings_ws_spa.py` 补全局并发设置可读写与越界校验。全量 **146 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **修复遗漏**：全局设置 `share.max_concurrent_downloads` 需登记进 `EDITABLE_SETTINGS`/`SETTING_DEFAULTS`，否则设置页保存会被判未知键 400；已补并加越界（-1 / 1001）400 断言。
 - **部署/生产验证**：已上线（2026-12-21，镜像 `adep/torrentseedbox:r35`，BUILD_COMMIT `baa73d8`，revision 82）。线上 `/healthz` 返回 `ref=r35`、`commit=baa73d8`；公开目录 `/api/catalog/games` 200，受保护接口（`/api/tasks`、`/api/settings`、`/api/shares`）无身份 401；前端 bundle 为本次新构建（`index-Rzh3H5Ui.js`，含 `max_concurrent`/`shareMaxConcurrent`/「同时下载人数上限」）。同分享并发达上限返回 429 的实机闭环需在带身份的多并发下载场景下抽查，本机未盲打。
