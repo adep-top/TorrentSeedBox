@@ -64,44 +64,97 @@
 
 源码仓库**不打包** Switch 二进制（`*.nsp` / `*.nro` 已被忽略，避免大文件入库），获取方式二选一：
 
-1. **从 Release 下载**：打开项目 GitHub 的 [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases)，
-   下载对应版本的后台服务 `exefs.nsp`（sysmodule）与伴生程序 `tseed-bridge.nro`。
+1. **从 Release 下载（推荐）**：打开项目 GitHub 的 [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases)，
+   下载对应版本的文件到**同一个文件夹**（如下载目录）：
+   - `tseed-sysmodule.nsp`：后台服务二进制（部署后在卡上叫 `exefs.nsp`）
+   - `tseed-bridge.nro`：伴生程序
+   - `install_sdcard.py`：一键安装脚本（可选；不跑脚本、手工摆目录就不用下）
+   - `SHA256SUMS.txt`：建议一并下载，安装脚本会据此校验文件是否完整。
 2. **自行编译**：如果 Release 未附带对应产物，需要在 devkitPro（devkitA64 + libnx）环境下编译，
    步骤见 [`sysmodule/README.md`](sysmodule/README.md) 的「构建」一节与
    [`bridge/README.md`](bridge/README.md) 的「构建」一节。
 
-下载/编译后你应当拿到两个文件：
-
-- 一个 sysmodule 二进制（部署后文件名是 `exefs.nsp`）
-- 一个 `tseed-bridge.nro`
+下载/编译后你应当拿到：一个 sysmodule 二进制（`.nsp`）和一个 `tseed-bridge.nro`，放在同一目录即可。
 
 ---
 
 ## 3. 第一步：把文件部署进 SD 卡
 
-### 方式 A：关机拔卡插电脑（最稳妥，推荐第一次用）
+### 方式 A：一键脚本（推荐，自动摆目录 + 校验 + 备份）
+
+仓库自带一个跨平台 Python 脚本 `tools/install_sdcard.py`，零第三方依赖，macOS / Linux / Windows 都能跑。
+它会自动把两个产物放到 §1 的正确路径、写好自启/保活空 flag，复制前后核对哈希，覆盖旧文件前自动留备份，
+**不会删除卡上的其他任何文件**。脚本也会作为 Release 资产随产物一起分发，**不用克隆仓库也能用**。
+
+前置：电脑已装好 Python 3（和跑控制台是同一个）。
+
+**拿到脚本，二选一：**
+
+- **Release 解压目录**：从 [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases) 下载
+  `install_sdcard.py`、`tseed-sysmodule.nsp`、`tseed-bridge.nro`（建议连 `SHA256SUMS.txt`）到**同一个文件夹**，
+  脚本和产物就在一起。
+- **仓库内**：克隆/拉取本仓库后，脚本在 `tools/install_sdcard.py`，产物放到 `device-agent/dist/` 或用 `--source` 指定。
+
+**部署步骤：**
 
 1. Switch 关机，拔出 SD 卡，插到电脑上。
-2. 按 §1 的目录表把文件摆好。最终卡上关键结构如下（已有的 `switch/`、`atmosphere/` 目录直接合并，
-   **不要整目录覆盖**别人的文件）：
+2. 打开终端，进到脚本所在文件夹，运行：
 
-   ```text
-   SD 卡根目录/
-   ├── atmosphere/
-   │   └── contents/
-   │       └── 010000000000bda2/
-   │           ├── exefs.nsp              ← 后台服务二进制
-   │           └── flags/
-   │               └── boot2.flag          ← 空文件（自启开关）
-   └── switch/
-       ├── tseed-bridge.nro               ← 伴生程序
-       └── agent/
-           └── awake.flag                 ← 空文件（开机后关休眠，可选但推荐）
+   ```bash
+   # 脚本会先找自己同目录的产物，找不到再用仓库 device-agent/dist/
+   python3 install_sdcard.py
+   # 仓库内也可以写成：python3 tools/install_sdcard.py
    ```
 
-3. 把卡插回 Switch，正常开机。
+   脚本探测到多张卡、或产物不在默认目录时，用参数显式指定：
 
-### 方式 B：用 FTP 推送到卡上
+   ```bash
+   # --sd：SD 卡根目录；--source：放 nsp/nro 的目录（比如下载文件夹）
+   python3 install_sdcard.py --sd /Volumes/SDCARD --source ~/Downloads
+
+   # 只列出探测到的候选卡，先看卡被识别成哪个目录
+   python3 install_sdcard.py --list-disks
+   ```
+
+3. 看到两条「✓ 哈希一致」即部署完成；把卡插回 Switch 正常开机。
+
+常用参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--sd <目录>` | SD 卡根目录；不填则自动探测含 `atmosphere/` 或 `switch/` 的存储卡 |
+| `--source <目录>` | 产物所在目录；不填则先找脚本同目录，再找仓库 `device-agent/dist/` |
+| `--no-awake` | 不写 `awake.flag`（不开机后关休眠保活，见 §7） |
+| `--dry-run` | 只打印将要执行的操作，不落盘，先预演一遍 |
+| `--yes` | 跳过交互确认（脚本/管道环境用） |
+| `--list-disks` | 只列出探测到的候选 SD 卡后退出 |
+
+> 脚本识别 SD 卡的依据是目录里存在 `atmosphere/` 或 `switch/`；找不到时会提示你用 `--sd` 手动指定，
+> 不会往系统盘里乱写。
+
+### 方式 B：关机拔卡插电脑，手工摆目录（脚本兜底方案）
+
+如果不方便跑脚本，也可以照 §1 的目录表手动摆放。最终卡上关键结构如下（已有的 `switch/`、
+`atmosphere/` 目录直接合并，**不要整目录覆盖**别人的文件）：
+
+```text
+SD 卡根目录/
+├── atmosphere/
+│   └── contents/
+│       └── 010000000000bda2/
+│           ├── exefs.nsp              ← 后台服务二进制（即 tseed-sysmodule.nsp）
+│           └── flags/
+│               └── boot2.flag          ← 空文件（自启开关）
+└── switch/
+    ├── tseed-bridge.nro               ← 伴生程序
+    └── agent/
+        └── awake.flag                 ← 空文件（开机后关休眠，可选但推荐）
+```
+
+> 两个 flag 都是**内容留空的 0 字节文件**：在对应目录新建文本文件，把名字改成 `boot2.flag` /
+> `awake.flag` 即可；Windows 上注意别让系统偷偷加上 `.txt` 后缀。
+
+### 方式 C：用 FTP 推送到卡上
 
 如果你已经在 Switch 上跑着 ftpd 之类的 Homebrew，也可以直接把文件传到上述路径，
 再重启一次 Switch 让后台服务加载。

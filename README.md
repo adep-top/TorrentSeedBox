@@ -54,6 +54,8 @@
 
 > **新用户入门**：按 [`device-agent/GUIDE.md`](device-agent/GUIDE.md) 的步骤部署即可
 > （前置条件 → SD 卡摆文件 → 启动电脑控制台 → 添加设备 → 日常远程管理），面向第一次使用的用户。
+> 部署设备端产物可用一键脚本 `tools/install_sdcard.py`（自动探测 SD 卡、摆目录、哈希校验与备份），
+> 用法见 GUIDE.md §3 方式 A。
 
 详情见 [`device-agent/GUIDE.md`](device-agent/GUIDE.md)（小白上手指南）、
 [`device-agent/README.md`](device-agent/README.md)、

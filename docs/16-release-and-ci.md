@@ -38,7 +38,8 @@
 | --- | --- | --- | --- |
 | `tseed-sysmodule.nsp` | `device-agent/sysmodule/` 下真机验证过的 sysmodule 产物 | 常驻后台服务；部署为 `atmosphere/contents/010000000000bda2/exefs.nsp` | 否 |
 | `tseed-bridge.nro` | `device-agent/bridge/` 下真机验证过的伴生程序 | applet 伴生；部署为 `/switch/tseed-bridge.nro` | 否 |
-| `SHA256SUMS.txt` | 打包脚本生成 | 上述两个二进制的 sha256 校验和 | 否 |
+| `install_sdcard.py` | `tools/install_sdcard.py`（入库脚本，打包时拷入 dist） | 一键 SD 卡部署：自动摆目录、写 flag、哈希校验与备份；用法见 GUIDE.md §3 | 是（脚本本体） |
+| `SHA256SUMS.txt` | 打包脚本生成 | 上述两个二进制的 sha256 校验和（脚本不纳入校验和） | 否 |
 | `manifest.json` | 打包脚本生成 | 资产来源、版本、大小、哈希与打包 commit | 否 |
 | 源码归档（tarball/zip） | GitHub 自动生成 | 平台侧服务源码 | — |
 
