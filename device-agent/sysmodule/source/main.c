@@ -511,11 +511,42 @@ static void cmdAwake(int c, const char* cmd) {
     logf_("awake: on rc=0x%08x is=0x%08x st=%d", set_rc, is_rc, (int)on);
 }
 
+/* APP EXIT 探针：探测 sysmodule 上下文能否关闭前台应用。
+ * 两条路径分别记录 init / pid / term rc；仅当取到非 0 pid 才调 terminate，
+ * 服务初始化被拒则 pid 留 0、不触发终止。回传明细供 Web 与文档定性权限墙。 */
+static void cmdAppExit(int c) {
+    Result pgl_init = pglInitialize();
+    u64 pgl_pid = 0; Result pgl_term = 0xf601;
+    if (R_SUCCEEDED(pgl_init)) {
+        if (R_SUCCEEDED(pglGetApplicationProcessId(&pgl_pid)) && pgl_pid)
+            pgl_term = pglTerminateProcess(pgl_pid);
+        pglExit();
+    }
+    Result psh_init = pmshellInitialize();
+    u64 psh_pid = 0; Result psh_term = 0xf601;
+    if (R_SUCCEEDED(psh_init)) {
+        if (R_SUCCEEDED(pmshellGetApplicationProcessIdForShell(&psh_pid)) && psh_pid)
+            psh_term = pmshellTerminateProcess(psh_pid);
+        pmshellExit();
+    }
+    char r[288];
+    int n = snprintf(r, sizeof(r),
+        "APP EXIT pgl_init=0x%08x pgl_pid=0x%016llx pgl_term=0x%08x\n"
+        "APP EXIT psh_init=0x%08x psh_pid=0x%016llx psh_term=0x%08x\n"
+        "APP EXIT END\n",
+        pgl_init, (unsigned long long)pgl_pid, pgl_term,
+        psh_init, (unsigned long long)psh_pid, psh_term);
+    tseed_send(c, r, n);
+    logf_("appexit: pgl_init=0x%08x pgl_pid=%llx pgl_term=0x%08x | psh_init=0x%08x psh_pid=%llx psh_term=0x%08x",
+        pgl_init, (unsigned long long)pgl_pid, pgl_term,
+        psh_init, (unsigned long long)psh_pid, psh_term);
+}
+
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[300]; int n = snprintf(r, sizeof(r),
-            "PONG v27 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s\n",
+            "PONG v28 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg);
@@ -673,6 +704,8 @@ static void dispatch(int c, const char* cmd) {
             tseed_app_uninstall(c, tid);
         } else tseed_send(c, "ERR args\n", 9);
         free(hextid);
+    } else if (!strcmp(cmd, "APP EXIT")) {
+        cmdAppExit(c);
     } else if (!strncmp(cmd, "TREE ", 5)) {
         cmdTree(c, cmd);
     } else if (!strcmp(cmd, "AWAKE") || !strncmp(cmd, "AWAKE ", 6)) {
@@ -794,7 +827,7 @@ int main(int argc, char** argv) {
     }
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
-    logf_("==== tseed-sys v27 boot ====");
+    logf_("==== tseed-sys v28 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

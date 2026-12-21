@@ -212,6 +212,19 @@ SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001
 | `KILL [tid]` | `KILL tid=… pid=… rc=0x…` | 未单独验证（依赖 RUN 先跑起来） |
 | `PING` 新增 | `fg=<当前前台 TitleID>` | ✅ 未开游戏时为 `0000000000000000` |
 
+## v28：`APP EXIT` 退出应用探针（2026-12-21 编译，⏳ 待真机验证）
+
+新增 `APP EXIT` 命令，探测 sysmodule 上下文能否关闭前台应用。两条路径分别回传 init / pid / term rc：
+
+| 命令 | 返回 | 状态 |
+| --- | --- | --- |
+| `APP EXIT` | `APP EXIT pgl_init=0x… pgl_pid=0x… pgl_term=0x…` / `psh_init=… psh_pid=… psh_term=…` / `APP EXIT END` | ⏳ 容器编译通过（202,971 B，sha1 `47ff52eb…`），已暂存 `/switch/agent/v28-exit-probe.nsp`；待授权重启部署后读真机 rc |
+
+- 仅当取到非 0 pid 才调 terminate；服务初始化被拒则 pid 留 0、不触发终止。
+- 终止途径：`pglTerminateProcess(pid)` / `pmshellTerminateProcess(pid)`；`pmdmnt` 无 terminate 接口（只能读 pid）。
+- §9 已证 sysmodule `pmshellLaunchProgram` 18 组全拒；本探针验证 pgl / pmshell 的**终止**在 sysmodule 上下文是否同样被权限墙拒绝。
+- 旧 README 记的 `KILL [tid]` 未实装，由本探针承接其意图。
+
 **开机自愈**：卡上存在 `/switch/agent/awake.flag` 时，sysmodule 起来 3 s 后自动调 `spsm` 关自动休眠，
 日志实证 `boot: 已关闭自动休眠`，连续三次开机都成功——这条已经生效，远程重启后不会再因为锁屏睡眠掉网。
 
