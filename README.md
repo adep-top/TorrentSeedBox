@@ -181,6 +181,7 @@ cd service
 | --- | --- | --- |
 | `ADEP_GATEWAY_SECRET`（或 `TSB_GATEWAY_SECRET`） | 是 | 与 adep Hub 的 `BOX_GATEWAY_SECRET` 同值的共享密钥；Service 校验网关注入的 `X-Adep-*` HMAC 身份签名 |
 | `TSB_GATEWAY_MAX_SKEW_SEC` | 否 | 网关签名时间窗（秒），默认 `60` |
+| `TSB_ADMIN_EMAILS` | 否 | 网关模式下具备管理（写）权限的账号邮箱，逗号分隔；默认仅 `adep@foxmail.com`，其余已登录账号只读（可浏览/下载，不可新增/编辑/删除/发布/改设置） |
 
 ### 通用配置
 

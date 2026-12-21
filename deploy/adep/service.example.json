@@ -13,6 +13,20 @@
       "protocol": "http",
       "exposure": "ipv6_direct",
       "publicPort": 18080
+    },
+    {
+      "name": "bt-tcp",
+      "containerPort": 6881,
+      "protocol": "tcp",
+      "exposure": "ipv6_direct",
+      "publicPort": 6881
+    },
+    {
+      "name": "bt-udp",
+      "containerPort": 6881,
+      "protocol": "udp",
+      "exposure": "ipv6_direct",
+      "publicPort": 6881
     }
   ],
   "volumes": [

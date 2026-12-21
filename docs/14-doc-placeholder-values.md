@@ -25,6 +25,7 @@
 | `NAS-01` / `NODE-02` / `nas-agent-01` | NAS 主机名 / 第二台主机名 / adep Agent 节点名 |
 | `i-example0000000000000` | 云服务器实例 ID |
 | `admin@example.com` / `ops@example.com` | 登录 adep 的账号邮箱、服务账号邮箱 |
+| `adep@foxmail.com` | 默认管理员白名单邮箱（代码默认值；可用 `TSB_ADMIN_EMAILS` 覆盖，其余账号只读） |
 | `a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6` | `/api/me` 返回的 `user_id` |
 | `b192aaf7-0000-4000-8000-000000000000` / `48707252-…` | Hub 项目 ID / Agent 节点 ID（保留前 8 位便于对照） |
 | `eth0` / `wlan0` | NAS 有线口 / 无线口（脚本用 `TSB_IFACE` 环境变量覆盖，默认 `eth0`） |
