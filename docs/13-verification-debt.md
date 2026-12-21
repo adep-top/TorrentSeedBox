@@ -34,7 +34,17 @@
 | E1 | BT TCP 16881 中转 | 实验项，默认关闭；移出 1c 验收；Phase 2 先补 peer 发现机制再评估 | 2026-12-19 决策（见 10 §九） |
 | E2 | per-Service gateway secret 生成与轮换 | Phase 2；Phase 1a 用共享密钥 | 同上 |
 | E3 | 多节点调度、UDP 中转、通用 L4 端口池、计费、Service Bridge、gVisor/Kata | Phase 2/3 | 01/09 既有边界 |
-| E4 | 分享限次/并发控制增强、批量目录扫描导入 | Phase 2（按 01 功能清单）；S4 做种并发上限 `bt.max_active_seeds` 已在 r13 强制实现（`auto_paused` 队列），S4 单任务导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`/目录名 infohash 匹配目录库）已在 r14 实现，S5 访问密码/单分享限速已在 r9 实现，密码尝试速率限制属 Phase 2 | 01 |
+| E4 | 分享限次/并发控制增强、批量目录扫描导入 | Phase 2（按 01 功能清单）；S4 做种并发上限 `bt.max_active_seeds` 已在 r13 强制实现（`auto_paused` 队列），S4 单任务导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`/目录名 infohash 匹配目录库）已在 r14 实现，S5 访问密码/单分享限速已在 r9 实现；批量目录扫描导入（`POST /api/tasks/import/batch`）与分享密码尝试速率限制（5 次/10 分钟锁定，429）已落地（17 A1/A2，done）；剩余 A3 单分享并发下载控制未做 | 01 |
+
+## 三点五、设备端待回填（blocked，前置 devkitPro + 真机）
+
+> 详见 [17-backlog.md](17-backlog.md) §B。下列项本机 macOS 无 devkitPro 工具链、GA 不可复现构建，
+> 在补齐 Linux chroot 构建环境 + Switch 真机前保持 `blocked`，不提交未编译验证的设备端改动当作完成。
+
+| ID | 债项 | 现状 | 验收标准 | 前置 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| D15 | sysmodule v27 源码回填 | 仓库 `sysmodule/source/main.c` 为 v26；v27 能力（`AWAKE ON/OFF`、`TREE`、`PING fg=`、awake.flag 自愈）仅有真机探针结论（15 / sysmodule README），源码未回填；Release 随附产物为真机验证版 | 命令与记录一一对应；chroot 编译出 nsp 且 `PING ver=v27`；真机验 `AWAKE`/`TREE`/`fg=`/自愈；哈希写回 16 §5 与 manifest | devkitPro chroot + TSNX 源码树 + 真机 | blocked |
+| D16 | bridge 伴生启动源码对齐 | `bridge/source/main.c` 已含 `last_launch.txt`；队列消费、`appletRequestLaunchApplication`、`bridge.beat` 心跳链路需与随附 v2 nro 逐项对齐 | 源码与 v2 产物行为一致；真机验队列→启动→前台 TitleID→`last_launch.txt rc=0x0`；版本/哈希写回文档 | 同 D15 | blocked |
 
 ## 四、维护规则
 

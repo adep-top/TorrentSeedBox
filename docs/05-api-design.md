@@ -140,7 +140,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）+ S4 导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`，r14）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：密码尝试速率限制（Phase 2）、批量目录扫描导入、设置中的监听端口热改等（见 07/13）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）+ S4 导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`，r14）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：设置中的监听端口热改等（见 07/13）。密码尝试速率限制（5 次/10 分钟窗口锁定，超限 429 `TSB_SHARE_PASSWORD_LOCKED`，成功验证清零）与批量目录扫描导入（`POST /api/tasks/import/batch`）已落地（见 17 A1/A2）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -204,6 +204,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
 | DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |
 | POST | `/api/tasks/import` | 导入 `data/` 下已有数据做种（r14 已实现）：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 相对数据根且须为 `data/` 下非空目录（越界/空目录/不存在 400 `TSB_IMPORT_PATH_INVALID`）；`magnet` 与 `game_id` 二选一，二者皆缺时要求目录名为 40 位 hex/32 位 base32 infohash 并据此匹配目录库 `games.btih`（未匹配用最小 btih magnet）；默认全量哈希校验本地数据后做种，`seed_mode=true` 跳过校验直接做种；重复 btih 返回已有任务 `duplicate:true`（200）；`notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`）；受磁盘阈值 507 约束；导入做种任务（`notes=import:*`）不占用下载并发槽位 |
+| POST | `/api/tasks/import/batch` | 批量扫描父目录下子目录逐个导入做种（17 A1）：`{parent_path, seed_mode?, recursive?}`；`parent_path` 须为 `data/` 内目录（可为 `data/` 本身，越界 400 `TSB_IMPORT_PATH_INVALID`）；逐项复用单任务 `import_task` 路径；返回 `{parent_path, total, imported, duplicate, skipped, failed, items:[{path, status, btih?, title?, reason?}]}`；空目录/非法名等 400/404 记 `skipped`，其余异常记 `failed`，不中断整批；`recursive=true` 时递归扫描全部子目录，默认仅直接子目录 |
 
 ### 分享
 
@@ -213,12 +214,12 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
 | DELETE | `/api/shares/{id}` | 撤销分享 |
 | — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内下载链接一律用相对路径跟随当前访问地址（`https://box.<域名>` 访问 → IPv4/Hub 转发；`http://[IPv6]:18080` 访问 → IPv6 直连），不取网关注入的 `X-Adep-Direct-Base`（2026-12-19 r20）；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
-| — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
+| — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；窗口内失败达阈值（5 次/10 分钟，内存计数）后再尝试返回 429 `TSB_SHARE_PASSWORD_LOCKED`（form 返回锁定提示 HTML）；成功验证后清空该分享失败计数；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
 | — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
 
 响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
 
-- 访问密码：`password`（1~128 字符）以 PBKDF2-HMAC-SHA256（120k 迭代、随机盐）哈希存 `share_links.password_hash`；未验证 `GET /s/{token}` 只返回验证表单，未验证下载/HEAD 返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；Cookie 名 `tsb_s_<sha256(token)[:16]>` 与令牌及当前密码 hash 绑定。
+- 访问密码：`password`（1~128 字符）以 PBKDF2-HMAC-SHA256（120k 迭代、随机盐）哈希存 `share_links.password_hash`；未验证 `GET /s/{token}` 只返回验证表单，未验证下载/HEAD 返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；Cookie 名 `tsb_s_<sha256(token)[:16]>` 与令牌及当前密码 hash 绑定。密码失败尝试按令牌在内存计数，5 次/10 分钟窗口锁定（429 `TSB_SHARE_PASSWORD_LOCKED`），成功验证清零；计数为内存态，服务重启后复位。
 - 单分享限速：`share_links.download_limit`（字节/秒，0 跟随全局）；下载流按 `share.global_download_limit` 与单分享值中非零较小值节流（仅一个非零用该值，两者皆 0 不限）。
 
 - 直连 18080 仅暴露公开路由（`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、`/assets/*` 与公开分享页所需 SPA 入口）及访客只读目录 API（`GET /api/catalog/games`、`GET /api/catalog/games/{id}`、`GET /api/catalog/collections`、`GET /api/media/image`，匿名响应已裁剪任务字段）；其余 `/api/*` 无 Hub 签名一律 401。接受明文 HTTP；节点 IPv6 变化后旧 `direct_url` 失效，以 Hub 动态生成的为准。

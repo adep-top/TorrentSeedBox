@@ -91,6 +91,10 @@
 
 ## Phase 2：分布式与生产化增强
 
+> 本仓可独立开发的 service 侧子项（批量扫描导入、分享密码尝试限速等）已拆到 [17-backlog.md](17-backlog.md) §A 跟踪；
+> 设备端 v27/v28 回填阻塞于 devkitPro + 真机，见 [17](17-backlog.md) §B 与 [13](13-verification-debt.md) D15/D16；
+> 平台层多节点/中转/卷/计费等归属 adep 仓，见 [17](17-backlog.md) §C。
+
 1. 多节点调度（标签、资源、亲和、cordon/drain）、多 Agent 扩容、离线对账增强。
 2. **BT TCP 中转实验项转正评估**：先补「IPv4 peer 如何发现并连接 16881」机制（自定义 tracker/端口通告/代理协议等）与单端口多 Service 映射，再决定是否实现；通用 L4 端口池与 UDP 中转（WSS 数据报封装，后续评估 QUIC）。
 3. IPv6 地址自动 DDNS/变化上报、端口可达性探测与告警；独立大带宽 relay 安装包（`adep-hub-relay`）。

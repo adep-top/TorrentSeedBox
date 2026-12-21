@@ -1,0 +1,54 @@
+# 17 待办看板（Backlog / TODO）
+
+> 本文是未完成项的统一入口，按「**当前环境可开发** / **阻塞于外部环境** / **归属平台仓**」分组。
+> 状态口径：`open`（未开始）/ `in_progress`（进行中）/ `done`（已落地并验证）/ `blocked`（前置条件不具备，暂不可做）。
+> 平台线债项（D1–D14）见 [13-verification-debt.md](13-verification-debt.md)；里程碑与 Phase 划分见 [07-roadmap.md](07-roadmap.md)；
+> 设备端真机探针结论见 [15-switch-remote-control-design.md](15-switch-remote-control-design.md)。
+> 规则：标 `done` 必须附可复现命令或证据摘要；阻塞项写清前置条件，禁止在不具备环境时写假实现/假验证。
+
+## A. 当前环境可开发（service 侧，Python + 前端可单测）
+
+这些项落在本仓 `service/`，本机有 `.venv` 与 Bun，可跑 `pytest` / `ruff` / `bun build` 把关后提交。
+
+| ID | 事项 | 来源 | 现状 | 验收标准 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| A1 | **批量目录扫描导入做种**：给定父目录，递归扫描其中每个子目录（目录名为 infohash，或可配对 `.torrent`/磁力），批量调用既有单任务导入路径；返回成功/跳过/失败清单与各项原因，支持 `seed_mode` 开关 | Phase 2 §8；r14 已落地单任务 `POST /api/tasks/import` | 已落地：`POST /api/tasks/import/batch`，参数 `{parent_path, seed_mode?, recursive?}`，返回 `imported/duplicate/skipped/failed` 逐项清单；前端任务弹窗支持「批量扫描父目录」模式 | ① 新端点批量导入 N 个子目录，逐项复用 `import_task` 的校验/做种路径；② 无法识别的目录列入 `skipped` 并给原因，不中断整批；③ 路径穿越/越界目录被拒；④ 单测覆盖成功/跳过/失败/越界/重复分支 | done |
+| A2 | **分享密码尝试速率限制**：对 `/s/{token}/verify` 的密码失败尝试计数，超过阈值在时间窗内返回 429/401 锁定；成功或Cookie 已验证不计入 | D14 / E4 遗留；S5 密码与限速已落地（r9），唯独暴力尝试未限 | 已落地：内存计数 5 次/10 分钟窗口，超限 429 `TSB_SHARE_PASSWORD_LOCKED`（JSON/HTML 双分支），成功验证清零；阈值/窗口为常量 `_PASSWORD_MAX_ATTEMPTS` / `_PASSWORD_LOCK_WINDOW_SEC` | ① 同一分享失败 N 次后窗口内拒绝继续尝试；② 阈值/窗口可配（设置项或常量）；③ 成功验证后清零；④ 不泄漏「账号是否存在」之外的信息；⑤ 单测覆盖超限、恢复、成功清零 | done |
+| A3 | **分享并发下载控制**：单分享在下载并发数上限，超出排队或拒绝；与既有 `download_limit`（单连接限速）互补 | Phase 2 §8 | 仅有单连接限速，无并发上限 | ① 可配单分享并发上限；② 超限返回明确错误/排队；③ 单测覆盖并发计数与释放 | open（评估，优先级低于 A1/A2） |
+
+## B. 阻塞于外部环境（本机 / GA 不可编译、不可真机验证）
+
+设备端二进制由 devkitPro（devkitA64 + libnx）在 Linux chroot 交叉编译，依赖上游 TorrentShopNX 源码树与真机；
+本机 macOS 无 `/opt/devkitpro`、无 `aarch64-none-elf-gcc`，GitHub Actions 也不可复现该构建链（见 [16](16-release-and-ci.md) §4）。
+下列项在补齐构建环境 + 真机前一律保持 `blocked`，不得在仓库里提交未编译验证的设备端源码改动当作完成。
+
+| ID | 事项 | 现状（磁盘事实） | 验收标准 | 前置阻塞 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| B1 | **sysmodule v27 源码回填**：把真机验证过的 v27 能力回填到 `device-agent/sysmodule/source/main.c`——`AWAKE ON/OFF`（spsm 关休眠）、`TREE <path> [depth]` 目录树、`PING` 新增 `fg=<前台 TitleID>`、`awake.flag` 开机 3 s 自愈；版本串升 `v27` | 仓库源码当前为 **v26**（`PONG v26` / `boot v26`）；v27 真机结论见 15「相册真实位置」「远程启动拆开」与 sysmodule README v27 节；随附 Release 产物为真机验证版 | ① 源码命令与 15/README 记录的 v27 行为一一对应；② chroot 编译出 nsp，`PING` 返回 `ver=v27` 且 `fg=` 字段在位；③ 真机验证 `AWAKE`/`TREE`/`fg=` 与 awake.flag 自愈；④ 产物哈希/大小写回 16 §5 与 manifest | devkitPro Linux chroot + TSNX 源码树 + 可联网的 Switch 真机；编译方法见 `device-agent/tools/build_in_chroot.sh` | blocked |
+| B2 | **bridge 伴生启动源码对齐**：核对/回填 `device-agent/bridge/source/main.c` 与随附 v2 产物一致——读 `switch/agent/queue.txt` 队列消费、`appletRequestLaunchApplication` 启动、每 2 s 心跳 `bridge.beat`、`last_launch.txt` 结果回写 | `bridge/source/main.c` 已含 `LAST_PATH`（last_launch.txt）；需逐命令与 v2 真机产物对齐，确认队列/心跳/启动结果链路完整 | ① 源码与随附 v2 nro 行为一致；② 真机：队列写入 → bridge 消费 → 前台 TitleID 变成目标游戏 → `last_launch.txt` 回写 `rc=0x0`；③ 版本/哈希写回文档 | 同 B1（devkitPro + 真机） | blocked |
+| B3 | **设备端构建链可复现（可选长期项）**：评估在 CI 或脚本中固化 devkitPro 工具链（容器化 devkitPro 镜像），减少对手工 chroot 的依赖 | 当前仅本地 chroot 脚本，GA 不可构建 | ① 一条可重复命令产出 nsp/nro；② 产物可被打包脚本纳入 Release；③ 明确上游 TSNX 源码与 borealis 头文件的获取方式 | devkitPro 容器可行性调研；非阻塞 B1/B2 的回填 | blocked（后置） |
+
+> 说明：文档里提到的「v28 一键成片」属**平台侧** ffmpeg 合成（`service/app/media.py`，已落地并真机验证），不在设备端回填范围；
+> 设备端 v28 仅剩 bridge 伴生启动链路，归入 B2。
+
+## C. 归属 adep 平台仓 / 多节点真机（不在本仓 service 范围）
+
+下列 Phase 2 项作用于 Hub / Agent 平台层，代码在 adep 仓，需多节点真机环境；本仓只在 [07-roadmap.md](07-roadmap.md) 跟踪，不在 `service/` 实现。
+
+| ID | 事项 | 归属 |
+| --- | --- | --- |
+| C1 | 多节点调度（标签/资源/亲和/cordon-drain）、多 Agent 扩容、离线对账增强 | adep 平台仓 |
+| C2 | BT TCP 中转实验项转正评估（peer 发现机制、单端口多 Service 映射、L4 端口池、UDP/WSS 数据报封装，后续评估 QUIC） | adep 平台仓（E1） |
+| C3 | IPv6 自动 DDNS / 变化上报、端口可达性探测与告警；独立大带宽 relay 安装包 | adep 平台仓 |
+| C4 | Volume driver 增强（project quota、ZFS/btrfs 快照、扩容、回收站策略、用量与快照恢复） | adep 平台仓 |
+| C5 | Service Bridge（项目 DB、realtime、secrets、日志、`service.invoke`）；指标面板与告警 | adep 平台仓 |
+| C6 | 计费/配额（节点资源、卷、Hub 中转流量限速与预算） | adep 平台仓 / Phase 3 |
+| C7 | 镜像分发增强（跨节点 save/load 或外部/自建 registry、rootless BuildKit、构建出网白名单） | adep 平台仓 |
+| C8 | 控制台「工作节点/服务/存储卷/构建」管理面板（D11 后置部分） | adep 平台仓 |
+| C9 | 安全加固：per-Service secret 生成/轮换（E2）、容器隔离 gVisor/Kata、审计、socket-proxy 收敛 | adep 平台仓 |
+
+## 推进顺序建议
+
+1. ~~先做 A1、A2~~（已落地并通过单测，见上表 `done`）；A3 并发下载控制视需要评估。
+2. B1/B2 待 devkitPro 环境与真机可用时启动；回填后同步更新 16 §5 产物口径、12 证据与本看板状态。
+3. C 系列在 adep 仓对应的路线图迭代中推进，本仓不重复实现。
