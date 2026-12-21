@@ -6,6 +6,7 @@ import SourcesView from './views/SourcesView.vue'
 import PublishView from './views/PublishView.vue'
 import LibraryView from './views/LibraryView.vue'
 import SettingsView from './views/SettingsView.vue'
+import AuditView from './views/AuditView.vue'
 import LoginView from './views/LoginView.vue'
 import { auth, loadMe } from './auth'
 
@@ -19,6 +20,7 @@ const routes = [
   { path: '/sources', name: 'sources', component: SourcesView, meta: { title: '上游源', requiresAuth: true } },
   { path: '/publish', name: 'publish', component: PublishView, meta: { title: '目录发布', requiresAuth: true } },
   { path: '/settings', name: 'settings', component: SettingsView, meta: { title: '设置', requiresAuth: true } },
+  { path: '/audit', name: 'audit', component: AuditView, meta: { title: '操作日志', requiresAuth: true } },
   { path: '/:pathMatch(.*)*', redirect: '/games' },
 ]
 

@@ -12,6 +12,8 @@
       </div>
     </div>
 
+    <ReadonlyBanner text="当前账号为只读账号：上游源仅可查看，不能新增、编辑、删除、同步或测试；如需调整请联系管理员。" />
+
     <div v-if="report" class="panel">
       <h2 class="panel-title">最近一次同步结果</h2>
       <div class="meta-row" style="margin-bottom: 8px">
@@ -152,6 +154,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut, fmtTime } from '../api'
 import { dialog, message } from '../ui'
 import { canWrite } from '../auth'
+import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const sources = ref([])
 const totalGames = ref(0)

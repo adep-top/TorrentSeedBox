@@ -11,6 +11,8 @@
       </div>
     </div>
 
+    <ReadonlyBanner text="当前账号为只读账号：发布配置仅可查看，不能切换或保存；如需调整请联系管理员。" />
+
     <div v-if="rebuildReport" class="panel">
       <h2 class="panel-title">最近一次重建结果</h2>
       <div class="meta-row">
@@ -34,9 +36,6 @@
 
     <div class="panel">
       <h2 class="panel-title">发布配置</h2>
-      <div v-if="!canWrite" class="readonly-banner">
-        当前账号为只读账号：发布配置仅可查看，不能切换或保存；如需调整请联系管理员。
-      </div>
       <div class="form-grid">
         <div class="form-row">
           <span class="form-label">启用对外发布</span>
@@ -181,6 +180,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut, copyText, fmtTime } from '../api'
 import { dialog, message } from '../ui'
 import { canWrite } from '../auth'
+import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const publish = ref(null)
 const loading = ref(false)

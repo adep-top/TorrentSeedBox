@@ -262,3 +262,10 @@
 - `catalog_meta.upstream_hash` / `catalog_meta.custom_hash`：分别记录上游条目与自建条目的聚合哈希，`content_hash = sha256("<upstream_hash>:<custom_hash>")`；任一变化都会触发目录重新发布，`item_count` 含自建数量。
 - `library_uploads`：分片上传会话。`id`（TEXT 主键）、`folder`（目标文件夹）、`rel_path`（文件夹内相对路径）、`filename`、`total_size`、`received`、`status`（`uploading`/`done`/`canceled`）、时间戳。分片数据暂存 `data/library/.uploads/<id>.part`，完成后原子移动到 `data/library/<folder>/<rel_path>`。
 - 文件布局：自建游戏数据 `data/library/<folder>/...`；封面/截图 `data/library/media/<uuid>.webp`（DB 存相对 URL `/media/custom/<uuid>.webp`，公开路由提供；目录发布导出时改写为 `public_base_url` 绝对地址）；种子文件 `state/torrents/<btih>.torrent`。
+
+
+## 操作审计日志（迁移 `009_audit_logs.sql`，2026-12-21）
+
+- `audit_logs`：记录所有 `/api/*` 写方法（POST/PUT/PATCH/DELETE）以及只读账号被拒绝的写请求；由 HTTP 中间件统一入账，新增写接口无需逐个埋点。
+- 字段：`id`、`created_at`、`actor_email`、`actor_user_id`、`actor_role`（`admin`/`readonly`/`guest`）、`action`（如 `settings.update`、`publish.token.rotate`、`task.delete`）、`method`、`path`（不含 query 与请求体，避免令牌/密码/分享口令入库）、`target`（任务/源/版本等数字 ID 或上传 ID）、`status_code`、`result`（`ok`/`denied`/`error`）、`detail`（`METHOD path` 摘要）。
+- 索引：`id DESC`、`(action, id DESC)`、`(actor_email, id DESC)`；分片上传 `PUT /api/library/uploads/{id}/chunk` 不逐片入账。日志写入失败只记服务端日志，不影响业务响应。

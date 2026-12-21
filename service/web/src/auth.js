@@ -1,5 +1,6 @@
 import { reactive, computed } from 'vue'
 import { apiGet, apiPost } from './api'
+import { canWrite, clearPermissions, syncPermissions } from './permission'
 
 // 认证状态：已登录管理员（独立部署会话 / adep 网关注入身份）或匿名访客（仅可浏览游戏目录与复制磁力）
 export const auth = reactive({
@@ -10,10 +11,8 @@ export const auth = reactive({
 })
 
 // 是否具备管理（写）权限：standalone 登录即管理员；gateway 仅白名单邮箱可写，其余只读。
-export const canWrite = computed(() => {
-  const permissions = auth.me && auth.me.permissions
-  return Boolean(permissions && permissions.can_write)
-})
+// 权限状态集中在 permission.js，便于 api.js 在请求层做只读兜底拦截。
+export { canWrite }
 
 // 网关模式下的 Hub 登录基址（由 /api/me 返回，后端按 box.<域> 推导或 TSB_AUTH_HUB_URL 覆盖）。
 export const authHubUrl = computed(() => (auth.me && auth.me.hub_url) || '')
@@ -34,11 +33,14 @@ export function loadMe(force = false) {
       auth.me = me
       auth.mode = (me && me.auth_mode) || auth.mode
       auth.authenticated = Boolean(me && me.authenticated !== false)
+      if (auth.authenticated) syncPermissions(me)
+      else clearPermissions()
       return auth
     })
     .catch(() => {
       auth.me = null
       auth.authenticated = false
+      clearPermissions()
       return auth
     })
     .finally(() => {
@@ -52,6 +54,7 @@ export function markGuest() {
   auth.me = null
   auth.authenticated = false
   auth.ready = true
+  clearPermissions()
 }
 
 export async function login(password) {

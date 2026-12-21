@@ -22,9 +22,10 @@ service/
 │   ├── torrent_builder.py # 纯 Python 制种（bencode/分片 SHA-1/infohash/magnet）
 │   ├── library.py       # 自建游戏库：分片上传、后台制种做种、自建游戏与媒体管理
 │   ├── alerts.py        # 运行告警（日志 + 可选飞书 Webhook）
+│   ├── audit.py         # 操作审计日志：写接口动作解析、入账与查询
 │   ├── settings.py      # 可热生效设置项定义与校验
 │   └── web/share.py     # 未构建前端时的最小管理页与分享页
-├── web/                 # Vue 3 + Vite + Naive UI 前端
+├── web/                 # Vue 3 + Vite + Naive UI 前端（e2e/ 为只读权限 Playwright 回归夹具）
 ├── tests/               # pytest 单测（不依赖 libtorrent）
 ├── Dockerfile
 ├── requirements.txt
@@ -66,6 +67,7 @@ service/
 | `*` | `/api/library/*`（browse、inspect、uploads、games、publish、jobs） | 登录 | 自建游戏库：目录浏览、分片上传、制种做种、自建游戏详情与封面/截图管理 |
 | `GET/PUT/POST` | `/api/publish`、`/api/publish/settings`、`/api/publish/rebuild`、`/api/publish/releases...` | 登录 | 目录发布配置、重建、版本列表与回滚 |
 | `GET/PUT` | `/api/settings` | 登录 | 可热生效设置读取与批量更新 |
+| `GET` | `/api/audit-logs?limit=&action=&result=&actor=` | 登录（只读可看） | 操作审计日志：写操作与只读被拒记录，支持动作/结果/操作人筛选 |
 | `GET` | `/api/system/stats`、`/api/alerts...`、`/api/media/health` | 登录 | 系统统计与运行诊断 |
 | `GET/HEAD` | `/s/{token}`、`/s/{token}/{path...}` | 公开（可加密码） | 分享页与文件下载（支持 Range/206） |
 | `POST` | `/s/{token}/verify` | 公开 | 提交分享访问密码换取 Cookie |
@@ -94,6 +96,7 @@ cd web
 bun install
 bun run dev      # http://localhost:5173，代理 /api /s /catalog /c /assets /healthz 到 127.0.0.1:8080
 bun run build    # 产物 dist/，可用 TSB_STATIC_DIR=web/dist 交给后端托管
+bun run e2e:readonly  # 只读权限 + 操作日志 E2E（需先构建；Playwright 可用 PLAYWRIGHT_MODULE 指定）
 ```
 
 ## 测试约定
@@ -101,6 +104,8 @@ bun run build    # 产物 dist/，可用 TSB_STATIC_DIR=web/dist 交给后端托
 - `FakeTorrentEngine` 替代真实 libtorrent，CI/开发机无需安装 libtorrent。
 - 网关模式测试通过 `tests.conftest.sign_headers` 构造 `X-Adep-*` 签名；独立模式测试见 `tests/test_standalone_auth.py`。
 - 单测通过 `fake_disk_space` 夹具与真实磁盘解耦（默认低空间阈值 50 GB），低空间用例在用例内显式覆写。
+- 只读权限回归：`tests/test_admin_access.py`、`tests/test_audit.py`；浏览器控件级回归 `web/e2e/readonly-audit.mjs`（`bun run e2e:readonly`，覆盖只读/管理员全部配置页与操作日志页）。
+- 操作审计：`app/audit.py` + 迁移 `009_audit_logs.sql`；中间件统一记录 `/api/*` 写方法，查询接口 `GET /api/audit-logs`。
 
 ## 错误码（常见）
 

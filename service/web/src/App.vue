@@ -322,6 +322,7 @@ const allNavItems = [
   { path: '/sources', label: '上游源', badge: '源' },
   { path: '/publish', label: '目录发布', badge: '布' },
   { path: '/settings', label: '设置', badge: '设' },
+  { path: '/audit', label: '操作日志', badge: '志' },
 ]
 
 // 访客仅可访问游戏目录，管理入口登录后可见

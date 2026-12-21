@@ -10,9 +10,7 @@
       </div>
     </div>
 
-    <div v-if="!canWrite" class="readonly-banner">
-      当前账号为只读账号：以下配置仅可查看，不能修改或保存；如需调整请联系管理员。
-    </div>
+    <ReadonlyBanner text="当前账号为只读账号：以下配置仅可查看，不能修改或保存；如需调整请联系管理员。" />
 
     <div class="panel">
       <h2 class="panel-title">下载 / 做种与存储</h2>
@@ -153,6 +151,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut, fmtTime } from '../api'
 import { message } from '../ui'
 import { canWrite } from '../auth'
+import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const loading = ref(false)
 const saving = ref(false)

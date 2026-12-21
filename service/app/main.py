@@ -36,6 +36,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .alerts import AlertService
+from .audit import list_audit_logs, record_request, should_skip_audit
 from .auth import (
     SESSION_COOKIE_NAME,
     GatewayIdentity,
@@ -434,6 +435,45 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作"
                 )
         return await call_next(request)
+
+    async def _record_audit(request: Request, method: str, path: str, status_code: int) -> None:
+        identity = getattr(request.state, "identity", None)
+        if identity is None:
+            actor_email = actor_user_id = ""
+            actor_role = "guest"
+        else:
+            actor_email = str(identity.email or "")
+            actor_user_id = str(identity.user_id or "")
+            actor_role = "admin" if getattr(request.state, "is_admin", False) else "readonly"
+        await asyncio.to_thread(
+            record_request,
+            resolved.db_path,
+            method=method,
+            path=path,
+            status_code=status_code,
+            actor_email=actor_email,
+            actor_user_id=actor_user_id,
+            actor_role=actor_role,
+        )
+
+    # 审计中间件注册在鉴权之后（更外层）：既能记录成功写操作，也能记录只读写请求被 403 拒绝。
+    @app.middleware("http")
+    async def audit_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        path = request.url.path
+        method = request.method.upper()
+        if (
+            not _is_protected_api_path(path)
+            or not _is_write_method(method)
+            or should_skip_audit(method, path)
+        ):
+            return await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            await _record_audit(request, method, path, 500)
+            raise
+        await _record_audit(request, method, path, int(response.status_code))
+        return response
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
@@ -1121,6 +1161,25 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         service: MediaProxy = request.app.state.media
         return service.health()
 
+    # —— 操作审计日志（只读查询：所有已登录账号均可查看） ——
+
+    @app.get("/api/audit-logs")
+    def api_audit_logs(request: Request) -> dict[str, Any]:
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = int(raw_limit) if raw_limit else 100
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为整数") from cause
+        if limit < 1 or limit > 200:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为 1~200 的整数")
+        return list_audit_logs(
+            resolved.db_path,
+            limit=limit,
+            action=request.query_params.get("action"),
+            result=request.query_params.get("result"),
+            actor=request.query_params.get("actor"),
+        )
+
     # —— 页面与公开分享 ——
 
     def _index_html() -> str | None:
@@ -1210,6 +1269,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/settings", response_class=HTMLResponse)
     def spa_settings() -> HTMLResponse:
+        return _spa_index()
+
+    @app.get("/audit", response_class=HTMLResponse)
+    def spa_audit() -> HTMLResponse:
         return _spa_index()
 
     @app.get("/s/{token}", response_class=HTMLResponse)

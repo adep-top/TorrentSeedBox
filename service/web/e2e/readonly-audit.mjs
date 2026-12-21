@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+/**
+ * 只读权限与操作日志 E2E 自动化回归（Playwright + 本地 gateway 夹具）。
+ *
+ * 覆盖：
+ * 1. 只读身份访问 /settings、/publish、/sources、/library、/tasks、/shares、/games、/audit：
+ *    - 配置页显示只读横幅，开关/输入/多选全部禁用，写操作按钮隐藏；强制点击禁用开关不会改变状态；
+ *    - 整个浏览过程不产生任何写请求（前端请求层兜底）；
+ * 2. 管理员身份访问同一批配置页：无只读横幅，控件可编辑，写按钮正常显示；
+ * 3. /audit 页面展示管理员写操作与只读账号被拒记录。
+ *
+ * 运行前提：
+ * - 已构建前端：`cd service/web && bun run build`（产出 service/web/dist）
+ * - Python 依赖：`service/.venv/bin/python` 可用 uvicorn / fastapi
+ * - Playwright 模块：通过 `PLAYWRIGHT_MODULE` 指定 index.mjs，或本机可解析 `playwright`，
+ *   脚本也会尝试本机 adep 仓库的 pnpm 缓存路径；浏览器优先使用本机 Chrome。
+ * 用法：`cd service/web && node e2e/readonly-audit.mjs`
+ * 可用环境变量：TSB_E2E_PYTHON、TSB_E2E_CHROME、PLAYWRIGHT_MODULE、TSB_E2E_KEEP=1
+ */
+
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const WEB_DIR = path.resolve(__dirname, '..')
+const SERVICE_DIR = path.resolve(WEB_DIR, '..')
+const REPO_DIR = path.resolve(SERVICE_DIR, '..')
+const DIST_DIR = path.join(WEB_DIR, 'dist')
+const FIXTURE_SCRIPT = path.join(__dirname, 'serve_fixture.py')
+const SECRET = 'e2e-gateway-secret-0123456789'
+const ADMIN_EMAIL = 'admin@e2e.test'
+const READONLY_EMAIL = 'guest@e2e.test'
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+function log(message) {
+  console.log(`[readonly-audit] ${message}`)
+}
+
+async function loadPlaywright() {
+  const candidates = []
+  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE)
+  candidates.push('playwright')
+  const adepPnpm = path.join(os.homedir(), 'works', 'adep', 'node_modules', '.pnpm')
+  if (fs.existsSync(adepPnpm)) {
+    for (const entry of fs.readdirSync(adepPnpm)) {
+      if (entry.startsWith('playwright@')) {
+        candidates.push(path.join(adepPnpm, entry, 'node_modules', 'playwright', 'index.mjs'))
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const target = candidate.startsWith('/') ? pathToFileURL(candidate).href : candidate
+      const mod = await import(target)
+      const chromium = mod.chromium || (mod.default && mod.default.chromium)
+      if (chromium) return chromium
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(
+    '未找到 Playwright 模块：请设置 PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs，或在 service/web 安装 playwright'
+  )
+}
+
+function findChrome() {
+  const explicit = process.env.TSB_E2E_CHROME
+  if (explicit && fs.existsSync(explicit)) return explicit
+  const candidates = [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]
+  return candidates.find((item) => fs.existsSync(item)) || null
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      server.close(() => resolve(address.port))
+    })
+  })
+}
+
+function signHeaders(method, pathWithQuery, email) {
+  const userId = email === ADMIN_EMAIL ? 'e2e-admin' : 'e2e-guest'
+  const ts = String(Math.floor(Date.now() / 1000))
+  const message = `${method.toUpperCase()}\n${pathWithQuery}\n${userId}\n${ts}`
+  const signature = crypto.createHmac('sha256', SECRET).update(message).digest('hex')
+  return {
+    'X-Adep-User-Id': userId,
+    'X-Adep-Email': email,
+    'X-Adep-Service': 'e2e/torrentseedbox',
+    'X-Adep-Ts': ts,
+    'X-Adep-Signature': signature,
+  }
+}
+
+async function waitForHealth(baseUrl, child, logs) {
+  const deadline = Date.now() + 30000
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`夹具服务提前退出（code=${child.exitCode}）：\n${logs.join('')}`)
+    }
+    try {
+      const response = await fetch(`${baseUrl}/healthz`)
+      if (response.ok) return
+    } catch {
+      // not ready yet
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  throw new Error(`夹具服务启动超时：\n${logs.join('')}`)
+}
+
+async function main() {
+  assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), '请先构建前端：cd service/web && bun run build')
+  const python = process.env.TSB_E2E_PYTHON || path.join(SERVICE_DIR, '.venv', 'bin', 'python')
+  assert.ok(fs.existsSync(python), `缺少 Python 环境：${python}`)
+
+  const port = await freePort()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tsb-e2e-readonly-'))
+  const logs = []
+  const child = spawn(python, [FIXTURE_SCRIPT, String(port), dataRoot, DIST_DIR], {
+    env: { ...process.env, TSB_E2E_SECRET: SECRET, PYTHONUNBUFFERED: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  child.stdout.on('data', (chunk) => logs.push(String(chunk)))
+  child.stderr.on('data', (chunk) => logs.push(String(chunk)))
+
+  let browser = null
+  let failed = false
+  try {
+    await waitForHealth(baseUrl, child, logs)
+    log(`夹具服务已启动：${baseUrl}`)
+
+    // —— 种入页面数据（上游源 / 任务 / 分享 / 自建游戏）与审计样本 ——
+    async function api(method, pathWithQuery, body, email = ADMIN_EMAIL) {
+      const headers = { ...signHeaders(method, pathWithQuery, email) }
+      if (body !== undefined) headers['Content-Type'] = 'application/json'
+      const response = await fetch(`${baseUrl}${pathWithQuery}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      const text = await response.text()
+      let data = null
+      try {
+        data = text ? JSON.parse(text) : null
+      } catch {
+        data = text
+      }
+      return { status: response.status, data }
+    }
+
+    const source = await api('POST', '/api/catalog/sources', {
+      name: 'E2E 上游源',
+      type: 'json_url',
+      url: 'https://example.invalid/catalog.json',
+      lang: 'zh_hans',
+      priority: 100,
+    })
+    assert.equal(source.status, 201, `创建上游源失败：${JSON.stringify(source.data)}`)
+
+    const task = await api('POST', '/api/tasks', {
+      magnet: `magnet:?xt=urn:btih:${'a'.repeat(40)}&dn=E2E%20Demo`,
+      title: 'E2E Demo',
+    })
+    assert.ok([200, 201].includes(task.status), `创建任务失败：${JSON.stringify(task.data)}`)
+    const taskId = task.data.task.id
+
+    const share = await api('POST', `/api/tasks/${taskId}/share`, {})
+    assert.ok([200, 201].includes(share.status), `创建分享失败：${JSON.stringify(share.data)}`)
+
+    const libraryGame = await api('POST', '/api/library/games', { title: 'E2E 自建游戏' })
+    assert.ok([200, 201].includes(libraryGame.status), `创建自建游戏失败：${JSON.stringify(libraryGame.data)}`)
+
+    // 管理员改设置（ok）+ 只读改设置（403 denied），供操作日志页展示
+    const adminSetting = await api('PUT', '/api/settings', {
+      settings: { 'bt.max_active_downloads': 2 },
+    })
+    assert.equal(adminSetting.status, 200, `管理员保存设置失败：${JSON.stringify(adminSetting.data)}`)
+    const deniedSetting = await api(
+      'PUT',
+      '/api/settings',
+      { settings: { 'bt.max_active_downloads': 9 } },
+      READONLY_EMAIL
+    )
+    assert.equal(deniedSetting.status, 403, `只读写设置应为 403：${JSON.stringify(deniedSetting.data)}`)
+
+    const chromium = await loadPlaywright()
+    const chromePath = findChrome()
+    browser = await chromium.launch({
+      headless: true,
+      ...(chromePath ? { executablePath: chromePath } : {}),
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    })
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+    let identity = READONLY_EMAIL
+    let writes = []
+    const pageErrors = []
+    await context.route('**/api/**', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      const pathWithQuery = `${url.pathname}${url.search}`
+      const method = request.method().toUpperCase()
+      if (WRITE_METHODS.has(method)) writes.push({ method, path: pathWithQuery, identity })
+      const headers = { ...request.headers(), ...signHeaders(method, pathWithQuery, identity) }
+      await route.continue({ headers })
+    })
+    const page = await context.newPage()
+    page.on('pageerror', (error) => pageErrors.push(String(error)))
+
+    async function gotoPage(pathname, apiSuffix) {
+      const responsePromise = page.waitForResponse(
+        (resp) => resp.url().includes(apiSuffix) && resp.status() < 500,
+        { timeout: 15000 }
+      )
+      await page.goto(`${baseUrl}${pathname}`, { waitUntil: 'domcontentloaded' })
+      await responsePromise
+      await page.waitForTimeout(350)
+    }
+
+    async function collectControls() {
+      return page.evaluate(() => {
+        const root = document.querySelector('main.content') || document.body
+        const disabled = (el) => {
+          if (el.disabled) return true
+          if (el.getAttribute('aria-disabled') === 'true') return true
+          if (
+            el.matches(
+              '.n-button--disabled, .n-switch--disabled, .n-base-selection--disabled, .n-input--disabled, .n-input-number--disabled'
+            )
+          ) {
+            return true
+          }
+          return Boolean(
+            el.closest(
+              '.n-switch--disabled, .n-base-selection--disabled, .n-input--disabled, .n-input-number--disabled, .n-button--disabled'
+            )
+          )
+        }
+        const nodes = root.querySelectorAll(
+          'input:not([type=hidden]), textarea, select, button, [role=switch], .n-base-selection'
+        )
+        return [...nodes]
+          .filter((el) => el.offsetParent !== null)
+          .map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            role: el.getAttribute('role') || '',
+            text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '')
+              .trim()
+              .replace(/\s+/g, ' ')
+              .slice(0, 50),
+            disabled: disabled(el),
+            switchDisabled: el.classList.contains('n-switch--disabled'),
+            ariaChecked: el.getAttribute('aria-checked'),
+          }))
+      })
+    }
+
+    function assertOnlyAllowedEnabled(controls, allowedTexts, pageName) {
+      const unexpected = controls.filter(
+        (item) => !item.disabled && !allowedTexts.some((pattern) => pattern.test(item.text))
+      )
+      assert.deepEqual(
+        unexpected,
+        [],
+        `${pageName} 出现未禁用/未隐藏的可写控件：${JSON.stringify(unexpected)}`
+      )
+    }
+
+    function assertNoWriteButtons(controls, forbiddenLabels, pageName) {
+      const found = controls.filter((item) =>
+        forbiddenLabels.some((label) => item.text === label || item.text.includes(label))
+      )
+      assert.deepEqual(found, [], `${pageName} 仍显示写操作按钮：${JSON.stringify(found)}`)
+    }
+
+    // —— 1. 只读身份：各页面控件审计 ——
+    identity = READONLY_EMAIL
+
+    writes = []
+    await gotoPage('/settings', '/api/settings')
+    assert.equal(await page.locator('.readonly-banner').count(), 1, '/settings 缺少只读横幅')
+    let controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^(重新读取|刷新)$/], '/settings')
+    const settingsSwitches = controls.filter((item) => item.role === 'switch')
+    assert.ok(settingsSwitches.length >= 3, '/settings 开关数量异常')
+    assert.ok(settingsSwitches.every((item) => item.disabled), '/settings 存在未禁用开关')
+    assert.ok(
+      controls.filter((item) => item.tag === 'input' || item.tag === 'textarea').every((item) => item.disabled),
+      '/settings 存在未禁用输入框'
+    )
+    assertNoWriteButtons(controls, ['保存设置', '立即检查并通知'], '/settings')
+    // 强制点击禁用开关，状态不能变化
+    const switchBefore = await page.locator('.panel .n-switch').first().getAttribute('aria-checked')
+    await page.locator('.panel .n-switch').first().click({ force: true })
+    await page.waitForTimeout(250)
+    const switchAfter = await page.locator('.panel .n-switch').first().getAttribute('aria-checked')
+    assert.equal(switchAfter, switchBefore, '/settings 只读账号强制点击开关后状态发生变化')
+    assert.deepEqual(writes, [], `/settings 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /settings：开关/输入全部禁用，强制点击无效，无写请求')
+
+    writes = []
+    await gotoPage('/publish', '/api/publish/releases')
+    assert.equal(await page.locator('.readonly-banner').count(), 1, '/publish 缺少只读横幅')
+    controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^(刷新|预览|复制|关闭)$/], '/publish')
+    const publishSwitches = controls.filter((item) => item.role === 'switch')
+    assert.ok(publishSwitches.length >= 3, '/publish 开关数量异常')
+    assert.ok(publishSwitches.every((item) => item.disabled), '/publish 存在未禁用开关')
+    assert.ok(
+      controls.filter((item) => item.tag === 'input' || item.tag === 'textarea' || item.tag === 'select').every(
+        (item) => item.disabled
+      ),
+      '/publish 存在未禁用输入控件'
+    )
+    assertNoWriteButtons(controls, ['保存配置', '轮换访问令牌', '重建发布', '回滚到此版本'], '/publish')
+    const pubSwitchBefore = await page.locator('.panel .n-switch').first().getAttribute('aria-checked')
+    await page.locator('.panel .n-switch').first().click({ force: true })
+    await page.waitForTimeout(250)
+    const pubSwitchAfter = await page.locator('.panel .n-switch').first().getAttribute('aria-checked')
+    assert.equal(pubSwitchAfter, pubSwitchBefore, '/publish 只读账号强制点击开关后状态发生变化')
+    assert.deepEqual(writes, [], `/publish 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /publish：开关/输入/多选全部禁用，强制点击无效，无写请求')
+
+    writes = []
+    await gotoPage('/sources', '/api/catalog/sources')
+    assert.equal(await page.locator('.readonly-banner').count(), 1, '/sources 缺少只读横幅')
+    controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^刷新$/], '/sources')
+    assertNoWriteButtons(controls, ['新增上游源', '立即同步全部', '编辑', '删除', '同步', '测试'], '/sources')
+    assert.deepEqual(writes, [], `/sources 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /sources：写按钮全部隐藏，无写请求')
+
+    writes = []
+    await gotoPage('/library', '/api/library/games')
+    assert.equal(await page.locator('.readonly-banner').count(), 1, '/library 缺少只读横幅')
+    controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^刷新$/, /^自建游戏（\d+）$/, /^复制磁力$/], '/library')
+    assertNoWriteButtons(controls, ['制作磁力', '新建自建游戏', '编辑详情 / 截图', '删除'], '/library')
+    assert.deepEqual(writes, [], `/library 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /library：写入口全部隐藏，无写请求')
+
+    writes = []
+    await gotoPage('/tasks', '/api/tasks')
+    controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^刷新$/, /^复制磁力$/], '/tasks')
+    assertNoWriteButtons(
+      controls,
+      ['导入已有数据', '添加任务', '暂停', '取消排队', '恢复', '重校验', '限速 / 做种', '创建分享', '删除'],
+      '/tasks'
+    )
+    assert.deepEqual(writes, [], `/tasks 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /tasks：任务写操作全部隐藏，保留复制磁力，无写请求')
+
+    writes = []
+    await gotoPage('/shares', '/api/shares')
+    controls = await collectControls()
+    assertOnlyAllowedEnabled(controls, [/^刷新$/, /^复制$/], '/shares')
+    assertNoWriteButtons(controls, ['撤销'], '/shares')
+    assert.ok((await page.locator('.share-card').count()) >= 1, '/shares 未加载到夹具分享数据')
+    assert.deepEqual(writes, [], `/shares 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /shares：撤销按钮隐藏，保留复制，无写请求')
+
+    writes = []
+    await gotoPage('/games', '/api/catalog/games')
+    controls = await collectControls()
+    assertNoWriteButtons(controls, ['加入任务', '加入下载任务'], '/games')
+    assert.ok(
+      controls.some((item) => item.tag === 'input' && !item.disabled),
+      '/games 只读账号应仍可使用搜索框'
+    )
+    assert.deepEqual(writes, [], `/games 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /games：搜索等只读控件可用，写入口隐藏，无写请求')
+
+    writes = []
+    await gotoPage('/audit', '/api/audit-logs')
+    const auditText = await page.locator('.audit-table').innerText()
+    assert.ok(auditText.includes(ADMIN_EMAIL), '操作日志缺少管理员记录')
+    assert.ok(auditText.includes(READONLY_EMAIL), '操作日志缺少只读账号被拒记录')
+    assert.ok(auditText.includes('修改系统设置'), '操作日志缺少“修改系统设置”动作')
+    assert.ok(auditText.includes('已拒绝'), '操作日志缺少“已拒绝”结果')
+    controls = await collectControls()
+    const auditUnexpected = controls.filter(
+      (item) =>
+        !item.disabled &&
+        !(
+          /^(刷新|查询)$/.test(item.text) ||
+          /^全部(操作类型|结果)$/.test(item.text) ||
+          item.tag === 'input'
+        )
+    )
+    assert.deepEqual(auditUnexpected, [], `/audit 出现未禁用/未隐藏的可写控件：${JSON.stringify(auditUnexpected)}`)
+    assert.deepEqual(writes, [], `/audit 只读页面产生了写请求：${JSON.stringify(writes)}`)
+    log('只读 /audit：可见管理员写操作与只读被拒记录')
+
+    // —— 2. 管理员身份：同一批页面控件应可用 ——
+    identity = ADMIN_EMAIL
+    pageErrors.length = 0
+
+    await gotoPage('/settings', '/api/settings')
+    assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /settings 不应出现只读横幅')
+    controls = await collectControls()
+    assert.ok(
+      controls.filter((item) => item.role === 'switch').every((item) => !item.disabled),
+      '管理员 /settings 开关未启用'
+    )
+    assert.ok(
+      controls.filter((item) => item.tag === 'input' || item.tag === 'textarea').every((item) => !item.disabled),
+      '管理员 /settings 输入框未启用'
+    )
+    assert.ok(await page.getByRole('button', { name: '保存设置' }).isVisible(), '管理员 /settings 缺少保存按钮')
+
+    await gotoPage('/publish', '/api/publish/releases')
+    assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /publish 不应出现只读横幅')
+    controls = await collectControls()
+    assert.ok(
+      controls.filter((item) => item.role === 'switch').length >= 3 &&
+        controls.filter((item) => item.role === 'switch').every((item) => !item.disabled),
+      '管理员 /publish 开关未启用'
+    )
+    assert.ok(await page.getByRole('button', { name: '保存配置' }).isVisible(), '管理员 /publish 缺少保存配置按钮')
+    assert.ok(
+      await page.getByRole('button', { name: '轮换访问令牌' }).isVisible(),
+      '管理员 /publish 缺少轮换访问令牌按钮'
+    )
+
+    await gotoPage('/sources', '/api/catalog/sources')
+    assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /sources 不应出现只读横幅')
+    for (const label of ['新增上游源', '立即同步全部', '编辑', '删除', '同步', '测试']) {
+      assert.ok(
+        (await page.getByRole('button', { name: label, exact: true }).count()) > 0,
+        `管理员 /sources 缺少按钮：${label}`
+      )
+    }
+
+    await gotoPage('/library', '/api/library/games')
+    assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /library 不应出现只读横幅')
+    assert.ok((await page.getByRole('button', { name: '制作磁力', exact: true }).count()) > 0, '管理员 /library 缺少制作磁力入口')
+
+    await gotoPage('/tasks', '/api/tasks')
+    assert.ok((await page.getByRole('button', { name: '导入已有数据' }).count()) > 0, '管理员 /tasks 缺少导入已有数据')
+    assert.ok((await page.getByRole('button', { name: '创建分享' }).count()) > 0, '管理员 /tasks 缺少创建分享')
+
+    await gotoPage('/shares', '/api/shares')
+    assert.ok((await page.getByRole('button', { name: '撤销' }).count()) > 0, '管理员 /shares 缺少撤销按钮')
+    log('管理员身份：配置页无只读横幅，开关/输入/写按钮均可用')
+
+    assert.deepEqual(pageErrors, [], `页面出现未捕获异常：${JSON.stringify(pageErrors)}`)
+    log('E2E 全部通过')
+  } catch (error) {
+    failed = true
+    console.error(`[readonly-audit] 失败：${error?.stack || error}`)
+    if (logs.length) console.error(`[readonly-audit] 夹具日志：\n${logs.join('')}`)
+  } finally {
+    try {
+      if (browser) await browser.close()
+    } catch {
+      // ignore
+    }
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // ignore
+    }
+    if (process.env.TSB_E2E_KEEP !== '1') {
+      try {
+        fs.rmSync(dataRoot, { recursive: true, force: true })
+      } catch {
+        // ignore
+      }
+    } else {
+      log(`保留数据目录：${dataRoot}`)
+    }
+  }
+  if (failed) process.exitCode = 1
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

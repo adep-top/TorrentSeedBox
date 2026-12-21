@@ -14,6 +14,8 @@
       </div>
     </div>
 
+    <ReadonlyBanner text="当前账号为只读账号：可浏览自建游戏与复制磁力，不能制作磁力、新建、编辑或删除；如需调整请联系管理员。" />
+
     <!-- 制作磁力（写操作，只读账号不可见） -->
     <template v-if="tab === 'publish' && canWrite">
       <div class="panel">
@@ -436,6 +438,7 @@ import {
 } from '../api'
 import { dialog, message } from '../ui'
 import { canWrite } from '../auth'
+import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const UPLOAD_CHUNK = 8 * 1024 * 1024
 const MAX_SCREENSHOTS = 24

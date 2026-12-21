@@ -1,5 +1,26 @@
+import { permissionState } from './permission'
+
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+// 登录/退出登录是只读账号也必须能做的会话操作，不受只读写拦截约束。
+const READONLY_ALLOWED_WRITE_PATHS = new Set(['/api/auth/login', '/api/auth/logout'])
+
 export async function api(path, options = {}) {
   const opts = { credentials: 'same-origin', ...options, headers: { ...(options.headers || {}) } }
+  const method = String(opts.method || 'GET').toUpperCase()
+  const cleanPath = String(path).split('?')[0]
+  // 页面级只读兜底：新页面即使漏了禁用控件/按钮守卫，也不会真正把写请求发到后端。
+  if (
+    WRITE_METHODS.has(method) &&
+    cleanPath.startsWith('/api/') &&
+    !READONLY_ALLOWED_WRITE_PATHS.has(cleanPath) &&
+    permissionState.known &&
+    !permissionState.canWrite
+  ) {
+    const error = new Error('当前账号为只读，仅管理员可执行写操作（TSB_FORBIDDEN_READONLY）')
+    error.status = 403
+    error.code = 'TSB_FORBIDDEN_READONLY'
+    throw error
+  }
   if (opts.body !== undefined && opts.body !== null && !(opts.body instanceof FormData) && typeof opts.body !== 'string') {
     opts.headers['Content-Type'] = 'application/json'
     opts.body = JSON.stringify(opts.body)

@@ -8,7 +8,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "e2e:readonly": "node e2e/readonly-audit.mjs"
   },
   "dependencies": {
     "naive-ui": "^2.41.0",

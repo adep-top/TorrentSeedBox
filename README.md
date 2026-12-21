@@ -31,7 +31,8 @@
 - **目录发布**：按语言导出与 TorrentShopNX 客户端兼容的目录整包与 `catalog_diff.json`（ETag/304、增量、版本历史与回滚、可选访问令牌）。
 - **自建游戏库（发布游戏）**：Web 端上传游戏文件/文件夹或指定 `data/` 下已有本地文件夹，后台制种生成 `.torrent` 与磁力链接并直接做种分享；同时写入游戏目录（自建游戏），支持编辑详情、封面与截图，随目录发布一并导出。
 - **Web 管理端**：Vue 3 SPA（目录 / 发布游戏 / 任务 / 分享 / 上游源 / 目录发布 / 设置），WebSocket 实时快照与可热生效设置。
-- **双鉴权模式**：独立部署内置管理员密码 + 会话 Cookie 登录；部署到 adep 平台时自动切换为 Hub 网关注入的 HMAC 身份签名。
+- **双鉴权模式与权限**：独立部署内置管理员密码 + 会话 Cookie 登录；部署到 adep 平台时自动切换为 Hub 网关注入的 HMAC 身份签名，支持管理员/只读账号隔离、账号菜单（用户信息 / 退出登录 / 切换账号）；只读账号配置页控件统一禁用并由请求层兜底。
+- **操作审计**：记录管理写操作与只读账号被拒请求（不保存请求体），`/audit` 页面按操作类型/结果/操作人筛选查看最近 100 条。
 
 ## 🎮 Switch 远程控制台（新）
 
@@ -140,6 +141,9 @@ bun run dev        # http://localhost:5173
 ```bash
 cd service
 .venv/bin/python -m pytest          # 后端全量单测（无需安装 libtorrent，使用 FakeTorrentEngine）
+
+# 前端构建 + 只读权限控件级 E2E 回归（Playwright，可用系统 Chrome；详见 service/web/e2e/readonly-audit.mjs）
+cd web && bun run build && bun run e2e:readonly
 ```
 
 生成管理员密码哈希（不保存明文密码时使用）：

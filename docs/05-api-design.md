@@ -141,7 +141,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ## 三、TorrentSeedBox Service API
 
-> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）+ S4 导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`，r14）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：设置中的监听端口热改等（见 07/13）。密码尝试速率限制（5 次/10 分钟窗口锁定，超限 429 `TSB_SHARE_PASSWORD_LOCKED`，成功验证清零）与批量目录扫描导入（`POST /api/tasks/import/batch`）已落地（见 17 A1/A2）。
+> 实现状态（2026-12-19）：S1 + M1 最小切片 + S2 目录上游/聚合 + S3 目录发布 + S6 完整 SPA/设置/WebSocket + S5 增强（访问密码与 Cookie、单分享限速、`/assets/*` HEAD）+ S4 做种并发上限（`bt.max_active_seeds` 强制、自动暂停排队与恢复，r13）+ S4 导入已有数据做种（`POST /api/tasks/import`，默认校验/`seed_mode`，r14）已实现：`/api/me`、`/healthz`、`/` 与 `/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`（Vue3 SPA index）、`/assets/*`（公开长缓存静态资源，GET/HEAD）、`/api/tasks*`、`/api/shares*`、`/api/catalog/*`、`/api/publish*`、`/api/settings`（可热生效设置）、`/api/audit-logs`（操作审计日志）、`/api/system/stats`、`/api/ws`（网关签名鉴权，1s snapshot）、公开 `/s/{token}`（含密码验证入口）、`/s/{token}/verify`、`/s/{token}/{path}`（GET/HEAD/Range + 密码 Cookie 校验 + 限速）、`/catalog/{lang}/{file}` 与 `/c/{token}/{lang}/{file}`（GET/HEAD/Range 按路径）。未实现/增强：设置中的监听端口热改等（见 07/13）。密码尝试速率限制（5 次/10 分钟窗口锁定，超限 429 `TSB_SHARE_PASSWORD_LOCKED`，成功验证清零）与批量目录扫描导入（`POST /api/tasks/import/batch`）已落地（见 17 A1/A2）。
 
 约定：前缀 `/api`（管理，需 Hub 签名头）、`/s`（公开分享）、`/catalog`（公开目录源，令牌模式 `/c/{token}`）、`/healthz`。错误统一 `{"error":{"code":"...","message":"..."}}`；时间 Unix 秒；速率字节/秒。
 
@@ -258,7 +258,7 @@ WebSocket 消息示例：
 
 - `/` 及前端路由（`/games`、`/library`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`）返回 SPA 入口。**匿名访客（2026-12-19 r27）**：`/`、`/games` 经网关公开放行，前端以 `/api/me` 401 判定访客态——仅显示「游戏目录」与「登录」按钮，目录页隐藏「加入任务/刷新榜单/已入库筛选」，保留浏览、搜索、合集、详情、收藏与复制磁力；访问 `/tasks` 等管理页仍被网关 302 到 Hub 登录（登录后回跳 `/tasks`），路由守卫在直连 18080 场景下将访客重定向到 `/games`。公开分享页 `/s/{token}` 同样需要加载 SPA 入口与 `/assets/*`，匿名访问必须放行（清债 D1b）。
 - `/assets/*` 构建产物带 `Cache-Control: public, max-age=31536000, immutable` 长缓存头，对匿名只读公开（仅静态 JS/CSS/字体/图片，无敏感数据）；已由 Service 托管（GET/HEAD；HEAD 返回 `Content-Length` 与长缓存头无响应体；路径穿越拒绝）。
-- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/library`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
+- `/api/*`、`/catalog/*`、`/c/*`、`/s/*` 优先匹配，未命中返回 404 JSON，避免 SPA 兜底；SPA 路由 `/games`、`/library`、`/tasks`、`/shares`、`/sources`、`/publish`、`/settings`、`/audit` 返回构建的 `index.html`（`/` 在无前端构建产物时回退 M1 最小页）。
 - 目录浏览页使用 `/games`，`/catalog/*` 留给对外目录源。
 
 ## 四、网关与中转流量控制接口
@@ -287,3 +287,35 @@ WebSocket 消息示例：
 - 公开资源（无需鉴权，不在 `/api` 下）：`GET/HEAD /media/custom/{filename}` 提供自建游戏媒体；`GET/HEAD /t/{btih}.torrent` 提供种子文件下载。**adep 网关部署时需把这两个前缀加入匿名只读白名单**；目录导出时 `cover`/`screenshots` 的相对地址自动改写为 `public_base_url` 绝对地址。
 - 上游兼容：自建游戏归属隐藏源（`catalog_sources.url='custom://library'`、`hidden=1`），上游同步/聚合只重建 `is_custom=0` 行并保留自建游戏，`item_count` 含自建数量；隐藏源不出现在上游源列表与告警中。手动创建且无磁力的自建游戏在目录可见但 `publishable=false`，不会导出到发布目录。
 - 错误码：`TSB_LIBRARY_PATH_INVALID`(400)、`TSB_LIBRARY_EMPTY`(400)、`TSB_LIBRARY_UPLOAD_INVALID`(400)、`TSB_UPLOAD_NOT_FOUND`(404)、`TSB_UPLOAD_NOT_ACTIVE`(409)、`TSB_UPLOAD_OFFSET`(409)、`TSB_UPLOAD_OVERFLOW`(413)、`TSB_UPLOAD_CORRUPT`(400)、`TSB_UPLOAD_INCOMPLETE`(409)、`TSB_UPLOAD_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_INVALID`(400)、`TSB_LIBRARY_MEDIA_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_LIMIT`(400)、`TSB_CUSTOM_GAME_NOT_FOUND`(404)、`TSB_LIBRARY_JOB_NOT_FOUND`(404)、`TSB_TORRENT_NOT_FOUND`(404)。
+
+
+## 七、操作审计接口（2026-12-21）
+
+- 统一入账：网关/独立两种模式的所有 `/api/*` 写方法（POST/PUT/PATCH/DELETE）由审计中间件记录，包含成功写操作与 401/403 拒绝；不保存请求体（避免令牌/密码/分享口令入库），`PUT /api/library/uploads/{id}/chunk` 分片上传跳过。`POST /api/auth/login`、`POST /api/auth/logout` 也记入（动作 `auth.login` / `auth.logout`）。
+- 查询：`GET /api/audit-logs?limit=100&action=&result=&actor=`（需登录，只读账号可查看）。`limit` 1–200（非法 400）；`action` 精确匹配动作键；`result` 为 `ok` / `denied` / `error`；`actor` 按操作人邮箱模糊匹配。返回：
+  ```json
+  {
+    "items": [
+      {
+        "id": 12,
+        "created_at": 1766290000,
+        "actor_email": "ops@example.com",
+        "actor_user_id": "user-1",
+        "actor_role": "readonly",
+        "action": "settings.update",
+        "action_label": "修改系统设置",
+        "method": "PUT",
+        "path": "/api/settings",
+        "target": "",
+        "status_code": 403,
+        "result": "denied",
+        "detail": "PUT /api/settings"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "actions": [{"value": "settings.update", "label": "修改系统设置"}]
+  }
+  ```
+- 动作键（主要）：`auth.login`、`auth.logout`、`settings.update`、`publish.settings`、`publish.rebuild`、`publish.token.rotate`、`publish.rollback`、`task.create/import/import_batch/update/pause/resume/recheck/delete`、`share.create/revoke`、`source.create/update/delete/test/sync`、`catalog.sync`、`collections.refresh`、`library.upload.start/complete/cancel`、`library.game.create/update/delete/image.add/image.remove`、`library.publish`、`alerts.check`，未登记接口兜底 `api.write`。
+- 前端：`/audit`「操作日志」页（导航「操作日志」）支持按操作类型 / 结果 / 操作人邮箱筛选，展示时间、操作人、角色、操作、对象与状态码；只读账号同样可查看。`/settings`、`/publish`、`/sources`、`/library` 统一使用 `ReadonlyBanner` 组件提示只读；`web/src/permission.js` 集中 `canWrite` 状态，`api.js` 在请求层对只读账号的非会话写请求（除登录/退出）直接拦截，作为新页面默认兜底；`web/e2e/readonly-audit.mjs`（`bun run e2e:readonly`）对只读/管理员的全部配置页做控件级回归。
