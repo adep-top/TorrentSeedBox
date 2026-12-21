@@ -461,6 +461,18 @@ Web 侧对应 `/api/launch`：
 | P8-c | `manifest.json` 骨架写入 + 合成后回填 `output`；素材组详情接口暴露 manifest；前端只读展示 | ✅ 已落地：`pull_album` 写骨架、`compose` 回填 `output`；`GET /api/assets/<group>/manifest` 只读暴露；素材库行可查看 manifest；视频时长读不到留 `null` |
 | P8-d（部分后置） | ① 录屏方案（系统采集主路线，不做主动 REC 协议）；② `exit_app` 真机探针复测 | ① ✅ 2026-12-21 真机取证：emuMMC Album 系统录屏经网络 GET 直读字节完整（见 §10「录屏素材实测」）；② ✅ 2026-12-21 真机闭环：v28 `APP EXIT`，pgl 路径 `pid=0x86` `term=0x0` 成功终止前台游戏（强杀，带「软件已关闭」错误框，OK 后回桌面）；pmshell 取不到 pid 不可用；见 13 D17 |
 
+**真机端到端场景链路（2026-12-21，13 D18）**：真机 v28（`10.0.99.229`，桌面）起 console `8088`，跑场景 `scene-20261221-202033-01`「真机端到端链路」，run 1 `done`：
+
+| 步骤 | 真机结果 |
+| --- | --- |
+| `note` | 本地记录，`done` |
+| `wait 0.5s` | 本地等待，`done` |
+| `pull_album` | 相册 `/emuMMC/SD00/Nintendo/Album/2026/12/21`，收回 **11 文件 / 4,039,507 B**，`done` |
+| `compose` | auto→mix，11 段（10 图 + 1 视频 4.87s），成片 **704,314 B / 24.90s**，`done` |
+| `exit_app` | 桌面态 `pgl_pid=0`（无前台，符合预期），`done` |
+
+`manifest.json`：`inputs` 11、视频 `duration_sec=4.87`、图片 `null`，`output` 回填 `file/mode/seconds/bytes/inputs`，与 ffprobe 实测成片时长一致。`launch` 启动能力真机已验（D16：bridge 前台时队列→启动→前台游戏）；场景内 `launch` 前置是 bridge 已在前台——bridge 是 LibraryApplet，必须 hbmenu 手动拉起，sysmodule 自身起不了 applet（§9 启动权限墙），不属本仓缺陷。
+
 ### 11.8 与现有文档的关系
 
 - 本节模型只覆盖 console 侧编排与归档；设备端协议见 §3，真机能力定性见 §9/§10。
