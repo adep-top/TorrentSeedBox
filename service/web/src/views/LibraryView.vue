@@ -6,7 +6,7 @@
         <p class="page-sub">上传游戏或指定数据目录下的本地文件夹 → 生成磁力链接并开始做种 → 写入游戏目录，可编辑详情与截图</p>
       </div>
       <div class="toolbar">
-        <button type="button" class="lib-tab" :class="{ active: tab === 'publish' }" @click="tab = 'publish'">制作磁力</button>
+        <button v-if="canWrite" type="button" class="lib-tab" :class="{ active: tab === 'publish' }" @click="tab = 'publish'">制作磁力</button>
         <button type="button" class="lib-tab" :class="{ active: tab === 'games' }" @click="switchGamesTab">
           自建游戏（{{ customGames.length }}）
         </button>
@@ -14,8 +14,8 @@
       </div>
     </div>
 
-    <!-- 制作磁力 -->
-    <template v-if="tab === 'publish'">
+    <!-- 制作磁力（写操作，只读账号不可见） -->
+    <template v-if="tab === 'publish' && canWrite">
       <div class="panel">
         <h2 class="panel-title">1. 选择游戏来源</h2>
         <div class="lib-source-modes">
@@ -441,7 +441,7 @@ const UPLOAD_CHUNK = 8 * 1024 * 1024
 const MAX_SCREENSHOTS = 24
 
 const router = useRouter()
-const tab = ref('publish')
+const tab = ref(canWrite.value ? 'publish' : 'games')
 const loading = ref(false)
 const customGames = ref([])
 
