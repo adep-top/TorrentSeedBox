@@ -576,3 +576,32 @@ def test_magnet_job_downloads_to_switch_and_serves_ticket(client: TestClient, se
     ).json()["items"]
     assert next(item for item in jobs if item["id"] == job_id)["state"] == "done"
     assert task_id > 0
+
+
+def test_screenshot_failure_report_is_marked_failed(client: TestClient) -> None:
+    reg = _register(client, "switch-shot")
+    token = reg["token"]
+    path = "/api/devices/switch-shot/dispatch"
+    resp = client.post(
+        path,
+        json={"action": "screenshot", "params": {}},
+        headers=_signed("POST", path),
+    )
+    assert resp.status_code == 201, resp.text
+    task_id = resp.json()["task"]["id"]
+    poll = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token})
+    assert [item["id"] for item in poll.json()["items"]] == [task_id]
+
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={
+            "state": "done",
+            "result_code": 0,
+            "result_msg": "SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001",
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    assert rep.json()["state"] == "failed"
+    assert rep.json()["result_code"] == 1
+    assert "applet_rc=0x00001159" in rep.json()["result_msg"]

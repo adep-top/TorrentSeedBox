@@ -42,6 +42,15 @@ _STATES = ("dispatched", "downloading", "installing", "done", "failed")
 _TERMINAL_STATES = ("done", "failed")
 _MACHINE_STATES = ("idle", "in_game", "installing", "sleeping", "unknown")
 _MAX_TEXT = 256
+_SHOT_RC_PATTERN = re.compile(r"(?:applet_rc|capssu_rc)=0x([0-9a-fA-F]+)")
+
+
+def _screenshot_saved(result_msg: str) -> bool:
+    """截图回传至少一条路径返回 0 才算保存成功；两条都非 0 视为失败。"""
+    codes = [int(value, 16) for value in _SHOT_RC_PATTERN.findall(result_msg)]
+    if not codes:
+        return True
+    return any(code == 0 for code in codes)
 _MAX_URL = 2048
 _MAX_CAP_LEN = 4096
 _MAX_NAME = 64
@@ -685,6 +694,10 @@ class DeviceService:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
+            if state == "done" and row["action"] == "screenshot" and not _screenshot_saved(result_msg):
+                state = "failed"
+                if result_code == 0:
+                    result_code = 1
             now = _now()
             reported = now if state in _TERMINAL_STATES else None
             conn.execute(
