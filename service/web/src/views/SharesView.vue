@@ -27,7 +27,7 @@
           <n-tag :type="statusType(share.status)" size="small" :bordered="false">{{ statusLabel(share.status) }}</n-tag>
           <n-tag v-if="share.password_required" type="warning" size="small" :bordered="false">密码保护</n-tag>
           <n-tag v-if="share.download_limit" size="small" :bordered="false">限速 {{ fmtRate(share.download_limit) }}</n-tag>
-          <n-button v-if="share.enabled" size="small" type="error" secondary @click="revoke(share)">撤销</n-button>
+          <n-button v-if="canWrite && share.enabled" size="small" type="error" secondary @click="revoke(share)">撤销</n-button>
         </div>
       </div>
       <div class="url-row">
@@ -55,6 +55,7 @@
 import { onMounted, ref } from 'vue'
 import { apiDelete, apiGet, copyText, fmtBytes, fmtRate, fmtTime } from '../api'
 import { dialog, message } from '../ui'
+import { canWrite } from '../auth'
 
 const items = ref([])
 const loading = ref(false)

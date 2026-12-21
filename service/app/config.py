@@ -38,6 +38,30 @@ AUTH_MODE_GATEWAY = "gateway"
 AUTH_MODE_STANDALONE = "standalone"
 VALID_AUTH_MODES = (AUTH_MODE_AUTO, AUTH_MODE_GATEWAY, AUTH_MODE_STANDALONE)
 SESSION_SECRET_FILE_NAME = "session_secret"
+# 网关模式下具备管理（写）权限的账号邮箱；其余已登录账号只读。
+DEFAULT_ADMIN_EMAIL = "adep@foxmail.com"
+
+
+def _normalize_email(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().lower()
+
+
+def _parse_admin_emails(raw: Any, source: str) -> frozenset[str]:
+    """解析管理员邮箱清单：环境变量逗号分隔，或 toml 列表；非法条目跳过并保证至少默认值。"""
+    items: list[str] = []
+    if isinstance(raw, str):
+        items = [part for part in raw.split(",")]
+    elif isinstance(raw, list):
+        items = [str(part) for part in raw]
+    else:
+        raise ConfigError(f"admin_emails 非法（{source}）：须为邮箱字符串或邮箱列表")
+    normalized = {_normalize_email(item) for item in items}
+    normalized.discard("")
+    if not normalized:
+        normalized = {DEFAULT_ADMIN_EMAIL}
+    return frozenset(normalized)
 
 
 class ConfigError(RuntimeError):
@@ -56,6 +80,11 @@ class Settings:
     admin_password_hash: str = ""
     session_secret: str = ""
     session_ttl_sec: int = DEFAULT_SESSION_TTL_HOURS * 3600
+    admin_emails: frozenset[str] = frozenset({DEFAULT_ADMIN_EMAIL})
+
+    def is_admin_email(self, email: str | None) -> bool:
+        """网关模式下，邮箱是否在管理员白名单内（大小写不敏感、去空白）。"""
+        return _normalize_email(email) in self.admin_emails
 
     @property
     def app_secret(self) -> str:
@@ -331,6 +360,11 @@ def load_settings(
     if static_raw:
         static_dir = Path(static_raw).expanduser().resolve(strict=False)
 
+    admin_raw, admin_source = _env_or_toml(
+        source_env, "TSB_ADMIN_EMAILS", auth_section, "admin_emails", DEFAULT_ADMIN_EMAIL
+    )
+    admin_emails = _parse_admin_emails(admin_raw, admin_source)
+
     return Settings(
         data_root=resolved_root,
         gateway_secret=gateway_secret,
@@ -342,4 +376,5 @@ def load_settings(
         admin_password_hash=admin_password_hash,
         session_secret=session_secret,
         session_ttl_sec=session_ttl_sec,
+        admin_emails=admin_emails,
     )

@@ -187,6 +187,11 @@ _GATEWAY_IDENTITY_HEADERS = (
     "X-Adep-Signature",
 )
 _TASK_VIEW_FIELDS = ("has_task", "task_id", "task_state")
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _is_write_method(method: str) -> bool:
+    return method.upper() in _WRITE_METHODS
 
 
 def _is_public_api_read(method: str, path: str) -> bool:
@@ -357,6 +362,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             if standalone:
                 identity = _session_identity(request)
                 request.state.identity = identity
+                # 独立部署：密码登录身份即管理员，具备全部写权限
+                request.state.is_admin = identity is not None
                 is_auth_endpoint = path in ("/api/auth/login", "/api/auth/logout")
                 is_me = path == "/api/me" and request.method in ("GET", "HEAD")
                 public_read = _is_public_api_read(request.method, path)
@@ -372,6 +379,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 if public_read and not has_identity_headers:
                     # 访客匿名只读：不注入身份，下游按匿名视角裁剪响应
                     request.state.identity = None
+                    request.state.is_admin = False
                 else:
                     try:
                         identity = verify_gateway_request(
@@ -386,6 +394,18 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                             exc.status, exc.code, exc.message, exc.headers or None
                         )
                     request.state.identity = identity
+                    # 网关模式：仅管理员白名单邮箱可写，其余已登录账号只读
+                    request.state.is_admin = resolved.is_admin_email(identity.email)
+
+            # 只读账号的写操作兜底拦截（读接口与匿名访客不拦截）
+            if (
+                _is_write_method(request.method)
+                and getattr(request.state, "identity", None) is not None
+                and not request.state.is_admin
+            ):
+                return _error_response(
+                    403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作"
+                )
         return await call_next(request)
 
     @app.exception_handler(ApiError)
@@ -427,6 +447,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 return {"authenticated": False, "auth_mode": "standalone"}
             # 中间件应已拦截；防御性兜底，避免内部调用绕过时泄露默认身份
             raise ApiError(401, "TSB_AUTH_MISSING", "缺少 Hub 网关身份签名头（X-Adep-*）")
+        is_admin = bool(getattr(request.state, "is_admin", False))
         if standalone:
             return {
                 "authenticated": True,
@@ -435,7 +456,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 "email": identity.email,
                 "name": "管理员",
                 "service": identity.service,
-                "permissions": {},
+                "permissions": {"can_write": True, "role": "admin"},
             }
         return {
             "authenticated": True,
@@ -443,7 +464,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             "user_id": identity.user_id,
             "email": identity.email,
             "service": identity.service,
-            "permissions": {},
+            "permissions": {"can_write": is_admin, "role": "admin" if is_admin else "readonly"},
         }
 
     @app.post("/api/auth/login")

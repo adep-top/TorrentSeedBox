@@ -6,7 +6,7 @@
         <p class="page-sub">对外发布与 TorrentShopNX 兼容的目录整包与 catalog_diff.json（ETag / 304 / 墓碑 / 可选访问令牌）</p>
       </div>
       <div class="toolbar">
-        <n-button type="primary" :loading="rebuilding" @click="rebuild">重建发布</n-button>
+        <n-button v-if="canWrite" type="primary" :loading="rebuilding" @click="rebuild">重建发布</n-button>
         <n-button secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -64,8 +64,8 @@
         </div>
       </div>
       <div class="toolbar" style="margin-top: 12px">
-        <n-button type="primary" :loading="saving" @click="save">保存配置</n-button>
-        <n-button secondary :loading="rotating" @click="rotateToken">轮换访问令牌</n-button>
+        <n-button v-if="canWrite" type="primary" :loading="saving" @click="save">保存配置</n-button>
+        <n-button v-if="canWrite" secondary :loading="rotating" @click="rotateToken">轮换访问令牌</n-button>
         <span v-if="publish && publish.catalog" class="muted">
           聚合目录：v{{ publish.catalog.catalog_version }} · {{ publish.catalog.item_count }} 条 · 构建于 {{ fmtTime(publish.catalog.built_at) }}
         </span>
@@ -133,7 +133,7 @@
         <span class="muted">+{{ rel.added_count }} / ~{{ rel.updated_count }} / -{{ rel.deleted_count }}</span>
         <code>{{ String(rel.etag || '').replace(/"/g, '').slice(0, 12) }}</code>
         <n-button
-          v-if="!rel.active"
+          v-if="canWrite && !rel.active"
           size="small"
           type="warning"
           secondary
@@ -177,6 +177,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut, copyText, fmtTime } from '../api'
 import { dialog, message } from '../ui'
+import { canWrite } from '../auth'
 
 const publish = ref(null)
 const loading = ref(false)

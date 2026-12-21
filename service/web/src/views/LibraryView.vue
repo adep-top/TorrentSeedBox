@@ -229,7 +229,7 @@
     <!-- 自建游戏管理 -->
     <template v-else>
       <div class="toolbar" style="margin-bottom: 12px">
-        <n-button type="primary" secondary @click="openCreateGame">新建自建游戏</n-button>
+        <n-button v-if="canWrite" type="primary" secondary @click="openCreateGame">新建自建游戏</n-button>
         <span class="muted">共 {{ customGames.length }} 个自建游戏；自建条目会被上游同步保留，并随目录发布一并导出</span>
       </div>
       <div v-if="!customGames.length && !loading" class="empty">
@@ -260,12 +260,12 @@
               </n-tag>
             </div>
             <div class="actions-row" style="margin-top: 0">
-              <n-button size="small" type="primary" secondary @click="openEditGame(game)">编辑详情 / 截图</n-button>
+              <n-button v-if="canWrite" size="small" type="primary" secondary @click="openEditGame(game)">编辑详情 / 截图</n-button>
               <n-button size="small" secondary :disabled="!game.magnet" @click="copy(game.magnet, '磁力链接已复制')">复制磁力</n-button>
               <a v-if="game.btih" :href="`/t/${game.btih}.torrent`" target="_blank" rel="noopener" class="lib-link-btn">
                 <n-button size="small" secondary>种子</n-button>
               </a>
-              <n-button size="small" type="error" secondary @click="askDeleteGame(game)">删除</n-button>
+              <n-button v-if="canWrite" size="small" type="error" secondary @click="askDeleteGame(game)">删除</n-button>
             </div>
           </div>
         </div>
@@ -435,6 +435,7 @@ import {
   taskStateType,
 } from '../api'
 import { dialog, message } from '../ui'
+import { canWrite } from '../auth'
 
 const UPLOAD_CHUNK = 8 * 1024 * 1024
 const MAX_SCREENSHOTS = 24

@@ -6,8 +6,8 @@
         <p class="page-sub">多上游目录同步与聚合 · 当前目录共 {{ totalGames }} 条 · 失败源不影响其他源</p>
       </div>
       <div class="toolbar">
-        <n-button type="primary" :loading="syncing" @click="syncAll">立即同步全部</n-button>
-        <n-button @click="openCreate">新增上游源</n-button>
+        <n-button v-if="canWrite" type="primary" :loading="syncing" @click="syncAll">立即同步全部</n-button>
+        <n-button v-if="canWrite" @click="openCreate">新增上游源</n-button>
         <n-button secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -48,11 +48,13 @@
           </div>
         </div>
         <div class="toolbar">
-          <n-switch :value="source.enabled" size="small" @update:value="() => toggle(source)" />
-          <n-button size="small" secondary :loading="testingId === source.id" @click="testOne(source)">测试</n-button>
-          <n-button size="small" type="primary" :loading="syncingId === source.id" @click="syncOne(source)">同步</n-button>
-          <n-button size="small" secondary @click="openEdit(source)">编辑</n-button>
-          <n-button size="small" type="error" secondary @click="remove(source)">删除</n-button>
+          <template v-if="canWrite">
+            <n-switch :value="source.enabled" size="small" @update:value="() => toggle(source)" />
+            <n-button size="small" secondary :loading="testingId === source.id" @click="testOne(source)">测试</n-button>
+            <n-button size="small" type="primary" :loading="syncingId === source.id" @click="syncOne(source)">同步</n-button>
+            <n-button size="small" secondary @click="openEdit(source)">编辑</n-button>
+            <n-button size="small" type="error" secondary @click="remove(source)">删除</n-button>
+          </template>
         </div>
       </div>
       <div class="url-row">
@@ -149,6 +151,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut, fmtTime } from '../api'
 import { dialog, message } from '../ui'
+import { canWrite } from '../auth'
 
 const sources = ref([])
 const totalGames = ref(0)

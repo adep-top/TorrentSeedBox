@@ -6,7 +6,7 @@
         <p class="page-sub">下载 / 做种任务实时状态（WebSocket 每秒刷新，断线自动回退轮询）</p>
       </div>
       <div class="toolbar">
-        <n-button size="small" type="primary" secondary @click="openImport">导入已有数据</n-button>
+        <n-button v-if="canWrite" size="small" type="primary" secondary @click="openImport">导入已有数据</n-button>
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -37,7 +37,7 @@
       </div>
     </div>
 
-    <div class="panel">
+    <div v-if="canWrite" class="panel">
       <h2 class="panel-title">添加磁力任务</h2>
       <div class="form-grid">
         <div class="form-row full">
@@ -115,14 +115,16 @@
       </div>
       <div v-if="task.error" class="error-text" style="margin-top: 6px">{{ task.error }}</div>
       <div class="actions-row">
-        <n-button v-if="task.state === 'queued'" size="small" secondary @click="action(task, 'pause')">取消排队</n-button>
-        <n-button v-else-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
-        <n-button v-else size="small" secondary @click="action(task, 'pause')">暂停</n-button>
-        <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
-        <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
-        <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
+        <template v-if="canWrite">
+          <n-button v-if="task.state === 'queued'" size="small" secondary @click="action(task, 'pause')">取消排队</n-button>
+          <n-button v-else-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
+          <n-button v-else size="small" secondary @click="action(task, 'pause')">暂停</n-button>
+          <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
+          <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
+          <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
+        </template>
         <n-button size="small" secondary @click="copy(taskMagnet(task))">复制磁力</n-button>
-        <n-button size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
+        <n-button v-if="canWrite" size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
         <span class="muted mono">{{ task.btih }}</span>
       </div>
     </div>
@@ -278,6 +280,7 @@ import {
 } from '../api'
 import { message } from '../ui'
 import { live } from '../ws'
+import { canWrite } from '../auth'
 
 const tasks = ref([])
 const system = ref({})

@@ -55,7 +55,7 @@
             <template v-if="meta.fetched_at"> · 更新于 {{ formatTime(meta.fetched_at) }}</template>
           </div>
           <n-button
-            v-if="auth.authenticated"
+            v-if="canWrite"
             size="tiny"
             secondary
             :loading="refreshingCollections"
@@ -111,7 +111,7 @@
               style="width: 142px"
             />
             <n-select
-              v-if="auth.authenticated"
+              v-if="canWrite"
               v-model:value="filters.hasTask"
               :options="hasTaskOptions"
               style="width: 132px"
@@ -231,7 +231,7 @@
                   复制磁力
                 </button>
                 <button
-                  v-if="auth.authenticated"
+                  v-if="canWrite"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!game.publishable || game.has_task || addingId === game.id"
@@ -294,7 +294,7 @@
                   <button type="button" class="cat-btn ghost" @click="openDetail(game)">详情</button>
                   <button type="button" class="cat-btn copy" :disabled="!game.magnet" @click="copyMagnet(game)">复制磁力</button>
                   <button
-                    v-if="auth.authenticated"
+                    v-if="canWrite"
                     type="button"
                     class="cat-btn primary"
                     :disabled="!game.publishable || game.has_task || addingId === game.id"
@@ -376,7 +376,7 @@
                   复制磁力
                 </n-button>
                 <n-button
-                  v-if="auth.authenticated"
+                  v-if="canWrite"
                   size="small"
                   type="primary"
                   :disabled="!detail.game.publishable"
@@ -434,7 +434,7 @@
                 <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
                 <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
                 <button
-                  v-if="auth.authenticated"
+                  v-if="canWrite"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!item.publishable || item.has_task || addingId === item.id"
@@ -469,7 +469,7 @@
                 <button type="button" class="cat-btn ghost" @click="openDetail(item)">详情</button>
                 <button type="button" class="cat-btn copy" :disabled="!item.magnet" @click="copyMagnet(item)">复制磁力</button>
                 <button
-                  v-if="auth.authenticated"
+                  v-if="canWrite"
                   type="button"
                   class="cat-btn primary"
                   :disabled="!item.publishable || item.has_task || addingId === item.id"
@@ -483,7 +483,7 @@
         </template>
         <div class="actions-row" style="margin-top: 16px">
           <n-button
-            v-if="auth.authenticated"
+            v-if="canWrite"
             type="primary"
             :disabled="!detail.game.publishable || detail.game.has_task"
             :loading="addingId === detail.game.id"
@@ -505,7 +505,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { apiGet, apiPost, copyText, mediaUrl } from '../api'
-import { auth } from '../auth'
+import { auth, canWrite } from '../auth'
 import { message } from '../ui'
 
 const route = useRoute()
@@ -926,7 +926,7 @@ function buildParams() {
   params.set('sort', sort)
   if (filters.q.trim()) params.set('q', filters.q.trim())
   if (filters.language) params.set('language', filters.language)
-  if (filters.hasTask && auth.authenticated) params.set('has_task', filters.hasTask)
+  if (filters.hasTask && canWrite.value) params.set('has_task', filters.hasTask)
   if (filters.rated) params.set('rated', 'true')
 
   const [minText, maxText] = String(filters.sizeRange || '').split('-')
@@ -987,8 +987,8 @@ async function loadCollections() {
 }
 
 async function refreshCollections() {
-  if (!auth.authenticated) {
-    message.warning('请先登录后再刷新榜单')
+  if (!canWrite.value) {
+    message.warning('仅管理员可刷新榜单')
     return
   }
   refreshingCollections.value = true
@@ -1039,8 +1039,8 @@ function onPage(value) {
 }
 
 async function addTask(game, variant = null) {
-  if (!auth.authenticated) {
-    message.warning('请先登录后再加入下载任务')
+  if (!canWrite.value) {
+    message.warning('仅管理员可加入下载任务')
     return
   }
   if (!game || !game.publishable) {

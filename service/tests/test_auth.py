@@ -27,7 +27,7 @@ def test_valid_gateway_signature_returns_identity() -> None:
         now=NOW,
     )
     assert identity == GatewayIdentity(
-        user_id="user-1", email="ops@example.test", service="proj/torrentseedbox"
+        user_id="user-1", email="adep@foxmail.com", service="proj/torrentseedbox"
     )
 
 

@@ -194,3 +194,18 @@ def test_invalid_configuration_fails_loud(
 def test_relative_data_root_rejected() -> None:
     with pytest.raises(ConfigError, match="TSB_DATA_ROOT"):
         load_settings({"ADEP_GATEWAY_SECRET": "s", "TSB_DATA_ROOT": "relative/path"})
+
+
+def test_admin_email_default_and_env_override(tmp_path: Path) -> None:
+    default = load_settings({"ADEP_GATEWAY_SECRET": "s"}, data_root=tmp_path)
+    assert default.is_admin_email("adep@foxmail.com")
+    assert default.is_admin_email("  ADEP@Foxmail.COM ")
+    assert not default.is_admin_email("guest@example.test")
+
+    overridden = load_settings(
+        {"ADEP_GATEWAY_SECRET": "s", "TSB_ADMIN_EMAILS": "owner@x.test, ops@x.test"},
+        data_root=tmp_path,
+    )
+    assert overridden.is_admin_email("owner@x.test")
+    assert overridden.is_admin_email("OPS@X.TEST")
+    assert not overridden.is_admin_email("adep@foxmail.com")

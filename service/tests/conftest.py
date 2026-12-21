@@ -54,7 +54,7 @@ def sign_headers(
     method: str = "GET",
     path: str = "/api/me",
     user_id: str = "user-1",
-    email: str = "ops@example.test",
+    email: str = "adep@foxmail.com",
     service: str = "proj/torrentseedbox",
     ts: int | None = None,
     signature: str | None = None,

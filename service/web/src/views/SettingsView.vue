@@ -129,10 +129,10 @@
         </span>
       </div>
       <div class="actions-row" style="margin-top: 12px">
-        <n-button size="small" secondary :loading="checkingAlerts" @click="checkAlerts">立即检查并通知</n-button>
+        <n-button v-if="canWrite" size="small" secondary :loading="checkingAlerts" @click="checkAlerts">立即检查并通知</n-button>
       </div>
       <div class="actions-row" style="margin-top: 14px">
-        <n-button type="primary" :loading="saving" @click="save">保存设置</n-button>
+        <n-button v-if="canWrite" type="primary" :loading="saving" @click="save">保存设置</n-button>
         <span class="muted">限速与下载/做种并发上限会立即应用到当前会话/任务槽位（调低时较新任务自动暂停排队，槽位释放或调高后按加入顺序恢复）；做种开关与磁盘阈值对后续新任务生效；监听端口等需在部署配置中修改。</span>
       </div>
     </div>
@@ -143,6 +143,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut, fmtTime } from '../api'
 import { message } from '../ui'
+import { canWrite } from '../auth'
 
 const loading = ref(false)
 const saving = ref(false)
