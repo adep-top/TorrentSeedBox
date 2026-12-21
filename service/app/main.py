@@ -21,7 +21,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -39,7 +39,11 @@ from .alerts import AlertService
 from .auth import (
     SESSION_COOKIE_NAME,
     GatewayIdentity,
+    HubSignoutError,
+    HubSignoutResult,
     create_session_token,
+    hub_session_cookie_header,
+    request_hub_signout,
     verify_direct_base,
     verify_gateway_request,
     verify_session_token,
@@ -173,6 +177,27 @@ def origin_form_target(scope: dict) -> str:
 
 def _is_protected_api_path(path: str) -> bool:
     return path == "/api" or path.startswith("/api/")
+
+
+def _safe_next_path(raw: Any) -> str:
+    """退出/切换账号后回跳的站内路径：仅接受单斜杠开头的相对路径，其余回落 `/games`。"""
+    if not isinstance(raw, str):
+        return "/games"
+    value = raw.strip()
+    if (
+        not value.startswith("/")
+        or value.startswith("//")
+        or "\\" in value
+        or any(ord(ch) < 0x20 for ch in value)
+        or len(value) > 512
+    ):
+        return "/games"
+    if value == "/login" or value.startswith("/login?"):
+        return "/games"
+    return value
+
+
+_auth_logger = logging.getLogger("tsb.auth")
 
 
 # 访客匿名可读的目录接口（只读 GET/HEAD）：与 Hub 网关公开白名单保持一致；
@@ -397,11 +422,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     # 网关模式：仅管理员白名单邮箱可写，其余已登录账号只读
                     request.state.is_admin = resolved.is_admin_email(identity.email)
 
-            # 只读账号的写操作兜底拦截（读接口与匿名访客不拦截）
+            # 只读账号的写操作兜底拦截（读接口与匿名访客不拦截；自助退出登录放行）
+            is_self_logout = path == "/api/auth/logout" and request.method.upper() == "POST"
             if (
                 _is_write_method(request.method)
                 and getattr(request.state, "identity", None) is not None
                 and not request.state.is_admin
+                and not is_self_logout
             ):
                 return _error_response(
                     403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作"
@@ -464,6 +491,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             "user_id": identity.user_id,
             "email": identity.email,
             "service": identity.service,
+            "hub_url": resolved.auth_hub_base_url,
             "permissions": {"can_write": is_admin, "role": "admin" if is_admin else "readonly"},
         }
 
@@ -510,11 +538,56 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return response
 
     @app.post("/api/auth/logout")
-    def api_auth_logout() -> JSONResponse:
-        if not standalone:
-            raise ApiError(404, "TSB_NOT_FOUND", "当前为网关签名鉴权模式，不支持密码登录")
-        response = JSONResponse({"authenticated": False})
-        response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    async def api_auth_logout(request: Request) -> JSONResponse:
+        if standalone:
+            response = JSONResponse({"authenticated": False})
+            response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+            return response
+        # 网关模式：身份由 Hub 会话决定，退出/切换账号必须结束 Hub 会话。
+        if getattr(request.state, "identity", None) is None:
+            raise ApiError(401, "TSB_AUTH_MISSING", "未登录：请先登录管理端")
+        next_path = "/games"
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                payload = json.loads(raw_body)
+            except (ValueError, UnicodeDecodeError) as cause:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为合法 JSON") from cause
+            if not isinstance(payload, dict):
+                raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为 JSON 对象")
+            next_path = _safe_next_path(payload.get("redirect"))
+        hub_base = resolved.auth_hub_base_url
+        if not hub_base:
+            raise ApiError(
+                503,
+                "TSB_AUTH_HUB_NOT_CONFIGURED",
+                "未配置 Hub 登录地址（TSB_AUTH_HUB_URL），无法退出 Hub 登录",
+            )
+        callback_url = f"{resolved.public_base_url}{next_path}"
+        login_url = f"{hub_base}/login?callbackURL={quote(callback_url, safe='')}"
+        cookie_header = hub_session_cookie_header(request.headers.get("cookie"))
+        result = HubSignoutResult()
+        if cookie_header:
+            try:
+                result = await asyncio.to_thread(request_hub_signout, hub_base, cookie_header)
+            except HubSignoutError as cause:
+                _auth_logger.warning("Hub 登出调用失败：%s", cause)
+                raise ApiError(
+                    502,
+                    "TSB_AUTH_HUB_UNAVAILABLE",
+                    "退出登录需要连接 Hub，但 Hub 暂时不可用，请稍后重试",
+                ) from cause
+        response = JSONResponse(
+            {
+                "authenticated": False,
+                "auth_mode": "gateway",
+                "hub_url": hub_base,
+                "login_url": login_url,
+                "redirect_url": result.provider_logout_url or login_url,
+            }
+        )
+        for cookie in result.set_cookies:
+            response.headers.append("set-cookie", cookie)
         return response
 
     # —— 任务 API（M1 / S4 最小） ——

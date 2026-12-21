@@ -53,15 +53,52 @@
             <span class="pill" :class="live.connected ? 'dot-ok' : 'dot-off'">
               {{ live.connected ? '实时' : '轮询' }}
             </span>
-            <span v-if="auth.me" class="pill hide-sm">{{ auth.me.name || auth.me.email }}</span>
-            <n-button
-              v-if="auth.mode === 'standalone'"
-              size="small"
-              quaternary
-              @click="handleLogout"
-            >退出</n-button>
+            <n-popover
+              v-if="auth.me"
+              v-model:show="userMenuOpen"
+              trigger="click"
+              placement="bottom-end"
+              :delay="0"
+              :show-arrow="false"
+            >
+              <template #trigger>
+                <button
+                  type="button"
+                  class="user-chip hide-sm"
+                  :aria-label="`账号信息：${displayName}`"
+                >
+                  <span class="user-avatar">{{ avatarInitial }}</span>
+                  <span class="user-chip-name">{{ displayName }}</span>
+                  <span v-if="isReadonly" class="role-badge">只读</span>
+                </button>
+              </template>
+              <div class="account-card">
+                <div class="account-card-head">
+                  <span class="user-avatar lg">{{ avatarInitial }}</span>
+                  <div class="account-card-id">
+                    <strong>{{ displayName }}</strong>
+                    <span class="muted small">{{ auth.me.email || '未提供邮箱' }}</span>
+                  </div>
+                </div>
+                <div class="account-tags">
+                  <n-tag size="small" :type="isReadonly ? 'warning' : 'success'" :bordered="false">
+                    {{ roleShortLabel }}
+                  </n-tag>
+                  <n-tag size="small" :bordered="false">{{ authModeLabel }}</n-tag>
+                </div>
+                <div class="account-actions">
+                  <n-button size="small" secondary block @click="openAccountModal">账号信息</n-button>
+                  <n-button size="small" secondary block :loading="authBusy" @click="handleSwitchAccount">
+                    切换账号
+                  </n-button>
+                  <n-button size="small" secondary block :loading="authBusy" @click="handleLogout">
+                    退出登录
+                  </n-button>
+                </div>
+              </div>
+            </n-popover>
           </template>
-          <n-button v-else-if="auth.ready" size="small" secondary @click="goLogin">登录</n-button>
+          <n-button v-else-if="auth.ready" size="small" secondary @click="goLogin()">登录</n-button>
           <n-button quaternary size="small" class="menu-btn" @click="drawerOpen = true">菜单</n-button>
         </div>
       </header>
@@ -84,7 +121,7 @@
       <main class="content">
         <div v-if="sessionExpired" class="auth-banner">
           登录状态已失效，当前为访客浏览模式。请
-          <a class="auth-link" href="/login" @click.prevent="goLogin">重新登录</a>
+          <a class="auth-link" href="/login" @click.prevent="goLogin()">重新登录</a>
           后使用任务、分享等管理功能。
         </div>
         <router-view />
@@ -119,20 +156,72 @@
           </nav>
           <template #footer>
             <template v-if="auth.authenticated && auth.me">
-              <span class="muted">{{ auth.me.name || auth.me.email }}</span>
-              <n-button
-                v-if="auth.mode === 'standalone'"
-                size="small"
-                secondary
-                block
-                style="margin-top: 8px"
-                @click="handleLogout"
-              >退出登录</n-button>
+              <div class="drawer-account">
+                <span class="user-avatar">{{ avatarInitial }}</span>
+                <div class="drawer-account-text">
+                  <strong>{{ displayName }}</strong>
+                  <span class="muted small">{{ roleShortLabel }} · {{ authModeShortLabel }}</span>
+                </div>
+              </div>
+              <div class="drawer-account-actions">
+                <n-button size="small" secondary block :loading="authBusy" @click="handleSwitchAccount">
+                  切换账号
+                </n-button>
+                <n-button size="small" secondary block :loading="authBusy" @click="handleLogout">
+                  退出登录
+                </n-button>
+              </div>
             </template>
-            <n-button v-else-if="auth.ready" size="small" secondary block @click="goLogin">登录</n-button>
+            <n-button v-else-if="auth.ready" size="small" secondary block @click="goLogin()">登录</n-button>
           </template>
         </n-drawer-content>
       </n-drawer>
+
+      <n-modal
+        v-model:show="accountModalOpen"
+        preset="card"
+        title="账号信息"
+        :style="{ maxWidth: '480px' }"
+        :bordered="false"
+      >
+        <div v-if="auth.me" class="account-detail">
+          <div class="detail-row">
+            <span class="muted">显示名称</span>
+            <span>{{ displayName }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="muted">邮箱</span>
+            <span>{{ auth.me.email || '—' }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="muted">账号 ID</span>
+            <span class="mono">{{ auth.me.user_id || '—' }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="muted">角色权限</span>
+            <span>{{ roleLabel }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="muted">登录方式</span>
+            <span>{{ authModeLabel }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="muted">鉴权服务</span>
+            <span>{{ auth.me.service || '—' }}</span>
+          </div>
+          <div v-if="auth.mode === 'gateway' && auth.me.hub_url" class="detail-row">
+            <span class="muted">登录中心</span>
+            <a :href="auth.me.hub_url" target="_blank" rel="noopener noreferrer">{{ auth.me.hub_url }}</a>
+          </div>
+        </div>
+        <p class="muted small account-hint">{{ authHint }}</p>
+        <template #footer>
+          <div class="account-modal-actions">
+            <n-button secondary :loading="authBusy" @click="handleSwitchAccount">切换账号</n-button>
+            <n-button secondary type="error" :loading="authBusy" @click="handleLogout">退出登录</n-button>
+          </div>
+        </template>
+      </n-modal>
     </div>
   </n-config-provider>
 </template>
@@ -142,7 +231,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { darkTheme } from 'naive-ui'
 import { fmtBytes, fmtRate } from './api'
-import { auth, goLogin, loadMe, logout, markGuest } from './auth'
+import { auth, canWrite, goLogin, loadMe, logout, markGuest } from './auth'
 import { live, startWs, stopWs } from './ws'
 import { message } from './ui'
 
@@ -150,6 +239,32 @@ const route = useRoute()
 const router = useRouter()
 const drawerOpen = ref(false)
 const sessionExpired = ref(false)
+const userMenuOpen = ref(false)
+const accountModalOpen = ref(false)
+const authBusy = ref(false)
+
+const displayName = computed(() => {
+  const me = auth.me || {}
+  return me.name || me.email || (auth.mode === 'standalone' ? '管理员' : '已登录用户')
+})
+const avatarInitial = computed(() => {
+  const text = String(displayName.value || '?').trim()
+  return text ? text.slice(0, 1).toUpperCase() : '?'
+})
+const isReadonly = computed(() => !canWrite.value)
+const roleShortLabel = computed(() => (isReadonly.value ? '只读' : '管理员'))
+const roleLabel = computed(() =>
+  isReadonly.value ? '只读账号（仅可浏览与下载，不能修改）' : '管理员（可管理任务、分享与设置）'
+)
+const authModeLabel = computed(() =>
+  auth.mode === 'standalone' ? '独立部署 · 密码登录' : 'adep Hub 统一登录'
+)
+const authModeShortLabel = computed(() => (auth.mode === 'standalone' ? '独立部署' : 'Hub 登录'))
+const authHint = computed(() =>
+  auth.mode === 'standalone'
+    ? '登录状态保存在当前浏览器的安全 Cookie 中；切换账号会退出当前登录并进入登录页。'
+    : '登录状态由 adep Hub 统一管理；退出或切换账号会同步结束 Hub 会话，并跳转到 Hub 登录页重新登录。'
+)
 
 // 开源仓库入口（顶栏常驻按钮）
 const REPO_URL = 'https://github.com/adep-top/TorrentSeedBox'
@@ -243,17 +358,48 @@ async function initAuth() {
   }
 }
 
-async function handleLogout() {
+function openAccountModal() {
+  userMenuOpen.value = false
+  accountModalOpen.value = true
+}
+
+async function finishLogout(nextPath, { switching }) {
+  if (authBusy.value) return
+  authBusy.value = true
+  userMenuOpen.value = false
+  accountModalOpen.value = false
+  drawerOpen.value = false
   try {
-    await logout()
+    const result = await logout({ next: nextPath })
+    if (result && result.redirectUrl) {
+      // 网关模式：整页跳到 Hub（或 IdP）登录/登出页，由 Hub 完成会话销毁与重新登录
+      window.location.href = result.redirectUrl
+      return
+    }
+    stopWs()
+    if (switching) {
+      message.success('已退出当前账号，请使用其他账号登录')
+      router.replace({ path: '/login', query: { redirect: nextPath, switch: '1' } })
+      return
+    }
     message.success('已退出登录')
+    if (route.meta && route.meta.requiresAuth) {
+      router.replace('/games')
+    }
   } catch (cause) {
-    // 即使服务端退出失败也清理本地状态
+    message.error(cause?.message || '退出登录失败，请稍后重试')
+  } finally {
+    authBusy.value = false
   }
-  stopWs()
-  if (route.meta && route.meta.requiresAuth) {
-    router.replace('/games')
-  }
+}
+
+function handleLogout() {
+  return finishLogout('/games', { switching: false })
+}
+
+function handleSwitchAccount() {
+  const nextPath = route.meta && route.meta.requiresAuth ? route.fullPath : '/games'
+  return finishLogout(nextPath, { switching: true })
 }
 
 function onAuthRequired() {

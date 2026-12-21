@@ -36,7 +36,7 @@ service/
 `main.create_app` 根据配置选择中间件行为：
 
 - **standalone**（独立部署）：`POST /api/auth/login` 校验管理员密码（PBKDF2），成功后下发 `tsb_session` HttpOnly Cookie（HMAC-SHA256 签名的 base64url JSON 载荷，默认 7 天）；`POST /api/auth/logout` 清除会话。`/api/me` 匿名返回 `{"authenticated": false, "auth_mode": "standalone"}`。受保护接口未登录返回 401 `TSB_AUTH_MISSING`。登录连续失败 10 次/5 分钟返回 429 `TSB_AUTH_RATE_LIMITED`。
-- **gateway**（adep 平台）：校验网关注入的 `X-Adep-User-Id` / `X-Adep-Ts` / `X-Adep-Signature` HMAC 签名（密钥 `ADEP_GATEWAY_SECRET` 或 `TSB_GATEWAY_SECRET`）；`/api/auth/*` 不提供密码登录。
+- **gateway**（adep 平台）：校验网关注入的 `X-Adep-User-Id` / `X-Adep-Ts` / `X-Adep-Signature` HMAC 签名（密钥 `ADEP_GATEWAY_SECRET` 或 `TSB_GATEWAY_SECRET`）；不提供密码登录。`/api/me` 额外返回 `hub_url`（`TSB_AUTH_HUB_URL` 或由 `box.<域>` 推导）。`POST /api/auth/logout` 用于「退出登录 / 切换账号」：服务端带 Hub 会话 Cookie 调用 Hub `POST <hub>/api/auth/sign-out` 结束 Hub 会话，回传清除 Cookie，并返回 `{authenticated:false, auth_mode:"gateway", hub_url, login_url, redirect_url}`（`redirect_url` 为 IdP 登出地址或 Hub 登录页 `?callbackURL=<回跳地址>`），前端整页跳转；请求体可带 `{redirect:"/站内路径"}`（默认 `/games`）。只读账号亦允许自助退出。
 - WebSocket `/api/ws`：standalone 校验会话 Cookie，gateway 校验网关签名，失败关闭 1008。
 - 匿名公开只读：`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`；公开页面/资源：`/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz`、自建媒体 `/media/custom/*`、种子下载 `/t/*.torrent`。
 
@@ -47,8 +47,9 @@ service/
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | 公开 | 健康检查与构建信息 |
-| `GET` | `/api/me` | 两种模式 | 登录状态、鉴权模式与用户信息 |
-| `POST` | `/api/auth/login` / `/api/auth/logout` | 公开 / 会话 | standalone 密码登录 / 退出 |
+| `GET` | `/api/me` | 两种模式 | 登录状态、鉴权模式、用户信息（gateway 含 `hub_url`）与权限 |
+| `POST` | `/api/auth/login` | 公开（仅 standalone） | 独立部署密码登录 |
+| `POST` | `/api/auth/logout` | 会话（两种模式） | 退出登录 / 切换账号：standalone 清 Cookie；gateway 代理 Hub 登出并返回跳转地址 |
 | `GET` | `/api/tasks` | 登录 | 任务列表与排队状态 |
 | `POST` | `/api/tasks` | 登录 | 创建任务（`magnet` 必填，可带 `title`、`priority`、`game_id`、`topic_id`、`download_limit`、`seed_ratio_limit`、`seed_time_limit_hours`） |
 | `POST` | `/api/tasks/import` | 登录 | 导入 `data/` 下已有数据做种（支持 `seed_mode` 跳过校验） |
@@ -109,6 +110,8 @@ bun run build    # 产物 dist/，可用 TSB_STATIC_DIR=web/dist 交给后端托
 | `TSB_AUTH_INVALID_CREDENTIALS` | 401 | standalone 密码错误 |
 | `TSB_AUTH_RATE_LIMITED` | 429 | 登录失败次数过多 |
 | `TSB_AUTH_BAD_SIGNATURE` / `TSB_AUTH_TS_SKEW` | 401 | 网关签名无效 / 时间戳超窗 |
+| `TSB_AUTH_HUB_NOT_CONFIGURED` | 503 | gateway 退出登录时未配置且无法推导 Hub 地址 |
+| `TSB_AUTH_HUB_UNAVAILABLE` | 502 | gateway 退出登录时 Hub 登出接口不可达或返回失败 |
 | `TSB_LOW_DISK_SPACE` | 507 | 数据卷剩余空间低于阈值，拒绝新任务 |
 | `TSB_ENGINE_ERROR` / `TSB_ENGINE_UNAVAILABLE` | 503 | libtorrent 引擎错误 / 不可用 |
 | `TSB_LIBRARY_*` / `TSB_UPLOAD_*` / `TSB_CUSTOM_GAME_NOT_FOUND` / `TSB_TORRENT_NOT_FOUND` | 400/404/409/413 | 自建游戏库：路径无效/空目录、分片上传偏移或分片超限、媒体过大或数量超限、自建游戏/任务/种子不存在 |

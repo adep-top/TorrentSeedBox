@@ -217,7 +217,7 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 1. 在 adep Hub 创建项目与 Service，源码构建上下文指向 `service/`（使用仓库内 `Dockerfile`，镜像同时包含后端与前端构建产物）。
 2. Service 声明中注入 `ADEP_GATEWAY_SECRET`（`secretRefs` 引用 Agent 的网关共享密钥，与 Hub `BOX_GATEWAY_SECRET` 同值），并建议设置 `TSB_PUBLIC_BASE_URL=https://<你的盒子域名>`、`TSB_AUTH_MODE=gateway`。
 3. 数据卷挂载到 `/var/lib/torrentseedbox`；按需声明端口（HTTP 8080、IPv6 直连 18080→8080、BT 6881 TCP/UDP）与健康检查 `GET /healthz`。
-4. Hub 网关注入 `X-Adep-*` 身份签名并处理 OAuth 登录；Service 在 `gateway` 模式下不再提供密码登录接口。
+4. Hub 网关注入 `X-Adep-*` 身份签名并处理 OAuth 登录；Service 在 `gateway` 模式下不再提供密码登录接口。退出登录/切换账号由前端账号菜单触发 `POST /api/auth/logout`，Service 服务端调用 Hub `/api/auth/sign-out` 后整页回到 Hub 登录页（Hub 基址默认由 `box.<域>` 推导，可用 `TSB_AUTH_HUB_URL` 覆盖）。
 
 详细声明字段、网关分流与端口约定见 [docs/deploy-adep.md](docs/deploy-adep.md)。一个兼容 adep 的部署声明示例见 `deploy/adep/service.example.json`。
 
@@ -226,8 +226,8 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/healthz` | 存活检查（无需鉴权） |
-| `GET` | `/api/me` | 当前登录状态与鉴权模式 |
-| `POST` | `/api/auth/login` / `/api/auth/logout` | 独立部署密码登录 / 退出 |
+| `GET` | `/api/me` | 当前登录状态、鉴权模式与用户信息（gateway 含 `hub_url`） |
+| `POST` | `/api/auth/login` / `/api/auth/logout` | 独立部署密码登录 / 退出登录与切换账号（两种模式，gateway 走 Hub 登出） |
 | `GET/POST/PATCH/DELETE` | `/api/tasks...` | 任务列表、创建、导入已有数据做种、暂停/恢复/重校验、删除 |
 | `GET/POST/DELETE` | `/api/shares...`、`/api/tasks/{id}/share` | 分享链接管理 |
 | `GET/POST/PUT/DELETE` | `/api/catalog/sources...`、`/api/catalog/sync`、`/api/catalog/games...` | 上游源、同步聚合与目录查询 |

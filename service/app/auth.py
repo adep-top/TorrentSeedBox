@@ -18,6 +18,8 @@ import hmac
 import json
 import re
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -228,3 +230,112 @@ def verify_session_token(
     if expires <= current:
         return None
     return subject
+
+
+# —— 网关模式：调用 Hub 登出（退出登录 / 切换账号） ——
+
+# Hub（better-auth）会话 Cookie 名：跨子域场景前缀为 adep-auth，旧版本为 better-auth。
+# 只转发这些 Cookie 给 Hub 登出接口，不把其他 Cookie 带出本站。
+HUB_SESSION_COOKIE_PREFIXES = (
+    "__Secure-adep-auth.",
+    "adep-auth.",
+    "__Secure-better-auth.",
+    "better-auth.",
+)
+
+
+class HubSignoutError(RuntimeError):
+    """调用 Hub 登出接口失败（网络不可达 / 非 2xx / 响应非法）。"""
+
+
+@dataclass(frozen=True)
+class HubSignoutResult:
+    """Hub 登出结果：需要回传给浏览器的删 Cookie 头，以及 IdP 侧登出地址（如有）。"""
+
+    set_cookies: tuple[str, ...] = ()
+    provider_logout_url: str | None = None
+
+
+def hub_session_cookie_header(cookie_header: str | None) -> str:
+    """从请求 Cookie 头中筛出 Hub 会话 Cookie，供服务端调用 Hub 登出接口时携带。"""
+    if not cookie_header:
+        return ""
+    kept: list[str] = []
+    for part in cookie_header.split(";"):
+        item = part.strip()
+        if not item or "=" not in item:
+            continue
+        name = item.split("=", 1)[0].strip()
+        if name.startswith(HUB_SESSION_COOKIE_PREFIXES):
+            kept.append(item)
+    return "; ".join(kept)
+
+
+def keep_hub_set_cookies(set_cookies: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """只回传 Hub 会话相关 Cookie 的 Set-Cookie（清 Cookie），屏蔽其他 Cookie。"""
+    kept: list[str] = []
+    for raw in set_cookies:
+        if not isinstance(raw, str):
+            continue
+        pair = raw.split(";", 1)[0].strip()
+        name = pair.split("=", 1)[0].strip()
+        if name.startswith(HUB_SESSION_COOKIE_PREFIXES):
+            kept.append(raw)
+    return tuple(kept)
+
+
+def request_hub_signout(
+    hub_base_url: str,
+    cookie_header: str,
+    *,
+    timeout_sec: float = 5.0,
+) -> HubSignoutResult:
+    """服务端调用 Hub 的 `POST /api/auth/sign-out` 结束 Hub 会话。
+
+    - 以用户浏览器带来的 Hub 会话 Cookie 鉴权；`callbackURL` 固定 `/login`（须为 IdP 已登记的
+      登出回跳地址），`disableRedirect=true` 让 Hub 以 JSON 返回 IdP 登出地址由前端整页跳转；
+    - 返回的 Set-Cookie（清除 `.adep.top` 域会话 Cookie）原样回传给浏览器；
+    - 网络失败 / 非 2xx / 响应非 JSON 抛 `HubSignoutError`，由调用方映射为 502。
+    """
+    base = hub_base_url.strip().rstrip("/")
+    if not base:
+        raise HubSignoutError("未配置 Hub 地址")
+    if not cookie_header:
+        return HubSignoutResult()
+    payload = json.dumps({"callbackURL": "/login", "disableRedirect": True}).encode("utf-8")
+    request = urllib.request.Request(
+        f"{base}/api/auth/sign-out",
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": base,
+            "Cookie": cookie_header,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_sec) as response:  # noqa: S310
+            status = int(getattr(response, "status", 200))
+            raw_body = response.read(65536)
+            set_cookies = response.headers.get_all("Set-Cookie") or []
+    except urllib.error.HTTPError as cause:
+        raise HubSignoutError(f"Hub 登出接口返回 HTTP {cause.code}") from cause
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as cause:
+        raise HubSignoutError(f"Hub 登出接口不可达：{cause}") from cause
+    if status < 200 or status >= 300:
+        raise HubSignoutError(f"Hub 登出接口返回 HTTP {status}")
+    body: object = None
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        raise HubSignoutError("Hub 登出接口响应非法")
+    provider_url = body.get("url")
+    if not (isinstance(provider_url, str) and provider_url.startswith(("http://", "https://"))):
+        provider_url = None
+    return HubSignoutResult(
+        set_cookies=keep_hub_set_cookies(set_cookies),
+        provider_logout_url=provider_url,
+    )

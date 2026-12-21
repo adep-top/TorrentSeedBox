@@ -149,9 +149,14 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/me` | 返回网关注入的用户身份（`X-Adep-User-Id` / `X-Adep-Email`）与权限标记；不再有 `/api/auth/login`、`/api/auth/logout`。返回 `{authenticated,user_id,email,service,permissions}`，其中 `permissions = {can_write: bool, role: "admin"|"readonly"}` |
+| GET | `/api/me` | standalone：返回 `{authenticated, auth_mode:"standalone"}` 或登录后的 `{authenticated, auth_mode, name, email, user_id, service, permissions}`；gateway：返回网关注入的用户身份与 `hub_url`（Hub 登录基址，可用于「前往 Hub 登录」），即 `{authenticated, auth_mode:"gateway", user_id, email, service, hub_url, permissions}`，其中 `permissions = {can_write: bool, role: "admin"|"readonly"}` |
+| POST | `/api/auth/login` | 仅 standalone：管理员密码登录（PBKDF2 校验），下发 `tsb_session` Cookie；gateway 不存在密码登录 |
+| POST | `/api/auth/logout` | 退出登录 / 切换账号（两种模式均可用）：standalone 清除 `tsb_session` Cookie 返回 `{authenticated:false}`；gateway 结束 Hub 会话并返回 `{authenticated:false, auth_mode:"gateway", hub_url, login_url, redirect_url}` |
 
-- 浏览器登录/登出由 Hub 负责；Service 不设置独立会话 Cookie，不做密码校验。
+- **standalone**：前端退出后回到本站 `/login`（切换账号时带 `?switch=1&redirect=<当前页>`，登录后回跳）；`/login` 即密码登录页。
+- **gateway**：前端账号菜单提供「账号信息 / 切换账号 / 退出登录」。退出时 `POST /api/auth/logout` 可带 JSON `{redirect:"/站内路径"}`（默认 `/games`，拒绝跨站/协议相对路径），Service 以浏览器带来的 Hub 会话 Cookie（仅筛 `__Secure-adep-auth.*` / `adep-auth.*` / `__Secure-better-auth.*` / `better-auth.*`）服务端调用 Hub `POST <hub>/api/auth/sign-out`（`{callbackURL:"/login", disableRedirect:true}`，`Origin: <hub>`），回传 Hub 的清除 Cookie 响应头，并把 `redirect_url` 定为 Hub 返回的 IdP 登出地址（如有，如 OIDC `end_session`）否则为 `<hub>/login?callbackURL=<TSB_PUBLIC_BASE_URL+redirect>`；前端整页跳转完成登出/切换账号。只读账号亦可自助退出（`POST /api/auth/logout` 不受只读写拦截）。
+- **Hub 基址**：`TSB_AUTH_HUB_URL`（或 `[auth].hub_url`）显式配置优先；未配置时按 adep 网关约定由 `TSB_PUBLIC_BASE_URL` 的 `box.<域名>` 推导为 `https://<域名>`。未配置且无法推导时 gateway 退出返回 503 `TSB_AUTH_HUB_NOT_CONFIGURED`；Hub 不可达/非 2xx 返回 502 `TSB_AUTH_HUB_UNAVAILABLE`。
+- gateway 模式下 `/login` 页面不再展示密码表单，只提示「前往 Hub 登录」并跳转 Hub 登录页。
 
 ### 目录
 

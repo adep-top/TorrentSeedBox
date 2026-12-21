@@ -37,6 +37,7 @@ def test_api_me_requires_valid_gateway_signature(client: TestClient) -> None:
         "user_id": "user-1",
         "email": "adep@foxmail.com",
         "service": "proj/torrentseedbox",
+        "hub_url": "https://adep.top",
         "permissions": {"can_write": True, "role": "admin"},
     }
 

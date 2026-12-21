@@ -29,7 +29,7 @@ docker build \
 | `volumes` | `torrentseedbox-data -> /var/lib/torrentseedbox` | 持久化数据根（SQLite、下载与做种数据、fastresume、导出目录） |
 | `resources` | `cpu: 1`, `memoryMb: 1024` | 同步目录后常驻内存约 40–130 MiB，按目录规模调整 |
 | `healthcheck` | `httpGet: /healthz`, `intervalSec: 5` | 存活检查，无需鉴权 |
-| `env` | `TSB_AUTH_MODE=gateway`、`TSB_PUBLIC_BASE_URL=https://<你的盒子域名>`；可选 `TSB_ADMIN_EMAILS=<逗号分隔管理员邮箱>` | 外部地址用于分享链接与目录发布；白名单外的已登录账号只读（默认仅 `adep@foxmail.com` 可写） |
+| `env` | `TSB_AUTH_MODE=gateway`、`TSB_PUBLIC_BASE_URL=https://<你的盒子域名>`；可选 `TSB_ADMIN_EMAILS=<逗号分隔管理员邮箱>`、`TSB_AUTH_HUB_URL=https://<Hub 域名>` | 外部地址用于分享链接与目录发布；白名单外的已登录账号只读（默认仅 `adep@foxmail.com` 可写）；Hub 地址用于「退出登录 / 切换账号」调用 Hub 登出接口，未配置时按 `box.<域名>` 自动推导为 `https://<域名>` |
 | `secretRefs` | `["ADEP_GATEWAY_SECRET"]` | 由 adep Agent 注入网关共享密钥；**不要把密钥写进 `env`** |
 | `placement` | 如 `labels: ["arch=amd64"]` | 按节点架构调度 |
 
@@ -48,13 +48,14 @@ docker build \
 - 保留 `Range`、`ETag`、`If-None-Match` 头；不要缓存 `/api/*`；不要在代理层对目录 JSON 强制 gzip（大响应建议直接走 IPv6 直连或独立带宽入口）。
 - 反向代理需透传 `X-Forwarded-Proto`，以便独立模式（如使用）正确设置 `Secure` Cookie。
 
-在 adep 模式下 **不需要** 配置 `TSB_ADMIN_PASSWORD`：`/api/auth/login` 与 `/api/auth/logout` 不提供密码登录。若同时检测到 `ADEP_GATEWAY_SECRET`，`TSB_AUTH_MODE=auto`（默认）会自动走 `gateway` 模式；建议仍显式写明 `TSB_AUTH_MODE=gateway` 避免误配置。
+在 adep 模式下 **不需要** 配置 `TSB_ADMIN_PASSWORD`：`/api/auth/login` 不提供密码登录；`/api/auth/logout` 仅用于退出/切换账号，由 Service 服务端调用 Hub `POST /api/auth/sign-out` 结束 Hub 会话后整页跳回 Hub 登录页（`redirect_url` 为 IdP 登出地址或 Hub `/login?callbackURL=...`）。Hub 基址默认由 `TSB_PUBLIC_BASE_URL` 的 `box.<域名>` 推导为 `https://<域名>`，特殊域名可用 `TSB_AUTH_HUB_URL` 覆盖。若同时检测到 `ADEP_GATEWAY_SECRET`，`TSB_AUTH_MODE=auto`（默认）会自动走 `gateway` 模式；建议仍显式写明 `TSB_AUTH_MODE=gateway` 避免误配置。
 
 ## 5. 与独立部署的差异
 
 | 项目 | 独立部署（standalone） | adep 平台（gateway） |
 | --- | --- | --- |
 | 登录方式 | 管理员密码 + `tsb_session` Cookie（`POST /api/auth/login`） | Hub 登录，网关注入 `X-Adep-*` 签名头 |
+| 退出登录 / 切换账号 | 清 `tsb_session` Cookie 后回 `/login`（`/api/auth/logout`） | Service 服务端调用 Hub `POST <hub>/api/auth/sign-out` 结束 Hub 会话，回传清除 Cookie 并整页跳 Hub 登录页（IdP 账号先走 IdP 登出）；只读账号同样可退出 |
 | 管理端鉴权 | 内置 | 网关 + Service 校验共享密钥 |
 | WebSocket 鉴权 | 会话 Cookie | 网关签名（透传 `X-Adep-*` 头） |
 | 分享访问密码 Cookie 签名密钥 | 会话密钥（`config/session_secret` 或 `TSB_SESSION_SECRET`） | 网关共享密钥（保持旧数据兼容） |

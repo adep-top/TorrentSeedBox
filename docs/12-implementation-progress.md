@@ -507,3 +507,13 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - **背景**：A6 白名单只读隔离的中间件兜底（写方法 + 有身份 + 非 admin → 403 `TSB_FORBIDDEN_READONLY`）此前单测只覆盖 tasks/settings/collections 三类；复核其余写接口类别（shares 撤销、sources 增改删、library 游戏增改删、publish 设置/令牌轮换、alerts 检查、任务暂停/建分享）在中间件统一兜底下应同样 403。
 - **测试**：`test_admin_access.py` 新增 `test_readonly_identity_blocked_on_all_write_endpoints`，参数化覆盖 12 个代表性写端点，只读身份一律 403 且错误码为 `TSB_FORBIDDEN_READONLY`。全量 **148 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+
+### 账号菜单：用户信息 / 退出登录 / 切换账号（2026-12-21）
+
+- **问题**：gateway 模式下前端顶栏只显示只读用户名文本，退出按钮仅 `standalone` 渲染，`/api/auth/logout` 在 gateway 直接 404 → 登录成功后无法退出登录或切换账号；`/login` 在 gateway 仍展示独立部署密码表单。
+- **后端**：`config.py` 新增 `auth_hub_url`（`TSB_AUTH_HUB_URL` / `[auth].hub_url` 覆盖；默认由 `TSB_PUBLIC_BASE_URL` 的 `box.<域>` 推导 `https://<域>`）；`auth.py` 新增 `hub_session_cookie_header` / `keep_hub_set_cookies` / `request_hub_signout`（仅筛 `__*adep-auth.*`/`better-auth.*` Cookie，服务端 `POST <hub>/api/auth/sign-out` `{callbackURL:"/login",disableRedirect:true}`，回传清除 Cookie，识别 IdP 登出 `url`）；`main.py` gateway 的 `POST /api/auth/logout` 支持 `{redirect}`（站内路径白名单校验、默认 `/games`），返回 `{authenticated:false, auth_mode, hub_url, login_url, redirect_url}`，Hub 不可达 502 `TSB_AUTH_HUB_UNAVAILABLE`、未配置 503 `TSB_AUTH_HUB_NOT_CONFIGURED`；只读账号写拦截放行自助 logout；`/api/me` gateway 增 `hub_url`。
+- **前端**：`App.vue` 顶栏用户胶囊改为账号菜单（头像、显示名、只读徽标；弹层含角色/登录方式标签与「账号信息 / 切换账号 / 退出登录」+ 账号信息弹窗列出邮箱、账号 ID、角色权限、登录方式、鉴权服务、Hub 登录中心）；移动端抽屉底部加账号信息与同样两个按钮；两种模式都提供退出与切换（gateway 整页跳 Hub/IdP 登录页，standalone 回 `/login?switch=1&redirect=…`）；`auth.js` 增 `authHubUrl` / `hubLoginUrl` 与 gateway logout；`LoginView` gateway 模式提示走 Hub 登录、standalone 切换账号显示「切换账号」标题。
+- **测试**：新增 `tests/test_gateway_logout.py`（Hub 登出代理与登录 URL、IdP 登出地址、非法 redirect 回落、无 Cookie 不调 Hub、Hub 失败 502、未配置 Hub 503、未登录 401、只读账号可退出且其他写仍 403、Cookie 筛选、请求构造与错误映射、Hub 地址推导/覆盖/校验）；`test_api.py` 同步 `hub_url`。全量 **165 passed**，`ruff check app` All checks passed，前端 `bun run build` 成功。
+- **浏览器端到端验证（本机）**：standalone（uvicorn + Playwright）：登录 → 用户胶囊/弹层/账号信息弹窗 → 切换账号跳到 `/login?redirect=/tasks&switch=1` 并回跳 → 退出回到 `/games` 且顶栏恢复「登录」，无 console/pageerror。gateway（本地模拟 Hub 登录/登出 + 网关签名代理 + TSB gateway 实例）：只读账号 viewer@example.com 显示「只读」胶囊 → 在 `/settings` 切换账号 → Hub 登出请求携带原始会话 Cookie/Origin、浏览器 Cookie 被清 → 以管理员重新登录回跳 `/settings` → 账号信息弹窗字段齐全 → `/login` 显示 Hub 登录引导 → 退出登录回到 Hub `/login?callbackURL=.../games`，再访问 `/tasks` 重新被网关要求登录。
+- **部署/生产验证**：待部署（线上当前 `r40`）；上线后需用真实 Hub 账号在 `box.adep.top` 抽查退出登录与切换账号闭环。
+

@@ -15,6 +15,16 @@ export const canWrite = computed(() => {
   return Boolean(permissions && permissions.can_write)
 })
 
+// 网关模式下的 Hub 登录基址（由 /api/me 返回，后端按 box.<域> 推导或 TSB_AUTH_HUB_URL 覆盖）。
+export const authHubUrl = computed(() => (auth.me && auth.me.hub_url) || '')
+
+export function hubLoginUrl(nextPath = '/tasks') {
+  const base = authHubUrl.value
+  if (!base) return ''
+  const path = typeof nextPath === 'string' && nextPath.startsWith('/') ? nextPath : '/tasks'
+  return `${base}/login?callbackURL=${encodeURIComponent(window.location.origin + path)}`
+}
+
 let pending = null
 
 export function loadMe(force = false) {
@@ -50,19 +60,38 @@ export async function login(password) {
   return auth
 }
 
-export async function logout() {
+// 退出登录 / 切换账号：
+// - standalone：清除本站会话 Cookie，返回空 redirectUrl，由页面内跳转到 /login；
+// - gateway：由后端调用 Hub 登出结束 Hub 会话，返回 Hub 登录页（或 IdP 登出页）地址，整页跳转。
+export async function logout(options = {}) {
+  const next =
+    typeof options.next === 'string' && options.next.startsWith('/') ? options.next : '/games'
+  if (auth.mode === 'gateway') {
+    const result = await apiPost('/api/auth/logout', { redirect: next })
+    markGuest()
+    const redirectUrl =
+      (result && (result.redirect_url || result.login_url)) || hubLoginUrl(next) || ''
+    return { redirectUrl }
+  }
   try {
     await apiPost('/api/auth/logout', {})
   } finally {
     markGuest()
   }
+  return { redirectUrl: '' }
 }
 
-export function goLogin() {
+export function goLogin(next = '/tasks') {
+  const path = typeof next === 'string' && next.startsWith('/') ? next : '/tasks'
   if (auth.mode === 'standalone') {
-    window.location.href = '/login'
+    window.location.href = `/login?redirect=${encodeURIComponent(path)}`
     return
   }
-  // adep 网关模式：/tasks 不是网关公开路由，访问会 302 到 Hub 登录页，登录后回跳管理页
-  window.location.href = '/tasks'
+  const target = hubLoginUrl(path)
+  if (target) {
+    window.location.href = target
+    return
+  }
+  // adep 网关模式：受保护页面不是网关公开路由，访问会 302 到 Hub 登录页并按该地址回跳
+  window.location.href = path
 }

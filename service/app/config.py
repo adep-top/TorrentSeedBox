@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .passwords import hash_password, is_password_hash
 
@@ -81,10 +82,30 @@ class Settings:
     session_secret: str = ""
     session_ttl_sec: int = DEFAULT_SESSION_TTL_HOURS * 3600
     admin_emails: frozenset[str] = frozenset({DEFAULT_ADMIN_EMAIL})
+    auth_hub_url: str = ""
 
     def is_admin_email(self, email: str | None) -> bool:
         """网关模式下，邮箱是否在管理员白名单内（大小写不敏感、去空白）。"""
         return _normalize_email(email) in self.admin_emails
+
+    @property
+    def auth_hub_base_url(self) -> str:
+        """Hub 统一登录基址（gateway 模式退出登录/切换账号时调用 Hub 登出接口）。
+
+        优先使用显式配置（`TSB_AUTH_HUB_URL` / `config.toml [auth].hub_url`）；
+        未配置时按 adep 网关约定由 `box.<域名>` 形式的公网地址推导同源 `<域名>`。
+        无法推导返回空串。
+        """
+        if self.auth_hub_url:
+            return self.auth_hub_url.rstrip("/")
+        parsed = urlparse(self.public_base_url)
+        host = parsed.hostname or ""
+        if host.startswith("box.") and len(host) > 4:
+            netloc = host[4:]
+            if parsed.port:
+                netloc = f"{netloc}:{parsed.port}"
+            return f"{parsed.scheme}://{netloc}"
+        return ""
 
     @property
     def app_secret(self) -> str:
@@ -170,6 +191,19 @@ def _parse_public_base_url(raw: Any, source: str) -> str:
     value = raw.strip().rstrip("/")
     if value == "" or not (value.startswith("http://") or value.startswith("https://")):
         raise ConfigError(f"public_base_url 非法（{source}）：{raw!r}（须为 http(s):// 开头）")
+    return value
+
+
+def _parse_hub_url(raw: Any, source: str) -> str:
+    """解析 Hub 统一登录基址；空串表示未配置（运行时按 box.<域> 推导）。"""
+    if not isinstance(raw, str):
+        raise ConfigError(f"hub_url 非法（{source}）：须为字符串")
+    value = raw.strip().rstrip("/")
+    if value == "":
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ConfigError(f"hub_url 非法（{source}）：{raw!r}（须为 http(s):// 开头）")
     return value
 
 
@@ -365,6 +399,11 @@ def load_settings(
     )
     admin_emails = _parse_admin_emails(admin_raw, admin_source)
 
+    hub_raw, hub_source = _env_or_toml(
+        source_env, "TSB_AUTH_HUB_URL", auth_section, "hub_url", ""
+    )
+    auth_hub_url = _parse_hub_url(hub_raw, hub_source)
+
     return Settings(
         data_root=resolved_root,
         gateway_secret=gateway_secret,
@@ -377,4 +416,5 @@ def load_settings(
         session_secret=session_secret,
         session_ttl_sec=session_ttl_sec,
         admin_emails=admin_emails,
+        auth_hub_url=auth_hub_url,
     )
