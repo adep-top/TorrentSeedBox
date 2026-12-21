@@ -100,13 +100,16 @@ GitHub Actions 暂不可复现该构建链。
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；危险动作默认关闭且二次确认 + 审计；Webhook/飞书 URL 或 token 严禁写进日志、仓库、文档或明文数据库（走环境变量/配置文件引用 + 界面掩码回显），测试用本机 mock Webhook 冒烟。
 - **状态**：in_progress（2026-12-22）。本地：`pytest` 206 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；本机回环 mock Webhook 冒烟 sent/deduped/测试发送均通过、事件落库零泄露。真机阻塞：Switch 息屏休眠离线，自动关机/重试/超时清理与事件外发未真机跑通，待设备上线后回填。
 
-### D5 在线稳定性与安全（P2，open）
+### D5 在线稳定性与安全（P2，in_progress）
 
-- [ ] **TLS 证书校验**：sysmodule 启用 HTTPS 证书校验（内置 CA bundle 或证书固定），构建部署真机验证正常请求通过、错误证书被拒；更新协议/版本与产物哈希。
-- [ ] **任务轮询退避**：空闲时降低 `/me/tasks` 轮询频率，有任务/唤醒/心跳响应指令时立即恢复；记录平台侧请求量或设备日志证据，避免多设备后请求风暴。
-- [ ] **保活 R&D**：验证系统级睡眠设置或伴生组件保活是否真实有效；有效则做成可选「远程保持唤醒」开关（默认关，提示耗电/风险），无效则如实记录证据（参考 `spsm` cmd 2 已证伪结论），不保留假实现。
-- [ ] **安全加固**：危险操作（删除/卸载/关机/格式化/覆盖）统一二次确认 + 审计日志；传输票据过期/重放防护；提交前凭据扫描。
-- [ ] **验证**：单测/真机证据回填 `docs/12`/`docs/13`/`docs/15` 与本看板。
+- [x] **TLS 证书校验**：sysmodule v38 启用可配置 HTTPS 证书校验——`remote.conf` `tls_verify=on|off|auto`（默认 `auto`：SD 上存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`，七处出站 curl 统一走 `applyTlsOpts`。代码 + 容器构建通过，`device-agent/dist`/`manifest.json`/`SHA256SUMS.txt` 已同步；**真机「正常请求通过 / 错误证书被拒」阻塞**：设备离线 8099 不可达，待上线后回填。
+- [x] **任务轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `wake:true`/`command` 时立即回基值；平台侧 `/me/tasks`、`/me/transfers` 为只读 GET，无副作用。真机请求量/设备日志证据待设备上线回填。
+- [x] **保活 R&D**：容器 libnx 头文件核实候选接口（`appletRequestToAcquireSleepLock`/`appletReleaseSleepLock`、`appletSetAutoSleepDisabled`、`appletReportUserIsActive`、`appletOverrideAutoSleepTimeAndDimmingTime`、`appletSetIdleTimeDetectionExtension`、`appletSuppressDisablingSleepTemporarily`）均挂在 applet IPC 会话上；sysmodule 上下文 `AppletType_None`、无 applet 会话，既有探针证据 `0x1159`/`0x66cce`；未保留假实现/假开关。R&D 证据见 `docs/15` §13.15、`docs/13`；真机探针复测待设备上线。
+- [x] **安全加固**：危险操作二次确认补齐——`fs_move`（覆盖/移动）纳入确认门禁；`dispatch` 命中受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）缺确认返回 400；传输票据哈希入库、24 h 过期、终态状态机、偏移连续性、路径穿越校验复核通过；提交前凭据/内网信息扫描干净（不回显真实值）。
+- [ ] **验证**：本地 `pytest` 207 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；真机 TLS/退避/保活探针证据待设备上线后回填。
+
+- **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；保活必须有真实证据，无效就如实记录，不保留假实现/假开关；TLS 证书校验需真机验证正常请求通过且错误证书被拒（离线则如实标阻塞）。
+- **状态**：in_progress（2026-12-22）。本地门禁全绿；设备离线（`10.0.99.229` 8099 超时、ICMP 丢包），sysmodule v38 未部署，TLS 双向验证、退避实跑请求量、保活 applet 接口真机 rc 均待上线回填。
 
 ## 推进顺序建议
 

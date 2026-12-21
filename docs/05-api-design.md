@@ -242,7 +242,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/me/tasks/{id}/report` | 设备 | 回写 `{state, result_code?, result_msg?, detail?}`；`state ∈ dispatched/downloading/installing/done/failed`，终态记 `reported_at`；任务归属校验，跨设备回写 404 |
 | GET | `/api/devices` | admin/只读 | 已注册设备列表（hostname/firmware/capabilities/status/心跳） |
 | GET | `/api/devices/{device_id}/tasks` | admin/只读 | 设备任务历史（倒序） |
-| POST | `/api/devices/{device_id}/dispatch` | admin | 分发 `{action:"install"|"note", title_id?, title?, nsp_url?}`；`install` 须 http/https 直链；未注册设备 404 `TSB_DEVICE_NOT_FOUND` |
+| POST | `/api/devices/{device_id}/dispatch` | admin | 分发 `{action, title_id?, title?, nsp_url?, params?, confirmed?}`；`install` 须 http/https 直链；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 须 `confirmed=true`；命中受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）缺确认 400 `TSB_CONFIRM_REQUIRED`；未注册设备 404 `TSB_DEVICE_NOT_FOUND` |
 
 任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
 
@@ -280,6 +280,13 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/devices/me/transfers/{id}/file` | 设备 | 平台→设备暂存文件流式下发（`Range` 206/416），设备侧续传到临时文件并校验后原子替换 |
 
 **网关白名单说明**：设备自鉴权路径（`/api/devices/me/transfers...`）与现有 `/me/tasks`、`/me/heartbeat` 同口径，由 Service 内独立设备 token 校验，不套用用户会话/网关签名；adep 网关只需把这些 `/api/devices/me/...` 路径随现有设备出站路径一并转发（本轮未改动 adep 仓库）。管理端点 `/api/devices/{id}/transfers...` 沿用现有已鉴权 `/api/devices/*` 路由，网关无需新增匿名放行；公开读不开放传输文件下载。
+
+### 设备端稳定性与安全（D5，2026-12-22；设计见 `docs/15` §13）
+
+> 设备 sysmodule v38 的出站 HTTPS 证书校验与空闲轮询退避在设备侧实现，平台接口契约不变：
+> - **TLS 校验**：`remote.conf` `tls_verify=on|off|auto`（默认 `auto`，SD 存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时平台域名证书须链到 bundle 内根 CA，否则握手失败。设备 RTC 时间明显偏差会导致证书有效期校验失败。
+> - **空闲退避**：任务线程基值 4 s / 上限 60 s、传输线程基值 5 s / 上限 60 s，空闲指数翻倍；心跳响应带 `wake:true` 或 `command` 时立即回基值。平台侧 `/me/tasks`、`/me/transfers` 为只读 GET，无副作用。
+> - **保活 R&D**：sysmodule 上下文无可用的系统级睡眠/唤醒接口（证据见 `docs/15` §13.15），本轮不提供「远程保持唤醒」开关。
 
 ### 设备活动事件与通知自动化（D4，2026-12-22；实现见 `docs/17` §D4）
 
@@ -403,7 +410,7 @@ WebSocket 消息示例：
 
 ## 设备远程控制与磁力推送（B7，2026-12-22）
 
-- `POST /api/devices/{device_id}/dispatch`：`{action, title_id?, title?, nsp_url?, params?, confirmed?}`，`action` 白名单见 `012_device_remote_actions.sql` / `014_device_app_exit.sql`；`reboot/shutdown/app_uninstall/app_exit/fs_delete` 须 `confirmed=true`。
+- `POST /api/devices/{device_id}/dispatch`：`{action, title_id?, title?, nsp_url?, params?, confirmed?}`，`action` 白名单见 `012_device_remote_actions.sql` / `014_device_app_exit.sql`；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 须 `confirmed=true`；受保护路径缺确认 400 `TSB_CONFIRM_REQUIRED`。
 - `GET /api/devices/{device_id}/apps`（admin/只读）：取最近一次 `app_list` 回传并按目录库 `games.title_id`（大小写不敏感）关联，返回 `{device_id, updated_at, items:[{title_id, version, storage, type, type_label, matched, name, cover, catalog_version, size_bytes}]}`；未命中 `matched=false`、`name/cover` 为空、`size_bytes=null`，保留 TitleID 不伪造信息；设备不存在 404 `TSB_DEVICE_NOT_FOUND`。
 - `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
 - `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`。

@@ -70,6 +70,19 @@ static int g_rep_pending_ok = 0;
 /* v37：平台文件传输（upload=设备→平台，download=平台→设备） */
 static volatile u32 g_tr_ok = 0, g_tr_err = 0;
 static volatile int g_tr_busy = 0;
+/* v38：TLS 证书校验 + 空闲轮询退避 */
+#define TASK_POLL_BASE 4u
+#define TASK_POLL_CAP 60u
+#define TR_POLL_BASE 5u
+#define TR_POLL_CAP 60u
+static char g_ca_bundle_path[160] = "/switch/agent/ca-bundle.crt";
+static int  g_tls_mode = -1;          /* -1 auto, 0 off, 1 on（remote.conf tls_verify） */
+static bool g_tls_verify_on = false;
+static volatile u32 g_task_interval_s = TASK_POLL_BASE;
+static volatile u32 g_tr_interval_s = TR_POLL_BASE;
+static volatile bool g_wake_pending = false;
+
+static void applyTlsOpts(CURL* curl);
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
 static int  g_job_head = 0, g_job_tail = 0, g_job_n = 0;
@@ -559,10 +572,9 @@ static bool curlDownload(const char* url, const char* path, s64 off, char* msg, 
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -773,12 +785,13 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v37 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s\n",
+            "PONG v38 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
             (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
-            (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last);
+            (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last,
+            (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, g_tls_verify_on ? "on" : "off");
         tseed_send(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -1048,6 +1061,35 @@ static void trimValue(char* s) {
     if (p != s) memmove(s, p, strlen(p) + 1);
 }
 
+static bool sdFileExists(const char* path) {
+    FsFileSystem sd; FsFile f;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;
+    if (R_FAILED(fsFsOpenFile(&sd, path, FsOpenMode_Read, &f))) { fsFsClose(&sd); return false; }
+    fsFileClose(&f); fsFsClose(&sd); return true;
+}
+
+/* 统一设置 curl TLS 选项：校验开启时带 CA bundle（CURLOPT_CAINFO）；未开启沿用旧的
+ * 不校验（内网调试/缺 bundle 兜底，见 remote.conf `tls_verify` 说明）。 */
+static void applyTlsOpts(CURL* curl) {
+    if (g_tls_verify_on) {
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        if (g_ca_bundle_path[0]) curl_easy_setopt(curl, CURLOPT_CAINFO, g_ca_bundle_path);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
+}
+
+/* 心跳/唤醒指令：平台在心跳响应里带 `wake:true` 或 `command` 时，立即把空闲退避周期重置回基值。 */
+static void pollWakeCheck(void) {
+    if (g_wake_pending) {
+        g_task_interval_s = TASK_POLL_BASE;
+        g_tr_interval_s = TR_POLL_BASE;
+        g_wake_pending = false;
+    }
+}
+
 static bool loadRemoteConf(void) {
     FsFileSystem sd; FsFile f;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;
@@ -1073,10 +1115,18 @@ static bool loadRemoteConf(void) {
                 else if (!strcmp(k, "token")) { snprintf(g_device_token, sizeof(g_device_token), "%s", v); }
                 else if (!strcmp(k, "device_id")) { snprintf(g_device_id, sizeof(g_device_id), "%s", v); }
                 else if (!strcmp(k, "poll_interval_s")) { int iv = atoi(v); if (iv < 5) iv = 5; if (iv > 300) iv = 300; g_poll_interval = iv; }
+                else if (!strcmp(k, "tls_verify")) {
+                    if (!strcmp(v, "on")) g_tls_mode = 1;
+                    else if (!strcmp(v, "off")) g_tls_mode = 0;
+                    else g_tls_mode = -1;
+                }
+                else if (!strcmp(k, "ca_bundle_path")) { snprintf(g_ca_bundle_path, sizeof(g_ca_bundle_path), "%s", v); }
             }
         }
         line = nl ? nl + 1 : NULL;
     }
+    /* TLS 校验：on 强制开启；auto 仅在 SD 上存在 CA bundle 时开启（缺 bundle 兜底不校验）。 */
+    g_tls_verify_on = (g_tls_mode == 1) || (g_tls_mode < 0 && sdFileExists(g_ca_bundle_path));
     /* 去掉 platform_url 末尾斜杠 */
     size_t ul = strlen(g_platform_url);
     while (ul > 0 && g_platform_url[ul-1] == '/') g_platform_url[--ul] = 0;
@@ -1140,18 +1190,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v37\",%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v38\",%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v37\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v38\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v37\",%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v38\",%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
     }
     char url[256];
@@ -1172,15 +1222,18 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
     bool ok = (rc == CURLE_OK && code == 200);
-    if (ok) { g_hb_ok++; }
+    if (ok) {
+        /* 平台在心跳响应里带唤醒/指令时重置空闲退避周期 */
+        if (strstr(resp.body, "\"wake\":true") || strstr(resp.body, "\"command\"")) g_wake_pending = true;
+        g_hb_ok++;
+    }
     else {
         g_hb_err++;
         logf_("remote: hb fail rc=%d http=%ld resp=%.80s", (int)rc, code, resp.body); flushQ();
@@ -1199,8 +1252,9 @@ static void pollThread(void* arg) {
         flushQ();
         return;
     }
-    logf_("remote: conf ok device_id=%s url=%s token_len=%u interval=%d",
-          g_device_id, g_platform_url, (unsigned)strlen(g_device_token), g_poll_interval);
+    logf_("remote: conf ok device_id=%s url=%s token_len=%u interval=%d tls=%s ca=%s",
+          g_device_id, g_platform_url, (unsigned)strlen(g_device_token), g_poll_interval,
+          g_tls_verify_on ? "on" : "off", g_ca_bundle_path);
     flushQ();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { logf_("remote: curl_global_init failed"); flushQ(); return; }
     CURL* curl = curl_easy_init();
@@ -1387,10 +1441,9 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1419,10 +1472,9 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1453,11 +1505,14 @@ static void taskThread(void* arg) {
     }
     CURL* curl = curl_easy_init();
     if (!curl) { logf_("task: curl init failed"); flushQ(); return; }
-    logf_("task: thread start poll=%ds", 4);
+    logf_("task: thread start poll=%ds", TASK_POLL_BASE);
     flushQ();
     while (true) {
+        pollWakeCheck();
+        bool activity = false;
         /* 1) 先重试上次未成功的回写，避免重复执行设备动作 */
         if (g_rep_pending_id > 0) {
+            activity = true;
             if (taskReport(curl, g_rep_pending_id, g_rep_pending_ok != 0, g_task_resp)) {
                 g_rep_pending_id = 0;
                 if (g_task_resp[0] && (strstr(g_task_resp, "REBOOTING") || strstr(g_task_resp, "SHUTTING DOWN"))) {
@@ -1465,11 +1520,13 @@ static void taskThread(void* arg) {
                     svcSleepThread(10ULL * 1000000000ULL);
                 }
             } else {
-                svcSleepThread(4ULL * 1000000000ULL);
+                g_task_interval_s = TASK_POLL_BASE;
+                svcSleepThread(3ULL * 1000000000ULL);
                 continue;
             }
         }
         char* body = NULL;
+        bool had_task = false;
         if (taskFetch(curl, &body)) {
             const char* p = body;
             /* 服务端对象字段顺序：id ... params(object) ... command ...；不能从 command
@@ -1486,6 +1543,7 @@ static void taskThread(void* arg) {
                 cmd[0] = 0;
                 jsonParseString(ck + 9, cmd, sizeof(cmd));
                 if (!cmd[0]) continue;
+                had_task = true;
                 /* 与待重试回写相比避免刚执行过又拿到旧列表（理论上回写成功后不会再返回） */
                 g_task_busy = 1;
                 snprintf(g_task_last, sizeof(g_task_last), "%s", cmd);
@@ -1508,8 +1566,17 @@ static void taskThread(void* arg) {
                 }
             }
             free(body);
+        } else {
+            /* 网络/平台失败：回到基值快速重试，不在故障期叠加空闲退避 */
+            g_task_interval_s = TASK_POLL_BASE;
+            svcSleepThread(3ULL * 1000000000ULL);
+            continue;
         }
-        svcSleepThread(4ULL * 1000000000ULL);
+        /* 空闲指数退避：无任务/无回写时周期翻倍到上限；有活动立即回基值。 */
+        if (activity || had_task) g_task_interval_s = TASK_POLL_BASE;
+        else if (g_task_interval_s < TASK_POLL_CAP)
+            g_task_interval_s = (g_task_interval_s * 2 > TASK_POLL_CAP) ? TASK_POLL_CAP : g_task_interval_s * 2;
+        svcSleepThread((u64)g_task_interval_s * 1000000000ULL);
     }
 }
 
@@ -1705,10 +1772,9 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1767,10 +1833,9 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1797,10 +1862,9 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v37");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v38");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1821,7 +1885,9 @@ static void transferThread(void* arg) {
     if (!curl) { logf_("tr: curl init failed"); flushQ(); return; }
     logf_("tr: thread start"); flushQ();
     while (true) {
+        pollWakeCheck();
         char* body = NULL;
+        bool had_task = false;
         if (trFetch(curl, &body)) {
             const char* p = body;
             while ((p = strstr(p, "\"id\"")) != NULL) {
@@ -1829,6 +1895,7 @@ static void transferThread(void* arg) {
                 TrTask t;
                 if (trParseOne(p, next ? next : body + strlen(body), &t)) {
                     g_tr_busy = 1;
+                    had_task = true;
                     char msg[256]; msg[0] = 0;
                     bool ok = false;
                     char sha[65] = ""; s64 size = 0;
@@ -1846,8 +1913,15 @@ static void transferThread(void* arg) {
                 p = next ? next : body + strlen(body);
             }
             free(body);
+        } else {
+            g_tr_interval_s = TR_POLL_BASE;
+            svcSleepThread(3ULL * 1000000000ULL);
+            continue;
         }
-        svcSleepThread(5ULL * 1000000000ULL);
+        if (had_task) g_tr_interval_s = TR_POLL_BASE;
+        else if (g_tr_interval_s < TR_POLL_CAP)
+            g_tr_interval_s = (g_tr_interval_s * 2 > TR_POLL_CAP) ? TR_POLL_CAP : g_tr_interval_s * 2;
+        svcSleepThread((u64)g_tr_interval_s * 1000000000ULL);
     }
 }
 
@@ -1877,7 +1951,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v37 boot ====");
+    logf_("==== tseed-sys v38 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

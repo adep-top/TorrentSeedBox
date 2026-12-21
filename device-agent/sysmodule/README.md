@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v37**（2026-12-22，D2 应用管理增强：`APP EXIT` 状态收敛；代码 + 容器构建通过，真机验收阻塞，见文末 v37 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v38**（2026-12-22，D5 在线稳定性与安全：TLS 可配置证书校验、空闲轮询退避；代码 + 容器构建通过，真机验收阻塞，见文末 v38 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -8,7 +8,7 @@
 - 启动 5 s 后读取 `sdmc:/switch/agent/remote.conf`（`platform_url`/`device_id`/`token`/`poll_interval_s`），缺失则保持纯内网 8099 模式。
 - `pollThread` 经 libcurl + mbedtls 每 `poll_interval_s` 出站 `POST {platform_url}/api/devices/me/heartbeat`，上报 `idle`/`in_game`（pmdmnt 前台 TitleID）、`storage_free`、`uptime_s`、`firmware=v29`；`PING` 多返回 `hb=ok/err hbcode=`。
 - 链接：`Makefile.sysmodule` 的 `LIBS` 加 `-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx`。
-- PoC 暂关闭 TLS 证书校验；任务拉取/进度回写尚未接入。
+- TLS 证书校验：`remote.conf` `tls_verify=on|off|auto`（默认 `auto`，SD 存在 CA bundle `/switch/agent/ca-bundle.crt` 才开启）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。未配 bundle 的 `auto` 模式回落不校验（兼容旧卡）。
 
 ## 部署形态
 
@@ -298,3 +298,12 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **版本串**：心跳 `firmware`、四处 User-Agent、`PONG`、boot log 由 v36 升至 v37；`PING` 返回 `PONG v37 ...`。
 - **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 525,572 B，sha256 `cdaad6cc2eda6c3743bde5ae3935ae0663b9510186bed616b969bc85f7cbb316`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v37`）同步。
 - **阻塞证据**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v37 未部署，`no_foreground / exited / failed` 三态与错误码、退出后回桌面链路均未真机跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v37` 与心跳 `firmware=v37`，再在前台游戏上执行退出并把状态/错误码回填 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。
+
+## v38：TLS 校验可配置 + 空闲轮询退避（D5，2026-12-22，**未真机验收**）
+
+- **TLS 证书校验**：七处出站 curl（心跳/任务回写/任务拉取/上传分片/上传回写/下载拉取/下载 NSP）统一走 `applyTlsOpts`。`remote.conf` 新增 `tls_verify=on|off|auto`（默认 `auto`）与 `ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。`auto` 模式 SD 无 bundle 时回落不校验；设备 RTC 时间明显偏差会触发证书有效期校验失败。
+- **空闲轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `wake:true`/`command` 时立即回基值。`PING` 末尾新增 `ti=<任务间隔 s> tri=<传输间隔 s> tls=on|off`。
+- **保活 R&D**：sysmodule 上下文未确认有可用系统级保活接口（证据 `docs/15` §13.16、`docs/13` D21）；本轮不保留假实现/假开关。
+- **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v37 升至 v38；`PING` 返回 `PONG v38 ...`。
+- **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 526,706 B，sha256 `a24c1433749e574e4832d6e6e441c7f66a27fd53abd91d0e1c390ccf1523f002`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v38`）同步。
+- **阻塞证据**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，正常请求通过/错误证书被拒、退避实跑间隔与请求量、保活接口真机 rc 均未跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38` 与心跳 `firmware=v38`，回填 TLS 双向验证、退避观测与保活探针结论到 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。

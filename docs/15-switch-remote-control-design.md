@@ -105,6 +105,11 @@
 
 - **v37 `APP EXIT` 协议补充（D2，2026-12-22，待真机验收）**：`APP EXIT` 回传首行 `APP EXIT status=<状态> rc=0x<错误码> pgl_init=… pgl_pid=… pgl_term=…`，第二行 pmshell 明细，末行 `APP EXIT END`。状态枚举：`no_foreground`（两条路径都取不到前台 pid，桌面/无前台应用，未执行终止）、`exited`（至少一条路径 terminate 返回 0，进程已被强杀）、`failed`（取到 pid 但 terminate 非 0，`rc=` 带明确错误码，优先 pgl 错误码）。已知行为：`pglTerminateProcess` 为直接终止进程，系统可能弹「软件已关闭」错误框，需按 OK 后回桌面；`pmshell` 在 sysmodule 上下文通常取不到 application pid，不可用。平台侧 `GET /api/devices/{id}/apps` 把最近一次 `APP LIST` 回传按目录库 TitleID 关联名称/封面/版本/大小，未命中保留 TitleID 并标记未收录。`firmware=v37`，`PING` 返回 `PONG v37 ...`。
 
+- **v38 稳定性与安全协议补充（D5，2026-12-22，待真机验收）**：
+  - **TLS 校验**：七处出站 curl（心跳/任务回写/任务拉取/上传分片/上传回写/下载拉取/下载 NSP）统一经 `applyTlsOpts`；`tls_verify=on/auto` 开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。`auto` 模式下 SD 无 bundle 时回落不校验（兼容未配 bundle 的旧卡）；bundle 缺失时握手不会因缺根 CA 直接失败。设备 RTC 时间明显偏差会触发证书有效期校验失败。
+  - **空闲轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `"wake":true` / `"command"` 时立即回基值。`PING` 末尾新增 `ti=<任务线程当前间隔 s> tri=<传输线程当前间隔 s> tls=on|off`。`firmware=v38`，`PING` 返回 `PONG v38 ...`。
+  - **保活 R&D**：见 §13.15；sysmodule 上下文无可用系统级保活接口，本轮不提供「远程保持唤醒」开关。
+
 ## 4. 控制台（Web）信息架构
 
 ```
@@ -641,7 +646,9 @@ poll_interval_s=15
 | `device_id` | 是 | 平台预配的设备 ID |
 | `token` | 是 | 设备专属 token，放请求头 `X-Device-Token` |
 | `device_name` | 否 | 首次注册时上报的展示名（平台不拿它覆盖 `name`） |
-| `poll_interval_s` | 否 | 轮询周期，默认 15，范围 5–300 |
+| `poll_interval_s` | 否 | 心跳周期，默认 15，范围 5–300；任务/传输线程空闲退避参数见下「空闲轮询退避」 |
+| `tls_verify` | 否 | `on|off|auto`（默认 `auto`）：`auto` 仅当 SD 存在 CA bundle 时开启 HTTPS 证书校验；`on` 强制开启，`off` 关闭（内网调试兜底） |
+| `ca_bundle_path` | 否 | CA bundle（PEM）路径，默认 `/switch/agent/ca-bundle.crt`；bundle 可单独换卡，无需重发 NSO |
 
 **一键部署包 ZIP（`tsb-switch-<device_id>.zip`）目录结构**（解压后与现有 `tools/install_sdcard.py` 兼容，可直接一条命令装卡）：
 
@@ -661,6 +668,7 @@ tsb-switch-<device_id>/
 SD:/atmosphere/contents/010000000000bda2/exefs.nsp
 SD:/atmosphere/contents/010000000000bda2/flags/boot2.flag   （空文件）
 SD:/switch/agent/remote.conf
+SD:/switch/agent/ca-bundle.crt                                （可选，PEM 根 CA bundle；存在且 tls_verify=auto/on 时开启 HTTPS 证书校验）
 SD:/switch/agent/awake.flag                                   （历史兼容文件；当前 v35 仍无法阻止自动休眠，不保证保活）
 SD:/switch/tseed-bridge.nro                                   （可选）
 ```
@@ -849,5 +857,31 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 容器编译：`bash device-agent/tools/build_in_docker.sh probe` 通过；`sshots.nro` 155,648 B，sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`。探针 nro 不进 `device-agent/dist/`，未真机部署，**不计真机验收**。
 
 **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 丢包，探针未推送、未运行。待设备解锁在线后：把 `sshots.nro` 推到 `sdmc:/switch/`，hbmenu 运行一次，读回 `shot_probe.txt` 各条 rc 回填本节——若 `capssu_save`/`applet_save` 任一返回 0 且相册可见新图，再评估把截图路径接进 bridge 伴生闭环；若仍全拒，结论固化为「程序主动截屏在本架构不可达」，素材采集维持方案 C（手柄截图/录制键落 emuMMC 相册，平台经网络搬运 + ffmpeg 合成，见 §10）。
+
+### 13.16 D5 保活 R&D：系统级睡眠/唤醒接口核实（2026-12-22，容器头文件级；真机阻塞离线）
+
+**结论**：sysmodule 上下文未确认存在可用的保活接口；本轮不保留假实现、不假造「远程保持唤醒」开关。
+
+**已排除的旧路径（既有真机证据）**：
+- `spsm` 服务命令 2：SwIPC 核对为 `Unknown2`，入参 u8/u32/u64 真机探针均回 `0x0`，不是关自动休眠接口；`AWAKE ON/OFF` 与 `awake.flag` 不产生实际保活效果（§13.4、§9）。
+
+**容器 libnx 头文件候选接口**（`/opt/devkitpro/libnx/include/switch/services/applet.h`，devkitpro/devkita64:20260219）：
+
+| 接口 | 所属会话 | 备注 |
+| --- | --- | --- |
+| `appletRequestToAcquireSleepLock` / `appletReleaseSleepLock` / `appletReleaseSleepLockTransiently` | ICommonStateGetter / 伴生 SleepLock 事件 | 成功后等待 SleepLock 事件；面向 applet 前台持有 |
+| `appletSetAutoSleepDisabled(bool)` / `appletIsAutoSleepDisabled(bool*)` | IGlobalStateController | 开关自动休眠 |
+| `appletReportUserIsActive(void)` | ICommonStateGetter | 上报用户活动，重置空闲计时 |
+| `appletOverrideAutoSleepTimeAndDimmingTime(...)` | ISelfController | 覆盖休眠/亮度时间 |
+| `appletSetIdleTimeDetectionExtension(ext)` | IGlobalStateController | 扩展空闲检测窗口 |
+| `appletSuppressDisablingSleepTemporarily(u64)` | applet 服务 | 临时抑制休眠 |
+
+**为什么 sysmodule 上下文不可用（与 §13.15 截图权限墙同源）**：
+- 上述接口走 applet IPC 会话（`ICommonStateGetter` / `IGlobalStateController` / `ISelfController`）；sysmodule `__nx_applet_type = AppletType_None`，未调 `appletInitialize`，会话为空，libnx 本地即返回 `0x1159`（NotInitialized）；既有真机探针同类服务拒绝回 `0x66cce`。
+- 伴生 bridge nro 是 LibraryApplet，须 hbmenu 手动拉起、不在前台常驻，不能作为 sysmodule 的常驻保活路径；applet 与 application 互斥，游戏一起来 bridge 即被系统关掉（§9）。
+
+**待真机复测（设备上线后）**：可在 `probe/sshots` 同类探针里逐条调用上表接口记录 rc；仅当某接口在 sysmodule 上下文回 `0x0` 且实测休眠被阻止，才把「远程保持唤醒」做成默认关的可选开关（提示耗电/风险）；全拒则固化本结论。
+
+**遗留风险**：R&D 仅到头文件级，未做真机 IPC 复测；设备休眠断网期间远程无法下发任何保活指令，保活诉求本质受系统自动休眠策略约束。
 
 **录屏口径（沿用方案 C，不变）**：不做主动 `REC START/STOP` 协议；SysDVR 式 hook 显示链路属单独立项，工程量与风险均不在本轮范围。

@@ -661,3 +661,18 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **平台侧**：本轮无代码改动；既有失败语义保持——`report_task` 解析 `applet_rc/capssu_rc`，两者均非 0 强制落 `failed` + `result_code=1`，回归用例 `test_screenshot_failure_report_is_marked_failed` 通过。
 - **本地门禁**：`pytest` 206 passed；`ruff check app` 通过；`bun run build` 成功。
 - **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 丢包，探针未推送未运行。待设备解锁在线后：推送 `sshots.nro` 到 `sdmc:/switch/`，hbmenu 运行一次，读回 `shot_probe.txt` 五条 rc 回填本节与 `docs/15`/`docs/17`；存在可用路径再评估接入 bridge 伴生闭环，全拒则固化证据、素材采集维持方案 C（手柄录制键 + 相册搬运 + ffmpeg 合成）。
+
+### D5 在线稳定性与安全（2026-12-22，本地门禁通过；真机验收阻塞）
+
+- **平台侧安全加固（代码 + 单测）**：
+  - `dispatch` 危险动作二次确认门禁补齐：`fs_move`（覆盖/移动）纳入 `_CONFIRM_ACTIONS`；新增受保护路径拦截——`dispatch` 取 `params` 的 `path/source/target`，命中密钥/`remote.conf`/boot/sysmodule 自身前缀且未 `confirmed=true` 返回 400 `TSB_CONFIRM_REQUIRED`，与文件传输既有受保护路径口径对齐。
+  - 传输票据防护复核：`device_transfers` 票据仅存 SHA-256 哈希、24 h 过期、终态状态机拒绝再写、偏移连续性 409、路径穿越校验、归属设备校验、`done` 复核大小/SHA-256；匿名 NSP 下载票据（`device_download_tickets`）明文入库 + 有效期内可重复 GET 的残留记入 `docs/13` D22。
+  - 单测：`test_dispatch_move_and_protected_path_require_confirmation` 覆盖 `fs_move` 缺确认 400、受保护路径缺确认 400、带 `confirmed` 放行、`fs_move` 带 `confirmed` 放行。
+- **设备端 sysmodule v38（代码 + 容器构建，未真机部署）**：
+  - TLS：`remote.conf` `tls_verify=on|off|auto`（默认 `auto`，SD 存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`，七处出站 curl 统一走 `applyTlsOpts`。
+  - 空闲退避：任务线程基值 4 s / 上限 60 s、传输线程基值 5 s / 上限 60 s，空闲指数翻倍；待回写、任务或心跳响应 `wake:true`/`command` 立即回基值；`PING` 末尾新增 `ti=<任务间隔> tri=<传输间隔> tls=on|off`。
+  - 版本串 v37→v38（心跳 `firmware`、User-Agent、`PONG`、boot log）。devkitPro 容器构建通过：`tseed-sys.nsp` 526,706 B，sha256 `a24c1433749e574e4832d6e6e441c7f66a27fd53abd91d0e1c390ccf1523f002`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`manifest.json`、`SHA256SUMS.txt` 随 `tools/package_device_assets.sh`（`SYS_VERSION=v38`）同步。
+  - 保活 R&D：容器 libnx 头文件核实候选 applet 接口均挂 applet IPC 会话，sysmodule 上下文不可用（证据 `docs/15` §13.16、`docs/13` D21）；未保留假实现/假开关。
+- **本地门禁**：`pytest` 207 passed（`test_devices.py` 新增 1 例确认门禁）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
+- **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，TLS 正常请求通过/错误证书被拒、退避实跑间隔与请求量、保活接口真机 rc 均未跑通。待设备解锁上线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38`/`firmware=v38`，回填 TLS 双向验证、退避观测与保活探针结论到本节与 `docs/15`/`docs/17`。
+- **凭据/内网信息自检**：改动代码与文档未写入 token/密钥/完整 Webhook；扫描未发现真实凭据或内网地址新增（`192.168.2.1` 为既有 UDP 调试默认值，本轮未改动）。

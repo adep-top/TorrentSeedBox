@@ -39,7 +39,7 @@ _ACTIONS = (
     "app_list", "app_uninstall", "app_exit", "fs_list", "fs_tree", "fs_delete",
     "fs_mkdir", "fs_move", "album_list", "screenshot",
 )
-_CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete")
+_CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete", "fs_move")
 _MAX_RESULT_MSG = 12000
 _MAX_DETAIL_TEXT = 60000
 _TICKET_TTL_SEC = 24 * 3600
@@ -258,6 +258,15 @@ def _safe_transfer_name(value: Any) -> str:
 
 def _is_protected_path(path: str) -> bool:
     return any(path == prefix or path.startswith(prefix) for prefix in _PROTECTED_PATH_PREFIXES)
+
+
+def _protected_target(norm_params: Mapping[str, Any]) -> str:
+    """返回被保护的任务路径参数名（path/source/target）；未命中返回空串。"""
+    for key in ("path", "source", "target"):
+        candidate = str(norm_params.get(key) or "")
+        if _is_protected_path(candidate):
+            return key
+    return ""
 
 
 def _build_device_command(
@@ -736,6 +745,13 @@ class DeviceService:
         if title_id and not _TITLE_ID_PATTERN.fullmatch(title_id):
             raise ApiError(400, "TSB_INVALID_REQUEST", "title_id 须为 16 位十六进制 TitleID")
         command, norm_params = _build_device_command(action, title_id, nsp_url, params)
+        protected_key = _protected_target(norm_params)
+        if protected_key and not bool(confirmed):
+            raise ApiError(
+                400,
+                "TSB_CONFIRM_REQUIRED",
+                f"目标路径受保护（{protected_key}={norm_params[protected_key]}），须二次确认（confirmed=true）",
+            )
         params_text = json.dumps(norm_params, ensure_ascii=False)
         conn = self._connect()
         try:

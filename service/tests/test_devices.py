@@ -517,6 +517,35 @@ def test_remote_actions_translate_commands_and_require_confirmation(client: Test
     assert "APP LIST" in commands and "REBOOT" in commands
 
 
+def test_dispatch_move_and_protected_path_require_confirmation(client: TestClient) -> None:
+    _register(client, "switch-gate")
+
+    def dispatch(body: dict[str, Any]) -> Any:
+        return client.post(
+            "/api/devices/switch-gate/dispatch",
+            json=body,
+            headers=_signed("POST", "/api/devices/switch-gate/dispatch"),
+        )
+
+    # fs_move 属覆盖/移动危险操作，缺确认 400
+    r_move = dispatch({"action": "fs_move", "params": {"source": "/switch/agent/a.txt", "target": "/switch/agent/b.txt"}})
+    assert r_move.status_code == 400
+    assert r_move.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    # 受保护路径（remote.conf）缺确认 400
+    r_protected = dispatch({"action": "fs_delete", "params": {"path": "/switch/agent/remote.conf"}})
+    assert r_protected.status_code == 400
+    assert r_protected.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    # 受保护路径带 confirmed 放行
+    r_protected_ok = dispatch({"action": "fs_delete", "params": {"path": "/switch/agent/remote.conf"}, "confirmed": True})
+    assert r_protected_ok.status_code == 201, r_protected_ok.text
+
+    # fs_move 带 confirmed 放行
+    r_move_ok = dispatch({"action": "fs_move", "params": {"source": "/switch/agent/a.txt", "target": "/switch/agent/b.txt"}, "confirmed": True})
+    assert r_move_ok.status_code == 201, r_move_ok.text
+
+
 def test_magnet_job_downloads_to_switch_and_serves_ticket(client: TestClient, settings: Settings, engine: Any) -> None:
     reg = _register(client, "switch-mag")
     token = reg["token"]
