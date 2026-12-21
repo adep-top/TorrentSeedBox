@@ -1,0 +1,2432 @@
+<template>
+  <section class="rc-panel">
+    <div class="rc-panel-head">
+      <div>
+        <div class="rc-panel-title-row">
+          <h2 class="panel-title">远程控制台</h2>
+          <span class="rc-live-chip" :class="{ offline: !online }">
+            <i></i>{{ online ? '在线 · 实时控制' : '离线 · 指令将排队' }}
+          </span>
+        </div>
+        <p class="rc-panel-sub">每个功能都有独立工作台；指令下发后由 Switch 自动拉取执行并回传结果。</p>
+      </div>
+    </div>
+
+    <div class="rc-tile-grid">
+      <button
+        v-for="tile in tiles"
+        :key="tile.id"
+        type="button"
+        class="rc-tile"
+        :style="{ '--tile-color': tile.color, '--tile-soft': tile.soft }"
+        @click="openTile(tile.id)"
+      >
+        <span class="rc-tile-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path :d="tile.icon" />
+          </svg>
+        </span>
+        <span class="rc-tile-text">
+          <strong>{{ tile.label }}</strong>
+          <small>{{ tileMeta(tile) }}</small>
+        </span>
+        <svg class="rc-tile-arrow" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m9 6 6 6-6 6" />
+        </svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- 设备状态 / 电量 -->
+  <n-modal
+    v-model:show="statusShow"
+    preset="card"
+    :bordered="false"
+    :title="`设备状态 · ${dev.display_name}`"
+    :mask-closable="false"
+    style="width: 860px; max-width: 95vw"
+  >
+    <div class="rc-modal">
+      <div class="rc-toolbar">
+        <div class="rc-toolbar-info">
+          <span v-if="statusSnap" class="rc-snapshot">更新于 {{ relTime(statusSnap.updated_at) }}</span>
+          <span v-else class="rc-snapshot">尚未读取状态</span>
+        </div>
+        <div class="rc-toolbar-actions">
+          <n-button size="small" secondary :loading="statusLoading" @click="loadStatus(true)">刷新状态</n-button>
+        </div>
+      </div>
+
+      <div v-if="statusError" class="rc-alert warn">{{ statusError }}</div>
+
+      <div class="status-hero">
+        <div class="battery-orb" :class="{ charging: statusParsed.charging }" :style="batteryOrbStyle">
+          <div class="battery-orb-inner">
+            <strong>{{ statusBatteryText }}</strong>
+            <span>{{ statusParsed.charging ? '充电中' : '电池电量' }}</span>
+          </div>
+        </div>
+        <div class="status-hero-main">
+          <div class="status-hero-title">
+            <strong>{{ dev.display_name }}</strong>
+            <n-tag :type="online ? 'success' : 'default'" size="small" :bordered="false">
+              {{ online ? '已连接' : '离线' }}
+            </n-tag>
+            <n-tag :type="machineTagType" size="small" :bordered="false">{{ machineText }}</n-tag>
+          </div>
+          <div class="status-metrics">
+            <div class="status-metric">
+              <span>固件版本</span>
+              <strong>{{ dev.firmware || '—' }}</strong>
+            </div>
+            <div class="status-metric">
+              <span>已运行</span>
+              <strong>{{ fmtDuration(dev.uptime_s) }}</strong>
+            </div>
+            <div class="status-metric">
+              <span>最近心跳</span>
+              <strong>{{ relTime(dev.last_seen_at) }}</strong>
+            </div>
+            <div class="status-metric">
+              <span>前台内容</span>
+              <strong class="ellipsis" :title="foregroundText">{{ foregroundText }}</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-grid">
+        <div class="rc-card">
+          <div class="rc-card-head">
+            <span class="rc-card-icon blue">⌁</span>
+            <div>
+              <strong>网络信息</strong>
+              <span>局域网地址</span>
+            </div>
+          </div>
+          <div class="rc-kv">
+            <span>IP 地址</span>
+            <code>{{ statusParsed.ip || '—' }}</code>
+          </div>
+          <div class="rc-kv">
+            <span>设备状态</span>
+            <span>{{ machineText }}</span>
+          </div>
+        </div>
+
+        <div class="rc-card">
+          <div class="rc-card-head">
+            <span class="rc-card-icon green">▤</span>
+            <div>
+              <strong>SD 卡存储</strong>
+              <span>{{ storageSummary }}</span>
+            </div>
+          </div>
+          <div class="rc-progress">
+            <div class="rc-progress-bar" :style="{ width: `${storagePercent}%` }"></div>
+          </div>
+          <div class="rc-kv">
+            <span>已使用 {{ storagePercent }}%</span>
+            <span>剩余 {{ fmtBytes(storageFree) }}</span>
+          </div>
+          <div class="rc-kv">
+            <span>总容量</span>
+            <span>{{ storageTotal ? fmtBytes(storageTotal) : '—' }}</span>
+          </div>
+        </div>
+
+        <div class="rc-card">
+          <div class="rc-card-head">
+            <span class="rc-card-icon amber">◉</span>
+            <div>
+              <strong>温度</strong>
+              <span>实时传感器读数</span>
+            </div>
+          </div>
+          <div class="temp-row">
+            <div>
+              <strong>{{ formatTemp(statusParsed.pcb) }}</strong>
+              <span>核心 / PCB</span>
+            </div>
+            <div>
+              <strong>{{ formatTemp(statusParsed.soc) }}</strong>
+              <span>外壳 / SOC</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="rc-card">
+          <div class="rc-card-head">
+            <span class="rc-card-icon violet">⌘</span>
+            <div>
+              <strong>电源详情</strong>
+              <span>供电与充电状态</span>
+            </div>
+          </div>
+          <div class="rc-kv">
+            <span>充电状态</span>
+            <span>{{ chargerText }}</span>
+          </div>
+          <div class="rc-kv">
+            <span>原始电量</span>
+            <span>{{ statusParsed.raw >= 0 ? `${statusParsed.raw.toFixed(2)}%` : '—' }}</span>
+          </div>
+        </div>
+      </div>
+
+      <details v-if="statusSnap && statusSnap.msg" class="rc-details">
+        <summary>查看设备原始回传</summary>
+        <pre>{{ statusSnap.msg }}</pre>
+      </details>
+    </div>
+  </n-modal>
+
+  <!-- 应用管理 -->
+  <n-modal
+    v-model:show="appsShow"
+    preset="card"
+    :bordered="false"
+    :title="`应用管理 · ${dev.display_name}`"
+    :mask-closable="false"
+    style="width: 900px; max-width: 95vw"
+  >
+    <div class="rc-modal">
+      <div class="rc-toolbar">
+        <div class="rc-toolbar-info">
+          <span class="rc-snapshot">
+            {{ appSnap ? `共 ${appsParsed.items.length} 个条目 · 更新于 ${relTime(appSnap.updated_at)}` : '尚未读取应用列表' }}
+          </span>
+        </div>
+        <div class="rc-toolbar-actions">
+          <n-button size="small" secondary :loading="appsLoading" @click="loadApps(true)">刷新列表</n-button>
+        </div>
+      </div>
+
+      <div v-if="appsError" class="rc-alert warn">{{ appsError }}</div>
+
+      <div class="apps-summary">
+        <div class="apps-stat">
+          <span>已安装条目</span>
+          <strong>{{ appsParsed.items.length }}</strong>
+        </div>
+        <div class="apps-stat">
+          <span>SD 卡</span>
+          <strong>{{ appsParsed.sdCount }}</strong>
+        </div>
+        <div class="apps-stat">
+          <span>机身存储</span>
+          <strong>{{ appsParsed.nandCount }}</strong>
+        </div>
+        <div class="apps-stat">
+          <span>本体应用</span>
+          <strong>{{ appsParsed.appCount }}</strong>
+        </div>
+      </div>
+
+      <div class="apps-controls">
+        <div class="rc-seg">
+          <button
+            v-for="tab in appTabs"
+            :key="tab.value"
+            type="button"
+            class="rc-seg-btn"
+            :class="{ active: appFilter === tab.value }"
+            @click="appFilter = tab.value"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+        <n-input
+          v-model:value="appQuery"
+          size="small"
+          clearable
+          placeholder="搜索 TitleID 或版本…"
+          style="max-width: 240px"
+        />
+      </div>
+
+      <div v-if="filteredApps.length === 0" class="rc-empty">
+        <div class="rc-empty-icon">◌</div>
+        <strong>{{ appsSnap ? '没有匹配的应用条目' : '还没有应用列表数据' }}</strong>
+        <span>{{ online ? '点击「刷新列表」从 Switch 读取。' : '设备离线，连接后可读取。' }}</span>
+      </div>
+
+      <div v-else class="app-list">
+        <div v-for="app in filteredApps" :key="app.tid" class="app-row">
+          <div class="app-glyph" :class="app.storage">{{ app.typeShort }}</div>
+          <div class="app-main">
+            <div class="app-title-line">
+              <strong class="mono">{{ formatTitleId(app.tid) }}</strong>
+              <span class="app-version">v{{ app.version }}</span>
+            </div>
+            <div class="app-sub">
+              <span class="app-pill" :class="app.storage">{{ app.storage === 'sd' ? 'SD 卡' : '机身存储' }}</span>
+              <span>{{ app.typeLabel }}</span>
+            </div>
+          </div>
+          <div class="app-actions">
+            <n-button size="tiny" quaternary @click="copyText(app.tid)">复制 ID</n-button>
+            <n-button
+              v-if="canWrite"
+              size="tiny"
+              type="error"
+              secondary
+              :loading="uninstalling === app.tid"
+              @click="confirmUninstall(app)"
+            >
+              卸载
+            </n-button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="appsParsed.truncated" class="rc-alert warn">
+        回传内容较长，列表可能被平台截断；可多次刷新查看。
+      </div>
+
+      <details v-if="appSnap && appSnap.msg" class="rc-details">
+        <summary>查看设备原始回传</summary>
+        <pre>{{ appSnap.msg }}</pre>
+      </details>
+    </div>
+  </n-modal>
+
+  <!-- 相册 / SD 卡文件浏览器 -->
+  <n-modal
+    v-model:show="fileShow"
+    preset="card"
+    :bordered="false"
+    :title="`${fileMode === 'album' ? '相册管理' : 'SD 卡文件'} · ${dev.display_name}`"
+    :mask-closable="false"
+    style="width: 960px; max-width: 96vw"
+  >
+    <div class="rc-modal">
+      <div class="rc-toolbar rc-toolbar-stack">
+        <div class="fm-path-row">
+          <n-button size="small" secondary :disabled="filePath === '/'" @click="goParent">上一级</n-button>
+          <div class="fm-crumbs">
+            <template v-for="(crumb, index) in breadcrumbs" :key="crumb.path">
+              <span v-if="index > 0" class="fm-crumb-sep">/</span>
+              <button type="button" class="fm-crumb" :class="{ current: index === breadcrumbs.length - 1 }" @click="loadFileList(crumb.path)">
+                {{ crumb.name }}
+              </button>
+            </template>
+          </div>
+          <n-button size="small" secondary :loading="fileLoading" @click="loadFileList(filePath)">刷新</n-button>
+          <n-button v-if="canWrite" size="small" type="primary" secondary @click="startMkdir">新建文件夹</n-button>
+        </div>
+        <div class="fm-filter-row">
+          <div class="rc-seg">
+            <button
+              v-for="tab in fileTabs"
+              :key="tab.value"
+              type="button"
+              class="rc-seg-btn"
+              :class="{ active: fileKind === tab.value }"
+              @click="fileKind = tab.value"
+            >
+              {{ tab.label }}
+            </button>
+          </div>
+          <n-input
+            v-model:value="fileQuery"
+            size="small"
+            clearable
+            :placeholder="fileMode === 'album' ? '搜索相册文件…' : '搜索当前目录…'"
+            style="max-width: 240px"
+          />
+        </div>
+      </div>
+
+      <div v-if="fileNotice" class="rc-alert" :class="fileNotice.type">{{ fileNotice.text }}</div>
+      <div v-if="fileError" class="rc-alert warn">{{ fileError }}</div>
+
+      <div v-if="fileAction" class="fm-action-bar">
+        <div class="fm-action-label">
+          {{ fileAction === 'mkdir' ? '新建文件夹' : `重命名「${fileActionTarget?.name || ''}」` }}
+          <span class="muted">{{ fileAction === 'mkdir' ? `${filePath.replace(/\/+$/, '')}/` : joinPath(filePath, fileActionTarget?.name || '') }}</span>
+        </div>
+        <n-input
+          v-model:value="fileActionValue"
+          size="small"
+          :placeholder="fileAction === 'mkdir' ? '输入文件夹名称' : '输入新名称'"
+          style="flex: 1; min-width: 180px"
+          @keyup.enter="submitFileAction"
+        />
+        <n-button size="small" type="primary" :loading="fileActionBusy" @click="submitFileAction">确认</n-button>
+        <n-button size="small" secondary @click="cancelFileAction">取消</n-button>
+      </div>
+
+      <div v-if="fileLoading && !fileEntries.length" class="rc-empty">
+        <div class="rc-skeleton-line"></div>
+        <div class="rc-skeleton-line short"></div>
+        <span>正在从 Switch 读取目录…</span>
+      </div>
+
+      <div v-else-if="filteredEntries.length === 0" class="rc-empty">
+        <div class="rc-empty-icon">{{ fileMode === 'album' ? '▧' : '▢' }}</div>
+        <strong>{{ fileParsed.error ? '目录无法访问' : '当前目录没有内容' }}</strong>
+        <span>{{ fileParsed.error || (online ? '可返回上一级或刷新重试。' : '设备当前离线，稍后重试。') }}</span>
+      </div>
+
+      <!-- 相册网格 -->
+      <div v-else-if="fileMode === 'album'" class="album-grid">
+        <article
+          v-for="entry in filteredEntries"
+          :key="entry.name"
+          class="album-card"
+          :class="{ selected: selectedEntry?.name === entry.name }"
+          @click="selectEntry(entry)"
+        >
+          <div class="album-thumb" :class="entry.kind === 'dir' ? 'folder' : entry.kind">
+            <span v-if="entry.kind === 'dir'">📁</span>
+            <span v-else>{{ entry.ext || 'FILE' }}</span>
+            <small v-if="entry.kind !== 'dir'">{{ fmtBytes(entry.size) }}</small>
+          </div>
+          <div class="album-card-body">
+            <strong :title="entry.name">{{ entry.name }}</strong>
+            <div class="album-card-meta">
+              <span v-if="entry.kind === 'dir'">文件夹</span>
+              <span v-else>{{ entry.kind === 'image' ? '图片' : entry.kind === 'video' ? '视频' : '文件' }} · {{ fmtBytes(entry.size) }}</span>
+            </div>
+          </div>
+          <div v-if="canWrite" class="album-card-actions" @click.stop>
+            <button type="button" title="重命名" @click="startRename(entry)">✎</button>
+            <button v-if="entry.kind !== 'dir'" type="button" class="danger" title="删除" @click="confirmDelete(entry)">✕</button>
+          </div>
+        </article>
+      </div>
+
+      <!-- 文件列表 -->
+      <div v-else class="fm-list">
+        <div class="fm-list-head">
+          <span>名称</span>
+          <span>类型</span>
+          <span>大小</span>
+          <span>操作</span>
+        </div>
+        <div
+          v-for="entry in filteredEntries"
+          :key="entry.name"
+          class="fm-row"
+          :class="{ selected: selectedEntry?.name === entry.name }"
+          @click="selectEntry(entry)"
+        >
+          <div class="fm-name">
+            <span class="fm-entry-icon" :class="entry.kind === 'dir' ? 'folder' : entry.kind">
+              {{ entry.kind === 'dir' ? '▸' : entry.ext ? entry.ext.slice(0, 2) : '·' }}
+            </span>
+            <span :title="entry.name">{{ entry.name }}</span>
+          </div>
+          <span class="fm-type">{{ entry.kind === 'dir' ? '文件夹' : entry.kind === 'image' ? '图片' : entry.kind === 'video' ? '视频' : '文件' }}</span>
+          <span class="fm-size">{{ entry.kind === 'dir' ? '—' : fmtBytes(entry.size) }}</span>
+          <div class="fm-row-actions" @click.stop>
+            <n-button v-if="entry.kind === 'dir'" size="tiny" tertiary @click="enterEntry(entry)">打开</n-button>
+            <template v-else>
+              <n-button v-if="canWrite" size="tiny" tertiary @click="startRename(entry)">重命名</n-button>
+              <n-button v-if="canWrite" size="tiny" tertiary type="error" @click="confirmDelete(entry)">删除</n-button>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="selectedEntry" class="fm-selection">
+        <div>
+          <span class="muted">已选择</span>
+          <strong>{{ selectedEntry.name }}</strong>
+          <code>{{ joinPath(filePath, selectedEntry.name) }}</code>
+        </div>
+        <div class="fm-selection-actions">
+          <n-button size="tiny" secondary @click="copyText(joinPath(filePath, selectedEntry.name))">复制路径</n-button>
+          <n-button v-if="selectedEntry.kind === 'dir'" size="tiny" secondary @click="enterEntry(selectedEntry)">打开目录</n-button>
+        </div>
+      </div>
+
+      <div class="fm-foot">
+        <span>{{ fileSnap ? `共 ${fileEntries.length} 项 · 更新于 ${relTime(fileSnap.updated_at)}` : '暂无目录快照' }}</span>
+        <span v-if="fileParsed.truncated" class="warn-text">列表可能被截断，请进入子目录查看</span>
+      </div>
+
+      <details v-if="fileSnap && fileSnap.msg" class="rc-details">
+        <summary>查看设备原始回传</summary>
+        <pre>{{ fileSnap.msg }}</pre>
+      </details>
+    </div>
+  </n-modal>
+
+  <!-- 安装 NSP -->
+  <n-modal
+    v-model:show="installShow"
+    preset="card"
+    :bordered="false"
+    :title="`安装 NSP · ${dev.display_name}`"
+    :mask-closable="!installBusy"
+    style="width: 680px; max-width: 95vw"
+  >
+    <div class="rc-modal">
+      <div class="install-intro">
+        <span class="install-icon">⇩</span>
+        <div>
+          <strong>从 NSP 直链下载并安装到 Switch</strong>
+          <p>适用于平台已发布链接、远程文件或自建直链；sysmodule 会负责下载与安装。</p>
+        </div>
+      </div>
+
+      <div class="rc-form">
+        <label>
+          <span>NSP 直链 <em>*</em></span>
+          <n-input
+            v-model:value="installForm.url"
+            placeholder="https://box.adep.top/s/{token}/{path}.nsp"
+            :disabled="installBusy"
+          />
+        </label>
+        <div class="rc-form-row">
+          <label>
+            <span>TitleID（可选）</span>
+            <n-input
+              v-model:value="installForm.title_id"
+              placeholder="16 位十六进制，如 010081a00ee62000"
+              :disabled="installBusy"
+            />
+          </label>
+          <label>
+            <span>显示名称（可选）</span>
+            <n-input v-model:value="installForm.title" placeholder="游戏名，便于辨识" :disabled="installBusy" />
+          </label>
+        </div>
+      </div>
+
+      <div v-if="installError" class="rc-alert warn">{{ installError }}</div>
+
+      <div v-if="installTask" class="install-status" :class="installTask.state">
+        <div class="install-status-head">
+          <span class="install-spinner" v-if="installBusy"></span>
+          <strong>{{ installStateLabel(installTask.state) }}</strong>
+          <span class="muted">任务 #{{ installTask.id }} · {{ relTime(installTask.updated_at) }}</span>
+        </div>
+        <div v-if="installBusy" class="install-progress"><i></i></div>
+        <pre v-if="installTask.result_msg" class="install-log">{{ installTask.result_msg }}</pre>
+      </div>
+
+      <div v-if="!installBusy && installTask?.state === 'done'" class="rc-alert ok">安装完成，可在「应用管理」中确认已安装条目。</div>
+
+      <div class="rc-modal-foot">
+        <n-button type="primary" :loading="installBusy" :disabled="!online" @click="submitInstall">
+          {{ installBusy ? '正在安装…' : '开始下载并安装' }}
+        </n-button>
+        <n-button secondary :disabled="installBusy" @click="installShow = false">关闭</n-button>
+        <span v-if="!online" class="muted">设备当前离线，无法执行安装。</span>
+      </div>
+    </div>
+  </n-modal>
+
+  <!-- 系统控制 -->
+  <n-modal
+    v-model:show="systemShow"
+    preset="card"
+    :bordered="false"
+    :title="`系统控制 · ${dev.display_name}`"
+    :mask-closable="false"
+    style="width: 760px; max-width: 95vw"
+  >
+    <div class="rc-modal">
+      <div class="sys-summary">
+        <div class="sys-summary-item">
+          <span>连接状态</span>
+          <strong :class="online ? 'ok-text' : 'warn-text'">{{ online ? '已连接' : '离线' }}</strong>
+        </div>
+        <div class="sys-summary-item">
+          <span>机器状态</span>
+          <strong>{{ machineText }}</strong>
+        </div>
+        <div class="sys-summary-item">
+          <span>固件</span>
+          <strong>{{ dev.firmware || '—' }}</strong>
+        </div>
+        <div class="sys-summary-item">
+          <span>运行时长</span>
+          <strong>{{ fmtDuration(dev.uptime_s) }}</strong>
+        </div>
+      </div>
+
+      <div class="sys-action-grid">
+        <div class="sys-action-card blue">
+          <div class="sys-action-icon">▣</div>
+          <strong>截屏到相册</strong>
+          <p>调用系统截屏接口保存当前画面；受 Switch 系统权限限制，部分环境可能无法写入相册。</p>
+          <n-button size="small" secondary :loading="sysBusy === 'screenshot'" @click="runScreenshot">立即截屏</n-button>
+        </div>
+        <div class="sys-action-card amber">
+          <div class="sys-action-icon">↻</div>
+          <strong>重启 Switch</strong>
+          <p>设备立即重启，约 1 分钟后重新上线；未保存的游戏进度可能丢失。</p>
+          <n-button size="small" type="warning" secondary :loading="sysBusy === 'reboot'" @click="sysConfirm = 'reboot'">重启设备</n-button>
+        </div>
+        <div class="sys-action-card red">
+          <div class="sys-action-icon">⏻</div>
+          <strong>关闭 Switch</strong>
+          <p>设备将进入关机状态，需要手动按电源键重新开机。</p>
+          <n-button size="small" type="error" secondary :loading="sysBusy === 'shutdown'" @click="sysConfirm = 'shutdown'">关机</n-button>
+        </div>
+      </div>
+
+      <div v-if="sysConfirm" class="sys-confirm">
+        <div>
+          <strong>{{ sysConfirm === 'reboot' ? '确认重启 Switch？' : '确认关闭 Switch？' }}</strong>
+          <p v-if="sysConfirm === 'reboot'">「{{ dev.display_name }}」将立即重启并短暂离线，在线任务会被中断。</p>
+          <p v-else>「{{ dev.display_name }}」将关机并离线，之后只能手动开机。</p>
+        </div>
+        <div class="sys-confirm-actions">
+          <n-button size="small" type="warning" :loading="sysBusy === sysConfirm" @click="executePowerAction(sysConfirm)">确认执行</n-button>
+          <n-button size="small" secondary @click="sysConfirm = ''">取消</n-button>
+        </div>
+      </div>
+
+      <div v-if="sysResult" class="sys-result" :class="sysResult.type">
+        <div class="sys-result-title">
+          <strong>{{ sysResult.title }}</strong>
+          <span class="muted">{{ relTime(sysResult.updated_at) }}</span>
+        </div>
+        <pre v-if="sysResult.msg">{{ sysResult.msg }}</pre>
+      </div>
+    </div>
+  </n-modal>
+</template>
+
+<script setup>
+import { computed, reactive, ref } from 'vue'
+import { apiGet, apiPost, copyText, fmtBytes, fmtDuration, fmtTime } from '../api'
+import { dialog, message } from '../ui'
+
+const props = defineProps({
+  dev: { type: Object, required: true },
+  canWrite: { type: Boolean, default: true },
+})
+const emit = defineEmits(['updated'])
+
+const deviceId = computed(() => props.dev.device_id || '')
+const online = computed(() => props.dev.link_state === 'online')
+
+function relTime(ts) {
+  if (!ts) return '—'
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts))
+  if (diff < 60) return `${diff} 秒前`
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  return fmtTime(ts)
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function cacheKey(key) {
+  return `tsb.remote.${deviceId.value}.${key}`
+}
+function saveSnapshot(key, task) {
+  if (!task || !task.result_msg) return
+  try {
+    localStorage.setItem(
+      cacheKey(key),
+      JSON.stringify({
+        id: task.id,
+        msg: task.result_msg,
+        state: task.state,
+        rc: task.result_code,
+        updated_at: task.updated_at,
+      })
+    )
+  } catch {
+    /* storage 不可用时忽略 */
+  }
+}
+function readSnapshot(key) {
+  try {
+    const raw = localStorage.getItem(cacheKey(key))
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+async function runTask(action, params = {}, options = {}) {
+  const { confirmed = false, timeout = 16000, key = '', extra = {}, onTask = null } = options
+  const body = { action, params: params || {}, ...extra }
+  if (confirmed) body.confirmed = true
+  const resp = await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/dispatch`, body)
+  let task = resp.task || null
+  if (onTask) onTask(task)
+  const deadline = Date.now() + timeout
+  while (task && !['done', 'failed'].includes(task.state) && Date.now() < deadline) {
+    await sleep(1000)
+    try {
+      const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/tasks`)
+      const found = (data.items || []).find((item) => item.id === task.id)
+      if (found) {
+        task = found
+        if (onTask) onTask(found)
+      }
+    } catch {
+      /* 继续等待设备上报 */
+    }
+  }
+  if (key && task && task.state === 'done') saveSnapshot(key, task)
+  emit('updated')
+  return task
+}
+
+function machineText() {
+  const dev = props.dev
+  if (dev.machine_state === 'in_game') return `游戏中${dev.foreground_title ? ` · ${dev.foreground_title}` : ''}`
+  if (dev.machine_state === 'installing') return '安装中'
+  if (dev.machine_state === 'idle') return '空闲'
+  if (dev.machine_state === 'sleeping') return '休眠中'
+  return '状态未知'
+}
+const machineTagType = computed(() => {
+  const s = props.dev.machine_state
+  if (s === 'idle') return 'success'
+  if (s === 'in_game') return 'info'
+  if (s === 'installing') return 'warning'
+  return 'default'
+})
+const foregroundText = computed(() => {
+  if (props.dev.foreground_title) return props.dev.foreground_title
+  if (props.dev.foreground_title_id) return props.dev.foreground_title_id
+  return '主界面'
+})
+
+const tiles = [
+  { id: 'status', label: '设备状态', desc: '电量、温度与存储', color: '#5aa7ff', soft: 'rgba(68,145,255,.16)', icon: 'M4 7h13a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm17 3v4M7 10v4m3-4v4' },
+  { id: 'apps', label: '应用管理', desc: '查看与卸载软件', color: '#6fd6a4', soft: 'rgba(75,196,134,.15)', icon: 'M4 4h6v6H4V4Zm10 0h6v6h-6V4ZM4 14h6v6H4v-6Zm10 0h6v6h-6v-6Z' },
+  { id: 'album', label: '相册管理', desc: '浏览相册文件', color: '#f0bf6a', soft: 'rgba(240,179,90,.15)', icon: 'M4 5h16v14H4V5Zm3 10 3.5-4 3 3 2-2 2.5 3M8.5 9h.01' },
+  { id: 'files', label: 'SD 卡文件', desc: '目录、新建与整理', color: '#b79bff', soft: 'rgba(155,124,255,.16)', icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z' },
+  { id: 'install', label: '安装 NSP', desc: '直链下载并安装', color: '#ff9f7a', soft: 'rgba(255,147,105,.15)', icon: 'M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' },
+  { id: 'system', label: '系统控制', desc: '截屏、重启与关机', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
+]
+
+function tileMeta(tile) {
+  if (tile.id === 'status') {
+    const battery = props.dev.battery
+    if (battery !== null && battery !== undefined) {
+      return `电量 ${battery}%${props.dev.charging ? ' · 充电中' : ''}`
+    }
+    return online.value ? '实时读取电量与温度' : '连接后读取设备状态'
+  }
+  if (tile.id === 'apps') return '查看已安装应用与卸载'
+  if (tile.id === 'album') return '相册目录浏览与整理'
+  if (tile.id === 'files') return '浏览 SD 卡、新建与删除'
+  if (tile.id === 'install') return '通过 NSP 直链远程安装'
+  return '截屏、重启或关闭设备'
+}
+
+// ---------- 设备状态 ----------
+const statusShow = ref(false)
+const statusLoading = ref(false)
+const statusError = ref('')
+const statusSnap = ref(null)
+
+function parsePower(msg) {
+  const out = { battery: -1, raw: -1, charger: -1, charging: false, pcb: NaN, soc: NaN, sdTotal: 0, sdFree: 0, ip: '' }
+  const line = String(msg || '')
+    .split('\n')
+    .find((item) => item.startsWith('PWR '))
+  if (!line) return out
+  const kv = {}
+  for (const match of line.matchAll(/([a-zA-Z_]+)=([^\s]+)/g)) kv[match[1]] = match[2]
+  const num = (value) => {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : NaN
+  }
+  out.battery = num(kv.battery)
+  out.raw = num(kv.raw)
+  out.charger = num(kv.charger)
+  out.charging = kv.chg_en === '1'
+  out.pcb = num(kv.pcb_mc) / 1000
+  out.soc = num(kv.soc_mc) / 1000
+  out.sdTotal = num(kv.sd_total)
+  out.sdFree = num(kv.sd_free)
+  out.ip = kv.ip || ''
+  return out
+}
+
+const statusParsed = computed(() => parsePower(statusSnap.value?.msg))
+const statusBattery = computed(() => {
+  const value = statusParsed.value.battery
+  if (Number.isFinite(value) && value >= 0) return value
+  if (props.dev.battery !== null && props.dev.battery !== undefined) return Number(props.dev.battery)
+  return null
+})
+const statusBatteryText = computed(() =>
+  statusBattery.value === null ? '—' : `${Math.round(statusBattery.value)}%`
+)
+const batteryOrbStyle = computed(() => {
+  const pct = statusBattery.value === null ? 0 : Math.max(0, Math.min(100, statusBattery.value))
+  return {
+    background: `conic-gradient(from 180deg, ${props.dev.charging || statusParsed.value.charging ? '#55d187' : '#4f8cff'} ${pct * 3.6}deg, rgba(255,255,255,.08) 0deg)`,
+  }
+})
+const storageTotal = computed(() => statusParsed.value.sdTotal || null)
+const storageFree = computed(() =>
+  statusParsed.value.sdFree || props.dev.storage_free || 0
+)
+const storagePercent = computed(() => {
+  if (!storageTotal.value) return 0
+  return Math.max(0, Math.min(100, Math.round(((storageTotal.value - storageFree.value) / storageTotal.value) * 100)))
+})
+const storageSummary = computed(() => {
+  if (!storageTotal.value) return '等待设备回传容量信息'
+  return `${fmtBytes(storageFree.value)} 可用 / ${fmtBytes(storageTotal.value)}`
+})
+const chargerText = computed(() => {
+  const charger = statusParsed.value.charger
+  if (charger < 0) return '—'
+  if (statusParsed.value.charging || charger === 1) return statusParsed.value.charging ? '正在充电' : '已连接电源'
+  if (charger === 2) return '低功率供电'
+  return '未连接充电器'
+})
+function formatTemp(value) {
+  if (!Number.isFinite(value) || value <= -100) return '—'
+  return `${value.toFixed(1)} °C`
+}
+
+async function loadStatus(manual = false) {
+  if (!online.value) {
+    statusError.value = '设备当前离线，暂时无法读取实时状态。'
+    return
+  }
+  if (statusLoading.value) return
+  statusLoading.value = true
+  statusError.value = ''
+  try {
+    const task = await runTask('power_info', {}, { timeout: 13000, key: 'status' })
+    if (task?.state === 'done') {
+      statusSnap.value = { msg: task.result_msg, updated_at: task.updated_at, id: task.id, state: task.state }
+    } else if (task?.state === 'failed') {
+      statusError.value = task.result_msg || '读取状态失败'
+    } else {
+      statusError.value = manual ? '设备暂未响应，指令可能仍在队列中。' : '等待设备响应中，可点击刷新重试。'
+    }
+  } catch (cause) {
+    statusError.value = cause.message || '读取设备状态失败'
+  } finally {
+    statusLoading.value = false
+  }
+}
+
+// ---------- 应用管理 ----------
+const appsShow = ref(false)
+const appsLoading = ref(false)
+const appsError = ref('')
+const appSnap = ref(null)
+const appQuery = ref('')
+const appFilter = ref('all')
+const uninstalling = ref('')
+
+const APP_TYPE_LABELS = {
+  '80': { label: '本体应用', short: 'APP' },
+  '81': { label: '更新补丁', short: 'UPD' },
+  '82': { label: '追加内容 / DLC', short: 'DLC' },
+}
+
+function parseApps(msg) {
+  const items = []
+  let complete = false
+  let sdCount = 0
+  let nandCount = 0
+  for (const rawLine of String(msg || '').split('\n')) {
+    const line = rawLine.trim()
+    if (line === 'END') complete = true
+    const match = /^A ([0-9a-fA-F]{16})\s+v=(\d+)\s+st=(sd|nand)\s+type=([0-9a-fA-F]+)/.exec(line)
+    if (!match) continue
+    const typeKey = String(parseInt(match[4], 16))
+    const typeInfo = APP_TYPE_LABELS[typeKey] || { label: `类型 0x${match[4]}`, short: 'PKG' }
+    const item = {
+      tid: match[1].toLowerCase(),
+      version: Number(match[2]),
+      storage: match[3],
+      type: typeKey,
+      typeLabel: typeInfo.label,
+      typeShort: typeInfo.short,
+    }
+    items.push(item)
+    if (item.storage === 'sd') sdCount += 1
+    else nandCount += 1
+  }
+  items.sort((a, b) => a.tid.localeCompare(b.tid))
+  return {
+    items,
+    complete,
+    sdCount,
+    nandCount,
+    appCount: items.filter((item) => item.type === '128').length,
+    truncated: String(msg || '').length >= 11600,
+  }
+}
+const appsParsed = computed(() => parseApps(appSnap.value?.msg))
+const appTabs = computed(() => [
+  { value: 'all', label: `全部 ${appsParsed.value.items.length}` },
+  { value: 'sd', label: `SD 卡 ${appsParsed.value.sdCount}` },
+  { value: 'nand', label: `机身 ${appsParsed.value.nandCount}` },
+])
+const filteredApps = computed(() => {
+  const query = appQuery.value.trim().toLowerCase()
+  return appsParsed.value.items.filter((item) => {
+    if (appFilter.value !== 'all' && item.storage !== appFilter.value) return false
+    if (!query) return true
+    return item.tid.includes(query) || String(item.version).includes(query) || item.typeLabel.toLowerCase().includes(query)
+  })
+})
+function formatTitleId(tid) {
+  return `${tid.slice(0, 8)}-${tid.slice(8)}`
+}
+
+async function loadApps(manual = false) {
+  if (!online.value) {
+    appsError.value = '设备当前离线，暂时无法读取应用列表。'
+    return
+  }
+  if (appsLoading.value) return
+  appsLoading.value = true
+  appsError.value = ''
+  try {
+    const task = await runTask('app_list', {}, { timeout: 14000, key: 'apps' })
+    if (task?.state === 'done') {
+      appSnap.value = { msg: task.result_msg, updated_at: task.updated_at, id: task.id, state: task.state }
+    } else if (task?.state === 'failed') {
+      appsError.value = task.result_msg || '读取应用列表失败'
+    } else {
+      appsError.value = manual ? '设备暂未响应，请稍后刷新。' : '等待设备响应中，可点击刷新重试。'
+    }
+  } catch (cause) {
+    appsError.value = cause.message || '读取应用列表失败'
+  } finally {
+    appsLoading.value = false
+  }
+}
+
+function confirmUninstall(app) {
+  const label = formatTitleId(app.tid)
+  dialog.warning({
+    title: '卸载应用',
+    content: `确定从「${props.dev.display_name}」卸载 ${label}（${app.typeLabel}）吗？本体、更新补丁与相关内容都会被删除，且不可恢复。`,
+    positiveText: '确认卸载',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      uninstalling.value = app.tid
+      try {
+        const task = await runTask('app_uninstall', {}, {
+          confirmed: true,
+          timeout: 16000,
+          extra: { title_id: app.tid },
+        })
+        if (task?.state === 'done') {
+          const metas = Number(/metas=(\d+)/.exec(task.result_msg || '')?.[1] || 0)
+          if (metas > 0) message.success(`已卸载 ${label}，正在刷新列表`)
+          else message.warning('卸载指令已执行，但设备未返回删除条目，请刷新确认')
+          await loadApps(true)
+        } else {
+          message.error(task?.result_msg || '卸载失败，请查看设备回传')
+        }
+      } catch (cause) {
+        message.error(cause.message || '卸载失败')
+      } finally {
+        uninstalling.value = ''
+      }
+    },
+  })
+}
+
+// ---------- 文件 / 相册 ----------
+const fileShow = ref(false)
+const fileMode = ref('files')
+const filePath = ref('/switch')
+const fileLoading = ref(false)
+const fileError = ref('')
+const fileSnap = ref(null)
+const fileQuery = ref('')
+const fileKind = ref('all')
+const fileAction = ref('')
+const fileActionTarget = ref(null)
+const fileActionValue = ref('')
+const fileActionBusy = ref(false)
+const fileNotice = ref(null)
+const selectedEntry = ref(null)
+
+const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif']
+const VIDEO_EXT = ['mp4', 'mov', 'mkv', 'avi']
+
+function parseListing(msg) {
+  const items = []
+  let complete = false
+  let error = ''
+  for (const rawLine of String(msg || '').split('\n')) {
+    const line = rawLine.trim()
+    if (line === 'END') {
+      complete = true
+      continue
+    }
+    if (line.startsWith('ERR')) {
+      error = line
+      continue
+    }
+    const match = /^([DF])\s+(.*?)\s+(-?\d+)$/.exec(line)
+    if (!match) continue
+    const name = match[2]
+    const dot = name.lastIndexOf('.')
+    items.push({
+      kind: match[1] === 'D' ? 'dir' : 'file',
+      name,
+      size: Math.max(0, Number(match[3]) || 0),
+      ext: dot > 0 ? name.slice(dot + 1).toUpperCase() : '',
+    })
+  }
+  items.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  })
+  return { items, complete, error, truncated: String(msg || '').length >= 11600 }
+}
+const fileParsed = computed(() => parseListing(fileSnap.value?.msg))
+const fileEntries = computed(() =>
+  fileParsed.value.items.map((entry) => {
+    if (entry.kind === 'dir') return { ...entry, kind: 'dir' }
+    if (IMAGE_EXT.includes(entry.ext.toLowerCase())) return { ...entry, kind: 'image' }
+    if (VIDEO_EXT.includes(entry.ext.toLowerCase())) return { ...entry, kind: 'video' }
+    return { ...entry, kind: 'file' }
+  })
+)
+const fileTabs = computed(() => {
+  const all = fileEntries.value.length
+  const dirs = fileEntries.value.filter((item) => item.kind === 'dir').length
+  const images = fileEntries.value.filter((item) => item.kind === 'image').length
+  const videos = fileEntries.value.filter((item) => item.kind === 'video').length
+  if (fileMode.value === 'album') {
+    return [
+      { value: 'all', label: `全部 ${all}` },
+      { value: 'image', label: `图片 ${images}` },
+      { value: 'video', label: `视频 ${videos}` },
+      { value: 'dir', label: `文件夹 ${dirs}` },
+    ]
+  }
+  return [
+    { value: 'all', label: `全部 ${all}` },
+    { value: 'dir', label: `文件夹 ${dirs}` },
+    { value: 'file', label: `文件 ${all - dirs}` },
+  ]
+})
+const filteredEntries = computed(() => {
+  const query = fileQuery.value.trim().toLowerCase()
+  return fileEntries.value.filter((entry) => {
+    if (fileKind.value === 'dir' && entry.kind !== 'dir') return false
+    if (fileKind.value === 'image' && entry.kind !== 'image') return false
+    if (fileKind.value === 'video' && entry.kind !== 'video') return false
+    if (fileKind.value === 'file' && entry.kind === 'dir') return false
+    if (!query) return true
+    return entry.name.toLowerCase().includes(query)
+  })
+})
+const breadcrumbs = computed(() => {
+  const parts = String(filePath.value || '/').split('/').filter(Boolean)
+  const crumbs = [{ name: 'SD 卡根目录', path: '/' }]
+  parts.forEach((part, index) => {
+    crumbs.push({ name: part, path: `/${parts.slice(0, index + 1).join('/')}` })
+  })
+  return crumbs
+})
+function joinPath(base, name) {
+  const clean = String(base || '/').replace(/\/+$/, '')
+  return `${clean || ''}/${name}`
+}
+
+async function loadFileList(path, { silent = false } = {}) {
+  const targetPath = path || '/'
+  filePath.value = targetPath
+  fileQuery.value = ''
+  fileKind.value = 'all'
+  fileAction.value = ''
+  selectedEntry.value = null
+  const key = `files:${fileMode.value}:${targetPath}`
+  const cached = readSnapshot(key)
+  fileSnap.value = cached || null
+  if (!online.value) {
+    fileError.value = '设备当前离线，无法读取实时目录。'
+    fileLoading.value = false
+    return
+  }
+  fileLoading.value = true
+  fileError.value = ''
+  fileNotice.value = null
+  try {
+    const action = fileMode.value === 'album' ? 'album_list' : 'fs_list'
+    const task = await runTask(action, { path: targetPath }, { timeout: 14000, key })
+    if (task?.state === 'done') {
+      fileSnap.value = { msg: task.result_msg, updated_at: task.updated_at, id: task.id, state: task.state }
+      const parsed = parseListing(task.result_msg)
+      if (parsed.error) fileError.value = `无法打开目录：${parsed.error}`
+    } else if (task?.state === 'failed') {
+      fileError.value = task.result_msg || '读取目录失败'
+    } else {
+      fileError.value = '设备暂未响应，请稍后点击刷新。'
+    }
+  } catch (cause) {
+    if (!silent) fileError.value = cause.message || '读取目录失败'
+  } finally {
+    fileLoading.value = false
+  }
+}
+
+function goParent() {
+  if (filePath.value === '/') return
+  const parts = filePath.value.split('/').filter(Boolean)
+  parts.pop()
+  loadFileList(parts.length ? `/${parts.join('/')}` : '/')
+}
+function enterEntry(entry) {
+  if (entry.kind !== 'dir') return
+  loadFileList(joinPath(filePath.value, entry.name))
+}
+function selectEntry(entry) {
+  selectedEntry.value = selectedEntry.value?.name === entry.name ? null : entry
+}
+
+function startMkdir() {
+  fileAction.value = 'mkdir'
+  fileActionTarget.value = null
+  fileActionValue.value = ''
+  fileNotice.value = null
+}
+function startRename(entry) {
+  fileAction.value = 'rename'
+  fileActionTarget.value = entry
+  fileActionValue.value = entry.name
+  fileNotice.value = null
+}
+function cancelFileAction() {
+  fileAction.value = ''
+  fileActionTarget.value = null
+  fileActionValue.value = ''
+}
+
+function validateName(name) {
+  if (!name) {
+    message.warning('请输入名称')
+    return false
+  }
+  if (name.includes('/') || /\s/.test(name)) {
+    message.warning('名称不能包含斜杠或空格')
+    return false
+  }
+  return true
+}
+
+async function submitFileAction() {
+  const name = fileActionValue.value.trim()
+  if (!validateName(name)) return
+  if (fileActionBusy.value) return
+  if (fileAction.value === 'mkdir') {
+    const target = joinPath(filePath.value, name)
+    fileActionBusy.value = true
+    try {
+      const task = await runTask('fs_mkdir', { path: target }, { timeout: 12000 })
+      const ok = task?.state === 'done' && /rc=0x0+\b/.test(task.result_msg || '')
+      if (ok) {
+        cancelFileAction()
+        await loadFileList(filePath.value)
+        fileNotice.value = { type: 'ok', text: `已创建文件夹 ${name}` }
+      } else {
+        fileNotice.value = { type: 'warn', text: task?.result_msg || '新建文件夹失败' }
+      }
+    } catch (cause) {
+      fileNotice.value = { type: 'warn', text: cause.message || '新建文件夹失败' }
+    } finally {
+      fileActionBusy.value = false
+    }
+    return
+  }
+  if (fileAction.value === 'rename' && fileActionTarget.value) {
+    const source = joinPath(filePath.value, fileActionTarget.value.name)
+    const target = joinPath(filePath.value, name)
+    if (source === target) {
+      cancelFileAction()
+      return
+    }
+    fileActionBusy.value = true
+    try {
+      const task = await runTask('fs_move', { source, target }, { timeout: 12000 })
+      const ok = task?.state === 'done' && /rc=0x0+\b/.test(task.result_msg || '')
+      if (ok) {
+        cancelFileAction()
+        await loadFileList(filePath.value)
+        fileNotice.value = { type: 'ok', text: `已重命名为 ${name}` }
+      } else {
+        fileNotice.value = { type: 'warn', text: task?.result_msg || '重命名失败' }
+      }
+    } catch (cause) {
+      fileNotice.value = { type: 'warn', text: cause.message || '重命名失败' }
+    } finally {
+      fileActionBusy.value = false
+    }
+  }
+}
+
+function confirmDelete(entry) {
+  const fullPath = joinPath(filePath.value, entry.name)
+  dialog.warning({
+    title: '删除文件',
+    content: `确定从 SD 卡删除 ${fullPath} 吗？删除后不可恢复。`,
+    positiveText: '确认删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        const task = await runTask('fs_delete', { path: fullPath }, { confirmed: true, timeout: 12000 })
+        const ok = task?.state === 'done' && /rc=0x0+\b/.test(task.result_msg || '')
+        if (ok) {
+          await loadFileList(filePath.value)
+          fileNotice.value = { type: 'ok', text: `已删除 ${entry.name}` }
+        } else {
+          fileNotice.value = { type: 'warn', text: task?.result_msg || '删除失败' }
+        }
+      } catch (cause) {
+        fileNotice.value = { type: 'warn', text: cause.message || '删除失败' }
+      }
+    },
+  })
+}
+
+function openFileBrowser(mode) {
+  fileMode.value = mode
+  filePath.value = mode === 'album' ? '/emuMMC/SD00/Nintendo/Album' : '/switch'
+  fileNotice.value = null
+  fileError.value = ''
+  fileShow.value = true
+  loadFileList(filePath.value)
+}
+
+// ---------- 安装 NSP ----------
+const installShow = ref(false)
+const installBusy = ref(false)
+const installError = ref('')
+const installTask = ref(null)
+const installForm = reactive({ url: '', title: '', title_id: '' })
+
+function installStateLabel(state) {
+  if (state === 'done') return '安装完成'
+  if (state === 'failed') return '安装失败'
+  if (state === 'downloading') return '正在下载…'
+  if (state === 'installing') return '正在安装…'
+  return '等待 Switch 执行…'
+}
+
+async function submitInstall() {
+  if (installBusy.value) return
+  installError.value = ''
+  const url = installForm.url.trim()
+  if (!/^https?:\/\//i.test(url)) {
+    installError.value = '请填写合法的 http/https NSP 直链。'
+    return
+  }
+  const titleId = installForm.title_id.trim().toLowerCase()
+  if (titleId && !/^[0-9a-f]{16}$/.test(titleId)) {
+    installError.value = 'TitleID 须为 16 位十六进制字符。'
+    return
+  }
+  installBusy.value = true
+  installTask.value = null
+  try {
+    const task = await runTask(
+      'install',
+      {},
+      {
+        timeout: 120000,
+        extra: { nsp_url: url, title: installForm.title.trim(), title_id: titleId },
+        onTask: (current) => {
+          installTask.value = current
+        },
+      }
+    )
+    installTask.value = task
+    if (task?.state === 'done') message.success('NSP 已安装到 Switch')
+    else if (task?.state === 'failed') message.error('安装失败，请查看回传信息')
+    else message.warning('任务已下发，Switch 将在后台继续执行')
+  } catch (cause) {
+    installError.value = cause.message || '下发安装任务失败'
+  } finally {
+    installBusy.value = false
+  }
+}
+
+// ---------- 系统控制 ----------
+const systemShow = ref(false)
+const sysBusy = ref('')
+const sysConfirm = ref('')
+const sysResult = ref(null)
+
+async function runScreenshot() {
+  if (sysBusy.value) return
+  sysBusy.value = 'screenshot'
+  sysConfirm.value = ''
+  try {
+    const task = await runTask('screenshot', {}, { timeout: 12000 })
+    const msg = task?.result_msg || ''
+    const ok = task?.state === 'done' && /applet_rc=0x0+\b/.test(msg)
+    sysResult.value = {
+      type: ok ? 'ok' : 'warn',
+      title: ok ? '截屏指令执行成功' : '截屏接口返回权限受限',
+      msg: msg || '设备未返回内容',
+      updated_at: task?.updated_at,
+    }
+    if (ok) message.success('已保存当前画面到相册')
+    else message.warning('截屏未确认成功，详情见回传信息')
+    emit('updated')
+  } catch (cause) {
+    sysResult.value = { type: 'warn', title: '截屏下发失败', msg: cause.message || '未知错误', updated_at: Math.floor(Date.now() / 1000) }
+  } finally {
+    sysBusy.value = ''
+  }
+}
+
+async function executePowerAction(action) {
+  if (sysBusy.value) return
+  sysBusy.value = action
+  try {
+    const task = await runTask(action, {}, { confirmed: true, timeout: 6000 })
+    const msg = task?.result_msg || ''
+    sysResult.value = {
+      type: action === 'reboot' ? 'warn' : 'warn',
+      title: action === 'reboot' ? '重启指令已下发' : '关机指令已下发',
+      msg: msg || 'Switch 将在约 1 分钟内离线并重新上线',
+      updated_at: task?.updated_at,
+    }
+    sysConfirm.value = ''
+    message.success(action === 'reboot' ? '重启指令已下发' : '关机指令已下发')
+    emit('updated')
+  } catch (cause) {
+    sysResult.value = { type: 'warn', title: '指令下发失败', msg: cause.message || '未知错误', updated_at: Math.floor(Date.now() / 1000) }
+  } finally {
+    sysBusy.value = ''
+  }
+}
+
+// ---------- 打开各工作台 ----------
+function openTile(id) {
+  if (id === 'status') {
+    statusShow.value = true
+    statusError.value = ''
+    statusSnap.value = statusSnap.value || readSnapshot('status')
+    loadStatus()
+  } else if (id === 'apps') {
+    appsShow.value = true
+    appsError.value = ''
+    appSnap.value = appSnap.value || readSnapshot('apps')
+    loadApps()
+  } else if (id === 'album') {
+    openFileBrowser('album')
+  } else if (id === 'files') {
+    openFileBrowser('files')
+  } else if (id === 'install') {
+    installError.value = ''
+    installTask.value = null
+    installShow.value = true
+  } else if (id === 'system') {
+    sysConfirm.value = ''
+    sysResult.value = null
+    systemShow.value = true
+  }
+}
+</script>
+
+<style scoped>
+.rc-panel {
+  margin-top: 12px;
+  padding: 16px;
+  border: 1px solid rgba(79, 140, 255, 0.16);
+  border-radius: 14px;
+  background:
+    radial-gradient(600px 180px at 0% 0%, rgba(79, 140, 255, 0.12), transparent 65%),
+    linear-gradient(180deg, rgba(24, 33, 45, 0.92), rgba(18, 24, 33, 0.9));
+}
+.rc-panel-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.rc-panel-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rc-panel-sub {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(85, 209, 135, 0.28);
+  background: rgba(85, 209, 135, 0.1);
+  color: #8ce3b1;
+  font-size: 11px;
+  font-weight: 600;
+}
+.rc-live-chip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #55d187;
+  box-shadow: 0 0 0 3px rgba(85, 209, 135, 0.15);
+}
+.rc-live-chip.offline {
+  border-color: rgba(143, 160, 179, 0.25);
+  background: rgba(143, 160, 179, 0.08);
+  color: var(--muted);
+}
+.rc-live-chip.offline i {
+  background: #738294;
+  box-shadow: none;
+}
+.rc-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+.rc-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+.rc-tile:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--tile-color) 55%, transparent);
+  background: var(--tile-soft);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+.rc-tile-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--tile-color);
+  background: var(--tile-soft);
+  border: 1px solid color-mix(in srgb, var(--tile-color) 22%, transparent);
+}
+.rc-tile-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rc-tile-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.rc-tile-text strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+.rc-tile-text small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-tile-arrow {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: #66778b;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---- 通用弹窗工作台 ---- */
+.rc-modal {
+  max-height: 72vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.rc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.rc-toolbar-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.rc-toolbar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.rc-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rc-snapshot {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-alert {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(79, 140, 255, 0.22);
+  background: rgba(79, 140, 255, 0.1);
+  color: #bed5ff;
+  font-size: 12px;
+}
+.rc-alert.warn {
+  border-color: rgba(242, 201, 125, 0.26);
+  background: rgba(242, 201, 125, 0.09);
+  color: #f0d7a3;
+}
+.rc-alert.ok {
+  border-color: rgba(85, 209, 135, 0.26);
+  background: rgba(85, 209, 135, 0.09);
+  color: #9de8bd;
+}
+.rc-seg {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.03);
+}
+.rc-seg-btn {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.rc-seg-btn.active {
+  background: rgba(79, 140, 255, 0.18);
+  color: #d9e6ff;
+  font-weight: 600;
+}
+.rc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 180px;
+  padding: 24px;
+  border-radius: 12px;
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+}
+.rc-empty strong {
+  color: var(--text);
+  font-size: 13px;
+}
+.rc-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: rgba(79, 140, 255, 0.1);
+  color: #8fb7ff;
+  font-size: 20px;
+}
+.rc-skeleton-line {
+  width: 70%;
+  height: 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  animation: rc-pulse 1.2s ease-in-out infinite;
+}
+.rc-skeleton-line.short {
+  width: 40%;
+}
+@keyframes rc-pulse {
+  50% { opacity: 0.45; }
+}
+.rc-details {
+  margin-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+.rc-details pre,
+.install-log,
+.sys-result pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(7, 10, 14, 0.55);
+  color: #a9c1db;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+.rc-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  padding: 3px 0;
+}
+.rc-kv span:first-child {
+  color: var(--muted);
+}
+.rc-kv code {
+  font-size: 11px;
+}
+
+/* ---- 状态 ---- */
+.status-hero {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  padding: 16px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: linear-gradient(135deg, rgba(79, 140, 255, 0.1), rgba(255, 255, 255, 0.02));
+}
+.battery-orb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 108px;
+  height: 108px;
+  border-radius: 50%;
+  padding: 5px;
+}
+.battery-orb-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: #151c26;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+.battery-orb-inner strong {
+  font-size: 24px;
+  line-height: 1.1;
+}
+.battery-orb-inner span {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.battery-orb.charging .battery-orb-inner strong {
+  color: #7ae0a6;
+}
+.status-hero-main {
+  flex: 1;
+  min-width: 0;
+}
+.status-hero-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.status-hero-title strong {
+  font-size: 16px;
+}
+.status-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+.status-metric {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+.status-metric span {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 2px;
+}
+.status-metric strong {
+  display: block;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+.rc-card {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.025);
+}
+.rc-card-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 9px;
+}
+.rc-card-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.rc-card-head strong {
+  font-size: 12px;
+}
+.rc-card-head span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.rc-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 13px;
+  flex: none;
+}
+.rc-card-icon.blue { background: rgba(79, 140, 255, 0.15); color: #86b4ff; }
+.rc-card-icon.green { background: rgba(85, 209, 135, 0.14); color: #7ae0a6; }
+.rc-card-icon.amber { background: rgba(242, 201, 125, 0.14); color: #f2ca7a; }
+.rc-card-icon.violet { background: rgba(183, 155, 255, 0.14); color: #c2a9ff; }
+.rc-progress {
+  height: 7px;
+  margin-bottom: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.rc-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3d7bf0, #7ad8ff);
+  transition: width 0.3s ease;
+}
+.temp-row {
+  display: flex;
+  gap: 12px;
+}
+.temp-row > div {
+  flex: 1;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.temp-row strong {
+  display: block;
+  font-size: 16px;
+}
+.temp-row span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* ---- 应用 ---- */
+.apps-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.apps-stat {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.03);
+}
+.apps-stat span {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+.apps-stat strong {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.apps-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.app-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.app-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  background: rgba(255, 255, 255, 0.025);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.app-row:hover {
+  border-color: rgba(79, 140, 255, 0.28);
+  background: rgba(79, 140, 255, 0.055);
+}
+.app-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: rgba(79, 140, 255, 0.13);
+  border: 1px solid rgba(79, 140, 255, 0.22);
+  color: #9fc3ff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+.app-glyph.nand {
+  background: rgba(111, 214, 164, 0.11);
+  border-color: rgba(111, 214, 164, 0.22);
+  color: #8fe2b8;
+}
+.app-main {
+  flex: 1;
+  min-width: 0;
+}
+.app-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.app-title-line strong {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-version {
+  color: var(--muted);
+  font-size: 11px;
+}
+.app-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.app-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(79, 140, 255, 0.13);
+  color: #9fc3ff;
+  font-size: 10px;
+}
+.app-pill.nand {
+  background: rgba(111, 214, 164, 0.11);
+  color: #8fe2b8;
+}
+.app-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* ---- 文件浏览器 ---- */
+.fm-path-row,
+.fm-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fm-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 4px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(0, 0, 0, 0.18);
+  scrollbar-width: thin;
+}
+.fm-crumb {
+  flex: none;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fm-crumb:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.06);
+}
+.fm-crumb.current {
+  color: #d9e6ff;
+  font-weight: 600;
+}
+.fm-crumb-sep {
+  color: #4e5f73;
+  font-size: 11px;
+}
+.fm-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(79, 140, 255, 0.25);
+  background: rgba(79, 140, 255, 0.08);
+}
+.fm-action-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.fm-action-label .muted {
+  max-width: 240px;
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.album-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.album-card:hover {
+  border-color: rgba(79, 140, 255, 0.38);
+  transform: translateY(-1px);
+}
+.album-card.selected {
+  border-color: rgba(79, 140, 255, 0.7);
+  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.14);
+}
+.album-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 92px;
+  background: linear-gradient(135deg, rgba(79, 140, 255, 0.16), rgba(183, 155, 255, 0.08));
+  color: #bcd4ff;
+  font-size: 14px;
+  font-weight: 700;
+}
+.album-thumb.folder { background: linear-gradient(135deg, rgba(240, 191, 106, 0.16), rgba(255, 255, 255, 0.03)); color: #f0ca85; font-size: 26px; }
+.album-thumb.video { background: linear-gradient(135deg, rgba(255, 141, 158, 0.16), rgba(255, 255, 255, 0.03)); color: #ffa9b6; }
+.album-thumb small {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 10px;
+  font-weight: 400;
+}
+.album-card-body {
+  padding: 8px 10px 10px;
+}
+.album-card-body strong {
+  display: block;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.album-card-meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.album-card-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.album-card:hover .album-card-actions,
+.album-card.selected .album-card-actions {
+  opacity: 1;
+}
+.album-card-actions button {
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(10, 14, 20, 0.78);
+  color: #d7e2ee;
+  font-size: 11px;
+  cursor: pointer;
+}
+.album-card-actions button:hover {
+  border-color: rgba(79, 140, 255, 0.7);
+  color: #fff;
+}
+.album-card-actions button.danger:hover {
+  border-color: rgba(255, 140, 140, 0.7);
+  color: #ffb3b3;
+}
+.fm-list {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+.fm-list-head,
+.fm-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 80px 90px 140px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+}
+.fm-list-head {
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 11px;
+}
+.fm-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.045);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fm-row:hover {
+  background: rgba(79, 140, 255, 0.055);
+}
+.fm-row.selected {
+  background: rgba(79, 140, 255, 0.09);
+}
+.fm-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.fm-name span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-entry-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: rgba(79, 140, 255, 0.12);
+  color: #9fc3ff;
+  font-size: 10px;
+  font-weight: 700;
+}
+.fm-entry-icon.folder {
+  background: rgba(240, 191, 106, 0.13);
+  color: #f0ca85;
+  font-size: 15px;
+}
+.fm-entry-icon.video {
+  background: rgba(255, 141, 158, 0.14);
+  color: #ffa9b6;
+}
+.fm-type,
+.fm-size {
+  color: var(--muted);
+  font-size: 11px;
+}
+.fm-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.fm-selection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(79, 140, 255, 0.24);
+  background: rgba(79, 140, 255, 0.07);
+}
+.fm-selection > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12px;
+}
+.fm-selection strong {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-selection code {
+  color: #a9c1db;
+  font-size: 11px;
+  word-break: break-all;
+}
+.fm-selection-actions {
+  display: flex;
+  gap: 6px;
+}
+.fm-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.warn-text {
+  color: #f0d7a3;
+}
+
+/* ---- 安装 ---- */
+.install-intro {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 159, 122, 0.2);
+  background: rgba(255, 159, 122, 0.07);
+}
+.install-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(255, 159, 122, 0.15);
+  color: #ffb28f;
+  font-size: 18px;
+}
+.install-intro strong {
+  font-size: 13px;
+}
+.install-intro p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.rc-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.rc-form label > span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.rc-form em {
+  color: #ff9d9d;
+  font-style: normal;
+}
+.rc-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.install-status {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(79, 140, 255, 0.22);
+  background: rgba(79, 140, 255, 0.07);
+}
+.install-status-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.install-status-head strong {
+  font-size: 12px;
+}
+.install-status-head .muted {
+  font-size: 11px;
+}
+.install-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(79, 140, 255, 0.25);
+  border-top-color: #7aa9ff;
+  animation: rc-spin 0.8s linear infinite;
+}
+@keyframes rc-spin {
+  to { transform: rotate(360deg); }
+}
+.install-progress {
+  height: 4px;
+  margin-top: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.install-progress i {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #6fa4ff, transparent);
+  animation: rc-indeterminate 1.3s ease-in-out infinite;
+}
+@keyframes rc-indeterminate {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(360%); }
+}
+.rc-modal-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+.rc-modal-foot .muted {
+  font-size: 12px;
+}
+
+/* ---- 系统控制 ---- */
+.sys-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.sys-summary-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.03);
+}
+.sys-summary-item span {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+.sys-summary-item strong {
+  font-size: 13px;
+}
+.ok-text { color: #7ae0a6; }
+.sys-action-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+.sys-action-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+}
+.sys-action-card.blue { border-color: rgba(79, 140, 255, 0.22); }
+.sys-action-card.amber { border-color: rgba(242, 201, 125, 0.22); }
+.sys-action-card.red { border-color: rgba(255, 140, 140, 0.2); }
+.sys-action-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #c6d8f0;
+  font-size: 14px;
+}
+.sys-action-card.amber .sys-action-icon { background: rgba(242, 201, 125, 0.13); color: #f2ca7a; }
+.sys-action-card.red .sys-action-icon { background: rgba(255, 140, 140, 0.13); color: #ffa3a3; }
+.sys-action-card strong {
+  font-size: 13px;
+}
+.sys-action-card p {
+  min-height: 32px;
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.sys-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(242, 201, 125, 0.3);
+  background: rgba(242, 201, 125, 0.08);
+}
+.sys-confirm strong {
+  font-size: 13px;
+}
+.sys-confirm p {
+  margin: 3px 0 0;
+  color: #d8c9a6;
+  font-size: 12px;
+}
+.sys-confirm-actions {
+  display: flex;
+  gap: 6px;
+}
+.sys-result {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+.sys-result.ok {
+  border-color: rgba(85, 209, 135, 0.25);
+  background: rgba(85, 209, 135, 0.07);
+}
+.sys-result.warn {
+  border-color: rgba(242, 201, 125, 0.25);
+  background: rgba(242, 201, 125, 0.07);
+}
+.sys-result-title {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+.sys-result pre {
+  max-height: 130px;
+}
+
+@media (max-width: 720px) {
+  .status-hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .rc-form-row {
+    grid-template-columns: 1fr;
+  }
+  .fm-list-head {
+    display: none;
+  }
+  .fm-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .fm-row .fm-type,
+  .fm-row .fm-size {
+    display: none;
+  }
+  .app-actions :deep(.n-button:first-child) {
+    display: none;
+  }
+}
+</style>

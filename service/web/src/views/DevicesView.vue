@@ -144,88 +144,8 @@
         <n-button size="small" type="error" secondary @click="openDelete(dev)">删除</n-button>
       </div>
 
-      <!-- 远程控制 -->
-      <div v-if="canWrite" class="panel" style="margin-top: 10px">
-        <h2 class="panel-title">远程控制</h2>
-        <p class="muted" style="margin: 0 0 8px; font-size: 12px">
-          下发后 Switch 在约 4 秒内拉取执行并回传结果；重启/关机/卸载/删除需要二次确认。
-        </p>
-        <div class="remote-quick-grid">
-          <n-button size="small" secondary :loading="isBusy(dev, 'power_info')" @click="quickAction(dev, 'power_info')">状态 / 电量</n-button>
-          <n-button size="small" secondary :loading="isBusy(dev, 'app_list')" @click="quickAction(dev, 'app_list')">应用列表</n-button>
-          <n-button size="small" secondary :loading="isBusy(dev, 'album_list')" @click="quickAction(dev, 'album_list')">相册列表</n-button>
-          <n-button size="small" secondary :loading="isBusy(dev, 'fs_list')" @click="quickAction(dev, 'fs_list', { path: '/switch' })">SD 文件（/switch）</n-button>
-          <n-button size="small" secondary :loading="isBusy(dev, 'screenshot')" @click="quickAction(dev, 'screenshot')">截屏</n-button>
-          <n-button size="small" type="warning" secondary :loading="isBusy(dev, 'reboot')" @click="confirmQuick(dev, 'reboot')">重启 Switch</n-button>
-          <n-button size="small" type="error" secondary :loading="isBusy(dev, 'shutdown')" @click="confirmQuick(dev, 'shutdown')">关机</n-button>
-        </div>
-
-        <h2 class="panel-title" style="margin-top: 12px">自定义远程操作</h2>
-        <div class="form-grid">
-          <div class="form-row">
-            <span class="form-label">动作</span>
-            <n-select v-model:value="opForm.action" :options="actionOptions" />
-          </div>
-          <template v-if="opForm.action === 'install'">
-            <div class="form-row">
-              <span class="form-label">TitleID（可选）</span>
-              <n-input v-model:value="opForm.title_id" placeholder="如 010081a00ee62000" />
-            </div>
-            <div class="form-row">
-              <span class="form-label">标题（可选）</span>
-              <n-input v-model:value="opForm.title" placeholder="游戏名，便于辨识" />
-            </div>
-            <div class="form-row full">
-              <span class="form-label">NSP 直链（http/https）</span>
-              <n-input v-model:value="opForm.nsp_url" type="textarea" :rows="2" placeholder="https://box.adep.top/s/{token}/{path}.nsp" />
-            </div>
-          </template>
-          <div v-else-if="opForm.action === 'note'" class="form-row full">
-            <span class="form-label">备注内容</span>
-            <n-input v-model:value="opForm.note" placeholder="随 note 下发的文本" />
-          </div>
-          <div v-else-if="opForm.action === 'app_uninstall'" class="form-row full">
-            <span class="form-label">要卸载的 TitleID（16 位十六进制）</span>
-            <n-input v-model:value="opForm.title_id" placeholder="如 010081a00ee62000（可从「应用列表」结果查看）" />
-          </div>
-          <template v-else-if="opForm.action === 'fs_list' || opForm.action === 'album_list' || opForm.action === 'fs_tree'">
-            <div class="form-row">
-              <span class="form-label">SD 卡路径</span>
-              <n-input v-model:value="opForm.path" :placeholder="opForm.action === 'album_list' ? '留空默认 /emuMMC/SD00/Nintendo/Album' : '留空默认 /switch'" />
-            </div>
-            <div v-if="opForm.action === 'fs_tree'" class="form-row">
-              <span class="form-label">目录深度（1-4）</span>
-              <n-input-number v-model:value="opForm.depth" :min="1" :max="4" :show-button="false" />
-            </div>
-          </template>
-          <template v-else-if="opForm.action === 'fs_delete' || opForm.action === 'fs_mkdir'">
-            <div class="form-row full">
-              <span class="form-label">SD 卡路径（不含空格）</span>
-              <n-input v-model:value="opForm.path" :placeholder="opForm.action === 'fs_mkdir' ? '/switch/agent/newdir' : '/switch/agent/test.txt'" />
-            </div>
-          </template>
-          <template v-else-if="opForm.action === 'fs_move'">
-            <div class="form-row">
-              <span class="form-label">源路径</span>
-              <n-input v-model:value="opForm.source" placeholder="/switch/agent/a.txt" />
-            </div>
-            <div class="form-row">
-              <span class="form-label">目标路径</span>
-              <n-input v-model:value="opForm.target" placeholder="/switch/agent/b.txt" />
-            </div>
-          </template>
-          <div class="form-row full">
-            <span class="form-label">操作说明</span>
-            <span class="muted" style="font-size: 12px">{{ actionHint(opForm.action) }}</span>
-          </div>
-          <div class="form-row" style="justify-content: flex-end">
-            <span class="form-label">&nbsp;</span>
-            <n-button type="primary" :loading="dispatching === dev.device_id" @click="submitAction(dev)">
-              下发操作
-            </n-button>
-          </div>
-        </div>
-      </div>
+      <!-- 远程控制台 -->
+      <SwitchRemotePanel v-if="canWrite" :dev="dev" :can-write="canWrite" @updated="load({ silent: true })" />
 
       <!-- 磁力推送任务 -->
       <div v-if="canWrite && jobsOf(dev.device_id).length" class="panel" style="margin-top: 10px">
@@ -255,29 +175,7 @@
         </div>
       </div>
 
-      <!-- 任务记录 -->
-      <div class="panel" style="margin-top: 10px">
-        <h2 class="panel-title">任务记录（{{ tasksOf(dev.device_id).length }}）</h2>
-        <div v-if="tasksOf(dev.device_id).length === 0" class="muted" style="padding: 6px 0">暂无任务记录。</div>
-        <div
-          v-for="task in tasksOf(dev.device_id)"
-          :key="task.id"
-          style="padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.06)"
-        >
-          <div class="meta-row">
-            <n-tag :type="stateType(task.state)" size="small" :bordered="false">{{ stateLabel(task.state) }}</n-tag>
-            <span>#{{ task.id }} {{ actionLabel(task.action) }}</span>
-            <span v-if="task.title">{{ task.title }}</span>
-            <span v-if="task.title_id">TitleID <code>{{ task.title_id }}</code></span>
-            <span v-if="task.command" class="muted mono">{{ task.command }}</span>
-            <span v-if="task.result_code !== 0">rc={{ task.result_code }}</span>
-            <span class="muted">{{ fmtTime(task.updated_at) }}</span>
-            <n-button size="tiny" tertiary @click="openResult(task)">查看结果</n-button>
-          </div>
-          <div v-if="task.result_msg" class="task-result-preview">{{ firstLine(task.result_msg) }}</div>
-        </div>
       </div>
-    </div>
 
     <!-- 添加设备 -->
     <n-modal v-model:show="createShow" preset="card" title="添加 Switch 设备" style="width: 620px; max-width: 94vw">
@@ -336,27 +234,6 @@
       </template>
     </n-modal>
 
-    <!-- 任务结果 -->
-    <n-modal v-model:show="resultShow" preset="card" :title="resultTask ? `任务结果 #${resultTask.id}` : '任务结果'" style="width: 760px; max-width: 94vw">
-      <template v-if="resultTask">
-        <div class="meta-row">
-          <n-tag :type="stateType(resultTask.state)" size="small" :bordered="false">{{ stateLabel(resultTask.state) }}</n-tag>
-          <span>{{ actionLabel(resultTask.action) }}</span>
-          <span v-if="resultTask.title">{{ resultTask.title }}</span>
-          <span v-if="resultTask.title_id">TitleID <code>{{ resultTask.title_id }}</code></span>
-          <span class="muted">{{ fmtTime(resultTask.updated_at) }}</span>
-        </div>
-        <div v-if="resultTask.command" class="form-label" style="margin-top: 12px">执行命令</div>
-        <pre v-if="resultTask.command" class="task-result-pre">{{ resultTask.command }}</pre>
-        <div class="form-label" style="margin-top: 12px">设备回传</div>
-        <pre class="task-result-pre">{{ resultTask.result_msg || '（暂无回传内容）' }}</pre>
-        <div class="actions-row" style="margin-top: 12px">
-          <n-button size="small" secondary @click="copyResult">复制结果</n-button>
-          <n-button @click="resultShow = false">关闭</n-button>
-        </div>
-      </template>
-    </n-modal>
-
     <!-- 重命名 -->
     <n-modal v-model:show="renameShow" preset="card" title="重命名设备" style="width: 460px; max-width: 94vw">
       <div class="form-grid">
@@ -394,18 +271,16 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { apiDelete, apiGet, apiPatch, apiPost, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime } from '../api'
 import { canWrite } from '../auth'
 import { dialog, message } from '../ui'
 import ReadonlyBanner from '../components/ReadonlyBanner.vue'
+import SwitchRemotePanel from '../components/SwitchRemotePanel.vue'
 
 const devices = ref([])
-const taskMap = ref({})
 const jobMap = ref({})
 const loading = ref(false)
-const dispatching = ref(null)
-const busyKey = ref('')
 const rotatingId = ref(null)
 const guideOpen = ref(false)
 
@@ -428,41 +303,6 @@ const deleteTarget = ref(null)
 const deleteConfirm = ref('')
 const deleting = ref(false)
 
-const resultShow = ref(false)
-const resultTask = ref(null)
-
-const actionOptions = [
-  { label: 'install：下载并安装 NSP', value: 'install' },
-  { label: 'power_info：查询电量/电源', value: 'power_info' },
-  { label: 'app_list：查看已安装软件', value: 'app_list' },
-  { label: 'app_uninstall：卸载软件（需确认）', value: 'app_uninstall' },
-  { label: 'album_list：查看相册目录', value: 'album_list' },
-  { label: 'fs_list：列出目录', value: 'fs_list' },
-  { label: 'fs_tree：目录树', value: 'fs_tree' },
-  { label: 'fs_mkdir：新建目录', value: 'fs_mkdir' },
-  { label: 'fs_move：移动/重命名文件', value: 'fs_move' },
-  { label: 'fs_delete：删除文件（需确认）', value: 'fs_delete' },
-  { label: 'screenshot：截屏到相册', value: 'screenshot' },
-  { label: 'reboot：重启 Switch（需确认）', value: 'reboot' },
-  { label: 'shutdown：关机（需确认）', value: 'shutdown' },
-  { label: 'note：仅备注记录', value: 'note' },
-]
-const CONFIRM_ACTIONS = ['reboot', 'shutdown', 'app_uninstall', 'fs_delete']
-
-const stateLabels = {
-  dispatched: '已下发',
-  downloading: '下载中',
-  installing: '安装中',
-  done: '完成',
-  failed: '失败',
-}
-const stateTypes = {
-  dispatched: 'info',
-  downloading: 'info',
-  installing: 'warning',
-  done: 'success',
-  failed: 'error',
-}
 const jobLabels = {
   downloading: '平台下载中',
   dispatching: '准备推送',
@@ -477,39 +317,8 @@ const jobTypes = {
   done: 'success',
   failed: 'error',
 }
-const ACTION_LABELS = {
-  install: '安装',
-  note: '备注',
-  reboot: '重启 Switch',
-  shutdown: '关机',
-  power_info: '状态 / 电量',
-  app_list: '应用列表',
-  app_uninstall: '卸载软件',
-  fs_list: '列出目录',
-  fs_tree: '目录树',
-  fs_delete: '删除文件',
-  fs_mkdir: '新建目录',
-  fs_move: '移动/重命名',
-  album_list: '相册列表',
-  screenshot: '截屏',
-}
-const stateLabel = (state) => stateLabels[state] || state
-const stateType = (state) => stateTypes[state] || 'default'
-const actionLabel = (action) => ACTION_LABELS[action] || action
 const jobStateLabel = (state) => jobLabels[state] || state
 const jobStateType = (state) => jobTypes[state] || 'default'
-
-const opForm = reactive({
-  action: 'app_list',
-  title_id: '',
-  title: '',
-  nsp_url: '',
-  note: '',
-  path: '',
-  depth: 2,
-  source: '',
-  target: '',
-})
 
 const ASSET_BUTTON_LABELS = {
   'tseed-sysmodule.nsp': '下载 sysmodule',
@@ -546,26 +355,6 @@ function machineType(state) {
   return 'default'
 }
 
-function actionHint(action) {
-  const hints = {
-    install: '让 Switch 从 NSP 直链下载并安装；https 链接由 sysmodule v30+ 的 libcurl 下载。',
-    note: '只记录一条备注，不会在设备上执行命令。',
-    reboot: 'Switch 将立即重启（约 1 分钟后重新上线）。',
-    shutdown: 'Switch 将进入关机状态，之后需要手动开机。',
-    power_info: '返回当前电量、充电状态等电源信息。',
-    app_list: '返回 SD 卡与 NAND 上已安装软件的 TitleID、版本与存储位置。',
-    app_uninstall: '按 TitleID 卸载软件（含更新补丁），不可恢复。',
-    fs_list: '列出 SD 卡指定目录；路径不能包含空格。',
-    album_list: '列出 Switch 相册目录（默认 /emuMMC/SD00/Nintendo/Album）。',
-    fs_tree: '递归列出指定目录树，深度 1-4。',
-    fs_delete: '删除 SD 卡上的单个文件，不可恢复；路径不能包含空格。',
-    fs_mkdir: '在 SD 卡上新建目录；路径不能包含空格。',
-    fs_move: '移动或重命名 SD 卡上的文件/目录；路径不能包含空格。',
-    screenshot: '调用 Switch 截屏接口保存当前画面到相册（受系统权限限制，结果见回传）。',
-  }
-  return hints[action] || ''
-}
-
 function relTime(ts) {
   if (!ts) return '—'
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts))
@@ -581,18 +370,8 @@ function maskToken(token) {
   return `${text.slice(0, 9)}…${text.slice(-4)}`
 }
 
-function tasksOf(deviceId) {
-  return taskMap.value[deviceId] || []
-}
 function jobsOf(deviceId) {
   return jobMap.value[deviceId] || []
-}
-function firstLine(text) {
-  const line = String(text || '').split('\n')[0] || ''
-  return line.length > 140 ? `${line.slice(0, 140)}…` : line
-}
-function isBusy(dev, action) {
-  return busyKey.value === `${dev.device_id}:${action}`
 }
 
 async function load({ silent = false } = {}) {
@@ -600,7 +379,7 @@ async function load({ silent = false } = {}) {
   try {
     const data = await apiGet('/api/devices')
     devices.value = data.items || []
-    await Promise.all(devices.value.map((dev) => Promise.all([loadTasks(dev.device_id), loadJobs(dev.device_id)])))
+    await Promise.all(devices.value.map((dev) => loadJobs(dev.device_id)))
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设备失败')
   } finally {
@@ -617,15 +396,6 @@ async function loadAssets() {
   } catch {
     assets.value = []
     assetsHint.value = '设备端文件列表加载失败（仅管理员可下载）'
-  }
-}
-
-async function loadTasks(deviceId) {
-  try {
-    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/tasks`)
-    taskMap.value = { ...taskMap.value, [deviceId]: data.items || [] }
-  } catch {
-    taskMap.value = { ...taskMap.value, [deviceId]: [] }
   }
 }
 
@@ -837,134 +607,6 @@ async function submitDelete() {
     message.error(cause.message || '删除失败')
   } finally {
     deleting.value = false
-  }
-}
-
-async function sendAction(dev, payload, busyAction = '') {
-  const key = `${dev.device_id}:${busyAction || payload.action}`
-  busyKey.value = key
-  dispatching.value = dev.device_id
-  try {
-    await apiPost(`/api/devices/${encodeURIComponent(dev.device_id)}/dispatch`, payload)
-    message.success('操作已下发，等待 Switch 执行')
-    await Promise.all([loadTasks(dev.device_id), loadJobs(dev.device_id)])
-    setTimeout(() => {
-      loadTasks(dev.device_id)
-      loadJobs(dev.device_id)
-    }, 4500)
-    setTimeout(() => {
-      loadTasks(dev.device_id)
-    }, 12000)
-  } catch (cause) {
-    message.error(cause.message || '下发失败')
-  } finally {
-    if (busyKey.value === key) busyKey.value = ''
-    if (dispatching.value === dev.device_id) dispatching.value = null
-  }
-}
-
-function confirmThenSend(dev, payload, busyAction, text) {
-  dialog.warning({
-    title: `确认${busyAction === 'reboot' ? '重启' : busyAction === 'shutdown' ? '关机' : busyAction === 'app_uninstall' ? '卸载软件' : '删除文件'}`,
-    content: `${text} 目标设备：「${dev.display_name}」。操作不可撤销，确定继续？`,
-    positiveText: '确认执行',
-    negativeText: '取消',
-    onPositiveClick: async () => {
-      payload.confirmed = true
-      await sendAction(dev, payload, busyAction)
-    },
-  })
-}
-
-function quickAction(dev, action, params = {}) {
-  sendAction(dev, { action, params }, action)
-}
-
-function confirmQuick(dev, action) {
-  const text = action === 'reboot' ? 'Switch 将立即重启。' : 'Switch 将关机，需要手动重新开机。'
-  confirmThenSend(dev, { action, params: {} }, action, text)
-}
-
-function openResult(task) {
-  resultTask.value = task
-  resultShow.value = true
-}
-
-async function copyResult() {
-  if (!resultTask.value) return
-  const text = `#${resultTask.value.id} ${actionLabel(resultTask.value.action)}\n命令: ${resultTask.value.command || '-'}\n${resultTask.value.result_msg || ''}`
-  const ok = await copyText(text)
-  message[ok ? 'success' : 'warning'](ok ? '已复制结果' : '复制失败')
-}
-
-function buildPayload(dev) {
-  const action = opForm.action
-  const params = {}
-  const payload = { action, params }
-  if (action === 'install') {
-    const nspUrl = opForm.nsp_url.trim()
-    if (!nspUrl || !/^https?:\/\//i.test(nspUrl)) {
-      message.warning('install 任务须提供 http/https NSP 直链')
-      return null
-    }
-    payload.nsp_url = nspUrl
-    payload.title_id = opForm.title_id.trim()
-    payload.title = opForm.title.trim()
-  } else if (action === 'note') {
-    if (!opForm.note.trim()) {
-      message.warning('请填写备注内容')
-      return null
-    }
-    payload.title = opForm.note.trim()
-  } else if (action === 'app_uninstall') {
-    const tid = opForm.title_id.trim().toLowerCase()
-    if (!/^[0-9a-f]{16}$/.test(tid)) {
-      message.warning('卸载软件须填写 16 位十六进制 TitleID')
-      return null
-    }
-    payload.title_id = tid
-  } else if (action === 'fs_list' || action === 'album_list' || action === 'fs_tree') {
-    if (opForm.path.trim()) params.path = opForm.path.trim()
-    if (action === 'fs_tree') params.depth = Number(opForm.depth || 2)
-  } else if (action === 'fs_delete' || action === 'fs_mkdir') {
-    if (!opForm.path.trim()) {
-      message.warning('请填写 SD 卡路径')
-      return null
-    }
-    params.path = opForm.path.trim()
-  } else if (action === 'fs_move') {
-    if (!opForm.source.trim() || !opForm.target.trim()) {
-      message.warning('请填写源路径与目标路径')
-      return null
-    }
-    params.source = opForm.source.trim()
-    params.target = opForm.target.trim()
-  }
-  return payload
-}
-
-async function submitAction(dev) {
-  const payload = buildPayload(dev)
-  if (!payload) return
-  if (CONFIRM_ACTIONS.includes(payload.action)) {
-    const what = payload.action === 'app_uninstall'
-      ? `将卸载 TitleID ${payload.title_id} 的软件。`
-      : payload.action === 'fs_delete'
-        ? `将删除路径 ${payload.params.path}。`
-        : payload.action === 'reboot'
-          ? 'Switch 将立即重启。'
-          : 'Switch 将关机，需要手动重新开机。'
-    confirmThenSend(dev, payload, payload.action, what)
-    return
-  }
-  await sendAction(dev, payload)
-  if (payload.action !== 'install') {
-    opForm.title_id = ''
-    opForm.title = ''
-    opForm.note = ''
-    opForm.path = ''
-    opForm.source = ''
-    opForm.target = ''
   }
 }
 
