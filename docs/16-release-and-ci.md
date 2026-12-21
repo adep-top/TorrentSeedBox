@@ -134,7 +134,7 @@ shasum -a 256 -c SHA256SUMS.txt
 
 | 资产 | 产物版本 | 说明 |
 | --- | --- | --- |
-| `tseed-sysmodule.nsp` | v27 | 源码已回填 v27（AWAKE 保活、TREE 目录树、PING `fg=` 前台 TitleID、awake.flag 开机自愈）；2026-12-21 容器构建 + 真机闭环，产物 `v27-preset.nsp`（201400B，sha1 `7676e3399cdd2fd1ca02e9d2d6a69635bcad766e`），真机回 `PONG v27`、`fg=` 在位、TREE 可用 |
+| `tseed-sysmodule.nsp` | v27 | 源码已回填 v27（AWAKE 保活、TREE 目录树、PING `fg=` 前台 TitleID、awake.flag 开机自愈）；2026-12-21 容器构建 + 真机闭环，干净重建产物 `tseed-sys.nsp`（201400B，sha1 `20efb9f4540a9be497fdb4ec5a69d2280567b4e0`），真机回 `PONG v27`、`fg=` 在位、TREE 可用；npdm 预置基线 964B（`preset.npdm.bin`，tseed-hF/handle 128），后缀刻意避开 libnx `%.npdm` 模式规则被 npdmtool 覆盖 |
 | `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准；源码已对齐 v2，待真机链路复测 |
 
 > **已知分叉**：`docs/15` 与控制台文档记录的 v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，

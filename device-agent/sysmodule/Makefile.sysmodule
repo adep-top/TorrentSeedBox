@@ -79,8 +79,9 @@ export APP_JSON := $(TOPDIR)/$(CONFIG_JSON)
 # 预置基线 npdm（964B，Title Name tseed-hF，真机验证可启动）。
 # 不再由 npdmtool 按 json 重新生成：npdmtool 产物（tseed-sys，handle 1023、全量 SVC）
 # 会被 atmosphere 静默拒绝——不开端口、不写日志、也不产生 crash report（见 README「打包必踩的坑」）。
-# 文件名与产物 tseed-sys.npdm 区分，避免自引用循环依赖。
-PRESET_NPDM := $(TOPDIR)/preset.npdm
+# 后缀刻意用 `.npdm.bin` 而非 `.npdm`：libnx switch_rules 的 `%.npdm` 模式规则会把任何
+# `.npdm` 文件当目标，用 npdmtool 从 json 重建覆盖预置基线；改后缀可避开该模式规则。
+PRESET_NPDM := $(TOPDIR)/preset.npdm.bin
 export PRESET_NPDM
 
 .PHONY: $(BUILD) clean all

@@ -42,9 +42,9 @@ device-agent/dist/
 # 设备端编译中间产物（elf/map/对象目录、__tsnx 上游拷贝），不进仓库
 device-agent/**/*.elf
 device-agent/**/*.map
-# 构建产物 npdm（预置基线文件 preset.npdm 除外，需入库）
+# 构建产物 npdm（预置基线文件 preset.npdm.bin 除外，需入库）
 device-agent/**/*.npdm
-!device-agent/sysmodule/preset.npdm
+!device-agent/sysmodule/preset.npdm.bin
 device-agent/**/build/
 device-agent/**/build-sys/
 device-agent/**/__tsnx/
