@@ -1581,6 +1581,61 @@ def test_manual_retry_requires_confirmed_and_audits(client: TestClient, settings
     assert any(entry["action"] == "device.task_retry" and entry["target"] == str(task["id"]) for entry in logs)
 
 
+def test_manual_retry_install_reissues_ticket_and_command(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    """终态脱敏后手动重试安装任务：必须重签票据并重建 PUSH 命令，避免设备收到 <redacted>。"""
+    device_id = "switch-man-inst"
+    _ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, device_id, "e")
+    failed = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "failed", "result_code": 1, "result_msg": "ERR cmd"},
+        headers={"X-Device-Token": token},
+    )
+    assert failed.status_code == 200, failed.text
+
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute("SELECT command, nsp_url FROM device_tasks WHERE id = ?", (install["id"],)).fetchone()
+        assert "<redacted>" in row["command"] and "<redacted>" in row["nsp_url"]
+        job = conn.execute("SELECT state, ticket_hash FROM device_download_jobs").fetchone()
+        assert job["state"] == "failed" and job["ticket_hash"] == ""
+        assert conn.execute("SELECT COUNT(*) AS n FROM device_download_tickets").fetchone()["n"] == 0
+    finally:
+        conn.close()
+
+    path = f"/api/devices/{device_id}/tasks/{install['id']}/retry"
+    retried = client.post(path, json={"confirmed": True}, headers=_signed("POST", path))
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["task"]["state"] == "dispatched"
+
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    fresh = next(item for item in pending if item["id"] == install["id"])
+    assert "/api/device-downloads/" in fresh["nsp_url"] and "<redacted>" not in fresh["nsp_url"]
+    assert fresh["command"].startswith("PUSH ") and fresh["nsp_url"] in fresh["command"]
+    new_ticket = fresh["nsp_url"].rsplit("/", 1)[-1]
+    assert client.get(f"/api/device-downloads/{new_ticket}").content == b"TICKET-BODY-" * 200
+    conn = connect(settings.db_path)
+    try:
+        job = conn.execute("SELECT state, ticket_hash FROM device_download_jobs").fetchone()
+        assert job["state"] == "dispatched"
+        assert job["ticket_hash"] == hashlib.sha256(new_ticket.encode("utf-8")).hexdigest()
+    finally:
+        conn.close()
+
+    done = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert done.status_code == 200, done.text
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT state FROM device_download_jobs").fetchone()["state"] == "done"
+    finally:
+        conn.close()
+
+
 def test_manual_retry_rejects_deterministic_and_non_failed(client: TestClient, settings: Settings) -> None:
     reg = _register(client, "switch-man2")
     bad = _dispatch(client, "switch-man2", "screenshot", "截图 N")

@@ -1439,3 +1439,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **回退口径**：流式 worker 任何异常（取消、超时、哈希不符、格式不支持、块表）→ job 置 `after_download/pending`，下载完成后走阶段 A 整包转换；阶段 A 失败再按既有 `convert_failed`/重试口径处理。
 
 **部署进展（2026-12-22 19:55 CST）**：平台已部署 r64（rev 147，`BUILD_COMMIT=41c4458`，含阶段 B 代码与迁移 021，生产 `GET /api/device-download-jobs` 已透出 `convert_mode/convert_progress/convert_bytes/convert_total`）；节点 `fevm1` 自恢复并经 `placement.node=nas-agent-d3` 固定承载旧 49 GB 数据卷，`/healthz` commit MATCH。**仍未真机验证**：尚无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测（D29 维持 partial）；设备休眠离线，任务 #39 待唤醒后 retry 续传，阶段 B 真机端到端不得标 done。
+
+**真机进展（2026-12-22 20:58 CST，r65 / rev 149）**：r65 修复终态脱敏后重试 install 任务重签票据并重建 `PUSH` 命令后，设备完成 Boomerang Fu 主包真机安装（job #10/任务 #40：92,897,225 B 处 `http 0 rc=7` 失败，retry 后 Range 续传至 427,721,476 B，`install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`，`APP LIST`/`APP NAME` 命中，任务/Job done）。但 job #10 源 torrent #38 在排队前已 seeding，转换实际走 `convert_mode=after_download`（11 s），**仍无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测**；阶段 B/D29 维持 partial，性能与 `NCZBLOCK` 回退样本待验。另发现固定 `/switch/agent/push.nsp` 仅按文件大小 Range 续传的跨产物前缀风险（D30），本轮通过删除旧断点规避，平台/设备侧未改代码。详见 `docs/12`、`docs/13` D29/D30。

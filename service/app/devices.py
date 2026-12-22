@@ -1110,6 +1110,18 @@ class DeviceService:
             " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
             (retries + 1, now, task_id),
         )
+        if str(row["action"]) == "install":
+            # 终态任务已撤销票据并脱敏 nsp_url/command；重试前必须重签票据并重建
+            # PUSH 命令，否则设备会收到 `<redacted>` 并回 ERR cmd。
+            job = conn.execute(
+                "SELECT * FROM device_download_jobs WHERE device_task_id = ?", (task_id,)
+            ).fetchone()
+            if job is not None and not self._reissue_download_ticket(conn, job, row, now):
+                raise ApiError(
+                    409,
+                    "TSB_DOWNLOAD_TICKET_REISSUE_FAILED",
+                    "重试失败：平台上的产物/源文件不存在，无法重新签发下载票据",
+                )
         record_event(
             self.settings.db_path,
             action="device.task_retry",
@@ -1809,11 +1821,14 @@ class DeviceService:
                     stats["failed"] += 1
                 elif task_row["state"] == "dispatched" and "<redacted>" in str(task_row["nsp_url"] or ""):
                     # 失败/超时任务重试回到 dispatched：旧票据已撤销、任务 URL 已脱敏，
-                    # 用仍在平台上的产物/NSP 重新签发新票据并回填任务 nsp_url。
+                    # 用仍在平台上的产物/NSP 重新签发新票据并回填任务 nsp_url/command。
                     conn = self._connect()
                     try:
-                        self._reissue_download_ticket(conn, job, task_row, now)
-                        conn.commit()
+                        if not self._reissue_download_ticket(conn, job, task_row, now):
+                            self._set_job_failed(job_id, "重签票据失败：平台上的产物/源文件不存在")
+                            stats["failed"] += 1
+                        else:
+                            conn.commit()
                     finally:
                         conn.close()
                 continue
@@ -1984,11 +1999,13 @@ class DeviceService:
                 "UPDATE device_tasks SET nsp_url = ?, command = ? WHERE id = ?", (nsp_url, command, task_pk)
             )
 
-    def _reissue_download_ticket(self, conn, job: Mapping[str, Any], task_row: Mapping[str, Any], now: int) -> None:
-        """为重试回到 dispatched 的安装任务重新签发下载票据，并回填任务 nsp_url。
+    def _reissue_download_ticket(
+        self, conn, job: Mapping[str, Any], task_row: Mapping[str, Any], now: int
+    ) -> bool:
+        """为重试回到 dispatched 的安装任务重新签发下载票据，并回填任务 nsp_url + command。
 
-        旧票据已在终态撤销、任务行 URL 已脱敏；平台上的产物/NSP 文件仍在，按原文件重签。
-        调用方负责提交事务。
+        旧票据已在终态撤销、任务行 URL/命令已脱敏；平台上的产物/NSP 文件仍在，按原文件重签。
+        调用方负责提交事务；返回是否成功（失败时由调用方处置 job 状态）。
         """
         product_path = str(job["product_path"] or "")
         root = self.settings.data_root.resolve()
@@ -2000,9 +2017,8 @@ class DeviceService:
         if not rel_path:
             try:
                 _abs_path, rel_path, _fmt = self._find_source_file(int(job["torrent_task_id"]))
-            except ApiError as exc:
-                self._set_job_failed(int(job["id"]), exc.message)
-                return
+            except ApiError:
+                return False
         ticket_plain = secrets.token_urlsafe(24)
         ticket_hash = _hash_token(ticket_plain)
         size = (self.settings.data_root / rel_path).stat().st_size
@@ -2015,13 +2031,29 @@ class DeviceService:
              now + _DOWNLOAD_TICKET_TTL_SEC, now),
         )
         conn.execute(
-            "UPDATE device_download_jobs SET ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
+            "UPDATE device_download_jobs SET state = 'dispatched', error = '', ticket_hash = ?,"
+            " file_name = ?, updated_at = ? WHERE id = ?",
             (ticket_hash, file_name, now, int(job["id"])),
         )
         nsp_url = f"{self.settings.public_base_url.rstrip('/')}/api/device-downloads/{ticket_plain}"
-        conn.execute(
-            "UPDATE device_tasks SET nsp_url = ? WHERE id = ?", (nsp_url, int(job["device_task_id"])),
+        try:
+            raw_params = task_row["params"]
+        except (KeyError, IndexError):
+            raw_params = "{}"
+        try:
+            params = json.loads(raw_params) if raw_params else {}
+            if not isinstance(params, Mapping):
+                params = {}
+        except (ValueError, TypeError):
+            params = {}
+        command, _norm = _build_device_command(
+            "install", str(task_row["title_id"] or ""), nsp_url, params
         )
+        conn.execute(
+            "UPDATE device_tasks SET nsp_url = ?, command = ? WHERE id = ?",
+            (nsp_url, command, int(job["device_task_id"])),
+        )
+        return True
 
     def _revoke_task_ticket(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
         """终态撤销：删除关联下载票据哈希、清空 job 内哈希引用，并脱敏任务行明文 URL/命令。
