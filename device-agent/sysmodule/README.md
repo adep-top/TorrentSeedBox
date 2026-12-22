@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v38**（2026-12-22，D5 在线稳定性与安全：TLS 可配置证书校验、空闲轮询退避；代码 + 容器构建通过，真机验收阻塞，见文末 v38 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v39**（2026-12-22，D1 传输下载补设备鉴权头 `X-Device-Token`；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机已部署 `PONG v39`、`tls=on`，见文末 v38/v39 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -307,3 +307,15 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v37 升至 v38；`PING` 返回 `PONG v38 ...`。
 - **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 526,706 B，sha256 `a24c1433749e574e4832d6e6e441c7f66a27fd53abd91d0e1c390ccf1523f002`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v38`）同步。
 - **阻塞证据**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，正常请求通过/错误证书被拒、退避实跑间隔与请求量、保活接口真机 rc 均未跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38` 与心跳 `firmware=v38`，回填 TLS 双向验证、退避观测与保活探针结论到 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。
+
+
+## v39：平台→设备文件下载补设备鉴权头（D1，2026-12-22，**真机已部署验收**）
+
+- **缺陷**：v38 真机实测平台→设备下载 transfer #2 失败 `下载失败: http 401 rc=0`——`trDownloadFile` 调用的 `httpDownload`/`curlDownload` 未携带 `X-Device-Token`，被平台 `/api/devices/me/transfers/{id}/file` 拒绝（设备上传分片/回写路径本来就带 token，仅该下载链接遗漏）。
+- **修复**：`httpDownload`/`curlDownload` 新增 `const char* token` 参数：
+  - HTTPS 分支 `curlDownload` 用 `curl_slist_append` 加 `X-Device-Token: <g_device_token>`，cleanup 前 `curl_slist_free_all`；
+  - 明文 HTTP 分支 `httpDownload` 拼接 `X-Device-Token` 请求头；
+  - `trDownloadFile` 传 `g_device_token`；`DL`/`PUSH` 等管理命令路径传 `NULL` 保持原行为。
+- **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v38 升至 v39；`PING` 返回 `PONG v39 ...`。
+- **构建产物（devkitPro 容器）**：`tseed-sys.nsp` 527,209 B，sha256 `5df27b74cb0cb7f336f1e2a97f95602f7c5caead83f8670b6bac891cbe2efaef`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v39`）同步。
+- **真机验收（2026-12-22 解锁窗口）**：`tools/switch_ctl.py deploy` 推送 527,209 B，安装校验 OK，重启回 `PONG v39`（`tls=on`）；平台→设备下载 transfer #5（4113 B，`/switch/agent/v39_down.bin`）`done` `ok 4113 B`，拉回设备文件 sha256 `6c0d947ac2eb8a8ddbf65706511e772c8a72cfe2b0430f6b0396686e25eb51b0` 与 staging 一致；重试的历史 install 任务经 v39 下载 2048 NSP 331,480 B 成功（`PING dl=331480/331480`）。

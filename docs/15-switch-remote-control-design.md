@@ -914,3 +914,40 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - `sshots.nro`（155,648 B，sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`）已写入真机 `sdmc:/switch/sshots.nro`；需从相册 → hbmenu 手动运行后读 `sdmc:/switch/agent/shot_probe.txt`，窗口内未运行。
 
 **设备复睡证据**：完成 TLS 配置与验证后约数分钟，`10.0.99.229:8099` 出现 `ConnectionRefusedError / OSError [Errno 51] Network is unreachable / TimeoutError`，后台等待 480 s 未恢复；生产群组心跳超时生成 `device_offline` 活动事件。后续补测清单见 `docs/17` §D1–§D4。
+
+### 13.18 第二轮真机解锁窗口验收记录（2026-12-22：v39、D1 传输、D4 自动化）
+
+**窗口背景**：用户再次解锁 Switch（`10.0.99.229:8099` 在线，`PONG v38`）。本窗口先在设备仍在线时完成 40 MB 上传（transfer #4），随即编译部署 v39 并完成 D1/D4 真机复测；窗口末尾设备息屏离线（PING 超时、`link_state=offline`）。
+
+**sysmodule v39（D1 缺陷修复，已真机部署）**
+- **缺陷**：v38 平台→设备下载 transfer #2 失败 `下载失败: http 401 rc=0`——`trDownloadFile` 调用的 `httpDownload`/`curlDownload` 未带 `X-Device-Token`。
+- **修复**：两函数新增 `token` 参数；HTTPS 分支 `curlDownload` 用 `curl_slist` 加 `X-Device-Token` 并在 cleanup 前释放；明文分支拼请求头；`trDownloadFile` 传 `g_device_token`，`DL`/`PUSH` 等仍传 `NULL`。版本串升 v39。
+- **构建/部署**：devkitPro 容器构建 `tseed-sys.nsp` 527,209 B，sha256 `5df27b74cb0cb7f336f1e2a97f95602f7c5caead83f8670b6bac891cbe2efaef`；`tools/switch_ctl.py deploy` 推送并安装校验 OK，重启后 `PONG v39`、`tls=on`；平台心跳 `firmware=v39`。
+
+**D1 文件传输真机证据**
+| 传输 | 方向/路径 | 大小 | 结果 | SHA-256 |
+| --- | --- | --- | --- | --- |
+| #1 | upload `/switch/agent/t_small.txt` | 7 B | done（admin 下载内容 `abcdefg`） | `7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a` |
+| #5 | download `/switch/agent/v39_down.bin` | 4,113 B | done `ok 4113 B` | `6c0d947ac2eb8a8ddbf65706511e772c8a72cfe2b0430f6b0396686e25eb51b0`（设备文件拉回一致） |
+| #4 | upload `/switch/agent/test40m.bin` | 41,943,040 B | done | `dab7bbf35f99633c9d85dc98254faf3834f6e14bff1c87b8b44c672bc81c4896`（源文件拉回一致） |
+| #6 | upload `/switch/agent/vivitter.nsp` | 248,274,506 B | done | `511945cafc41b122edbdd294b5a39a619680d3a6dcd2ceceb08bb07d2363bdee`（源文件拉回一致，≥100 MB 上传对账） |
+| #3/#7 | 取消测试 | — | canceled | — |
+| #8 | download `/switch/agent/bigdown.bin` | 100 MiB（104,857,600 B） | **queued（设备未领取即离线）** | staging sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` |
+
+- 管理端 staging 经生产网关与浏览器实测约 4 MiB/16 s；8 MiB 分片在浏览器脚本超时前完整落到服务端（两次 8 MiB 成功），两次超时无落盘则服务端记录 `starlette.requests.ClientDisconnect`。
+- #8 在 `stage/complete` 返回 `queued` 后，设备未等到传输线程轮询即息屏离线；解锁后应自动领取（Range 续传），完成时核对设备 `/switch/agent/bigdown.bin` sha256 与上表一致。
+- 平台 r57 构建已把 `device-agent/dist`（v39）打入镜像 `device-assets`。
+
+**D2 应用管理（部分）**
+- `app_exit` 任务 #25 与 raw `APP EXIT` 桌面态回传 `status=no_foreground rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000000 pgl_term=0x0000f601 | psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601`。前台无游戏（`fg=0`，900 s 轮询未捕获 `fg≠0`），`exited`/`failed` 态待真机运行游戏后补测。
+
+**D3 截图探针（部分）**
+- sysmodule 上下文 `SHOT` raw 与 screenshot 任务 #20/#27 均返回 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`，平台任务以失败语义落 `failed`；`shot_probe.txt` 未生成，仍需在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 后读回五条 rc。
+
+**D4 通知与自动化**
+- 超时清理：`automation.timeout_cleanup_sec` 临时 1 s → 任务 #26 `album_list` 被标记 `failed`，`result_msg=超时未完成，平台自动清理`；恢复 1800。
+- 失败自动重试：`retry_failed=true`、`max_retries=1` 时历史 failed 任务与 #26 被重派 1 次（`retries=1`），#26/#3 `album_list` 重试后 `done`，#7/#8 `install` 重试仍 `failed`；测试后关闭 `retry_failed`。提醒：该开关全局重派所有 failed 且 retries<max 的任务。
+- 安装完成自动关机：窗口末尾设备离线未触发；解锁后按 `docs/17` §D4 补测清单执行（复用 torrent_task#39 2048 NSP 触发真实 install done）。
+- 测试残留 `/switch/agent/ca-bundle-bad.crt` 已删除（`DEL rc=0x00000000`）。
+
+**设备离线证据**：阶段测试后 PING 超时、平台 `/api/devices` `link_state=offline`；#8 保持 queued。补测清单见 `docs/17` §D1–§D4。

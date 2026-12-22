@@ -414,5 +414,5 @@ WebSocket 消息示例：
 - `GET /api/devices/{device_id}/apps`（admin/只读）：取最近一次 `app_list` 回传并按目录库 `games.title_id`（大小写不敏感）关联，返回 `{device_id, updated_at, items:[{title_id, version, storage, type, type_label, matched, name, cover, catalog_version, size_bytes}]}`；未命中 `matched=false`、`name/cover` 为空、`size_bytes=null`，保留 TitleID 不伪造信息；设备不存在 404 `TSB_DEVICE_NOT_FOUND`。
 - `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
 - `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`。
-- `GET /api/device-downloads/{ticket}`（公开读）：按 24 h 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。
+- `GET /api/device-downloads/{ticket}`（公开读）：按 24 h 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。（D22 加固：`device_download_tickets.ticket_hash` 与 `device_download_jobs.ticket_hash` 仅存 SHA-256 哈希，明文票据不再落库；安装完成即删哈希吊销，过期由巡检清理并把任务行 `nsp_url`/`command` 中的票据脱敏为 `<redacted>`；有效期内允许重复 GET/Range 续传。）
 - 设备端任务：`GET /api/devices/me/tasks` 返回项新增 `params` 与 `command`（sysmodule 8099 文本命令）；`POST /api/devices/me/tasks/{id}/report` 回传多行 `result_msg`（上限 12000 字符）与结构化 `detail`（上限 60000 字符）。

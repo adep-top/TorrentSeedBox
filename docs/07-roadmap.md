@@ -122,10 +122,10 @@
 
 | 方向 | 优先级 | 概要 | 状态 |
 | --- | --- | --- | --- |
-| D1 SD 卡 / 相册上传下载与缩略图 | P0 | 设备传输票据、出站上传/下载、文件浏览器上传下载、相册缩略图/预览/批量导出 | in_progress（r56 + sysmodule v38 已上线/真机部署，adep 网关已放行设备自鉴权传输路径；真机小文件/≥100 MB 上传下载与取消/重试闭环待设备在线补测） |
-| D2 应用管理增强 | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | in_progress（生产 `/apps` 目录匹配已用真机 app_list 验证（312 项 / 246 命中 / 未收录保留 TitleID）；v38 已真机部署；app_exit 三态与退出闭环待设备在线运行游戏时补测） |
-| D3 截图与录屏能力 | P2 | 伴生 applet/overlay 截图探针与实现、失败语义保持 failed、相册接入预览/下载 | in_progress（源码/证据级根因排查完成；探针 `sshots.nro` 已容器构建并推送至真机 `sdmc:/switch/sshots.nro`，待 hbmenu 手动运行回填五条 rc，闭环与录屏维持方案 C） |
-| D4 通知与自动化 | P1 | Webhook/飞书通知、安装后自动关机/休眠、失败重试、超时清理、活动摘要 | in_progress（本地门禁 + 本机 mock 冒烟通过；生产真实飞书测试发送 delivery=sent、真机离线事件 delivery=sent、活动时间线实测通过；自动关机/重试/超时清理真机触发待设备在线） |
+| D1 SD 卡 / 相册上传下载与缩略图 | P0 | 设备传输票据、出站上传/下载、文件浏览器上传下载、相册缩略图/预览/批量导出 | in_progress（r56/adep 网关白名单 + sysmodule v39 已上线/真机部署；真机小文件上传/下载、40 MB + 248 MB 上传 SHA-256 对账、取消均完成；≥100 MB 下载 transfer #8 已 100 MiB staged，待设备解锁领取对账） |
+| D2 应用管理增强 | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | in_progress（`/apps` 目录匹配真机验证 312 条 / 246 命中；`app_exit` 桌面态 `no_foreground` 真机回传；前台游戏 `exited` 态与 `failed` 态待补测） |
+| D3 截图与录屏能力 | P2 | 伴生 applet/overlay 截图探针与实现、失败语义保持 failed、相册接入预览/下载 | in_progress（sysmodule `SHOT` 真机复测 `applet_rc=0x1159 capssu_init=0x66cce`；`sshots.nro` 已在真机 `sdmc:/switch/sshots.nro`，待 hbmenu 手动运行回填五条 rc，闭环与录屏维持方案 C） |
+| D4 通知与自动化 | P1 | Webhook/飞书通知、安装后自动关机/休眠、失败重试、超时清理、活动摘要 | in_progress（真实飞书测试发送、真机事件、超时清理（#26）、失败重试（#26 retries=1→done）已真机验证；安装完成自动关机真机触发待设备在线补测） |
 | D5 在线稳定性与安全 | P2 | TLS 证书校验、轮询退避、保活 R&D、危险操作审计与凭据防护 | done（v38 已真机部署：`tls=on` 正常心跳/下载 200、自签/错域名证书 rc=60 被拒；空闲退避实测 ti 4→8→16→32、tri 5→20；安全加固 done；保活 R&D 结论与证据见 15 §13.16/§13.17） |
 
 推进顺序：D1 → D2 → D4 → D3 → D5（D5 的 TLS/轮询退避可与 D1 并行）。验收口径：后端单测 + `ruff`、前端 `bun run build`、需要设备端的改动必须容器构建并真机验证；每项完成后同步 `docs/12`、`docs/15`、`docs/17` 与 `device-agent` 文档。

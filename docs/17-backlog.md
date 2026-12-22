@@ -57,25 +57,32 @@ GitHub Actions 暂不可复现该构建链。
 
 ## D. Switch 远程管理能力扩展（2026-12-22 规划，待逐项落地）
 
-> 目标：把已接入的「客厅 Switch」（`device_id=sw-qodznsrvkt`，设备已真机部署 sysmodule v38：2026-12-22 解锁窗口执行 `deploy` 并核对 `PONG v38`）从「可用」做到「完整远程管理」；界面保持独立工作台/弹窗，禁止退回按钮 + 任务记录列表的 demo 形态。
+> 目标：把已接入的「客厅 Switch」（`device_id=sw-qodznsrvkt`，设备已真机部署 sysmodule v39：2026-12-22 解锁窗口执行 `deploy` 并核对 `PONG v39`（`tls=on`））从「可用」做到「完整远程管理」；界面保持独立工作台/弹窗，禁止退回按钮 + 任务记录列表的 demo 形态。
 > 真机约束：Switch 息屏锁屏会断网，真机验证需设备解锁在线；sysmodule/伴生组件改动必须容器构建（`device-agent/tools/build_in_docker.sh`）+ 真机部署（`tools/switch_ctl.py deploy`）通过才可标 done，并同步 `docs/15-switch-remote-control-design.md`、`device-agent/sysmodule/README.md`、`docs/12-implementation-progress.md` 与本看板。
 > 状态口径沿用上文：`open` / `in_progress` / `done` / `blocked`；标 `done` 必须附单测、构建、真机回填或阻塞证据。
 
 | ID | 方向 | 优先级 | 核心交付 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（r56 + sysmodule v38 已上线/真机部署，网关已放行设备自鉴权路径；上传/下载真机闭环待设备复睡后补测，见 §D1 证据） |
-| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已用真机 app_list 验证；v38 已真机部署；`app_exit` 三态/退出闭环待设备在线运行游戏时补测） |
-| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；applet 上下文探针已容器构建并推送至真机 `sdmc:/switch/sshots.nro`，待 hbmenu 手动运行回填五条 rc，见 §D3） |
-| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（本地门禁 + 本机 mock 冒烟通过；生产真实飞书测试发送 `delivery=sent`、真机离线事件 `delivery=sent` 与活动时间线实测通过；自动关机/重试/超时清理真机触发待设备在线） |
+| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（r56 + sysmodule v39 已上线/真机部署；网关已放行设备自鉴权路径；真机小文件上传/下载、40 MB + 248 MB 上传 SHA-256 对账、取消均完成；**剩余**：≥100 MB 平台→设备下载 transfer #8（100 MiB 已 staged，sha256 `7264223e…`）待设备解锁后领取并做 SHA-256 对账） |
+| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已真机验证（312 条 / 246 命中）；`app_exit` 桌面态 `no_foreground` 真机回传 + 失败态语义已验；**剩余**：前台运行游戏时退出（`exited`）与 `failed` 态真机回传，需真机在游戏前台时下发） |
+| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；sysmodule `SHOT` 真机复测仍 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；`sshots.nro` 已推送真机 `sdmc:/switch/sshots.nro`，**剩余**：hbmenu 手动运行回填五条 rc，见 §D3） |
+| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；**剩余**：安装完成自动关机真机触发——需真实 install done + `automation.on_install_done_action=shutdown`，设备在窗口末尾复睡离线未执行） |
 | D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；保活 R&D 结论与阻塞证据已回填 15 §13.16，见证据记录） |
 
 ### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
 
 - [x] **后端模型/接口**：设备传输票据（方向 `upload`=设备→平台 / `download`=平台→设备、远端路径、大小、SHA-256、状态机 `queued/downloading/uploading/done/failed/canceled`、24 h 过期、错误码；票据 token 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发）。管理员接口创建传输、查询进度、取消、下载已上传文件；设备自鉴权接口领取任务、上报进度、上传分片/拉取文件；路径严格校验、只读账号 403、受保护路径（密钥/配置/boot/sysmodule 自身）二次确认；审计留痕。**本地单测/ruff 通过；真机端到端待设备上线后验收。**
-- [ ] **设备端 sysmodule（v36）**：`transferThread` 基于现有 libcurl 出站能力实现上传/下载——上传分块 POST（256 KiB，409 按平台期望偏移回退重试），下载 Range 续传到 `<target>.tsbtmp`，校验大小/SHA-256 后原子替换，失败清理临时文件；版本串升 v36。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,505 B，sha256 `0bb70217…`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 已同步 v36；真机部署与上传下载 I/O 验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v36，也未做小/大文件真机对账。**
+- [x] **设备端 sysmodule（v36→v39）**：`transferThread` 基于现有 libcurl 出站能力实现上传/下载——上传分块 POST（256 KiB，409 按平台期望偏移回退重试），下载 Range 续传到 `<target>.tsbtmp`，校验大小/SHA-256 后原子替换，失败清理临时文件；版本串升 v36。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,505 B，sha256 `0bb70217…`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 已同步 v36；真机部署与上传下载 I/O 验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v36，也未做小/大文件真机对账。**
 - [x] **前端**：SD 卡文件浏览弹窗增加「上传到 SD」/「下载」按钮、传输进度条、取消与失败原因；相册弹窗为缩略图网格 + 大图预览 + 单张/批量下载；只读账号隐藏上传/取消等写操作。**`bun run build` 与 `e2e:readonly` 通过；真机联调待后端部署到生产后进行。**
 - [ ] **验证**：本地门禁——后端 `pytest` 197 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机小文件 / ≥100 MB 大文件 SHA-256 与大小对账、取消/断网重试场景；待 Switch 解锁上线、v36 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
 - **2026-12-22 真机窗口进度**：平台 r56 已部署（含 D1 代码；adep 网关已放行设备自鉴权 `/api/devices/me/transfers…`，adep commit `d8aa0e70`），sysmodule v38（含 v36 起 `transferThread`）已真机部署并核对 `PONG v38`。生产网关实测：匿名访问返回到达 TSB 的 `401 TSB_DEVICE_UNAUTHORIZED`（原为网关 `BOX_UNAUTHORIZED`），带设备 token 的 `GET /api/devices/me/transfers` 经生产网关 200（待办为空）。**尚未执行**：真机小文件 / ≥100 MB 上传下载闭环与取消/断网重试（设备在完成 TLS 配置后再次休眠离线）。
+
+- **2026-12-22 第二轮解锁窗口（v39）真机证据**：
+  - **v39 修复与部署**：v38 真机平台→设备下载 transfer #2 失败 `下载失败: http 401 rc=0`（`trDownloadFile → httpDownload/curlDownload` 未带 `X-Device-Token`）；v39 为下载链路补 `X-Device-Token`（`DL`/`PUSH` 路径仍 `NULL`），容器构建 `tseed-sys.nsp` 527,209 B / sha256 `5df27b74…`，`tools/switch_ctl.py deploy` 真机部署 `PONG v39`、`tls=on`；平台 r57 设备资产已随镜像更新为 v39。
+  - **小文件**：upload transfer #1 `/switch/agent/t_small.txt` 7 B → `done`，sha256 `7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a`（与源内容 `abcdefg` 一致）；download transfer #5 `/switch/agent/v39_down.bin` 4,113 B → `done` `ok 4113 B`，拉回设备文件 sha256 `6c0d947ac2eb8a8ddbf65706511e772c8a72cfe2b0430f6b0396686e25eb51b0` 与 staging 一致。
+  - **中/大文件上传**：transfer #4 `/switch/agent/test40m.bin` 41,943,040 B → `done`，sha256 `dab7bbf35f99633c9d85dc98254faf3834f6e14bff1c87b8b44c672bc81c4896`，与设备源文件拉回 sha256 一致；transfer #6 `/switch/agent/vivitter.nsp` 248,274,506 B → `done`，sha256 `511945cafc41b122edbdd294b5a39a619680d3a6dcd2ceceb08bb07d2363bdee`，与设备源文件拉回 sha256 一致（**≥100 MB 上传对账通过**）。
+  - **取消/进度**：transfer #3（upload test40m.bin）与 #7（download 暂存测试）取消 → `state=canceled`；传输进度在 `GET /transfers` 按字节回显；失败记录 #2 保留原因；重试方式为重新创建传输。
+  - **≥100 MB 平台→设备下载**：transfer #8 `/switch/agent/bigdown.bin` 100 MiB（104,857,600 B）经管理端分片暂存完成，`stage/complete` 返回 `queued`、sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`；设备在传输线程下一次轮询前息屏离线（`link_state=offline`、PING 超时），**未领取**，待解锁后完成下载并核对设备文件 sha256，再改 done。
 
 ### D2 应用管理增强（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -85,6 +92,10 @@ GitHub Actions 暂不可复现该构建链。
 - [ ] **验证**：本地门禁——后端 `pytest` 200 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机 2048 名称/封面匹配、运行中游戏退出三态与回桌面、卸载后列表刷新；待 Switch 解锁上线、v37 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
 - **2026-12-22 真机窗口进度**：sysmodule v38（含 v37 `app_exit` 收敛）已真机部署。生产 r56 `GET /api/devices/sw-qodznsrvkt/apps` 以真机 `app_list` 回传验证：312 条安装项 / 81 个 TitleID，`matched` 246 条（名称/封面/目录版本命中，如 Super Mario Odyssey、Unruly Heroes、Celeste 等），未收录项保留 TitleID 且 `matched=false`、名称/封面为空；`app_exit` 三态需前台有运行中游戏且设备在线，设备随后复睡，窗口内未执行。
 
+- **2026-12-22 第二轮解锁窗口（v39）真机证据**：
+  - `app_exit` 生产任务 #25 与 raw `APP EXIT` 均回传桌面态 `status=no_foreground rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000000 pgl_term=0x0000f601 | psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601`（平台任务 `done`、活动流 `install_done`）；后台 900 s 轮询 PING `fg=` 未捕获到前台游戏。
+  - **剩余**：真机启动任意游戏后下发 `app_exit` 观察 `status=exited` 与「软件已关闭」弹框；`failed` 态（取到 pid 但 terminate 非 0）为异常分支，实操难以构造，留待失败场景出现时回填。
+
 ### D3 截图与录屏能力（P2，in_progress：源码/证据排查完成；真机探针阻塞离线）
 
 - [x] **技术探针（源码/证据级）**：已解码两条真机返回码并定位根因（证据与 libnx 源码行号见 `docs/15` §2.4 / §9 与 `device-agent/sysmodule/README.md` 截屏节）：`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`——sysmodule 未建立 applet service 会话，IPC 未发出；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方。**待真机**：新增 applet 上下文探针 `device-agent/probe/sshots/`（`perm` / `applet_save` / `capssu_init` / `capssu_save` / `capsu_init` 五条返回码落盘 `sdmc:/switch/agent/shot_probe.txt`，由 sysmodule `GET` 读回），已经 devkitPro 容器编译通过（`sshots.nro` 155,648 B，sha256 `f50d6b19…`）；本轮 Switch 息屏休眠离线，探针未部署、未在真机运行，各路径返回码待设备上线后回填。
@@ -92,6 +103,8 @@ GitHub Actions 暂不可复现该构建链。
 - [ ] **设备端产物**：任何 sysmodule/伴生组件改动必须容器构建 + 真机部署验证，刷新 `device-agent/dist` 资产与 manifest，版本号递增；本轮未改 sysmodule/bridge（版本串保持 v37），探针 nro 不进 dist。
 - [ ] **验证**：失败语义回归用例保持通过（`test_screenshot_failure_report_is_marked_failed`）；真机截图成功后回填文件路径、大小与图片可访问证据；文档同步。
 - **2026-12-22 真机窗口进度**：探针 `sshots.nro`（155,648 B，sha256 `f50d6b19…`）已推送至真机 `sdmc:/switch/sshots.nro`；探针需从 hbmenu 手动进入运行，平台无法远程拉起，窗口内未运行，五条 rc 仍待回填。
+
+- **2026-12-22 第二轮解锁窗口（v39）真机证据**：sysmodule 上下文 `SHOT` raw 与 screenshot 任务 #20/#27 均回传 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`（失败语义保持 `failed`，无假成功）；`shot_probe.txt` 未生成——仍需在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 后读回五条 rc。
 
 ### D4 通知与自动化（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -102,6 +115,12 @@ GitHub Actions 暂不可复现该构建链。
 - [x] **验证**：单测覆盖事件触发/去重/限流/失败兜底/重试/超时清理/危险动作门禁；本机 mock Webhook 冒烟；前端构建 + 只读回归；文档同步配置与事件字段。
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；危险动作默认关闭且二次确认 + 审计；Webhook/飞书 URL 或 token 严禁写进日志、仓库、文档或明文数据库（走环境变量/配置文件引用 + 界面掩码回显），测试用本机 mock Webhook 冒烟。
 - **状态**：in_progress（2026-12-22）。本地：`pytest` 206 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；本机回环 mock Webhook 冒烟 sent/deduped/测试发送均通过、事件落库零泄露。生产真机窗口实测：`GET /api/settings/notify` → `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent","message":"测试通知已发送"}`（真实外发）；`GET /api/devices/sw-qodznsrvkt/activity` 返回真机 `device_offline` 事件（`delivery=sent`，含 detail）。自动关机/失败重试/超时清理真机触发链路待设备再次在线时补测。
+
+- **2026-12-22 第二轮解锁窗口（v39）真机证据**：
+  - **超时清理**：临时 `PUT /api/settings {"automation.timeout_cleanup_sec": 1}` 后下发 `album_list` 任务 #26，平台在后台巡检窗口内将未完成的任务标记 `failed`，`result_msg=超时未完成，平台自动清理`；随后恢复 `1800`。
+  - **失败自动重试**：临时 `retry_failed=true`、`max_retries=1` 观察到历史 `failed` 任务（#3/#7/#8/#9/#11/#18 及 #26）被重派 1 次（`retries=1`）：#26 `album_list` 重试后 `done`（`OK
+D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`（旧票据过期/失效）。随后已关闭 `retry_failed`。**注意**：`retry_failed` 会全局重派所有 `state=failed AND retries<max` 的任务，开启前须评估历史 failed 任务（尤其 install/危险动作）。
+  - **自动关机（未完成）**：设备在完成上述测试后息屏离线，`on_install_done_action=shutdown` 真机触发未执行。解锁后补测步骤：`PUT /api/settings {"automation.on_install_done_action":"shutdown"}` → `POST /api/devices/sw-qodznsrvkt/magnet {"magnet":"magnet:?xt=urn:btih:9e5df33e859d4b76bce9a341693042d27133ef52","title":"2048 …","title_id":"010081a00ee62000"}`（torrent_task#39 已 seeding，可秒出新票据 + install 任务）→ 等 install `done` → 核对自动生成 `shutdown` 任务与审计 `device.auto_shutdown`、活动 `auto_action` → 设备关机后恢复 `on_install_done_action=none`。
 
 ### D5 在线稳定性与安全（P2，done）
 

@@ -691,3 +691,13 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **D2**：生产 `GET /api/devices/sw-qodznsrvkt/apps` 用真机 `app_list` 回传：312 条安装项 / 81 个 TitleID，`matched` 246 条，未收录保留 TitleID 且名称/封面为空；`app_exit` 三态待补测。
 - **D4**：生产 `GET /api/settings/notify` `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent"}`（真实飞书外发）；`GET /api/devices/sw-qodznsrvkt/activity` 返回真机 `device_offline` 事件 `delivery=sent`；自动关机/重试/超时清理真机触发待补测。
 - **D1/D3**：生产网关带设备 token `GET /api/devices/me/transfers` 200、匿名 `401 TSB_DEVICE_UNAUTHORIZED`；`sshots.nro` 已推真机 `sdmc:/switch/sshots.nro`。设备随后再次息屏离线（8099 `TimeoutError / Network unreachable`），D1 上传下载闭环、D2 退出三态、D3 探针 hbmenu 运行、D4 自动化真机触发待下次在线补测。
+
+### 2026-12-22 第二轮真机解锁窗口（v39 部署、D1 小/大文件、D4 重试/超时、D22 安全加固）
+
+- **sysmodule v39**：真机发现平台→设备下载 transfer #2 `下载失败: http 401 rc=0` 根因是 `trDownloadFile → httpDownload/curlDownload` 未带 `X-Device-Token`。修复：`httpDownload`/`curlDownload` 增 `token` 参数，HTTPS 加 `curl_slist` 请求头并释放，明文分支拼头，`trDownloadFile` 传 `g_device_token`，`DL`/`PUSH` 传 `NULL`；版本串 v39。容器构建 `tseed-sys.nsp` 527,209 B / sha256 `5df27b74cb0cb7f336f1e2a97f95602f7c5caead83f8670b6bac891cbe2efaef`，`device-agent/dist`、`manifest.json`、`SHA256SUMS.txt` 同步；`tools/switch_ctl.py deploy` 真机部署 `PONG v39`、`tls=on`。
+- **D1 真机**：#1 upload 7 B done（sha `7d1a54…`，内容 `abcdefg`）；#5 download 4,113 B done（sha `6c0d947a…`，设备文件拉回一致，#2 的 401 已修复）；#4 upload 41,943,040 B done（sha `dab7bbf3…`，源文件拉回一致）；#6 upload 248,274,506 B `vivitter.nsp` done（sha `511945ca…`，源文件拉回一致，≥100 MB 上传对账通过）；#3/#7 cancel → canceled；#8 download 100 MiB（sha `7264223e…`）staged 后 `queued`，设备复睡离线未领取（待解锁补测）。测试残留 `ca-bundle-bad.crt` 已删（`DEL rc=0`）。
+- **D2**：`app_exit` 桌面态 `no_foreground` 真机回传（任务 #25 + raw `APP EXIT`），`exited`/`failed` 待前台游戏时补测。
+- **D3**：sysmodule `SHOT` 复测同前（`0x1159 / 0x66cce / 1`，失败语义 `failed`）；`sshots.nro` 需 hbmenu 手动运行，`shot_probe.txt` 未生成。
+- **D4**：超时清理真机触发（`timeout_cleanup_sec=1` → #26 `超时未完成，平台自动清理`）；失败重试真机触发（`retry_failed=true/max_retries=1` → #26 重试后 done、历史 failed 任务重派 1 次，随后关闭）；自动关机待解锁补测（步骤见 `docs/17` §D4）。
+- **D22 安全修复**：迁移 `016_device_download_ticket_hash.sql`——`device_download_tickets` 仅存 `ticket_hash`、`device_download_jobs.ticket` 改名 `ticket_hash` 并清空旧明文（旧票据失效）；票据明文只在内存生成并拼 install URL；安装 `done` 即删哈希行撤销票据并脱敏任务行 `nsp_url/command` 为 `<redacted>`；`automation_maintenance` 清理过期哈希行并脱敏关联任务；TTL 内保留重复 GET/Range 续传（已接受残余：在途任务行临时明文）。回归：`test_download_ticket_hash_at_rest_replay_and_done_revokes`、`test_download_ticket_expired_and_maintenance_sweep_redacts`。
+- **本地门禁**：`cd service && .venv/bin/python -m pytest` → 209 passed；`.venv/bin/ruff check app` 与 `tests/test_devices.py` 通过；`device-agent/tools/build_in_docker.sh sysmodule` 构建通过。

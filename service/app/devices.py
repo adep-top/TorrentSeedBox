@@ -139,6 +139,14 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+_DOWNLOAD_TICKET_URL_RE = re.compile(r"(/api/device-downloads/)[A-Za-z0-9_-]+")
+
+
+def _redact_download_tokens(text: str) -> str:
+    """把明文下载票据 URL 脱敏为 <redacted>；用于终态任务与过期票据清理。"""
+    return _DOWNLOAD_TICKET_URL_RE.sub(r"\1<redacted>", text)
+
+
 def _hkdf_sha256(secret: bytes, info: bytes, length: int = 32) -> bytes:
     """最小 HKDF-SHA256（RFC 5869）：盐固定为协议版本串，避免引入第三方加密依赖。"""
     prk = hmac.new(_ENC_INFO.encode("utf-8"), secret, hashlib.sha256).digest()
@@ -837,6 +845,17 @@ class DeviceService:
                     " WHERE device_task_id = ?",
                     (job_state, job_state, result_msg[:_MAX_TEXT], now, task_pk),
                 )
+                if state == "done":
+                    # 安装成功后票据不再需要：撤销票据（库内只有哈希）并脱敏任务行里的明文下载 URL
+                    job_row = conn.execute(
+                        "SELECT ticket_hash FROM device_download_jobs WHERE device_task_id = ?", (task_pk,)
+                    ).fetchone()
+                    if job_row is not None and str(job_row["ticket_hash"] or ""):
+                        conn.execute(
+                            "DELETE FROM device_download_tickets WHERE ticket_hash = ?",
+                            (str(job_row["ticket_hash"]),),
+                        )
+                    self._redact_task_download_tokens(conn, task_pk)
             conn.commit()
             terminal_row = dict(row)
             view = self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
@@ -957,9 +976,7 @@ class DeviceService:
     def automation_maintenance(self) -> dict[str, int]:
         """后台巡检：离线对账、超时任务清理、失败重试。由设备任务循环周期调用。"""
         stats = {"offline": 0, "timed_out": 0, "retried": 0}
-        if self.notifier is None:
-            return stats
-        cfg = self.notifier.config()
+        cfg = self.notifier.config() if self.notifier is not None else {}
         now = _now()
         conn = self._connect()
         try:
@@ -1009,6 +1026,18 @@ class DeviceService:
                             detail={"task_id": int(stuck_task["id"]), "action": str(stuck_task["action"])},
                             dedup_key=f"install_failed:{stuck_task['id']}",
                         )
+            # 过期下载票据清理：删除哈希行，并把关联任务里的明文下载 URL 脱敏
+            expired = conn.execute(
+                "SELECT ticket_hash FROM device_download_tickets WHERE expires_at < ?", (now,)
+            ).fetchall()
+            for item in expired:
+                conn.execute("DELETE FROM device_download_tickets WHERE ticket_hash = ?", (item["ticket_hash"],))
+                linked = conn.execute(
+                    "SELECT device_task_id FROM device_download_jobs WHERE ticket_hash = ?", (item["ticket_hash"],)
+                ).fetchall()
+                for job_row in linked:
+                    if job_row["device_task_id"]:
+                        self._redact_task_download_tokens(conn, int(job_row["device_task_id"]))
             # 失败重试：在最大重试次数内重新入队
             if cfg.get("retry_failed"):
                 max_retries = int(cfg.get("max_retries", 1))
@@ -1193,6 +1222,7 @@ class DeviceService:
             device_id = str(job["device_id"])
             state = str(job["state"])
             now = _now()
+            ticket_plain = ""
             if state == "dispatched":
                 conn = self._connect()
                 try:
@@ -1241,19 +1271,20 @@ class DeviceService:
                     self._set_job_failed(job_id, exc.message)
                     stats["failed"] += 1
                     continue
-                ticket = secrets.token_urlsafe(24)
+                ticket_plain = secrets.token_urlsafe(24)
+                ticket_hash = _hash_token(ticket_plain)
                 size = (self.settings.data_root / rel_path).stat().st_size
                 file_name = Path(rel_path).name
                 conn = self._connect()
                 try:
                     conn.execute(
-                        "INSERT INTO device_download_tickets (ticket, device_id, file_path, file_name, size, expires_at, created_at)"
+                        "INSERT INTO device_download_tickets (ticket_hash, device_id, file_path, file_name, size, expires_at, created_at)"
                         " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (ticket, device_id, rel_path, file_name, size, now + _TICKET_TTL_SEC, now),
+                        (ticket_hash, device_id, rel_path, file_name, size, now + _TICKET_TTL_SEC, now),
                     )
                     conn.execute(
-                        "UPDATE device_download_jobs SET state = 'dispatching', ticket = ?, file_name = ?, updated_at = ? WHERE id = ?",
-                        (ticket, file_name, now, job_id),
+                        "UPDATE device_download_jobs SET state = 'dispatching', ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
+                        (ticket_hash, file_name, now, job_id),
                     )
                     conn.commit()
                 finally:
@@ -1266,9 +1297,10 @@ class DeviceService:
                 finally:
                     conn.close()
                 try:
-                    ticket_value = str(fresh["ticket"] or "")
+                    # 票据明文只在内存中存活；库内只保留 ticket_hash
+                    ticket_value = ticket_plain
                     if not ticket_value:
-                        raise ApiError(500, "TSB_DOWNLOAD_TICKET_MISSING", "下载票据缺失")
+                        raise ApiError(409, "TSB_DOWNLOAD_TICKET_MISSING", "下载票据已失效，请重新发起下载")
                     nsp_url = f"{self.settings.public_base_url.rstrip('/')}/api/device-downloads/{ticket_value}"
                     task = self.dispatch(
                         device_id=device_id,
@@ -1278,6 +1310,16 @@ class DeviceService:
                         nsp_url=nsp_url,
                     )
                 except ApiError as exc:
+                    if ticket_plain:
+                        conn = self._connect()
+                        try:
+                            conn.execute(
+                                "DELETE FROM device_download_tickets WHERE ticket_hash = ?",
+                                (_hash_token(ticket_plain),),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
                     self._set_job_failed(job_id, exc.message)
                     stats["failed"] += 1
                     continue
@@ -1293,6 +1335,17 @@ class DeviceService:
                 stats["dispatched"] += 1
         return stats
 
+    def _redact_task_download_tokens(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
+        row = conn.execute("SELECT nsp_url, command FROM device_tasks WHERE id = ?", (task_pk,)).fetchone()
+        if row is None:
+            return
+        nsp_url = _redact_download_tokens(str(row["nsp_url"] or ""))
+        command = _redact_download_tokens(str(row["command"] or ""))
+        if nsp_url != str(row["nsp_url"] or "") or command != str(row["command"] or ""):
+            conn.execute(
+                "UPDATE device_tasks SET nsp_url = ?, command = ? WHERE id = ?", (nsp_url, command, task_pk)
+            )
+
     def _set_job_failed(self, job_id: int, error: str) -> None:
         conn = self._connect()
         try:
@@ -1307,13 +1360,14 @@ class DeviceService:
     def ticket_file(self, ticket: str) -> tuple[Path, str, int]:
         if not _TICKET_PATTERN.fullmatch(ticket or ""):
             raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "下载链接无效")
+        ticket_hash = _hash_token(ticket)
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM device_download_tickets WHERE ticket = ?", (ticket,)).fetchone()
+            row = conn.execute("SELECT * FROM device_download_tickets WHERE ticket_hash = ?", (ticket_hash,)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_DOWNLOAD_TICKET_NOT_FOUND", "下载链接无效")
             if int(row["expires_at"]) < _now():
-                conn.execute("DELETE FROM device_download_tickets WHERE ticket = ?", (ticket,))
+                conn.execute("DELETE FROM device_download_tickets WHERE ticket_hash = ?", (ticket_hash,))
                 conn.commit()
                 raise ApiError(410, "TSB_DOWNLOAD_TICKET_EXPIRED", "下载链接已过期")
             root = self.settings.data_root.resolve()

@@ -944,3 +944,129 @@ def test_device_apps_unknown_device_404(client: TestClient) -> None:
     )
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "TSB_DEVICE_NOT_FOUND"
+
+
+def _dispatch_magnet_ticket(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine, device_id: str, btih_char: str
+) -> tuple[str, dict[str, Any], str]:
+    """创建磁力任务并推进到 install 已下发，返回 (明文票据, install 任务视图, 设备 token)。"""
+    reg = _register(client, device_id)
+    token = reg["token"]
+    btih = btih_char * 40
+    resp = _admin_post(
+        client,
+        f"/api/devices/{device_id}/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "D22 Game", "title_id": "010081a00ee62001"},
+    )
+    assert resp.status_code == 201, resp.text
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    (save_dir / "d22.nsp").write_bytes(b"TICKET-BODY-" * 200)
+    engine.set_snapshot(btih, has_metadata=True, name="D22 Game")
+    engine.complete(btih, files=[])
+    stats = client.app.state.devices.sync_download_jobs()
+    assert stats["dispatched"] == 1
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    install = next(item for item in pending if item["action"] == "install")
+    ticket = install["nsp_url"].rsplit("/", 1)[-1]
+    return ticket, install, token
+
+
+def test_download_ticket_hash_at_rest_replay_and_done_revokes(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-d22a", "b")
+    ticket_hash = hashlib.sha256(ticket.encode("utf-8")).hexdigest()
+
+    conn = connect(settings.db_path)
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(device_download_tickets)").fetchall()}
+        assert "ticket" not in cols and "ticket_hash" in cols
+        rows = conn.execute("SELECT * FROM device_download_tickets").fetchall()
+        assert len(rows) == 1
+        row = dict(rows[0])
+        assert row["ticket_hash"] == ticket_hash
+        assert ticket not in " ".join(str(v) for v in row.values())
+        job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(device_download_jobs)").fetchall()}
+        assert "ticket" not in job_cols and "ticket_hash" in job_cols
+        job_row = conn.execute("SELECT ticket_hash FROM device_download_jobs").fetchone()
+        assert job_row["ticket_hash"] == ticket_hash
+    finally:
+        conn.close()
+
+    # 有效期内可重复 GET（Range 续传依赖），内容一致；伪造票据不可用
+    payload = b"TICKET-BODY-" * 200
+    for _ in range(2):
+        full = client.get(f"/api/device-downloads/{ticket}")
+        assert full.status_code == 200 and full.content == payload
+        part = client.get(f"/api/device-downloads/{ticket}", headers={"Range": "bytes=10-19"})
+        assert part.status_code == 206 and part.content == payload[10:20]
+    assert client.get("/api/device-downloads/" + "A" * 32).status_code == 404
+
+    # 安装完成：票据立即撤销 + 任务行明文 URL 脱敏
+    rep = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl ok install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    assert client.get(f"/api/device-downloads/{ticket}").status_code == 404
+    conn = connect(settings.db_path)
+    try:
+        task_row = conn.execute(
+            "SELECT nsp_url, command FROM device_tasks WHERE id = ?", (install["id"],)
+        ).fetchone()
+        assert "<redacted>" in task_row["nsp_url"] and "<redacted>" in task_row["command"]
+        assert ticket not in task_row["nsp_url"] and ticket not in task_row["command"]
+    finally:
+        conn.close()
+
+
+def test_download_ticket_expired_and_maintenance_sweep_redacts(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    # 1) 过期后访问返回 410 且哈希行被惰性删除
+    ticket_exp, install_exp, token_exp = _dispatch_magnet_ticket(client, settings, engine, "switch-d22b", "c")
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("UPDATE device_download_tickets SET expires_at = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    gone = client.get(f"/api/device-downloads/{ticket_exp}")
+    assert gone.status_code == 410
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) AS n FROM device_download_tickets").fetchone()["n"] == 0
+    finally:
+        conn.close()
+
+    # 2) 任务失败保留票据供重试；票据过期后由后台巡检清理并脱敏任务行
+    ticket_fail, install_fail, token_fail = _dispatch_magnet_ticket(client, settings, engine, "switch-d22c", "d")
+    rep = client.post(
+        f"/api/devices/me/tasks/{install_fail['id']}/report",
+        json={"state": "failed", "result_code": 1, "result_msg": "download timeout"},
+        headers={"X-Device-Token": token_fail},
+    )
+    assert rep.status_code == 200, rep.text
+    assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 200
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("UPDATE device_download_tickets SET expires_at = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["timed_out"] >= 0
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) AS n FROM device_download_tickets").fetchone()["n"] == 0
+        row = conn.execute(
+            "SELECT nsp_url, command FROM device_tasks WHERE id = ?", (install_fail["id"],)
+        ).fetchone()
+        assert "<redacted>" in row["nsp_url"] and "<redacted>" in row["command"]
+        assert ticket_fail not in row["nsp_url"]
+    finally:
+        conn.close()
+    assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 404
+    assert token_exp
