@@ -34,8 +34,11 @@ jobs:
           pip install --upgrade pip
           # 不做 editable 安装：service 是 app + web 的 flat-layout，setuptools 无法判定单包；
           # 单测注入 FakeTorrentEngine，也不需要真实 libtorrent。pyproject 已配 pythonpath=["."]。
+          # 运行时依赖需与 service/pyproject.toml、requirements.txt 保持同版本（NSZ 转换用
+          # zstandard/pycryptodome，缺任一都会导致 tests/test_devices.py、test_nsz_convert.py 收集失败）。
           pip install \
             "fastapi>=0.115,<1.0" "uvicorn>=0.30,<1.0" websockets==17.4 pillow==11.3.0 \
+            zstandard==0.26.0 pycryptodome==4.8.0 \
             "pytest>=8,<10" "httpx>=0.27,<1.0" ruff
 
       - name: Ruff lint

@@ -20,7 +20,11 @@
 
 - 后端单测注入 `FakeTorrentEngine`，不依赖真实 libtorrent 会话；libtorrent 仅在真实运行时装。
 - CI 不做 `pip install -e .`：`service/` 是 `app` + `web` 的 flat-layout，setuptools 无法判定单包；
-  依赖直接按 pyproject 下限安装，测试经 `pythonpath=["."]` 导入 `app`。
+  测试依赖由流水线显式安装（与 `service/pyproject.toml`、`requirements.txt` 同版本）：fastapi、uvicorn、
+  websockets、pillow、`zstandard==0.26.0`、`pycryptodome==4.8.0`，加 pytest、httpx、ruff；
+  `release.yml` 的 Backend test gate 用同一份运行时依赖清单。后续新增依赖（如 NSZ 转换的
+  zstandard/pycryptodome）须同步两条工作流，否则 `test_devices.py`、`test_nsz_convert.py` 等会在收集阶段报
+  `ModuleNotFoundError`。测试经 `pythonpath=["."]` 导入 `app`。
 - **ruff 已纳入阻断**：历史告警已清（未用导入/变量、重复字典键、未定义名、typing 现代导入、
   可折叠 if、三元等价替换等）；`SIM105`（try/except/pass 容错兜底）在 pyproject 显式忽略，
   `tasks.py` 内 sqlite3.Row 的列名判断用 `row.keys()`，对 SIM118 做了文件级豁免。
