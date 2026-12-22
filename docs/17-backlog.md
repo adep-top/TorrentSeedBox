@@ -177,15 +177,15 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 - **验收标准**：真实大样本实测报告（样本来源+哈希、RSS/耗时前后对比）+ 阶段 A 一致性回归 + `pytest`/`ruff`/前端 build/e2e 门禁；已于 2026-12-23 按 r72+ 流程部署生产（commit `578e657`，r72 / rev 163）：`/healthz` `r72/578e657`、迁移 022 已应用（`convert_started_at` 列存在）、`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）、settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；本轮未改设备、未重启/关机/安装 Switch。
 - **状态**：done（2026-12-23；隔离大样本压测+阶段 A 一致性+ETA 落地+r72 生产部署；大样本在线 BT 复测、更大 zstd 窗口帧与 NCZBLOCK 大样本作为后续性能观察项记录 docs/13 §14）。
 
-### E2 合集一键安装 base+patch+DLC（open，免重启；工作区已落地，待主代理部署验收）
+### E2 合集一键安装 base+patch+DLC（done，免重启；r73/rev 165 已部署，真机 D33 持续观测）
 
 - [x] **合集识别与解析**：扫描/解析选定目录（或合集任务上下文）中的 NSP/NSZ ContentMeta（`cnmt`：TitleID、版本、类型 base/patch/DLC、content 数），按 TitleID 归组并按 base → 最高版本 patch → DLC 升序/依赖顺序生成安装计划；识别重复版本并跳过已装同版本（结合设备 APP LIST / 已有记录，无法确认时降级为提示而非静默跳过）。
 - [x] **编排流水线**：复用现有 NSZ 转换、票据、PUSH、install、续传/重试、自动清理（`tsb_push_job_<id>.nsp`）链路，支持逐项串行执行、每项独立终态/rc/result_msg 记录、失败不污染后续项并可重试、阶段 B 流式转换与合集任务兼容；不修改 `on_install_done_action=none`、不自动关机。
 - [x] **平台 API/状态模型**：新增合集任务模型/API（创建、查询进度、取消、重试、明细时间线），持久化计划项、状态、版本、产物哈希、失败原因；审计与事件/通知接入（不得泄露凭据），数据库迁移兼容旧 job。
 - [x] **前端**：合集安装入口（勾选/确认合集、显示解析后的 base/patch/DLC 顺序、已装跳过项、逐项进度与失败原因、整体时间线、重试/取消），复用既有危险操作二次确认样式；只读与可操作性均做 e2e/静态断言。
-- [ ] **验证**：用安全测试样本/夹具（不得动 Boomerang 现有安装，不删除用户正式游戏；不安装到真实设备则用可控 mock/夹具证明编排与结果，真实设备验证须用户授权且仅安全只读/已装重复安装测试，失败如实标注）；单测覆盖排序/依赖/跳过/失败隔离/重试/取消/清理；门禁与发布流程同上。
+- [x] **验证**：用安全测试样本/夹具（不得动 Boomerang 现有安装，不删除用户正式游戏；不安装到真实设备则用可控 mock/夹具证明编排与结果，真实设备验证须用户授权且仅安全只读/已装重复安装测试，失败如实标注）；单测覆盖排序/依赖/跳过/失败隔离/重试/取消/清理；门禁与发布流程同上。本轮按用户指示以夹具/mock 完成平台验收，未触碰 Boomerang/真实游戏；D33 真机端到端保留为持续验证债。
 
-**落地记录（2026-12-23，工作区；HEAD `6ea2cb8`，未 commit/push、未部署生产、未操作 Switch）**：
+**落地记录（2026-12-23，r73/rev 165 已部署；commit `536cb4e`）**：
 - 后端新增 `app/contentmeta.py`（PFS0 内明文 `*.cnmt.xml` → 二进制 `*.cnmt.nca`（NCA3/2 魔数 0x100、段记录 0x4000）→ 文件名/后缀兜底；全程按条目 offset/size 局部 seek，不整文件入内存）、`app/bundles.py`（合集编排服务：创建/只读预览/查询/取消/重试/后台同步）、迁移 `023_device_install_bundles.sql`（两张合集表 + `device_download_jobs.source_file_rel` 列）；`app/devices.py` 源文件绑定微调（优先 job 绑定源文件，空串沿用最大文件回退）；`app/main.py` 接入 7 条合集路由与后台编排循环；`app/audit.py` 补合集路由规则与中文标签。
 - **异步计划落库**：合集创建时源文件未落盘则先入队（queued），不提前建空 item、不误标 done；后台 `sync_bundles` 在任务下载完成/文件出现后解析 ContentMeta 落库计划项再逐项推进；任务不存在/下载失败（state='error'）合集明确 failed 并写明原因。
 - **预览严格只读**：`preview` 不创建 torrent 任务/合集/计划项，只复用既有任务磁盘文件；无既有任务返回空计划 + 明确 issue。
@@ -193,7 +193,8 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 - **跨设备 IDOR 校验**：cancel/retry/单项 retry 按路径 device_id 校验合集归属，不一致返回 404 `TSB_BUNDLE_NOT_FOUND`；GET 明细沿用既有校验。
 - 前端 `SwitchRemotePanel.vue` 新增「合集安装」入口：解析计划（本体/补丁/DLC 顺序、跳过/待复核/冲突标识）、历史合集逐项状态/失败原因/取消/整体与单项重试、本合集过滤后的时间线；写操作按钮 `v-if="canWrite"`，只读身份面板不渲染。
 - 测试：`tests/test_bundles.py` 20 例（CNMT/XML 解析、全局排序、已装跳过、缺本体+重复版本冲突、无 TitleID 待复核、端到端逐项闭环、失败隔离+整体重试、单项重试、取消、预览不落库且任务数不变、无任务空计划、异步下载完成后落计划、下载失败合集 failed、needs_review 拦截自动安装、跨设备 404、大文件不整读、坏 magnet 400、NSZ 走既有转换链路）；全量 `pytest` **346 passed**、`ruff check app tests` 全过、前端 `npm run build` 成功、`node e2e/readonly-audit.mjs` 全过。
-- **未闭环（保持 open，不得标 done）**：① 真机未验证（本轮未操作 Switch；加密 NCA 段不可读时回退文件名口径待真机/在线样本复核，见 `docs/13` §15）；② 生产部署与线上复核由主代理按 r73+ 流程完成；③ 本轮未用真实游戏做破坏性测试。
+- **生产部署与线上复核（r73/rev 165）**：commit `536cb4e`；`tools/package_service_tar.py -o /tmp/tsb-r73.tar` 打包 2,672,640 B（85 文件，assets=6 仍 v43）；Hub build `adep/torrentseedbox:r73`（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，`BUILD_REF=r73`、`BUILD_COMMIT=536cb4e`）成功，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`；`services deploy` → **rev 165 running**（desiredRevision 166，placement `nas-agent-d3`）；`/healthz` 200 `r73/536cb4e`。线上复核：迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表存在、`device_download_jobs.source_file_rel` 列存在、`device_install_bundles` 0 行、历史 job 仅 #1–#14；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未改设备、未重启/关机/安装 Switch。
+- **状态**：E2 **done**（平台/夹具/前端/门禁/r73 部署闭环）；未闭环项 D33 真机合集端到端、D34 只读浏览/下载超时、D35 加密 NCA 回退样本、D37 needs_review 人工放行 UX 保留为 docs/13 §15 验证债（不影响本轮夹具口径验收）。
 
 ### E3 设备升级与崩溃防护（open；唯一可能需部署 sysmodule 并重启一次）
 

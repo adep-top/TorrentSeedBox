@@ -50,7 +50,7 @@
 
 > **设备端版本状态**：线上稳定版本 **v43**（2026-12-23 r72/rev 163 平台侧维持该资产并真机闭环 D31/D32：`PONG v43`、`TREE /switch 4` 正常、任务期间并发 PING 无污染；v42 因 D32 栈溢出事故已撤回，v41 回滚产物保留在 `device-agent/sysmodule/tseed-sys-v41.nsp`）。
 >
-> **转换/流式状态（2026-12-23 r72/rev 163）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done；产物 NCA/整包 SHA-256 与阶段 A 一致）。Phase 5 **E1 done**：大样本流式转换内存优化（1.30 GB 样本阶段 B 峰值 RSS 1007 MiB→150 MiB，1.90 GB 样本≈31 MiB；A/B 产物逐字节一致）+ 转换 ETA（迁移 022/`convert_eta_sec`/前端展示）已部署 r72 并核对 `/healthz`、`/api/device-assets` v43、settings 不变；未改设备、未重启。后续观察项见 `docs/13` §14；遗留空测试目录 `/switch/agent/tsb_v43_probe` 因 Switch FTP 5000 拒连待清理（E3 规划 RMDIR）。
+> **转换/流式状态（2026-12-23 r73/rev 165）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done）。Phase 5 **E1 done**：大样本流式转换内存优化（1.30 GB 样本阶段 B 峰值 RSS 1007 MiB→150 MiB，1.90 GB 样本≈31 MiB；A/B 产物逐字节一致）+ 转换 ETA（迁移 022/`convert_eta_sec`/前端展示）已部署 r72。**E2 done**：合集一键安装 base+patch+DLC（ContentMeta 解析/排序/已装跳过/逐项复用转换→票据→PUSH→安装→重试/清理、迁移 023、7 条 API、前端合集面板与时间线）已部署 r73，pytest 346/ruff/build/e2e 通过；夹具/mock 验收、未触 Boomerang，真机 D33 等见 `docs/13` §15。`/api/device-assets` 仍 v43、settings 保持 `on_install_done_action=none`；遗留空测试目录 `/switch/agent/tsb_v43_probe` 待 E3 RMDIR 清理。
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
 | 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
 | 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |

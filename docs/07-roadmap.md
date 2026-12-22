@@ -140,7 +140,7 @@
 | 任务 | 优先级 | 概要 | 状态 |
 | --- | --- | --- | --- |
 | E1 大样本流式转换性能/内存优化 | P0 | 1.3 GB Biped2 及更大样本压测；前缀重复读取与 zstd 缓冲/内存上限；进度/ETA；阶段 A 一致性回归 | done（r72/rev 163，commit `578e657`：1.30GB 样本阶段 B RSS 1007MiB→150MiB、1.90GB 样本≈31MiB，A/B 产物逐字节一致；迁移 022 + `convert_eta_sec` + 前端 ETA；pytest 326/ruff/build/e2e 通过；未改设备） |
-| E2 合集一键安装 base+patch+DLC | P0 | ContentMeta 解析 TitleID/版本/类型并排序，跳过已装同版本，逐项转换→票据→PUSH→安装→续传/重试/自动清理，前端合集入口与时间线；测试不动 Boomerang | open（2026-12-23 规划） |
+| E2 合集一键安装 base+patch+DLC | P0 | ContentMeta 解析 TitleID/版本/类型并排序，跳过已装同版本，逐项转换→票据→PUSH→安装→续传/重试/自动清理，前端合集入口与时间线；测试不动 Boomerang | done（r73/rev 165，commit `536cb4e`：迁移 023 + 7 条 API + 前端合集面板；pytest 346/ruff/build/e2e 通过；夹具/mock 验收、未触 Boomerang；D33 真机等列 docs/13 §15 持续验证债；未改设备） |
 | E3 设备升级与崩溃防护 | P1 | sysmodule v44 新增 RMDIR 清理空目录；升级前备份/失败回滚；上报 crash_reports/sys25.log 到平台事件与飞书告警；唯一可能需一次重启 | open（2026-12-23 规划） |
 | E4 可观测性与告警面板 | P1 | 任务成功率/失败原因、传输速度、转换耗时/峰值内存、Switch 存储趋势、离线/崩溃时间线、一键重试 | open（2026-12-23 规划） |
 | E5 权限与安全加固 | P1 | 设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、删除/卸载/关机二次确认+审计 | open（2026-12-23 规划） |

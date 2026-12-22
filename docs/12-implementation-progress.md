@@ -1196,6 +1196,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 门禁结果：全量 `service/.venv/bin/python -m pytest -q` **346 passed**；`.venv/bin/ruff check app tests` 全过；前端 `cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读身份无写请求、写按钮隐藏；管理员身份控件可用）。
 - 调试踩坑（已修复，勿重复）：PFS0 夹具头须有 `PFS0` 魔数；条目记录 24 字节 `<QQII>`（offset/size/name_off/reserved），偏移相对数据区起始；CNMT TitleID 按 u64 LE 解包后格式化大端 hex，不能直接 `.hex()`；计划排序必须全局按类型 rank；`sync_bundles` 关闭连接后不能再用，须在同一 conn 内循环；聚合以 failed_count 优先、review_count 次之；直通 NSP 产物哈希回退对源文件算 SHA-256；`_installed_snapshot` 有行但空列表返回 `{}`（不返回 None）；错误信封为 `{"error":{"code","message"}}`；真实 NCA 魔数在 0x100、段记录在 0x4000，不能把条目首字节当 CNMT 头；preview 不得调 `create_task`。
 
-### 未闭环项（见 docs/13 §15）
+### 未闭环项（见 docs/13 §15）与 r73 部署
 
-真机未验；加密 NCA 段不可读时回退文件名口径待在线样本复核；只读身份的合集计划/进度浏览视图尚未暴露；生产部署与线上复核由主代理完成。本轮未 commit/push、未部署生产、未操作 Switch，线上状态未改变。
+- **r73 生产部署（2026-12-23）**：commit `536cb4e`；`/tmp/tsb-r73.tar` 2,672,640 B（85 文件，assets=6 仍 v43）；Hub build `adep/torrentseedbox:r73` 成功（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`）；`services deploy` → **rev 165 running**（desiredRevision 166）；`/healthz` `r73/536cb4e`（commit MATCH）。线上复核：迁移 `023_device_install_bundles` 已应用、两张合集表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、`GET /api/devices/sw-qodznsrvkt/bundles` 200 空列表；`/api/device-assets` 仍 v43、settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch。
+- **未闭环/验证债（D33–D35、D37，见 docs/13 §15）**：真机合集端到端（本轮按用户指示用夹具/mock 验收，未触碰 Boomerang/真实游戏）；加密 NCA 段不可读时回退文件名口径待真实样本复核；只读身份的合集计划/进度浏览与下载超时模型未完善；`needs_review` 人工复核/放行 UX 未提供。E2 按夹具口径标记 done，以上列为持续验证债。
