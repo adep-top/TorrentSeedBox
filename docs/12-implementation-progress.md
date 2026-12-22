@@ -731,3 +731,13 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - D3 截图：`shot_probe.txt` 仍不存在（`ERR open 0x00000202`），五条 rc 待 hbmenu 手动运行回填；前端必失败触发入口已收口并上线，保持 in_progress。
   - D4 自动关机：后端链路与单测就绪；本轮未下发关机/重启类系统控制指令。生产只读配置基线：`automation.on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`，本轮未改动；另注：历史 2048 安装多次 `install rc=-5 nomem` 失败，D4 真机触发前需先排除该安装侧约束。
 
+
+### v0.2.1 发布（2026-12-22，SD 卡一键安装包「解压即拖」+ 平台部署包改为卡上最终目录结构）
+
+- **提交**：`9f3250e`（feat(release): 新增 SD 卡一键安装包），已推送 origin main；GitHub `main` 同步含同等改动（镜像提交 `ac6424d`）。
+- **新增 `tools/package_sdcard_bundle.py`**：零第三方依赖（stdlib `zipfile`），把 dist 产物组装成 SD 卡最终目录结构：`atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`（0 字节）、`switch/tseed-bridge.nro`、`switch/agent/awake.flag`（0 字节）、`安装说明.txt`；`--source/--sys-version/--no-awake/--zip-name` 可覆盖。`package_device_assets.sh` 接入打包，`SHA256SUMS.txt` 与 `manifest.json.sdcard_bundle` 一并登记；`package_service_tar.py` 按 `tseed-sdcard-*.zip` glob 收进镜像 device-assets。
+- **平台部署包**：`DeviceService.build_bundle` 改为直接写卡上最终目录（含 `switch/agent/remote.conf`、两个 0 字节 flag、按卡上路径列 sha256 的 `SHA256SUMS.txt`、三步拖拽说明），不再要求用户改名/自建空 flag/跑脚本；`test_devices.py` 断言同步（35 passed）。`install_sdcard.py` 保留为单文件场景兜底。
+- **文档与前端**：`device-agent/GUIDE.md` §1/§2/§3 重排为「方式 A 解压拖拽（推荐）→ 方式 B 脚本 → 方式 C 手工 → 方式 D FTP」，§1 路径表加「包内是否已摆好」列；README 入门三步骤、`docs/05/15/16`、`service/device-assets/README.md` 与 `DevicesView.vue` 教程卡/创建弹窗文案同步。
+- **Release v0.2.1 资产**（`gh release create --target main`，因本机 github.com:443 git 端口不可达改用 API 通道）：`tseed-sdcard-v40.zip`（506,931 B，sha256 `62eeb650ee2ab4d40d238f598660a61691cd5635e4b8b8cdaf3d0155f968a5ad`）、`tseed-sysmodule.nsp`（527,680 B，`3bc0eba4…`）、`tseed-bridge.nro`（221,184 B，`5582bfb9…`）、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json`。
+- **交付验证**：从 Release 重新下载 zip 解压 → 得到 `tseed-sdcard-v40/{atmosphere,switch,安装说明.txt}`；两个 flag 均为 0 字节；`exefs.nsp`/`tseed-bridge.nro` sha256 与 `SHA256SUMS.txt` 一致。本地门禁：`test_devices.py` 35 passed、`bun run build` 成功（全量 pytest 受并发改动的 notifications 用例影响未作为本轮门禁）。
+- **待做**：平台侧「设备工作台 → 下载部署包」的新拖拽结构随下一次服务构建（r60）上线；本轮未触发部署以免与并行改动冲突。
