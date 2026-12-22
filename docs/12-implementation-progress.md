@@ -1141,7 +1141,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **E6 阶段 C 设备端流式解压/边下边装 R&D 评估**：先出技术可行性与风险/收益评估文档，不直接实施、不改 sysmodule。
 - 执行口径：按 E1→E2→E3→E4→E5→E6 逐项派发独立子代理；每项完成后由主代理验收 pytest/ruff/前端 build/e2e、按需按 r72+ 流程部署并核对 `/healthz`/`/api/device-assets`/settings、回填 docs/12/13/17 与 README、提交并推送 origin/github 后再派下一项。全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏；未实测闭环不得标 done。
 
-## 十四、2026-12-23 E1 大样本流式转换性能/内存优化（隔离压测草稿，未部署生产）
+## 十四、2026-12-23 E1 大样本流式转换性能/内存优化（已部署 r72/rev 163）
 
 > 基线 r71 / commit `43bab18`；本轮只在 FEVM1 隔离 `/tmp/e1-bench`（复用 nsz 工具 venv 的 `zstandard==0.26.0` / `pycryptodome==4.8.0`）压测，源文件只读数据卷，产物写 `/tmp`；**未重启/改动生产容器、未写生产 DB/任务/设置、未操作 Switch**。代码与单测在本地仓库落地，尚未 commit/部署。
 
@@ -1163,4 +1163,5 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 前端 `DevicesView.vue` 磁力推送任务卡片：`converting` 时展示「转换 进度% · 已转/总量 · 约 ETA」，复用 `fmtPct/fmtBytes/fmtDuration`；非 converting/旧数据不渲染、不报错。
   - 单测 `test_convert_eta_only_when_converting_and_progress_positive` 覆盖：mid-progress 估算、progress=0 无 ETA、done 无 ETA、failed 清空、重试重置清空、fallback 清空、异常长 elapsed 钳制 24h；`test_db.py` 迁移清单同步 022。
 - **门禁**：`service` pytest **326 passed**；`ruff check app tests` 全过；前端 `npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过。
-- **状态与未决**：E1 仍 **open**——优化代码与 ETA 字段尚未按 r72+ 流程部署生产；生产在线 BT 链路上的大样本阶段 B 重叠、RSS 与 ETA 展示待部署后复核。
+- **生产部署（2026-12-23）**：commit `578e657`；`tools/package_service_tar.py -o /tmp/tsb-r72.tar` 打包 2,600,960 B（82 文件，assets=6：sysmodule v43 527,990 B / `00fda357…4208`、bridge v2 等）。Hub build `adep/torrentseedbox:r72`（build `4dddef89-4ae2-4969-81d5-646352560bf5`，`BUILD_REF=r72`、`BUILD_COMMIT=578e657`）成功，imageId `sha256:d4c0c5abd01f127d0b303e22de58bbe7a980c3e6f25dd56e51e6ab697fa94b9e`；`services deploy` → **rev 163 running**（desiredRevision 164，placement `nas-agent-d3`）；`https://box.adep.top/healthz` 200 `r72/578e657`（commit MATCH）。线上复核：迁移 `022_device_convert_eta` 已应用、`device_download_jobs.convert_started_at` 列存在（历史 job 保持仅 #1–#14，`id>14` 为 0）；`/api/device-assets` 仍 v43（sysmodule 527,990 B / `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`、bridge v2）；settings `on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 未变；未改设备、未重启/关机/安装 Switch。
+- **状态**：E1 **done**（压测/内存优化/ETA/阶段 A 一致性/门禁/r72 部署闭环）；后续观察项（大样本在线 BT 复测、更大 zstd 窗口帧、NCZBLOCK 大样本）见 docs/13 §14。

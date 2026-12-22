@@ -168,13 +168,14 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 > 规划基线：v43 sysmodule / r71 平台（commit `804ee51`）。顺序 E1 → E2 → E3 → E4 → E5 → E6；每项独立验收、回填 `docs/12`/`docs/13`/`docs/17` 与 `README` 并推送双远端。E1/E2/E4/E5/E6 原则上不重启设备；E3 为唯一可能需部署 sysmodule 并重启一次的任务，部署前须向主代理报备并保留 v43 回滚产物。全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏。每项完成前状态保持 `open`，实测闭环后才可改 `done`。
 
-### E1 大样本流式转换性能/内存优化（open，免重启；隔离压测草稿已落 docs/12 §14、docs/13 §14）
+### E1 大样本流式转换性能/内存优化（done，免重启；r72/rev 163 已部署）
 
 - [x] **压测与基线**：两个真实 NSZ 样本（1.30 GB BotW DLC Master Trials，源 `1,059,002,315 B` / sha256 `ce100f5d…1d04`；1.90 GB HK Silksong，`1,901,110,250 B`）已在 FEVM1 隔离 `/tmp` 采阶段 A/B 峰值 RSS、耗时、临时盘/产物大小、进度刷新；基线 r71 与优化后数据对比见 docs/12 §14。小样本回归随单测覆盖。
 - [x] **算法/内存优化**：消除 NCZ 前缀重复解析（直定位 `stream_off`）；阶段 B 去掉 body 中间文件与整包复制，直写 `.part`；产物/源哈希增量分块计算；AES-CTR 与块表解压上下文复用；明确内存口径（单块缓冲 + zstd 帧窗口跟随、单 NCZ 并发）与失败回退语义，阶段 B 正确性由 A/B 逐字节一致回归保证。
 - [x] **进度可观测**：`convert_progress/convert_bytes/convert_total` 跨条目/直通单调不回退、累计正确已补单测；ETA 已落地——迁移 022 `convert_started_at`、API `convert_eta_sec`（converting 且进度 >0 时按 `elapsed/progress*(1-progress)` 估算，钳制 24h 向下取整）、前端 DevicesView 转换进度 + 「约 N 秒」展示；边界（progress=0、done、failed、fallback、重试重置、上限钳制）有单测；超时/取消/失败清理临时文件与线程口径保持。
 - [x] **一致性与回归**：样本 1 阶段 A/B 产物逐字节一致，5 条目与参考 NSP 全部 MATCH（NCZ 派生 NCA SHA-256 对齐）；样本 2 A/B 逐字节一致；性能护栏/内存上限单测已补；大样本实测数据写回 docs/12/13/17。
-- **验收标准**：真实大样本实测报告（样本来源+哈希、RSS/耗时前后对比）+ 阶段 A 一致性回归 + `pytest`/`ruff`/前端 build/e2e 门禁——隔离环境已过；**尚未按 r72+ 流程部署生产**，部署后需复核 `/healthz`、`/api/device-assets`、settings 不变；不改设备。
+- **验收标准**：真实大样本实测报告（样本来源+哈希、RSS/耗时前后对比）+ 阶段 A 一致性回归 + `pytest`/`ruff`/前端 build/e2e 门禁；已于 2026-12-23 按 r72+ 流程部署生产（commit `578e657`，r72 / rev 163）：`/healthz` `r72/578e657`、迁移 022 已应用（`convert_started_at` 列存在）、`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）、settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；本轮未改设备、未重启/关机/安装 Switch。
+- **状态**：done（2026-12-23；隔离大样本压测+阶段 A 一致性+ETA 落地+r72 生产部署；大样本在线 BT 复测、更大 zstd 窗口帧与 NCZBLOCK 大样本作为后续性能观察项记录 docs/13 §14）。
 
 ### E2 合集一键安装 base+patch+DLC（open，免重启）
 
