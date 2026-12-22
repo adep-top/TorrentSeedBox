@@ -1008,6 +1008,8 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 阶段 B + D27 收口复核（2026-12-22 19:16；fevm1 仍离线，外部阻塞不变）
 
+- **r64 构建排队（19:20 CST）**：本地 HEAD `f61bea1`，已按上述口径重新打包 `/tmp/tsb-service-r64.tar` 并提交构建（build id `5b4c41d7-2e27-49e4-8768-95a4d8e3a291`，`imageRef=adep/torrentseedbox:r64`，`BUILD_COMMIT=f61bea1`，状态 `queued`）。节点 `fevm1` 恢复上线后应自动开始构建，随后按解锁复现步骤部署并完成真机续传闭环。
+
 - **提交与远端**：本地 `901df72`（阶段 B 流式转换，含 `af76c22`、`83d33d6` 的完整历史）已推 `origin/main`（`901df72`）；`github/main` 因 `github.com:443` 不可达（SSL/timeout），改用 `api.github.com` Git Data REST 通道同步：GitHub 侧新 commit `508d3eb` 与本地 `901df72` **tree 完全一致**（`66a13a36`，parent `83d33d6`），仅 commit 时区编码导致 SHA 不同；本地 `github` remote 的 HTTPS 直推仍待网络恢复后补做。
 - **全量门禁（实跑）**：后端 `pytest` **296 passed, 1 warning**（26.76 s）；`ruff check app` All checks passed；前端 `bun run build` 成功；`bun run e2e:readonly` 在 `TMPDIR=/Volumes/data/works/.tmp-e2e` 下 10 组全过（系统盘 `/` 剩余 47 GiB < 默认 `bt.min_free_space_gb=50`，e2e 夹具数据根落 `/tmp` 会触发 `TSB_LOW_DISK_SPACE`，改 `TMPDIR` 到数据盘后通过，非代码回归）。设备资产核对：`device-agent/dist/tseed-sysmodule.nsp` 527,412 B / sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`、manifest v41/commit `83d33d6` 与仓库源码一致。
 - **节点 / 生产 / 设备**：`adep` Hub 节点 `nas-agent-d3` 状态 `offline`、`lastHeartbeatAt=2026-12-22T08:26:16Z`（16:26 CST），节点事件仅 `offline` 无错误明细；同 LAN 的 `fn-evo4-9e75` 上实测 `100.64.0.2` ping 100% 丢包、`240e:386:5e7f:3800::234` 邻居 `INCOMPLETE`，路由器 `10.0.0.1` 无 SSH 通道，无法远程唤醒/重启节点；`https://box.adep.top/healthz` 仍 503 `BOX_GATEWAY_NO_NODE`；`adep services status` 仍显示旧 `running` / rev 142 r63 / desiredRevision 143（控制面陈旧状态，非在线）。设备 `10.0.99.229:8099` 本机间歇可达，19:16 起 `Errno 51 Network is unreachable`（休眠/掉线，非本轮操作导致）；断点 `push.nsp 154,613,840 B` 保持未动。
