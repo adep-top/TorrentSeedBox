@@ -1222,7 +1222,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 心跳可选 `crash` 字段接入；预留设备自上报端点 `POST /api/devices/me/crash`；事件类型 `device_crash` 接入既有通知渠道（去重/限流/脱敏，无通知配置仅落事件）。
 - 单测 `service/tests/test_crash_reports.py` 10 例：解析/脱敏/限长/去重/失败隔离/心跳与端点接入；夹具 `tests/fixtures/switch_crash_report.txt`、`sys25_tail.txt` 为历史复盘样例，不伪造真机新崩溃。静态回归 `service/tests/test_sysmodule_v44_static.py`（RMDIR 边界/版本/D31·D32 不回归/产物哈希核对）。
 
-### 门禁（本机，未触真机）
+### 真机部署与验证（2026-12-23，r74→r75）
 
-- `pytest -q` 全绿；`ruff check app tests` 全过；前端 `vite build` 成功；`e2e/readonly-audit.mjs` 全过；宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py` 通过、`tools/test_sysmodule_treewalk.py` 不回归。
-- **待真机验证（主代理报备后）**：v44 部署一次并核对 `PONG v44 sd=1 tls=on`；`RMDIR` 空目录成功/越界拒绝；`TREE /switch 4` 不蓝屏；并发 PING 无污染；崩溃现场上报链路；失败按 `docs/06` E3 回滚到 v43（v41 兜底）。
+- **升级**：报备后执行一次 `python3 tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v44.nsp --want v44`；流程备份 v43 → 上传校验 → 原子切换 → 重启一次；回来后 `PONG v44 sd=1 sdfree=... tls=on`、`boot=3c59`，平台心跳 `firmware=v44`、`sd_mounted=1`、`status=online`（`/api/device-assets` 之后切 v44）。
+- **RMDIR 真机**：`RMDIR /switch/agent/tsb_v43_probe` → `RMDIR rc=0x00000000`，`LS /switch/agent` 与 `TREE /switch 4` 中 `tsb_v43_probe` 均已消失；负例 `RMDIR /switch/agent` → `RMDIR ERR path_scope`，`RMDIR /switch/agent/../agent/x` → `RMDIR ERR path_escape`。
+- **稳定性/D31**：`TREE /switch 4` 输出 `TREE END lines=73`（3101 字节），随后连续 PING 正常、不蓝屏；创建只读任务 #53 `TREE /switch 4`，任务执行期间并发 60 次普通 PING 全部单行 `PONG v44`、无 `TREE END`/任务 `result_msg` 混入；任务终态 `id=53 state=done result_code=0 result_msg=完整 TREE 输出`，随后仅删除该测试任务行。
+- **平台部署**：先构建部署 r74/rev 167（commit `b667e66`，崩溃上报/备份回滚工具；assets 暂 v43），再更新 `device-agent/dist` 为 v44（sysmodule 528,843 B / `e8620665…bcfd6f`，`tseed-sdcard-v44.zip` 507,687 B / `f2097743…76fe`）构建 r75/rev 169（image `sha256:6a381f33…ba8c`）；`/healthz` `r75/b667e66`；`/api/device-assets` sysmodule **v44**、bridge v2、`tseed-sdcard-v44.zip`；迁移保持 023；`device_tasks` 测试任务 #53 已清理，job 仅 #1–#14；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
+- **回滚保留**：v43 备份 `backups/10-0-99-229-v43-00fda357d2fd.nsp`（527,990 B / `00fda357…4208`）与 `tseed-sys-v43.nsp`；v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`）；回滚命令 `rollback v43 --want v43` / `rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。未触发失败回滚演练；未关机、仅重启一次。
+- **未闭环（D40/D41）**：v44 尚未主动上传 `crash_reports`/`sys25.log`；平台解析/心跳 crash 字段/`/api/devices/me/crash`/通知去重已通过 10 例单测，但设备端缓冲→上报链路与真机崩溃路径未联调；E3 记 partial，详见 docs/13 §十六。

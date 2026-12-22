@@ -175,13 +175,13 @@
 | D36 | 合集生产部署与线上复核 | **done（r73/rev 165，commit `536cb4e`）**：image `sha256:25b88c69…1ee77`；`/healthz` `r73/536cb4e`；迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、合集表 0 行；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch | 已闭环；线上真实合集安装数据出现后再补实测 | done |
 | D37 | `needs_review` 人工复核/放行 UX | 设备应用列表未同步时条目进 `needs_review`，聚合时阻止自动安装（无其他可执行项则合集 failed）；当前没有前端「人工确认已装版本/放行安装」的操作入口，也未提供单条复核后重排计划的后端路径。待复核项会一直阻塞合集，直到 APP LIST 回传快照 | 明确复核闭环：要么 APP LIST 同步后自动解除复核，要么提供受控的人工放行/标记已装操作（二次确认 + 审计），并在前端展示阻塞原因 | open |
 
-## 十六、2026-12-23 E3 设备升级与崩溃防护（本地候选；真机验证 open）
+## 十六、2026-12-23 E3 设备升级与崩溃防护（v44/RMDIR/升级/D31 真机闭环；崩溃自动上报 D40/D41 open）
 
-> 对应 `docs/17` §E3。平台/工具/单测/本地 v44 构建已落地；真机部署、重启、回滚演练与崩溃上报联调未执行，不得标 done。
+> 对应 `docs/17` §E3。v44 已部署 r75/rev 169，真机 RMDIR/TREE/D31/升级与平台 r74/r75 部署已验证；E3 记 **partial**——设备端崩溃日志主动上报（D41）与真机崩溃路径联调（D40）未闭环，升级失败回滚演练（D39）未触发。
 
 | ID | 债项 | 现状 / 证据 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- |
-| D38 | v44 真机部署 + RMDIR 边界 | v44 本地候选 528,843 B / sha256 `e8620665…bcfd6f`；宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py` 通过（空目录删除、非空/文件/越界/`..`/`.`/超长/缺参拒绝）；静态回归 `test_sysmodule_v44_static.py` 通过。未真机：未部署 v44、未重启；`RMDIR` 空目录成功与越界拒绝、`TREE /switch 4` 不蓝屏、并发 PING 不污染（D31）均待真机观察 | 授权后部署 v44 一次，核对 `PONG v44 sd=1 tls=on`；`RMDIR /switch/agent/tsb_v43_probe` 成功；危险路径/文件/非空目录回明确错误码；`TREE` 不蓝屏；任务期间并发 PING 回包单行无污染；实测数据回填 12/13/17 | open |
-| D39 | 升级失败回滚演练 | `tools/switch_ctl.py` 已实现 `backup`/`preflight`/`deploy`/`rollback`，审计落 `backups/audit.jsonl`；本机只读验证基线 `PONG v43`、备份拉回 v43（527,990 B / `00fda357…4208`）。未真机：未演练升级失败后回滚 v43（v41 兜底）；回滚后版本/SD/TLS 核对、现场取证留存未实测 | 模拟/真实升级失败场景：8099 未恢复先等待重试、不二次重启/不关机；`rollback v43 --want v43` 切回并核对 `PONG v43 sd=1 tls=on`；v43 不可用兜底 v41；审计记录动作/结果/版本/哈希/基线；步骤见 `docs/06` E3 节 | open |
-| D40 | 崩溃上报真机联调 | 平台 `crash_reports.py` 解析错误码/hex/Program ID、脱敏限长、去重、失败隔离；10 例单测通过；心跳 `crash` 字段与预留 `/api/devices/me/crash` 端点已接入；夹具为历史复盘样例。未真机：设备实际崩溃报告路径（`crash_reports/` 或 `sys25.log`）可读性/容量上限未在真机确认；真实蓝屏/重启事件的错误码、Program ID、摘要落库与通知去重限流未联调 | 确认真机崩溃现场路径与读取口径（尾部上限、脱敏）；可控错误码夹具上报后落 `device_crash` 事件（级别/错误码/Program ID/摘要）；重复崩溃在去重窗口内不刷屏；无通知配置时仅落事件；解析失败隔离为 `device_crash_parse_failed` 不阻塞心跳 | open |
-| D41 | 设备端主动崩溃上报接入 | 当前 sysmodule（v43/v44）尚未在崩溃/重启前主动上报现场；平台侧仅支持心跳附带与预留自上报端点。设备端在崩溃时把最近日志/错误码回传平台的通道未实现 | 后续 sysmodule 增加最小可靠上报（崩溃前写现场到 SD → 下次心跳/轮询随附，或直连端点）；平台按 D40 口径解析入库；真机验证离线/崩溃恢复后补报不丢事件 | open |
+| D38 | v44 真机部署 + RMDIR 边界 | **done（2026-12-23）**：`switch_ctl.py deploy tseed-sys-v44.nsp --want v44` 一次重启成功 → `PONG v44 sd=1 tls=on`、心跳 `firmware=v44`、`sd_mounted=1`；`RMDIR /switch/agent/tsb_v43_probe` → `RMDIR rc=0x00000000` 且目录消失；`RMDIR /switch/agent`→`path_scope`、`../`→`path_escape`；`TREE /switch 4`→`TREE END lines=73` 不蓝屏；任务 #53 只读 TREE 运行中并发 60 次 PING 全部单行 `PONG v44` 无任务回包污染、终态 done/rc=0/result_msg 干净（测试行已清理） | 已闭环 | done |
+| D39 | 升级失败回滚演练 | 升级前 `backup` 已拉回 v43 备份（527,990 B / `00fda357…4208`，记录 manifest/audit）；`rollback v43|v41` 脚本实现但未真实触发失败回滚。升级路径一次成功，未出现 8099 未恢复场景 | 在非生产/可控失败或未来升级失败时实际演练 `rollback v43 --want v43`，核对 PONG/sd/tls 与审计；v43 不可用兜底 v41；不自动关机/不二次重启 | open（未触发） |
+| D40 | 崩溃上报真机联调 | 平台 `crash_reports.py` 解析/脱敏/限长/去重/失败隔离与 10 例单测通过；心跳 crash 字段与 `/api/devices/me/crash` 端点已上线 r74/r75；但**未在真机确认** `crash_reports`/`sys25.log` 实际路径/可读性，未用可控真机错误码联调落 `device_crash` 事件与通知去重限流（线上 `device_crash` 事件 0 条） | 确认设备实际崩溃现场路径/读取口径（尾部上限/脱敏）；可控夹具上报后落 `device_crash`（级别/错误码/Program ID/摘要），重复不刷屏，解析失败隔离不阻塞心跳 | open |
+| D41 | 设备端主动崩溃上报接入 | 当前 sysmodule v44 尚未在崩溃/重启前主动上报现场；平台仅支持心跳附带与预留自上报端点。设备端崩溃前落盘→下次心跳随附或直连端点的通道未实现 | 后续 sysmodule 增加最小可靠上报（如崩溃前写现场到 SD → 下次心跳/轮询随附或直连端点）；平台按 D40 口径解析入库；真机验证离线/崩溃恢复后补报不丢事件；不得故意制造蓝屏 | open |

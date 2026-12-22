@@ -45,13 +45,13 @@
 | HTTP 推送下载后安装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
 | 平台选片 → BT 下载 → NSZ→NSP 转换 → 下发安装 | ✅ | 平台下载 job + 票据/HTTP 分享 + sysmodule 出站 `PUSH`；Boomerang Fu 主包与更新补丁已真机验证（2026-12-22，含用户启动确认） |
 | 合集一键安装 base+patch+DLC（E2） | 🚧 工作区落地，待部署验收 | 解析 NSP/NSZ ContentMeta，按本体 → 最高版本补丁 → DLC 排序逐项走既有转换→票据→`PUSH`→安装→重试→自动清理；单项失败隔离可重试，已装同版本跳过；未改 `on_install_done_action=none`、不自动关机。真机/生产复核见 `docs/13` §15 |
-| 设备升级备份/失败回滚 + 崩溃感知上报（E3） | 🚧 本地候选，待主代理报备后真机验证 | sysmodule v44 安全 `RMDIR`（仅 `/switch/agent/` 下空目录）；`tools/switch_ctl.py` 升级前备份基线 + 显式回滚 v43/v41（不自动关机、不二次重启）；平台解析崩溃错误码/Program ID、脱敏限长去重、落 `device_crash` 事件走既有通知渠道；v44 NSP 本地构建未上传/未部署，真机验证见 `docs/13` §16 |
+| 设备升级备份/失败回滚 + 崩溃感知上报（E3） | 🟡 partial：v44/RMDIR/升级/D31 真机闭环；崩溃日志自动上传 D40/D41 open | sysmodule v44 安全 `RMDIR`（仅 `/switch/agent/` 下空目录，已清理 `tsb_v43_probe`）；`tools/switch_ctl.py` 升级前备份基线 + 显式回滚 v43/v41（不自动关机、不二次重启）；平台解析崩溃错误码/Program ID、脱敏限长去重、落 `device_crash` 事件走既有通知渠道；v44 已上线（r75/rev 169，528,843 B / `e8620665…bcfd6f`），设备端主动上报链路未实现，详见 `docs/13` §16 |
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
 | 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`，TREE 深度上限 4） |
 
-> **设备端版本状态**：线上稳定版本 **v43**（2026-12-23 r72/rev 163 平台侧维持该资产并真机闭环 D31/D32：`PONG v43`、`TREE /switch 4` 正常、任务期间并发 PING 无污染；v42 因 D32 栈溢出事故已撤回，v41 回滚产物保留在 `device-agent/sysmodule/tseed-sys-v41.nsp`）。
+> **设备端版本状态**：线上版本 **v44**（2026-12-23 经 `tools/switch_ctl.py deploy` 报备后重启一次升级并验证：`PONG v44 sd=1 tls=on`、心跳 `firmware=v44`、`sd_mounted=1`；`RMDIR /switch/agent/tsb_v43_probe` rc=0 且目录已清理；`TREE /switch 4` 不蓝屏；D31 并发 PING 无污染、任务终态与 rc 一致）。v43（527,990 B / `00fda357…4208`）与 v41（527,412 B / `98d2c259…3e5c`）回滚产物保留；v42 因 D32 栈溢出事故已撤回；未关机、仅重启一次。
 >
-> **转换/流式状态（2026-12-23 r73/rev 165）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done）。Phase 5 **E1 done**：大样本流式转换内存优化（1.30 GB 样本阶段 B 峰值 RSS 1007 MiB→150 MiB，1.90 GB 样本≈31 MiB；A/B 产物逐字节一致）+ 转换 ETA（迁移 022/`convert_eta_sec`/前端展示）已部署 r72。**E2 done**：合集一键安装 base+patch+DLC（ContentMeta 解析/排序/已装跳过/逐项复用转换→票据→PUSH→安装→重试/清理、迁移 023、7 条 API、前端合集面板与时间线）已部署 r73，pytest 346/ruff/build/e2e 通过；夹具/mock 验收、未触 Boomerang，真机 D33 等见 `docs/13` §15。`/api/device-assets` 仍 v43、settings 保持 `on_install_done_action=none`；遗留空测试目录 `/switch/agent/tsb_v43_probe` 待 E3 RMDIR 清理。**E3 open**：v44 本地候选（528,843 B / sha256 `e8620665…bcfd6f`）未上传/未部署；备份回滚脚本与崩溃上报管线已落地，pytest/ruff/build/e2e 通过；真机部署、重启核对、回滚演练与崩溃联调待主代理报备后执行，详见 `docs/17` §E3、`docs/13` §16、`docs/06` E3 节。
+> **转换/流式状态（2026-12-23 r75/rev 169）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done）。Phase 5 **E1 done**：大样本流式转换内存优化（1.30 GB 样本阶段 B 峰值 RSS 1007 MiB→150 MiB，1.90 GB 样本≈31 MiB；A/B 产物逐字节一致）+ 转换 ETA（迁移 022/`convert_eta_sec`/前端展示）已部署 r72。**E2 done**：合集一键安装 base+patch+DLC（ContentMeta 解析/排序/已装跳过/逐项复用转换→票据→PUSH→安装→重试/清理、迁移 023、7 条 API、前端合集面板与时间线）已部署 r73。**E3 partial**：v44 已部署 r75（assets v44：sysmodule 528,843 B / `e8620665…bcfd6f`、`tseed-sdcard-v44.zip` 507,687 B），RMDIR 清理 `/switch/agent/tsb_v43_probe`、升级备份回滚脚本与平台崩溃解析/去重/事件已上线；设备端主动崩溃日志上传 D40/D41 未闭环。settings 保持 `on_install_done_action=none`；详见 `docs/17` §E3、`docs/13` §16、`docs/06` E3 节。
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
 | 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
 | 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |
