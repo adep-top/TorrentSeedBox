@@ -11,7 +11,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from tests.conftest import sign_headers
+from tests.conftest import delete_confirmed, sign_headers
 
 
 def _btih(number: int) -> str:
@@ -85,7 +85,7 @@ def _put(client: TestClient, path: str, body: dict[str, Any]):
 
 
 def _delete(client: TestClient, path: str):
-    return client.delete(path, headers=sign_headers(method="DELETE", path=path))
+    return delete_confirmed(client, path, sign_headers(method="DELETE", path=path))
 
 
 def test_catalog_sources_crud_and_validation(client: TestClient, settings: Settings) -> None:

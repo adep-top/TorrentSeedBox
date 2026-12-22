@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.engine import FakeTorrentEngine
 from app.main import create_app
-from tests.conftest import sign_headers
+from tests.conftest import delete_confirmed, sign_headers
 
 
 def _btih(number: int) -> str:
@@ -34,7 +34,7 @@ def _post(client: TestClient, path: str, body: dict[str, Any] | None = None):
 
 
 def _delete(client: TestClient, path: str):
-    return client.delete(path, headers=sign_headers(method="DELETE", path=path))
+    return delete_confirmed(client, path, sign_headers(method="DELETE", path=path))
 
 
 def _create(client: TestClient, number: int) -> dict[str, Any]:

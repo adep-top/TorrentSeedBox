@@ -8,19 +8,32 @@ export const permissionState = reactive({
   known: false,
   canWrite: false,
   role: 'guest',
+  allDevices: false,
+  devices: {},
 })
 
 export const canWrite = computed(() => permissionState.canWrite)
+
+// 当前账号对某设备是否具备指定权限（admin 全权；ACL 按设备授权；未配置沿用现状）。
+export function canDevice(deviceId, perm) {
+  if (permissionState.allDevices) return true
+  const perms = permissionState.devices[deviceId] || []
+  return perm === 'view' ? perms.length > 0 : perms.includes(perm)
+}
 
 export function syncPermissions(me) {
   const permissions = me && me.permissions
   permissionState.known = true
   permissionState.canWrite = Boolean(permissions && permissions.can_write)
   permissionState.role = (permissions && permissions.role) || 'guest'
+  permissionState.allDevices = Boolean(permissions && permissions.all_devices)
+  permissionState.devices = (permissions && permissions.devices) || {}
 }
 
 export function clearPermissions() {
   permissionState.known = true
   permissionState.canWrite = false
   permissionState.role = 'guest'
+  permissionState.allDevices = false
+  permissionState.devices = {}
 }

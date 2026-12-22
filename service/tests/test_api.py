@@ -38,7 +38,12 @@ def test_api_me_requires_valid_gateway_signature(client: TestClient) -> None:
         "email": "adep@foxmail.com",
         "service": "proj/torrentseedbox",
         "hub_url": "https://adep.top",
-        "permissions": {"can_write": True, "role": "admin"},
+        "permissions": {
+            "can_write": True,
+            "role": "admin",
+            "all_devices": True,
+            "devices": {},
+        },
     }
 
     bad = client.get("/api/me", headers={**headers, "X-Adep-Signature": "deadbeef"})

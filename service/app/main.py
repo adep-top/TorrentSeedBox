@@ -35,7 +35,16 @@ from fastapi.responses import (
 )
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__
+from . import __version__, ratelimit
+from .acl import (
+    ACTION_PERMISSION,
+    DANGER,
+    INSTALL,
+    TRANSFER,
+    VIEW,
+    AclService,
+    actor_from_identity,
+)
 from .alerts import AlertService
 from .audit import list_audit_logs, record_event, record_request, should_skip_audit
 from .auth import (
@@ -269,6 +278,29 @@ def _is_device_self_path(method: str, path: str) -> bool:
     return method.upper() == ("GET" if action == "file" else "POST")
 
 
+# 设备级 ACL 写路径：非管理员被授予对应权限后可调用；其余写路径仍仅管理员/只读拦截。
+_DEVICE_ACL_WRITE_PATTERNS = [
+    re.compile(r"^/api/devices/[^/]+/dispatch$"),
+    re.compile(r"^/api/devices/[^/]+/tasks/[^/]+/retry$"),
+    re.compile(r"^/api/devices/[^/]+/transfers$"),
+    re.compile(r"^/api/devices/[^/]+/transfers/[^/]+/staging$"),
+    re.compile(r"^/api/devices/[^/]+/transfers/[^/]+/stage/complete$"),
+    re.compile(r"^/api/devices/[^/]+/transfers/clear-finished$"),
+    re.compile(r"^/api/devices/[^/]+/transfers/[^/]+/cancel$"),
+    re.compile(r"^/api/device-download-jobs/[^/]+/retry$"),
+    re.compile(r"^/api/devices/[^/]+/magnet$"),
+    re.compile(r"^/api/devices/[^/]+/bundles/preview$"),
+    re.compile(r"^/api/devices/[^/]+/bundles$"),
+    re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/cancel$"),
+    re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/retry$"),
+    re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/items/[^/]+/retry$"),
+]
+
+
+def _is_device_acl_write_path(path: str) -> bool:
+    return any(p.fullmatch(path) for p in _DEVICE_ACL_WRITE_PATTERNS)
+
+
 def _is_public_api_read(method: str, path: str) -> bool:
     if method.upper() not in ("GET", "HEAD"):
         return False
@@ -308,6 +340,26 @@ async def _json_body(request: Request) -> dict[str, Any]:
         raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为合法 JSON") from cause
     if not isinstance(payload, dict):
         raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为 JSON 对象")
+    return payload
+
+
+async def _optional_json_body(request: Request) -> dict[str, Any]:
+    """容忍空请求体的 JSON 解析；DELETE/确认类操作可能不带 body。"""
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except Exception as cause:
+        raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为合法 JSON") from cause
+    return payload if isinstance(payload, dict) else {}
+
+
+async def _require_confirmed(request: Request) -> dict[str, Any]:
+    """危险/删除操作服务端二次确认门禁；缺 `confirmed=true` 一律 400，不信任前端。"""
+    payload = await _optional_json_body(request)
+    if not bool(payload.get("confirmed", False)):
+        raise ApiError(400, "TSB_CONFIRM_REQUIRED", "该操作需二次确认（confirmed=true）")
     return payload
 
 
@@ -373,6 +425,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         notify_service = NotificationService(resolved)
         app.state.notify = notify_service
         app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
+        app.state.acl = AclService(resolved)
         app.state.observability = ObservabilityService(resolved, notifier=notify_service)
         app.state.bundles = BundleService(
             resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
@@ -494,13 +547,25 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     # 网关模式：仅管理员白名单邮箱可写，其余已登录账号只读
                     request.state.is_admin = resolved.is_admin_email(identity.email)
 
-            # 只读账号的写操作兜底拦截（读接口与匿名访客不拦截；自助退出登录放行）
+            # E5 ACL：解析身份对应的授权设备集合；无条目为 None（语义=不限制，沿用现状）
+            acl_identity = getattr(request.state, "identity", None)
+            request.state.acl_actor = actor_from_identity(acl_identity)
+            request.state.acl_allowed = (
+                app.state.acl.allowed_device_ids(request.state.acl_actor)
+                if acl_identity is not None
+                else None
+            )
+
+            # 只读账号的写操作兜底拦截（读接口与匿名访客不拦截；自助退出登录放行）。
+            # 设备级 ACL 写路径放行到路由端，由 `_require_device_perm` 按动作权限强制校验；
+            # 其余非管理员写仍按只读拦截，Token 重置/设备增删/ACL 管理/平台记录写仅管理员。
             is_self_logout = path == "/api/auth/logout" and request.method.upper() == "POST"
             if (
                 _is_write_method(request.method)
                 and getattr(request.state, "identity", None) is not None
                 and not request.state.is_admin
                 and not is_self_logout
+                and not _is_device_acl_write_path(path)
             ):
                 return _error_response(
                     403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作"
@@ -599,7 +664,28 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 "email": identity.email,
                 "name": "管理员",
                 "service": identity.service,
-                "permissions": {"can_write": True, "role": "admin"},
+                "permissions": {"can_write": True, "role": "admin", "all_devices": True, "devices": {}},
+            }
+        acl = request.app.state.acl
+        actor = actor_from_identity(identity)
+        if is_admin:
+            permissions: dict[str, Any] = {
+                "can_write": True,
+                "role": "admin",
+                "all_devices": True,
+                "devices": {},
+            }
+        else:
+            allowed = acl.allowed_device_ids(actor)
+            devices = {dev: acl.permissions_for(actor, dev) for dev in sorted(allowed or set())}
+            write_perms = {TRANSFER, INSTALL, DANGER}
+            has_write = any(any(p in write_perms for p in perms) for perms in devices.values())
+            permissions = {
+                "can_write": has_write,
+                "role": "device" if devices else "readonly",
+                "all_devices": False,
+                "acl_configured": allowed is not None,
+                "devices": devices,
             }
         return {
             "authenticated": True,
@@ -608,7 +694,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             "email": identity.email,
             "service": identity.service,
             "hub_url": resolved.auth_hub_base_url,
-            "permissions": {"can_write": is_admin, "role": "admin" if is_admin else "readonly"},
+            "permissions": permissions,
         }
 
     @app.post("/api/auth/login")
@@ -616,6 +702,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         if not standalone:
             raise ApiError(404, "TSB_NOT_FOUND", "当前为网关签名鉴权模式，不支持密码登录")
         client_key = _client_key(request)
+        ratelimit.enforce("auth.login", client_key)
         now = time.time()
         if len(_recent_login_failures(client_key, now)) >= login_max_failures:
             raise ApiError(429, "TSB_AUTH_RATE_LIMITED", "登录失败次数过多，请稍后再试")
@@ -766,9 +853,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return {"task": service.recheck_task(task_id)}
 
     @app.delete("/api/tasks/{task_id}")
-    def api_delete_task(task_id: int, request: Request) -> dict[str, Any]:
+    async def api_delete_task(task_id: int, request: Request) -> dict[str, Any]:
         service: TaskService = request.app.state.tasks
-        raw = (request.query_params.get("delete_data") or "false").strip().lower()
+        payload = await _require_confirmed(request)
+        raw = (request.query_params.get("delete_data") or str(payload.get("delete_data") or "false")).strip().lower()
         delete_data = raw in ("1", "true", "yes", "on")
         return service.delete_task(task_id, delete_data=delete_data)
 
@@ -786,8 +874,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return {"items": service.list_shares(request.headers)}
 
     @app.delete("/api/shares/{share_id}")
-    def api_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
+    async def api_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
         service: ShareService = request.app.state.shares
+        await _require_confirmed(request)
         return service.revoke_share(share_id, request.headers)
 
     # —— 目录上游与聚合 API（S2） ——
@@ -815,8 +904,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return {"source": source, "aggregate": aggregate, "publish": publish_summary}
 
     @app.delete("/api/catalog/sources/{source_id}")
-    def api_delete_source(source_id: int, request: Request) -> dict[str, Any]:
+    async def api_delete_source(source_id: int, request: Request) -> dict[str, Any]:
         service: CatalogService = request.app.state.catalog
+        await _require_confirmed(request)
         aggregate = service.delete_source(source_id)
         publish_summary: dict[str, Any] | None = None
         if aggregate.get("changed"):
@@ -1031,8 +1121,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return service.complete_upload(upload_id)
 
     @app.delete("/api/library/uploads/{upload_id}")
-    def api_library_cancel_upload(upload_id: str, request: Request) -> dict[str, Any]:
+    async def api_library_cancel_upload(upload_id: str, request: Request) -> dict[str, Any]:
         service: LibraryService = request.app.state.library
+        await _require_confirmed(request)
         return service.cancel_upload(upload_id)
 
     @app.get("/api/library/games")
@@ -1056,8 +1147,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return service.update_game(game_id, await _json_body(request))
 
     @app.delete("/api/library/games/{game_id}")
-    def api_library_delete_game(game_id: int, request: Request) -> dict[str, Any]:
+    async def api_library_delete_game(game_id: int, request: Request) -> dict[str, Any]:
         service: LibraryService = request.app.state.library
+        await _require_confirmed(request)
         return service.delete_game(game_id)
 
     @app.post("/api/library/games/{game_id}/images")
@@ -1074,9 +1166,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return service.add_game_image(game_id, kind, raw, filename=filename)
 
     @app.delete("/api/library/games/{game_id}/images")
-    def api_library_remove_image(
+    async def api_library_remove_image(
         game_id: int, request: Request, url: str = "", kind: str = ""
     ) -> dict[str, Any]:
+        await _require_confirmed(request)
         if not url:
             raise ApiError(400, "TSB_INVALID_REQUEST", "缺少图片地址参数 url")
         service: LibraryService = request.app.state.library
@@ -1360,6 +1453,43 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         if not getattr(request.state, "is_admin", False):
             raise ApiError(403, "TSB_FORBIDDEN_READONLY", "仅管理员可执行该操作")
 
+    def _is_admin(request: Request) -> bool:
+        return bool(getattr(request.state, "is_admin", False))
+
+    def _acl_service(request: Request) -> AclService:
+        return request.app.state.acl
+
+    def _require_device_view(request: Request, device_id: str) -> None:
+        """设备详情/历史/活动等只读访问：管理员 bypass；ACL 未配置沿用现状；已配置则须 view 权限。"""
+        if _is_admin(request):
+            return
+        acl = _acl_service(request)
+        if not acl.can(request.state.acl_actor, device_id, VIEW):
+            raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在或无权访问")
+
+    def _require_device_perm(request: Request, device_id: str, perm: str) -> None:
+        """设备写/分级动作：管理员 bypass；先校验可见性（不可见 404 防 IDOR），再校验动作权限（缺权 403）。"""
+        if _is_admin(request):
+            return
+        acl = _acl_service(request)
+        actor = request.state.acl_actor
+        if not acl.can(actor, device_id, VIEW):
+            raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在或无权访问")
+        if not acl.can(actor, device_id, perm):
+            # 无任何 ACL 条目沿用只读口径；已配置授权但缺该动作权限记设备越权。
+            if acl.allowed_device_ids(actor) is None:
+                raise ApiError(403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作")
+            raise ApiError(403, "TSB_FORBIDDEN_DEVICE", "当前账号无权对该设备执行此操作")
+
+    def _actor_key(request: Request) -> str:
+        identity = getattr(request.state, "identity", None)
+        if identity is not None:
+            return str(identity.email or identity.user_id or "")
+        return _client_key(request)
+
+    def _rate_limit(action: str, request: Request, device_id: str = "") -> None:
+        ratelimit.enforce(action, _actor_key(request), device_id)
+
     def _audit_device_download(request: Request, action: str, target: str) -> None:
         identity = getattr(request.state, "identity", None)
         record_event(
@@ -1421,7 +1551,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/devices")
     def api_list_devices(request: Request) -> dict[str, Any]:
-        return {"items": request.app.state.devices.list_devices()}
+        allowed = None if _is_admin(request) else getattr(request.state, "acl_allowed", None)
+        return {"items": request.app.state.devices.list_devices(allowed_ids=allowed)}
 
     @app.get("/api/devices/stats")
     def api_device_stats(request: Request) -> dict[str, Any]:
@@ -1433,6 +1564,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         # E4 只读指标聚合：成功率/失败分布/传输速度/转换耗时/存储趋势/事件时间线；只读账号可读
         svc: ObservabilityService = request.app.state.observability
         device_id = (request.query_params.get("device_id") or "").strip() or None
+        if device_id is not None:
+            _require_device_view(request, device_id)
         raw_window = request.query_params.get("window_hours")
         raw_limit = request.query_params.get("limit")
         try:
@@ -1471,10 +1604,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return svc.rename_device(device_id, payload.get("name"))
 
     @app.post("/api/devices/{device_id}/token/rotate")
-    def api_device_rotate(device_id: str, request: Request) -> dict[str, Any]:
+    async def api_device_rotate(device_id: str, request: Request) -> dict[str, Any]:
         _require_admin(request)
+        _require_device_perm(request, device_id, DANGER)
+        _rate_limit("device.token_rotate", request, device_id)
+        payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
-        return svc.rotate_token(device_id)
+        return svc.rotate_token(device_id, confirmed=payload.get("confirmed", False))
 
     @app.get("/api/devices/{device_id}/config")
     def api_device_config(device_id: str, request: Request) -> Response:
@@ -1535,14 +1671,17 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/devices/{device_id}/tasks")
     def api_device_history(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_view(request, device_id)
         return {"items": request.app.state.devices.device_tasks(device_id)}
 
     @app.get("/api/devices/{device_id}/apps")
     def api_device_apps(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_view(request, device_id)
         return request.app.state.devices.device_apps(device_id)
 
     @app.get("/api/devices/{device_id}/activity")
     def api_device_activity(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_view(request, device_id)
         svc: DeviceService = request.app.state.devices
         raw_limit = request.query_params.get("limit")
         try:
@@ -1554,10 +1693,15 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.post("/api/devices/{device_id}/dispatch", status_code=201)
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:
         payload = await _json_body(request)
+        action = str(payload.get("action", "install") or "install")
+        perm = ACTION_PERMISSION.get(action, VIEW)
+        _require_device_perm(request, device_id, perm)
+        limit_key = {INSTALL: "device.install", DANGER: "device.danger"}.get(perm, "device.dispatch")
+        _rate_limit(limit_key, request, device_id)
         svc: DeviceService = request.app.state.devices
         task = svc.dispatch(
             device_id=device_id,
-            action=payload.get("action", "install"),
+            action=action,
             title_id=payload.get("title_id", ""),
             title=payload.get("title", ""),
             nsp_url=payload.get("nsp_url", ""),
@@ -1568,7 +1712,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.post("/api/devices/{device_id}/tasks/{task_id}/retry")
     async def api_device_retry_task(device_id: str, task_id: int, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.install", request, device_id)
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         identity = getattr(request.state, "identity", None)
@@ -1675,11 +1820,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.get("/api/devices/{device_id}/transfers")
     def api_device_transfers(device_id: str, request: Request) -> dict[str, Any]:
         # 只读身份可查看传输记录（与设备任务历史同口径）；创建/取消/暂存写操作另走 _require_admin。
+        _require_device_view(request, device_id)
         return {"items": request.app.state.devices.list_transfers(device_id)}
 
     @app.post("/api/devices/{device_id}/transfers", status_code=201)
     async def api_device_transfer_create(device_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         identity = getattr(request.state, "identity", None)
@@ -1699,7 +1846,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def api_device_transfer_stage_chunk(
         device_id: str, transfer_id: int, request: Request
     ) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
         raw_offset = request.query_params.get("offset", "")
         try:
             offset = int(raw_offset)
@@ -1718,20 +1866,23 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_transfer_stage_complete(
         device_id: str, transfer_id: int, request: Request
     ) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
         svc: DeviceService = request.app.state.devices
         return svc.complete_download_stage(transfer_id, device_id)
 
     @app.post("/api/devices/{device_id}/transfers/clear-finished")
     async def api_device_transfer_clear_finished(device_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, DANGER)
+        _rate_limit("device.transfer_write", request, device_id)
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         return svc.clear_finished_transfers(device_id, payload.get("confirmed", False))
 
     @app.post("/api/devices/{device_id}/transfers/{transfer_id}/cancel")
     async def api_device_transfer_cancel(device_id: str, transfer_id: int, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         return svc.cancel_transfer(transfer_id, device_id, payload.get("confirmed", False))
@@ -1748,18 +1899,23 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_download_jobs(request: Request) -> dict[str, Any]:
         _require_admin(request)
         device_id = (request.query_params.get("device_id") or "").strip() or None
+        if device_id is not None:
+            _require_device_view(request, device_id)
         svc: DeviceService = request.app.state.devices
         return {"items": svc.list_download_jobs(device_id)}
 
     @app.post("/api/device-download-jobs/{job_id}/retry")
     def api_device_download_job_retry(job_id: int, request: Request) -> dict[str, Any]:
-        _require_admin(request)
         svc: DeviceService = request.app.state.devices
+        device_id = svc.download_job_device_id(job_id)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.install", request, device_id)
         return {"job": svc.retry_convert_job(job_id)}
 
     @app.post("/api/devices/{device_id}/magnet", status_code=201)
     async def api_device_magnet(device_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.install", request, device_id)
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         return svc.queue_magnet_job(device_id, payload)
@@ -1772,19 +1928,22 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/devices/{device_id}/bundles")
     def api_device_bundles(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_view(request, device_id)
         svc: BundleService = request.app.state.bundles
         return {"items": svc.list_bundles(device_id)}
 
     @app.post("/api/devices/{device_id}/bundles/preview")
     async def api_device_bundle_preview(device_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
         payload = await _json_body(request)
         return svc.preview(device_id, payload)
 
     @app.post("/api/devices/{device_id}/bundles", status_code=201)
     async def api_device_bundle_create(device_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
         payload = await _json_body(request)
         bundle = svc.create_bundle(device_id, payload, actor=_bundle_actor(request))
@@ -1792,6 +1951,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/devices/{device_id}/bundles/{bundle_id}")
     def api_device_bundle_detail(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
+        _require_device_view(request, device_id)
         svc: BundleService = request.app.state.bundles
         bundle = svc.get_bundle(bundle_id)
         if bundle["device_id"] != device_id:
@@ -1800,7 +1960,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.post("/api/devices/{device_id}/bundles/{bundle_id}/cancel")
     async def api_device_bundle_cancel(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, DANGER)
+        _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
         payload = await _json_body(request)
         bundle = svc.cancel_bundle(
@@ -1810,7 +1971,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.post("/api/devices/{device_id}/bundles/{bundle_id}/retry")
     async def api_device_bundle_retry(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
         payload = await _json_body(request)
         bundle = svc.retry_bundle(
@@ -1822,13 +1984,74 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def api_device_bundle_item_retry(
         device_id: str, bundle_id: int, item_id: int, request: Request
     ) -> dict[str, Any]:
-        _require_admin(request)
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
         payload = await _json_body(request)
         bundle = svc.retry_bundle(
             bundle_id, device_id, item_id=item_id, confirmed=payload.get("confirmed", False), actor=_bundle_actor(request)
         )
         return {"bundle": bundle}
+
+    # —— E5：单设备 ACL 管理（仅管理员；授权对象只存邮箱/用户标识，不存凭据） ——
+
+    @app.get("/api/devices/{device_id}/acl")
+    def api_device_acl_list(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        request.app.state.devices.get_device(device_id)  # 不存在 → 404
+        svc: AclService = request.app.state.acl
+        return {"items": svc.list_for_device(device_id)}
+
+    @app.put("/api/devices/{device_id}/acl")
+    async def api_device_acl_upsert(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        request.app.state.devices.get_device(device_id)
+        payload = await _json_body(request)
+        svc: AclService = request.app.state.acl
+        identity = getattr(request.state, "identity", None)
+        actor = str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
+        entry = svc.grant(
+            device_id,
+            payload.get("actor_kind"),
+            payload.get("actor_key"),
+            payload.get("permissions"),
+            actor=actor,
+        )
+        record_event(
+            resolved.db_path,
+            action="device.acl.update",
+            method="PUT",
+            path=request.url.path,
+            target=device_id,
+            status_code=200,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin",
+            detail=f"grant {entry['actor_kind']}:{entry['actor_key']} -> {','.join(entry['permissions'])}",
+        )
+        return {"entry": entry}
+
+    @app.delete("/api/devices/{device_id}/acl/{entry_id}")
+    def api_device_acl_revoke(device_id: str, entry_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        request.app.state.devices.get_device(device_id)
+        svc: AclService = request.app.state.acl
+        if not svc.revoke(entry_id, device_id):
+            raise ApiError(404, "TSB_ACL_NOT_FOUND", "ACL 条目不存在")
+        identity = getattr(request.state, "identity", None)
+        record_event(
+            resolved.db_path,
+            action="device.acl.revoke",
+            method="DELETE",
+            path=request.url.path,
+            target=device_id,
+            status_code=200,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin",
+            detail=f"revoke acl#{entry_id}",
+        )
+        return {"revoked": str(entry_id)}
 
     @app.get("/api/device-downloads/{ticket}")
     def api_device_download_file(ticket: str, request: Request) -> Response:

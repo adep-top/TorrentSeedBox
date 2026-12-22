@@ -74,6 +74,8 @@ ACTION_LABELS: dict[str, str] = {
     "device.transfer.download": "下载设备已上传文件",
     "device.auto_shutdown": "设备自动关机（自动化规则）",
     "device.task_retry": "重试设备任务",
+    "device.acl.update": "修改设备 ACL 授权",
+    "device.acl.revoke": "撤销设备 ACL 授权",
     "settings.retry_failed_enabled": "开启失败任务自动重试",
     "settings.retry_failed_disabled": "关闭失败任务自动重试",
     "settings.auto_shutdown_enabled": "开启安装完成自动关机",
@@ -89,6 +91,9 @@ _SKIP_AUDIT_RE = re.compile(
 # 单任务重试端点：业务层 `_requeue_task` 已写带操作者/原因/次数的审计事件，
 # 中间件不再自动入账，避免重复条目。
 _RETRY_RE = re.compile(r"^/api/devices/[^/]+/tasks/\d+/retry$")
+
+# ACL 授权/撤销端点：业务层显式入账（含授权对象与权限分级 detail），中间件不重复记录。
+_ACL_RE = re.compile(r"^/api/devices/[^/]+/acl(?:/[^/]+)?$")
 
 # (method, path 正则) → (动作键, target 组号或 None)
 _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
@@ -134,6 +139,8 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("POST", re.compile(r"^/api/devices$"), "device.create", None),
     ("PATCH", re.compile(r"^/api/devices/([^/]+)$"), "device.rename", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/token/rotate$"), "device.token.rotate", 1),
+    ("PUT", re.compile(r"^/api/devices/([^/]+)/acl$"), "device.acl.update", 1),
+    ("DELETE", re.compile(r"^/api/devices/([^/]+)/acl/([^/]+)$"), "device.acl.revoke", 2),
     ("DELETE", re.compile(r"^/api/devices/([^/]+)$"), "device.delete", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/dispatch$"), "device.dispatch", 1),
     ("GET", re.compile(r"^/api/devices/([^/]+)/config$"), "device.config.download", 1),
@@ -158,8 +165,10 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
 def should_skip_audit(method: str, path: str) -> bool:
     """逐分片上传不逐条入账，避免日志被上传分片淹没；单任务重试由业务层显式入账。"""
     method_upper = method.upper()
-    return (method_upper == "PUT" and bool(_SKIP_AUDIT_RE.fullmatch(path))) or (
-        method_upper == "POST" and bool(_RETRY_RE.fullmatch(path))
+    return (
+        (method_upper == "PUT" and bool(_SKIP_AUDIT_RE.fullmatch(path)))
+        or (method_upper == "POST" and bool(_RETRY_RE.fullmatch(path)))
+        or (method_upper in ("PUT", "DELETE") and bool(_ACL_RE.fullmatch(path)))
     )
 
 

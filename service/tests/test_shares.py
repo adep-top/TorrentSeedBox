@@ -12,7 +12,7 @@ from app.db import connect
 from app.engine import FakeTorrentEngine, TorrentFile
 from app.errors import ApiError
 from app.shares import ShareService
-from tests.conftest import direct_headers, sign_headers
+from tests.conftest import delete_confirmed, direct_headers, sign_headers
 
 BTIH = "c" * 40
 MAGNET = f"magnet:?xt=urn:btih:{BTIH}&dn=Demo"
@@ -98,7 +98,7 @@ def test_create_share_with_direct_base_list_and_revoke(
     assert without_direct[0]["direct_url"] == ""
 
     revoke_path = f"/api/shares/{share['id']}"
-    revoked = client.delete(revoke_path, headers=_signed("DELETE", revoke_path, direct=True))
+    revoked = delete_confirmed(client, revoke_path, _signed("DELETE", revoke_path, direct=True))
     assert revoked.status_code == 200
     assert revoked.json()["status"] == "revoked"
     assert revoked.json()["enabled"] is False
@@ -110,7 +110,7 @@ def test_create_share_with_direct_base_list_and_revoke(
     assert file_response.status_code == 404
     assert file_response.json()["error"]["code"] == "TSB_SHARE_NOT_FOUND"
 
-    missing = client.delete("/api/shares/9999", headers=_signed("DELETE", "/api/shares/9999"))
+    missing = delete_confirmed(client, "/api/shares/9999", _signed("DELETE", "/api/shares/9999"))
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "TSB_SHARE_NOT_FOUND"
 
@@ -406,7 +406,7 @@ def test_delete_task_removes_its_shares(
     task = _setup_task(client, settings, engine, files={"x.bin": b"x"})
     share = _create_share(client, task["id"])
     path = f"/api/tasks/{task['id']}?delete_data=false"
-    deleted = client.delete(path, headers=_signed("DELETE", path))
+    deleted = delete_confirmed(client, path, _signed("DELETE", path))
     assert deleted.status_code == 200
     assert client.get(f"/s/{share['token']}").status_code == 404
     assert _share_list(client) == []

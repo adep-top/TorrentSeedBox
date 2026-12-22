@@ -523,6 +523,13 @@ class DeviceService:
         finally:
             conn.close()
 
+    def get_device(self, device_id: str) -> Mapping[str, Any]:
+        conn = self._connect()
+        try:
+            return self._get_row(conn, device_id)
+        finally:
+            conn.close()
+
     def token_for_device(self, device_id: str) -> str:
         conn = self._connect()
         try:
@@ -561,7 +568,11 @@ class DeviceService:
         ]
         return "\n".join(lines) + "\n"
 
-    def rotate_token(self, device_id: str) -> dict[str, Any]:
+    def rotate_token(self, device_id: str, confirmed: Any = False) -> dict[str, Any]:
+        if not bool(confirmed):
+            raise ApiError(
+                400, "TSB_CONFIRM_REQUIRED", "重置 Token 为危险操作，须二次确认（confirmed=true）"
+            )
         conn = self._connect()
         try:
             self._get_row(conn, device_id)
@@ -1954,6 +1965,19 @@ class DeviceService:
         finally:
             conn.close()
 
+    def download_job_device_id(self, job_id: int) -> str:
+        """返回下载 Job 绑定的 device_id；不存在 404。供路由端按设备做 ACL 校验。"""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT device_id FROM device_download_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DOWNLOAD_JOB_NOT_FOUND", "下载任务不存在")
+            return str(row["device_id"])
+        finally:
+            conn.close()
+
     def retry_convert_job(self, job_id: int) -> dict[str, Any]:
         """重试转换失败的 job：清陈旧产物，回到 converting/pending，等待下一轮转换。"""
         conn = self._connect()
@@ -2868,7 +2892,7 @@ class DeviceService:
         finally:
             conn.close()
 
-    def list_devices(self) -> list[dict[str, Any]]:
+    def list_devices(self, allowed_ids: set[str] | None = None) -> list[dict[str, Any]]:
         now = _now()
         conn = self._connect()
         try:
@@ -2877,10 +2901,13 @@ class DeviceService:
                 "SELECT DISTINCT device_id FROM device_tasks WHERE state IN ('downloading', 'installing')"
             ).fetchall()
             active = {str(item["device_id"]) for item in active_rows}
-            return [
+            items = [
                 self._device_view(row, now=now, active_task=row["device_id"] in active)
                 for row in rows
             ]
+            if allowed_ids is not None:
+                items = [item for item in items if item["device_id"] in allowed_ids]
+            return items
         finally:
             conn.close()
 

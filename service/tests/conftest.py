@@ -4,6 +4,7 @@ import shutil
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,3 +89,8 @@ def direct_headers(
 
 def header_pairs(headers: Mapping[str, str]) -> list[tuple[bytes, bytes]]:
     return [(key.lower().encode("latin-1"), value.encode("latin-1")) for key, value in headers.items()]
+
+
+def delete_confirmed(client: TestClient, path: str, headers: Mapping[str, str] | None = None) -> Any:
+    """DELETE 带二次确认 body；TestClient.delete 不接受 body，走 request()。"""
+    return client.request("DELETE", path, json={"confirmed": True}, headers=dict(headers or {}))

@@ -359,7 +359,7 @@ def test_rename_rotate_and_delete(client: TestClient) -> None:
     )
 
     rp = f"/api/devices/{device_id}/token/rotate"
-    rotated = client.post(rp, headers=_signed("POST", rp))
+    rotated = client.post(rp, json={"confirmed": True}, headers=_signed("POST", rp))
     assert rotated.status_code == 200
     new_token = rotated.json()["token"]
     assert new_token != old_token
@@ -398,7 +398,7 @@ def test_self_registered_device_has_no_config_until_rotate(client: TestClient) -
     assert cfg.status_code == 409
 
     rp = "/api/devices/legacy-switch/token/rotate"
-    rotated = client.post(rp, headers=_signed("POST", rp))
+    rotated = client.post(rp, json={"confirmed": True}, headers=_signed("POST", rp))
     assert rotated.status_code == 200
     assert rotated.json()["device"]["has_config"] is True
     cfg2 = client.get(cfg_path, headers=_signed("GET", cfg_path))

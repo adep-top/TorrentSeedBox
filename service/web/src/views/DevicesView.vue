@@ -6,7 +6,7 @@
         <p class="page-sub">平台预配配置 → 复制到 Switch SD 卡 → 重启自动上线；设备主动出站心跳，平台不主动回连</p>
       </div>
       <div class="toolbar">
-        <n-button v-if="canWrite" type="primary" @click="openCreate">添加 Switch 设备</n-button>
+        <n-button v-if="isAdmin" type="primary" @click="openCreate">添加 Switch 设备</n-button>
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -32,7 +32,7 @@
           <li>
             <strong>拿配置和固件：</strong>在设备行点「下载部署包」，一次拿到专属 <code>remote.conf</code> 与设备端文件；只想拿配置时点「复制配置」/「下载配置」。
           </li>
-          <li v-if="canWrite">
+          <li v-if="isAdmin">
             <strong>解压拖进 SD 卡：</strong>解压下载的 <code>tsb-switch-&lt;device_id&gt;.zip</code>，把里面的 <code>atmosphere</code> 与
             <code>switch</code> 两个文件夹整个拖到 SD 卡根目录（已有同名目录时选「合并」）；
             空文件 <code>flags/boot2.flag</code>、<code>awake.flag</code> 与 <code>remote.conf</code> 已在包里摆好，不用改名、不用新建。
@@ -45,7 +45,7 @@
           </li>
         </ol>
 
-        <template v-if="canWrite">
+        <template v-if="isAdmin">
           <div class="device-asset-row">
             <span class="form-label">设备端文件</span>
             <div v-if="assets.length" class="device-asset-list">
@@ -212,18 +212,22 @@
           <h3 class="obs-subtitle">失败项重试</h3>
           <div v-if="!hasRetryableItems" class="muted">当前没有可重试的失败项。</div>
           <template v-for="dev in devices" :key="dev.device_id">
-            <div v-for="task in failedTasksOf(dev.device_id)" :key="`t-${task.id}`" class="retry-row">
-              <span>{{ dev.display_name }} · 任务 #{{ task.id }}（{{ task.action }}）</span>
-              <n-button size="tiny" type="primary" :loading="retryingId === `task:${task.id}`" @click="retryTask(dev.device_id, task)">
-                重试
-              </n-button>
-            </div>
-            <div v-for="job in failedJobsOf(dev.device_id)" :key="`j-${job.id}`" class="retry-row">
-              <span>{{ dev.display_name }} · Job #{{ job.id }}（{{ job.file_name || job.title || '' }}）</span>
-              <n-button size="tiny" type="primary" :loading="retryingId === `job:${job.id}`" @click="retryJob(job)">
-                重试
-              </n-button>
-            </div>
+            <template v-for="task in failedTasksOf(dev.device_id)" :key="`t-${task.id}`">
+              <div v-if="canPerm(dev.device_id, 'install')" class="retry-row">
+                <span>{{ dev.display_name }} · 任务 #{{ task.id }}（{{ task.action }}）</span>
+                <n-button size="tiny" type="primary" :loading="retryingId === `task:${task.id}`" @click="retryTask(dev.device_id, task)">
+                  重试
+                </n-button>
+              </div>
+            </template>
+            <template v-for="job in failedJobsOf(dev.device_id)" :key="`j-${job.id}`">
+              <div v-if="canPerm(job.device_id, 'install')" class="retry-row">
+                <span>{{ dev.display_name }} · Job #{{ job.id }}（{{ job.file_name || job.title || '' }}）</span>
+                <n-button size="tiny" type="primary" :loading="retryingId === `job:${job.id}`" @click="retryJob(job)">
+                  重试
+                </n-button>
+              </div>
+            </template>
           </template>
         </div>
       </template>
@@ -238,7 +242,7 @@
         <div>
           <div class="device-title-row">
             <span class="task-title">{{ dev.display_name }}</span>
-            <n-button v-if="canWrite" size="tiny" tertiary @click="openRename(dev)">重命名</n-button>
+            <n-button v-if="isAdmin" size="tiny" tertiary @click="openRename(dev)">重命名</n-button>
           </div>
           <div class="meta-row" style="margin-top: 4px">
             <span>device_id <code>{{ dev.device_id }}</code></span>
@@ -305,7 +309,7 @@
         </span>
       </div>
 
-      <div v-if="canWrite" class="actions-row device-actions">
+      <div v-if="isAdmin" class="actions-row device-actions">
         <template v-if="dev.has_config">
           <n-button size="small" secondary @click="copyConfig(dev)">复制配置</n-button>
           <n-button size="small" secondary @click="downloadConfig(dev)">下载配置</n-button>
@@ -314,14 +318,20 @@
         <n-button size="small" secondary :loading="rotatingId === dev.device_id" @click="rotateToken(dev)">
           {{ dev.has_config ? '重置 Token' : '重置 Token 并生成配置' }}
         </n-button>
+        <n-button size="small" secondary @click="openAcl(dev)">权限</n-button>
         <n-button size="small" type="error" secondary @click="openDelete(dev)">删除</n-button>
       </div>
 
-      <!-- 远程控制台 -->
-      <SwitchRemotePanel v-if="canWrite" :dev="dev" :can-write="canWrite" @updated="load({ silent: true })" />
+      <!-- 远程控制台：按设备权限显隐；只读瓦片需 view，安装/合集需 install，系统控制需 danger -->
+      <SwitchRemotePanel
+        v-if="canPerm(dev.device_id, 'view')"
+        :dev="dev"
+        :permissions="permsOf(dev.device_id)"
+        @updated="load({ silent: true })"
+      />
 
       <!-- 磁力推送任务 -->
-      <div v-if="canWrite && jobsOf(dev.device_id).length" class="panel" style="margin-top: 10px">
+      <div v-if="canPerm(dev.device_id, 'install') && jobsOf(dev.device_id).length" class="panel" style="margin-top: 10px">
         <h2 class="panel-title">磁力推送任务（{{ jobsOf(dev.device_id).length }}）</h2>
         <div
           v-for="job in jobsOf(dev.device_id)"
@@ -474,13 +484,51 @@
         <n-button @click="deleteShow = false">取消</n-button>
       </div>
     </n-modal>
+
+    <!-- 设备 ACL 授权（仅管理员） -->
+    <n-modal v-model:show="aclShow" preset="card" title="设备权限授权" style="width: 560px; max-width: 94vw">
+      <p class="muted" style="margin-top: 0">
+        按邮箱限定可访问这台设备的账号与分级权限；未被授权的只读账号在列表与详情中均不可见。
+      </p>
+      <div v-if="aclEntries.length" class="panel" style="margin-bottom: 12px">
+        <div v-for="entry in aclEntries" :key="entry.id" class="acl-row">
+          <div class="meta-row">
+            <code>{{ entry.actor_kind }}:{{ entry.actor_key }}</code>
+            <n-tag v-for="p in entry.permissions" :key="p" size="small" :bordered="false">
+              {{ aclPermLabel(p) }}
+            </n-tag>
+          </div>
+          <n-button size="tiny" secondary @click="revokeAcl(entry)">撤销</n-button>
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="form-row full">
+          <span class="form-label">授权对象邮箱</span>
+          <n-input v-model:value="aclActorKey" placeholder="如：guest@example.test" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">权限分级</span>
+          <div class="acl-checks">
+            <n-checkbox v-model:checked="aclPerms.view">查看</n-checkbox>
+            <n-checkbox v-model:checked="aclPerms.transfer">文件传输</n-checkbox>
+            <n-checkbox v-model:checked="aclPerms.install">安装下发</n-checkbox>
+            <n-checkbox v-model:checked="aclPerms.danger">危险操作</n-checkbox>
+          </div>
+        </div>
+      </div>
+      <div class="actions-row" style="margin-top: 16px">
+        <n-button type="primary" :loading="aclSaving" @click="saveAcl">保存授权</n-button>
+        <n-button @click="aclShow = false">关闭</n-button>
+      </div>
+    </n-modal>
   </div>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { apiDelete, apiGet, apiPatch, apiPost, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime } from '../api'
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime } from '../api'
 import { canWrite } from '../auth'
+import { canDevice, permissionState } from '../permission'
 import { dialog, message } from '../ui'
 import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 import SwitchRemotePanel from '../components/SwitchRemotePanel.vue'
@@ -492,6 +540,17 @@ const expandedActivity = ref(new Set())
 const loading = ref(false)
 const rotatingId = ref(null)
 const guideOpen = ref(false)
+
+// 管理员全权；ACL 分级身份按设备授权。设备级写入口（传输/安装/危险）按权限显隐，
+// 设备新增/删除/Token 重置/ACL 管理/配置下载仍仅管理员。
+const isAdmin = computed(() => permissionState.allDevices)
+function permsOf(devId) {
+  if (permissionState.allDevices) return ['view', 'transfer', 'install', 'danger']
+  return permissionState.devices[devId] || []
+}
+function canPerm(devId, perm) {
+  return canDevice(devId, perm)
+}
 
 const assets = ref([])
 const assetsHint = ref('')
@@ -593,6 +652,23 @@ const deleteShow = ref(false)
 const deleteTarget = ref(null)
 const deleteConfirm = ref('')
 const deleting = ref(false)
+
+// E5 ACL：单设备授权管理（仅管理员可见入口）
+const aclShow = ref(false)
+const aclTarget = ref(null)
+const aclEntries = ref([])
+const aclActorKey = ref('')
+const aclPerms = ref({ view: true, transfer: false, install: false, danger: false })
+const aclSaving = ref(false)
+const ACL_PERMISSION_LABELS = {
+  view: '查看',
+  transfer: '文件传输',
+  install: '安装下发',
+  danger: '危险操作',
+}
+function aclPermLabel(perm) {
+  return ACL_PERMISSION_LABELS[perm] || perm
+}
 
 const jobLabels = {
   downloading: '平台下载中',
@@ -753,7 +829,6 @@ async function loadMetrics() {
 }
 
 async function loadTasks(deviceId) {
-  if (!canWrite.value) return
   try {
     const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/tasks`)
     failedTasks.value = {
@@ -830,7 +905,6 @@ async function loadAssets() {
 }
 
 async function loadJobs(deviceId) {
-  if (!canWrite.value) return
   try {
     const data = await apiGet(`/api/device-download-jobs?device_id=${encodeURIComponent(deviceId)}`)
     jobMap.value = { ...jobMap.value, [deviceId]: data.items || [] }
@@ -980,7 +1054,10 @@ function rotateToken(dev) {
     onPositiveClick: async () => {
       rotatingId.value = dev.device_id
       try {
-        const result = await apiPost(`/api/devices/${encodeURIComponent(dev.device_id)}/token/rotate`, {})
+        const result = await apiPost(
+          `/api/devices/${encodeURIComponent(dev.device_id)}/token/rotate`,
+          { confirmed: true }
+        )
         message.success('Token 已重置，请重新复制配置到 Switch')
         created.value = result
         tokenVisible.value = true
@@ -991,6 +1068,68 @@ function rotateToken(dev) {
         message.error(cause.message || '重置 Token 失败')
       } finally {
         rotatingId.value = null
+      }
+    },
+  })
+}
+
+async function openAcl(dev) {
+  aclTarget.value = dev
+  aclActorKey.value = ''
+  aclPerms.value = { view: true, transfer: false, install: false, danger: false }
+  aclShow.value = true
+  await loadAcl()
+}
+
+async function loadAcl() {
+  if (!aclTarget.value) return
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(aclTarget.value.device_id)}/acl`)
+    aclEntries.value = data.items || []
+  } catch (cause) {
+    message.error(cause.message || '加载授权列表失败')
+  }
+}
+
+async function saveAcl() {
+  const key = aclActorKey.value.trim()
+  if (!key) {
+    message.warning('请填写授权对象邮箱')
+    return
+  }
+  const permissions = Object.keys(aclPerms.value).filter((p) => aclPerms.value[p])
+  if (!permissions.includes('view')) permissions.push('view')
+  aclSaving.value = true
+  try {
+    await apiPut(`/api/devices/${encodeURIComponent(aclTarget.value.device_id)}/acl`, {
+      actor_kind: 'email',
+      actor_key: key,
+      permissions,
+    })
+    message.success('授权已保存')
+    aclActorKey.value = ''
+    aclPerms.value = { view: true, transfer: false, install: false, danger: false }
+    await loadAcl()
+  } catch (cause) {
+    message.error(cause.message || '保存授权失败')
+  } finally {
+    aclSaving.value = false
+  }
+}
+
+async function revokeAcl(entry) {
+  dialog.warning({
+    title: '撤销授权',
+    content: `撤销 ${entry.actor_key} 对「${aclTarget.value.display_name}」的授权？`,
+    positiveText: '撤销',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await apiDelete(`/api/devices/${encodeURIComponent(aclTarget.value.device_id)}/acl/${entry.id}`)
+        message.success('授权已撤销')
+        await loadAcl()
+      } catch (cause) {
+        message.error(cause.message || '撤销失败')
       }
     },
   })
@@ -1061,3 +1200,22 @@ onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
 })
 </script>
+
+<style scoped>
+.acl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.acl-row:first-child {
+  border-top: none;
+}
+.acl-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+</style>

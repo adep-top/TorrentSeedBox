@@ -521,7 +521,7 @@ async function confirmDelete() {
   if (!deleteTarget.value) return
   deleting.value = true
   try {
-    await apiDelete(`/api/tasks/${deleteTarget.value.id}?delete_data=${deleteData.value ? 'true' : 'false'}`)
+    await apiDelete(`/api/tasks/${deleteTarget.value.id}?delete_data=${deleteData.value ? 'true' : 'false'}`, { confirmed: true })
     message.success('任务已删除')
     deleteShow.value = false
     await load(true)

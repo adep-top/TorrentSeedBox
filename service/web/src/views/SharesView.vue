@@ -91,7 +91,7 @@ function revoke(share) {
     negativeText: '取消',
     onPositiveClick: async () => {
       try {
-        await apiDelete(`/api/shares/${share.id}`)
+        await apiDelete(`/api/shares/${share.id}`, { confirmed: true })
         message.success('分享已撤销')
         await load()
       } catch (cause) {

@@ -47,11 +47,22 @@ def test_admin_can_write_and_me_reports_permissions(client: TestClient) -> None:
 
     me_admin = client.get("/api/me", headers=sign_headers(path="/api/me"))
     assert me_admin.status_code == 200
-    assert me_admin.json()["permissions"] == {"can_write": True, "role": "admin"}
+    assert me_admin.json()["permissions"] == {
+        "can_write": True,
+        "role": "admin",
+        "all_devices": True,
+        "devices": {},
+    }
 
     me_guest = client.get("/api/me", headers=_headers("GET", "/api/me", _GUEST))
     assert me_guest.status_code == 200
-    assert me_guest.json()["permissions"] == {"can_write": False, "role": "readonly"}
+    assert me_guest.json()["permissions"] == {
+        "can_write": False,
+        "role": "readonly",
+        "all_devices": False,
+        "acl_configured": False,
+        "devices": {},
+    }
 
 
 def test_admin_email_is_case_and_whitespace_insensitive(client: TestClient) -> None:

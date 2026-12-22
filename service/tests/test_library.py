@@ -11,7 +11,7 @@ from PIL import Image
 
 from app.config import Settings
 from app.torrent_builder import bdecode, bencode, build_magnet, build_torrent, format_size_text
-from tests.conftest import sign_headers
+from tests.conftest import delete_confirmed, sign_headers
 
 
 def _png(width: int = 64, height: int = 48, color: tuple[int, int, int] = (80, 140, 255)) -> bytes:
@@ -22,6 +22,10 @@ def _png(width: int = 64, height: int = 48, color: tuple[int, int, int] = (80, 1
 
 def _auth(method: str, path: str) -> dict[str, str]:
     return sign_headers(method=method, path=path)
+
+
+def _delete_confirmed(client: TestClient, path: str):
+    return delete_confirmed(client, path, _auth("DELETE", path))
 
 
 def _upload_bytes(
@@ -347,20 +351,20 @@ def test_custom_game_crud_images_sync_preserved_and_tombstone(
     # 删除一张截图与封面
     delete_shot_url = reversed(shots).__next__()
     delete_path = f"/api/library/games/{game_id}/images?url={delete_shot_url}"
-    removed = client.delete(delete_path, headers=_auth("DELETE", delete_path))
+    removed = _delete_confirmed(client, delete_path)
     assert removed.status_code == 200, removed.text
     assert len(removed.json()["screenshots"]) == 1
     assert client.get(delete_shot_url).status_code == 404
 
     cover_delete_path = f"/api/library/games/{game_id}/images?kind=cover&url={cover}"
-    cleared = client.delete(cover_delete_path, headers=_auth("DELETE", cover_delete_path))
+    cleared = _delete_confirmed(client, cover_delete_path)
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["cover"] == ""
     assert client.get(cover).status_code == 404
 
     # 删除自建游戏后进入 tombstone，且不再出现在目录
     delete_game_path = f"/api/library/games/{game_id}"
-    deleted = client.delete(delete_game_path, headers=_auth("DELETE", delete_game_path))
+    deleted = _delete_confirmed(client, delete_game_path)
     assert deleted.status_code == 200, deleted.text
     assert client.get(f"/api/catalog/games/{game_id}").status_code == 404
     rebuilt = client.post(rebuild_path, json={}, headers=_auth("POST", rebuild_path))
@@ -418,7 +422,7 @@ def test_local_folder_publish_and_scoped_data_delete(
 
     # 删除任务并同时删除数据：只删除 Alpha，不碰同父目录的 Beta
     delete_path = f"/api/tasks/{task['id']}?delete_data=true"
-    deleted = client.delete(delete_path, headers=_auth("DELETE", delete_path))
+    deleted = _delete_confirmed(client, delete_path)
     assert deleted.status_code == 200, deleted.text
     assert deleted.json()["data_deleted"] is True
     assert not alpha.exists()
@@ -499,7 +503,7 @@ def test_library_auth_path_upload_validation(client: TestClient, settings: Setti
 
     # 取消上传并清理临时文件
     cancel_path = f"/api/library/uploads/{upload_id}"
-    cancelled = client.delete(cancel_path, headers=_auth("DELETE", cancel_path))
+    cancelled = _delete_confirmed(client, cancel_path)
     assert cancelled.status_code == 200
     assert not (settings.data_dir / "library" / ".uploads" / f"{upload_id}.part").exists()
 

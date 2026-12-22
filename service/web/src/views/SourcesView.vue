@@ -368,7 +368,7 @@ function remove(source) {
     negativeText: '取消',
     onPositiveClick: async () => {
       try {
-        await apiDelete(`/api/catalog/sources/${source.id}`)
+        await apiDelete(`/api/catalog/sources/${source.id}`, { confirmed: true })
         message.success('上游源已删除')
         await load()
       } catch (cause) {

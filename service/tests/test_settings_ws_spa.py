@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.engine import FakeTorrentEngine
 from app.main import create_app
-from tests.conftest import TEST_SECRET, sign_headers
+from tests.conftest import TEST_SECRET, delete_confirmed, sign_headers
 
 
 def _btih(number: int) -> str:
@@ -180,7 +180,7 @@ def test_max_active_seeds_limit_enforced_and_rebalanced(
 
     # 删除一个做种任务释放槽位 → 等待队列中的 Seed 103 自动恢复做种
     delete_path = f"/api/tasks/{created['Seed 101']}"
-    deleted = client.delete(delete_path, headers=sign_headers(method="DELETE", path=delete_path))
+    deleted = delete_confirmed(client, delete_path, sign_headers(method="DELETE", path=delete_path))
     assert deleted.status_code == 200
     items = {item["title"]: item for item in _get(client, "/api/tasks").json()["items"]}
     assert "Seed 101" not in items

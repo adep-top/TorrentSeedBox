@@ -605,7 +605,7 @@ async function uploadOneFile(item, folder, addBytes) {
     await apiPost(`/api/library/uploads/${start.upload_id}/complete`, {})
   } catch (cause) {
     try {
-      await apiDelete(`/api/library/uploads/${start.upload_id}`)
+      await apiDelete(`/api/library/uploads/${start.upload_id}`, { confirmed: true })
     } catch (cleanupCause) {
       // ignore cleanup failure
     }
@@ -947,7 +947,8 @@ async function removeCover() {
   try {
     const url = editGame.value.cover
     const saved = await apiDelete(
-      `/api/library/games/${editGame.value.id}/images?kind=cover&url=${encodeURIComponent(url)}`
+      `/api/library/games/${editGame.value.id}/images?kind=cover&url=${encodeURIComponent(url)}`,
+      { confirmed: true }
     )
     await afterMediaUpdate(saved)
     message.success('封面已移除')
@@ -963,7 +964,8 @@ async function removeShot(url) {
   mediaBusy.value = true
   try {
     const saved = await apiDelete(
-      `/api/library/games/${editGame.value.id}/images?url=${encodeURIComponent(url)}`
+      `/api/library/games/${editGame.value.id}/images?url=${encodeURIComponent(url)}`,
+      { confirmed: true }
     )
     await afterMediaUpdate(saved)
     message.success('截图已移除')
@@ -1000,7 +1002,7 @@ function askDeleteGame(game) {
     negativeText: '取消',
     onPositiveClick: async () => {
       try {
-        await apiDelete(`/api/library/games/${game.id}`)
+        await apiDelete(`/api/library/games/${game.id}`, { confirmed: true })
         message.success('已删除自建游戏')
         await loadCustomGames()
       } catch (cause) {

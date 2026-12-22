@@ -14,7 +14,7 @@
 
     <div class="rc-tile-grid">
       <button
-        v-for="tile in tiles"
+        v-for="tile in visibleTiles"
         :key="tile.id"
         type="button"
         class="rc-tile"
@@ -198,7 +198,7 @@
         </div>
         <div class="rc-toolbar-actions">
           <n-button
-            v-if="canWrite"
+            v-if="canDanger"
             size="small"
             type="warning"
             secondary
@@ -296,7 +296,7 @@
           <div class="app-actions">
             <n-button size="tiny" quaternary @click="copyText(app.title_id)">复制 ID</n-button>
             <n-button
-              v-if="canWrite"
+              v-if="canDanger"
               size="tiny"
               type="error"
               secondary
@@ -342,7 +342,7 @@
             </template>
           </div>
           <n-button size="small" secondary :loading="fileLoading" @click="loadFileList(filePath)">刷新</n-button>
-          <n-button v-if="canWrite" size="small" type="primary" secondary :loading="transferBusy" @click="pickUpload">上传到 SD</n-button>
+          <n-button v-if="canTransfer" size="small" type="primary" secondary :loading="transferBusy" @click="pickUpload">上传到 SD</n-button>
           <n-button
             v-if="fileMode === 'album' && checkedNames.size"
             size="small"
@@ -352,7 +352,7 @@
           >
             下载所选（{{ checkedNames.size }}）
           </n-button>
-          <n-button v-if="canWrite" size="small" type="primary" secondary @click="startMkdir">新建文件夹</n-button>
+          <n-button v-if="canTransfer" size="small" type="primary" secondary @click="startMkdir">新建文件夹</n-button>
           <input ref="fileInput" type="file" class="fm-file-input" @change="onPickFile" />
         </div>
         <div class="fm-filter-row">
@@ -389,7 +389,7 @@
             <span v-if="finishedTransferCount" class="transfer-chip">已结束 {{ finishedTransferCount }}</span>
           </div>
           <button
-            v-if="canWrite"
+            v-if="canDanger"
             type="button"
             class="transfer-clear-btn"
             :disabled="!finishedTransferCount || transferClearing"
@@ -417,7 +417,7 @@
             <div class="transfer-actions">
               <span class="transfer-size">{{ fmtBytes(t.progress) }} / {{ fmtBytes(t.size) }}</span>
               <button
-                v-if="canWrite && isTransferActive(t)"
+                v-if="canTransfer && isTransferActive(t)"
                 type="button"
                 class="danger"
                 title="取消传输"
@@ -485,8 +485,8 @@
           </div>
           <div class="album-card-actions" @click.stop>
             <button v-if="entry.kind !== 'dir'" type="button" title="下载到本机" @click="downloadEntry(entry)">⤓</button>
-            <button v-if="canWrite" type="button" title="重命名" @click="startRename(entry)">✎</button>
-            <button v-if="canWrite && entry.kind !== 'dir'" type="button" class="danger" title="删除" @click="confirmDelete(entry)">✕</button>
+            <button v-if="canDanger" type="button" title="重命名" @click="startRename(entry)">✎</button>
+            <button v-if="canDanger && entry.kind !== 'dir'" type="button" class="danger" title="删除" @click="confirmDelete(entry)">✕</button>
           </div>
         </article>
       </div>
@@ -518,8 +518,8 @@
             <n-button v-if="entry.kind === 'dir'" size="tiny" tertiary @click="enterEntry(entry)">打开</n-button>
             <template v-else>
               <n-button size="tiny" tertiary @click="downloadEntry(entry)">下载</n-button>
-              <n-button v-if="canWrite" size="tiny" tertiary @click="startRename(entry)">重命名</n-button>
-              <n-button v-if="canWrite" size="tiny" tertiary type="error" @click="confirmDelete(entry)">删除</n-button>
+              <n-button v-if="canDanger" size="tiny" tertiary @click="startRename(entry)">重命名</n-button>
+              <n-button v-if="canDanger" size="tiny" tertiary type="error" @click="confirmDelete(entry)">删除</n-button>
             </template>
           </div>
         </div>
@@ -633,7 +633,12 @@
       <div v-if="!installBusy && installTask?.state === 'done'" class="rc-alert ok">安装完成，可在「应用管理」中确认已安装条目。</div>
 
       <div class="rc-modal-foot">
-        <n-button type="primary" :loading="installBusy" :disabled="!online" @click="submitInstall">
+        <n-button
+          type="primary"
+          :loading="installBusy"
+          :disabled="!online || !canInstall"
+          @click="submitInstall"
+        >
           {{ installBusy ? '正在安装…' : '开始下载并安装' }}
         </n-button>
         <n-button secondary :disabled="installBusy" @click="installShow = false">关闭</n-button>
@@ -744,7 +749,7 @@
           </span>
           <span class="bundle-record-actions">
             <n-button
-              v-if="canWrite && bundle.state === 'failed'"
+              v-if="canInstall && bundle.state === 'failed'"
               size="tiny"
               secondary
               @click="retryBundle(bundle)"
@@ -752,7 +757,7 @@
               重试失败项
             </n-button>
             <n-button
-              v-if="canWrite && ['queued', 'installing'].includes(bundle.state)"
+              v-if="canDanger && ['queued', 'installing'].includes(bundle.state)"
               size="tiny"
               type="error"
               secondary
@@ -772,7 +777,7 @@
           <span v-if="item.result_msg" class="muted">{{ item.result_msg }}</span>
           <span v-if="item.skip_reason" class="muted">{{ item.skip_reason }}</span>
           <n-button
-            v-if="canWrite && item.state === 'failed'"
+            v-if="canInstall && item.state === 'failed'"
             size="tiny"
             tertiary
             @click="retryBundle(bundle, item)"
@@ -832,13 +837,27 @@
           <div class="sys-action-icon">↻</div>
           <strong>重启 Switch</strong>
           <p>设备立即重启，约 1 分钟后重新上线；未保存的游戏进度可能丢失。</p>
-          <n-button size="small" type="warning" secondary :loading="sysBusy === 'reboot'" @click="sysConfirm = 'reboot'">重启设备</n-button>
+          <n-button
+            size="small"
+            type="warning"
+            secondary
+            :disabled="!canDanger"
+            :loading="sysBusy === 'reboot'"
+            @click="sysConfirm = 'reboot'"
+          >重启设备</n-button>
         </div>
         <div class="sys-action-card red">
           <div class="sys-action-icon">⏻</div>
           <strong>关闭 Switch</strong>
           <p>设备将进入关机状态，需要手动按电源键重新开机。</p>
-          <n-button size="small" type="error" secondary :loading="sysBusy === 'shutdown'" @click="sysConfirm = 'shutdown'">关机</n-button>
+          <n-button
+            size="small"
+            type="error"
+            secondary
+            :disabled="!canDanger"
+            :loading="sysBusy === 'shutdown'"
+            @click="sysConfirm = 'shutdown'"
+          >关机</n-button>
         </div>
       </div>
 
@@ -883,12 +902,18 @@ import { dialog, message } from '../ui'
 
 const props = defineProps({
   dev: { type: Object, required: true },
-  canWrite: { type: Boolean, default: true },
+  // 当前账号对该设备的权限分级：view / transfer / install / danger；admin 由调用方传全量。
+  permissions: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['updated'])
 
 const deviceId = computed(() => props.dev.device_id || '')
 const online = computed(() => props.dev.link_state === 'online')
+
+const canView = computed(() => props.permissions.includes('view'))
+const canTransfer = computed(() => props.permissions.includes('transfer'))
+const canInstall = computed(() => props.permissions.includes('install'))
+const canDanger = computed(() => props.permissions.includes('danger'))
 
 function relTime(ts) {
   if (!ts) return '—'
@@ -977,7 +1002,7 @@ const foregroundText = computed(() => {
   return '主界面'
 })
 
-const tiles = [
+const allTiles = [
   { id: 'status', label: '设备状态', desc: '电量、温度与存储', color: '#5aa7ff', soft: 'rgba(68,145,255,.16)', icon: 'M4 7h13a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm17 3v4M7 10v4m3-4v4' },
   { id: 'apps', label: '应用管理', desc: '查看与卸载软件', color: '#6fd6a4', soft: 'rgba(75,196,134,.15)', icon: 'M4 4h6v6H4V4Zm10 0h6v6h-6V4ZM4 14h6v6H4v-6Zm10 0h6v6h-6v-6Z' },
   { id: 'album', label: '相册管理', desc: '浏览相册文件', color: '#f0bf6a', soft: 'rgba(240,179,90,.15)', icon: 'M4 5h16v14H4V5Zm3 10 3.5-4 3 3 2-2 2.5 3M8.5 9h.01' },
@@ -986,6 +1011,18 @@ const tiles = [
   { id: 'bundles', label: '合集安装', desc: '本体 + 补丁 + DLC 一键编排', color: '#7ac7ff', soft: 'rgba(102,180,255,.15)', icon: 'M4 5h16v4H4V5Zm0 5h10v4H4v-4Zm0 5h16v4H4v-4Z' },
   { id: 'system', label: '系统控制', desc: '重启、关机与素材采集说明', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
 ]
+
+// 只读瓦片（状态/应用/相册/文件）需 view；安装与合集瓦片需 install；系统控制需 danger。
+const VIEW_TILES = new Set(['status', 'apps', 'album', 'files'])
+const INSTALL_TILES = new Set(['install', 'bundles'])
+const visibleTiles = computed(() =>
+  allTiles.filter((tile) => {
+    if (VIEW_TILES.has(tile.id)) return canView.value
+    if (INSTALL_TILES.has(tile.id)) return canInstall.value
+    if (tile.id === 'system') return canDanger.value
+    return true
+  }),
+)
 
 function tileMeta(tile) {
   if (tile.id === 'status') {

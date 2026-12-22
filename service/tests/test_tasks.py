@@ -10,7 +10,7 @@ from app.db import connect
 from app.engine import ENGINE_UNAVAILABLE_MSG, FakeTorrentEngine, UnavailableEngine
 from app.main import create_app
 from app.tasks import parse_btih
-from tests.conftest import TEST_SECRET, sign_headers
+from tests.conftest import TEST_SECRET, delete_confirmed, sign_headers
 
 BTIH = "a" * 40
 MAGNET = f"magnet:?xt=urn:btih:{BTIH}&dn=Demo"
@@ -264,7 +264,8 @@ def test_task_delete_keeps_or_removes_data(
     payload = data_dir / "video.bin"
     payload.write_bytes(b"hello")
     delete_path = f"/api/tasks/{task['id']}"
-    kept = client.delete(f"{delete_path}?delete_data=false", headers=_signed("DELETE", f"{delete_path}?delete_data=false"))
+    kept_url = f"{delete_path}?delete_data=false"
+    kept = delete_confirmed(client, kept_url, _signed("DELETE", kept_url))
     assert kept.status_code == 200
     assert kept.json() == {"deleted": True, "id": task["id"], "data_deleted": False}
     assert engine.removed == [BTIH]
@@ -278,9 +279,8 @@ def test_task_delete_keeps_or_removes_data(
     other_dir = settings.data_dir / other_btih
     (other_dir / "x.bin").write_bytes(b"x")
     delete_path2 = f"/api/tasks/{other['id']}"
-    removed = client.delete(
-        f"{delete_path2}?delete_data=true", headers=_signed("DELETE", f"{delete_path2}?delete_data=true")
-    )
+    removed_url = f"{delete_path2}?delete_data=true"
+    removed = delete_confirmed(client, removed_url, _signed("DELETE", removed_url))
     assert removed.status_code == 200
     assert removed.json()["data_deleted"] is True
     assert not other_dir.exists()
@@ -390,7 +390,7 @@ def test_import_task_with_magnet_seed_mode_and_duplicate(
     assert len(_list_tasks(client)) == 1
 
     delete_path = f"/api/tasks/{task['id']}?delete_data=true"
-    removed = client.delete(delete_path, headers=_signed("DELETE", delete_path))
+    removed = delete_confirmed(client, delete_path, _signed("DELETE", delete_path))
     assert removed.status_code == 200
     assert removed.json()["data_deleted"] is True
     assert not imported_dir.exists()
