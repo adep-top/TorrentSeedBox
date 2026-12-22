@@ -718,3 +718,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **本地门禁**：`cd service && .venv/bin/python -m pytest` → 212 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 与 `bun run e2e:readonly` 全通过；sysmodule devkitPro 容器构建通过。
 - **r58 生产发布**：提交 `c86f4f9`；Hub 构建 `adep/torrentseedbox:r58`（build `3eb93f8b-af32-4127-b072-532d487c93fc`，imageId `sha256:b5dcd45c…`），`adep services deploy --image adep/torrentseedbox:r58 --wait` → Release rev 132 / running；`/healthz` 返回 `ref=r58`、`commit=c86f4f9`；镜像内 device-assets 为 v40（527,680 B / `3bc0eba4…`）。
 - **真机闭环（2026-12-22）**：`deploy` v40 后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912`；100 MiB `bigdown.bin` 拉回 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` 与 staged 一致；64 KiB 小文件 PUT/GET/DEL 回归 MATCH；5/5 `LS` 无 `0xd401`。D23 标 done，证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。
+
+### r59 发布（2026-12-22，D3 前端方案 C 收口；D2/D3/D4 真机复核保持 in_progress）
+
+- **提交**：`c7ae431`（feat(devices): D3 收口前端必失败截屏入口为方案 C 引导，回填 D2/D3/D4 第四轮窗口状态）。源码 tar `python3 tools/package_service_tar.py -o /tmp/tsb-r59.tar` 1,955,840 B（75 个服务文件 + 5 个 `device-assets`）；本轮未改 sysmodule/bridge/设备资产，镜像内资产沿用 v40。
+- **构建与部署**：Hub 构建 `adep/torrentseedbox:r59`（build `8fd71100-ac4d-4516-b035-1df9a754530f`，`BUILD_REF=r59`、`BUILD_COMMIT=c7ae431`、`BUILD_TIME=2026-12-22T10:54:42+0800`）成功；声明 Release **rev 134**，`adep services deploy` 后 Service `running`（desiredRev 135），未回滚。
+- **线上验证**：`https://box.adep.top/healthz` → `{"status":"ok","build":{"ref":"r59","commit":"c7ae431","time":"2026-12-22T10:54:42+0800"}}`，commit MATCH；管理员会话 `GET /api/device-assets` 200：sysmodule v40（527,680 B，sha256 `3bc0eba4…`）、bridge v2（221,184 B，sha256 `5582bfb9…`）、`install_sdcard.py`（10,913 B）、`SHA256SUMS.txt`（169 B）。
+- **前端实测**：线上 bundle `index-Bm8P9qWv.js` 不含「立即截屏」、不匹配 `runTask('screenshot'` 调用、含「素材采集（方案 C）」文案；设备工作台「系统控制」弹窗实测为方案 C 引导卡（程序主动截屏不可达 + 手柄截图/录制键落盘 + 相册管理搬运），重启 / 关机按钮保留并带二次确认门禁，相册浏览/下载/删除入口保留。
+- **本地门禁**：`cd service && .venv/bin/python -m pytest` → 212 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 成功；`bun run e2e:readonly` 全过（含新增 bundle 静态回归断言：无截屏按钮、无 screenshot 任务调用、含方案 C 文案）。
+- **D2/D3/D4 状态（详见 17 §D、15 §13.20）**：
+  - D2 `app_exit`：v40 窗口复核桌面态 `no_foreground` 回传一致；无合法远程拉起前台游戏路径，平台任务级 `exited` 与 `failed` 态待真机前台游戏补测，保持 in_progress。
+  - D3 截图：`shot_probe.txt` 仍不存在（`ERR open 0x00000202`），五条 rc 待 hbmenu 手动运行回填；前端必失败触发入口已收口并上线，保持 in_progress。
+  - D4 自动关机：后端链路与单测就绪；本轮未下发关机/重启类系统控制指令。生产只读配置基线：`automation.on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`，本轮未改动；另注：历史 2048 安装多次 `install rc=-5 nomem` 失败，D4 真机触发前需先排除该安装侧约束。
+
