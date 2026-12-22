@@ -157,6 +157,23 @@ def _redact_download_tokens(text: str) -> str:
     return _DOWNLOAD_TICKET_URL_RE.sub(r"\1<redacted>", text)
 
 
+def _redact_terminal_fields(nsp_url: str, command: str) -> tuple[str, str]:
+    """终态任务遗留明文回刷口径。
+
+    先按票据 URL 正则脱敏段；剩余仍为 HTTP(S) 直链的整列置 `<redacted>`
+    （标题 / TitleID 已在 `title` / `title_id` 列保留）。`PUSH http...` 形式的
+    安装命令同样整体脱敏；非 HTTP 文本（`APP EXIT` / `ALBUM LIST` / `SHUTTING DOWN` 等）
+    保持原样。
+    """
+    nsp_url = _redact_download_tokens(nsp_url)
+    command = _redact_download_tokens(command)
+    if nsp_url.lower().startswith(("http://", "https://")):
+        nsp_url = "<redacted>"
+    if command.lower().startswith(("push http://", "push https://")):
+        command = "<redacted>"
+    return nsp_url, command
+
+
 def _hkdf_sha256(secret: bytes, info: bytes, length: int = 32) -> bytes:
     """最小 HKDF-SHA256（RFC 5869）：盐固定为协议版本串，避免引入第三方加密依赖。"""
     prk = hmac.new(_ENC_INFO.encode("utf-8"), secret, hashlib.sha256).digest()
@@ -1510,6 +1527,33 @@ class DeviceService:
                 stats["dispatched"] += 1
         return stats
 
+    def redact_legacy_terminal_tasks(self) -> int:
+        """一次性回刷：把已终态任务行里遗留的明文下载票据 URL / 命令脱敏。
+
+        只扫 `state ∈ done/failed`；在途任务明文按生命周期由主链路撤销脱敏。
+        幂等：已脱敏行不再变化。返回被改动的任务行数。
+        """
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, nsp_url, command FROM device_tasks WHERE state IN ('done', 'failed')"
+            ).fetchall()
+            changed = 0
+            for row in rows:
+                old_nsp = str(row["nsp_url"] or "")
+                old_cmd = str(row["command"] or "")
+                new_nsp, new_cmd = _redact_terminal_fields(old_nsp, old_cmd)
+                if new_nsp != old_nsp or new_cmd != old_cmd:
+                    conn.execute(
+                        "UPDATE device_tasks SET nsp_url = ?, command = ? WHERE id = ?",
+                        (new_nsp, new_cmd, int(row["id"])),
+                    )
+                    changed += 1
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
+
     def _redact_task_download_tokens(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
         row = conn.execute("SELECT nsp_url, command FROM device_tasks WHERE id = ?", (task_pk,)).fetchone()
         if row is None:
@@ -1907,9 +1951,14 @@ class DeviceService:
                             )
                 else:
                     # 平台→设备：设备在本地校验大小/哈希后回写；平台记录上报值。
+                    # 设备未上报 sha256 时，保留暂存阶段已落库的摘要（complete_download_stage
+                    # 计算落库）；暂存记录也缺失时尝试从暂存文件重算；都不可得则留空。
+                    final_sha = (
+                        sha256 or str(row["sha256"] or "") or self._recompute_staged_digest(row)
+                    )
                     conn.execute(
                         "UPDATE device_transfers SET progress = ?, size = ?, sha256 = ? WHERE id = ?",
-                        (progress, size, sha256, transfer_id),
+                        (progress, size, final_sha, transfer_id),
                     )
             else:
                 conn.execute(
@@ -1952,6 +2001,14 @@ class DeviceService:
                 dedup_key=f"transfer:{transfer_id}:{final_state}",
             )
         return {"transfer": view}
+
+    def _recompute_staged_digest(self, row: Mapping[str, Any]) -> str:
+        """从暂存文件重算 SHA-256；文件不存在或读取失败返回空串（不阻塞传输回写）。"""
+        try:
+            path = self._resolve_staged(row)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except (ApiError, OSError, ValueError):
+            return ""
 
     def _resolve_staged(self, row: Mapping[str, Any]) -> Path:
         rel = str(row["staged_path"] or "")

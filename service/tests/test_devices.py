@@ -1656,3 +1656,129 @@ def test_transfer_clear_finished_removes_only_terminal(
     finally:
         conn.close()
     assert "ok" in [r["result"] for r in rows]
+
+
+def _insert_legacy_task(
+    conn,
+    *,
+    device_id: str,
+    action: str,
+    state: str,
+    nsp_url: str = "",
+    command: str = "",
+    title: str = "",
+) -> int:
+    now = int(time.time())
+    cur = conn.execute(
+        "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
+        " state, result_code, result_msg, detail, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (device_id, action, "", title, nsp_url, "{}", command, state, 0, "", "{}", now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def test_legacy_terminal_tasks_redacted_once(client: TestClient, settings: Settings) -> None:
+    """r61 之前终态任务遗留明文回刷：只动终态行，在途任务与非 HTTP 命令不误伤，且幂等。"""
+    _register(client, "switch-legacy")
+    conn = connect(settings.db_path)
+    try:
+        terminal_install = _insert_legacy_task(
+            conn,
+            device_id="switch-legacy",
+            action="install",
+            state="done",
+            nsp_url="https://box.adep.top/api/device-downloads/oldticket-abc",
+            command="PUSH https://box.adep.top/api/device-downloads/oldticket-abc /switch/agent/push.nsp",
+            title="2048",
+        )
+        terminal_plain = _insert_legacy_task(
+            conn,
+            device_id="switch-legacy",
+            action="app_exit",
+            state="done",
+            command="APP EXIT",
+        )
+        active_install = _insert_legacy_task(
+            conn,
+            device_id="switch-legacy",
+            action="install",
+            state="dispatched",
+            nsp_url="https://box.adep.top/api/device-downloads/activeticket-xyz",
+            command="PUSH https://box.adep.top/api/device-downloads/activeticket-xyz /switch/agent/push.nsp",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    changed = client.app.state.devices.redact_legacy_terminal_tasks()
+    assert changed == 1  # 仅终态安装行被改动
+
+    conn = connect(settings.db_path)
+    try:
+        rows = {
+            r["id"]: r
+            for r in conn.execute("SELECT id, nsp_url, command, state FROM device_tasks").fetchall()
+        }
+    finally:
+        conn.close()
+    assert rows[terminal_install]["nsp_url"] == "<redacted>"
+    assert rows[terminal_install]["command"] == "<redacted>"
+    assert rows[terminal_plain]["command"] == "APP EXIT"
+    assert rows[active_install]["nsp_url"] == "https://box.adep.top/api/device-downloads/activeticket-xyz"
+    assert rows[active_install]["command"].startswith("PUSH https://")
+
+    # 幂等：二次调用不再改动任何行
+    assert client.app.state.devices.redact_legacy_terminal_tasks() == 0
+
+
+def test_download_transfer_keeps_staged_sha_when_device_omits(client: TestClient) -> None:
+    """平台→设备下载终态，设备未上报 sha256 时保留暂存阶段落库的摘要，不留空。"""
+    reg = _register(client, "switch-dlsha")
+    token = reg["token"]
+    payload = b"KEEP-DIGEST-" * 16
+    sha = hashlib.sha256(payload).hexdigest()
+
+    t = _device_transfer(
+        client, "switch-dlsha", "download", "/switch/agent/recv.bin", file_name="recv.bin"
+    )
+    tid = t["id"]
+    sp = f"/api/devices/switch-dlsha/transfers/{tid}/staging"
+    stage = client.put(f"{sp}?offset=0", content=payload, headers=_signed("PUT", f"{sp}?offset=0"))
+    assert stage.status_code == 200, stage.text
+    complete = client.post(
+        f"/api/devices/switch-dlsha/transfers/{tid}/stage/complete",
+        headers=_signed("POST", f"/api/devices/switch-dlsha/transfers/{tid}/stage/complete"),
+    )
+    assert complete.status_code == 200, complete.text
+    assert complete.json()["transfer"]["sha256"] == sha
+
+    rep = client.post(
+        f"/api/devices/me/transfers/{tid}/report",
+        json={"state": "done", "progress": len(payload), "size": len(payload), "sha256": ""},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200
+    assert rep.json()["transfer"]["sha256"] == sha
+
+
+def test_auto_shutdown_disabled_audit_recorded(client: TestClient) -> None:
+    """关闭安装完成自动关机写独立审计事件 settings.auto_shutdown_disabled。"""
+    path = "/api/settings"
+    on = client.put(
+        path,
+        json={"settings": {"automation.on_install_done_action": "shutdown"}, "confirmed": True},
+        headers=_signed("PUT", path),
+    )
+    assert on.status_code == 200
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(e["action"] == "settings.auto_shutdown_enabled" for e in logs)
+
+    off = client.put(
+        path,
+        json={"settings": {"automation.on_install_done_action": "none"}},
+        headers=_signed("PUT", path),
+    )
+    assert off.status_code == 200
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(e["action"] == "settings.auto_shutdown_disabled" for e in logs)

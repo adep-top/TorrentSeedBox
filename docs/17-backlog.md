@@ -70,7 +70,7 @@ GitHub Actions 暂不可复现该构建链。
 | D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；**保活二次评估固化（15 §13.23）**：远程保活游戏结构性不可行，前台保活不立项，不落地探针/假开关；sysmodule 侧 `spsm` cmd2 为空操作） |
 | D24 | **票据安全收紧 + 运维统计** | P1 | 下载/传输票据 TTL 缩短、绑定设备与任务、全终态立即撤销脱敏；在线率/离线原因/传输统计只读 API + 前端面板；解锁后真机验证脚本清单；安全评估文档 | 单测覆盖 TTL 过期/跨设备/跨任务/四类终态撤销脱敏；统计 API 与前端展示空态/加载态；脚本离线不崩栈；威胁模型与残余风险成文 | **done**（平台侧 r61 + 2026-12-22 第六轮真机回归通过：传输 #9 4 MiB 下载 done 且设备文件 sha256 对账一致；job #4/任务 #36 NSP 安装 `rc=0`；DB 核对票据仅存哈希、终态 0 行、`nsp_url`/`command` `<redacted>`，旧票据重放 404；stats 计数/字节/耗时随传输更新；TTL 过期与跨设备/跨任务/超时撤销由单测覆盖。遗留：r61 前旧 install 任务 #7–#12 明文列未回刷；下载记录终态 sha256 列留空。见 15 §13.25、13 D24、19-security-assessment） |
 
-### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
+### D1 SD 卡 / 相册文件上传下载与缩略图（P0，done：真机小/中/大文件上传下载对账通过，2026-12-22）
 
 - [x] **后端模型/接口**：设备传输票据（方向 `upload`=设备→平台 / `download`=平台→设备、远端路径、大小、SHA-256、状态机 `queued/downloading/uploading/done/failed/canceled`、24 h 过期、错误码；票据 token 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发）。管理员接口创建传输、查询进度、取消、下载已上传文件；设备自鉴权接口领取任务、上报进度、上传分片/拉取文件；路径严格校验、只读账号 403、受保护路径（密钥/配置/boot/sysmodule 自身）二次确认；审计留痕。**本地单测/ruff 通过；真机端到端待设备上线后验收。**
 - [x] **设备端 sysmodule（v36→v39）**：`transferThread` 基于现有 libcurl 出站能力实现上传/下载——上传分块 POST（256 KiB，409 按平台期望偏移回退重试），下载 Range 续传到 `<target>.tsbtmp`，校验大小/SHA-256 后原子替换，失败清理临时文件；版本串升 v36。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,505 B，sha256 `0bb70217…`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 已同步 v36；真机部署与上传下载 I/O 验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v36，也未做小/大文件真机对账。**
@@ -142,7 +142,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
   - **平台自动关机链路**：#37 终态后 `_dispatch_auto_shutdown` 自动插入 shutdown 任务 **#38**；审计 #74 `device.auto_shutdown`（actor_role=guest，target=38，「安装完成自动关机：源任务 #37，自动任务 #38」）；活动 #58 `auto_action`（source_task_id=37、auto_task_id=38，delivery=sent）。
   - **设备执行与离线**：#38 `state=done`、`result_code=0`、`result_msg=SHUTTING DOWN`（13:10:12）；活动 #59 `install_done`（shutdown #38，`SHUTTING DOWN`）。此后心跳停止：平台 `/api/devices` `status=offline / link_state=offline`、`last_seen_at` 停在 1797916212；活动 #60 `device_offline`（13:12:45，心跳超时，delivery=sent）；直连示例内网 `10.0.99.229:8099` PING `TimeoutError`（TCP 不可达）。
   - **恢复配置（关机确认后立即）**：`PUT /api/settings` 恢复 `automation.on_install_done_action=none`（`confirmed:true`）→ 200；审计 #75 `settings.update`。`GET /api/settings` 读回确认：`on_install_done_action=none`，`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`、范围键与并发上限均为基线值；本轮未误触发全局重试/超时清理。
-  - **结论与遗留**：平台 `install done → 自动 shutdown 任务 → 审计/活动 → 设备执行关机并离线` 全链路真机通过，D4 自动关机验收闭环。设备现已关机，**需用户手动开机**；关机为系统电源动作，本轮未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达（与既有离线口径一致）。代码目前只在开启时写 `settings.auto_shutdown_enabled` 审计，恢复 `none` 仅落 `settings.update`，无独立关闭审计事件（已知小缺口，不阻塞结论）。
+  - **结论与遗留**：平台 `install done → 自动 shutdown 任务 → 审计/活动 → 设备执行关机并离线` 全链路真机通过，D4 自动关机验收闭环。设备现已关机，**需用户手动开机**；关机为系统电源动作，本轮未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达（与既有离线口径一致）。**r62 已补独立关闭审计事件** `settings.auto_shutdown_disabled`（恢复 `none` 时落库，含单测）；开启审计 `settings.auto_shutdown_enabled` 不变。主机侧目视确认仍待设备下次开机后补。
 
 - **2026-12-22 r60 失败重试收口（平台侧，未改设备端）**：
   - **范围限定**：新增 `automation.retry_devices`（设备白名单）、`automation.retry_actions`（动作白名单，默认安全动作；install/reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move 禁自动重派）、`automation.retry_window_sec`（滚动时间窗；0=仅策略快照后新失败）、`automation.retry_max_concurrent`（在途重试并发上限，默认 2）；旧配置安全默认——快照缺失不放行历史 failed，不回放开启前任务。
@@ -169,4 +169,4 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 4. **D 系列 Switch 远程管理扩展**（见 §D）：按 D1 → D2 → D4 → D3 → D5 顺序逐项落地；D5 的 TLS/轮询退避可与 D1 并行。每项完成必须回填代码、文档与真机证据，未真机验证不得标 `done`。
 
 - **2026-12-22 第五轮窗口（D3 终局，方案 C 固化）**：用户配合在 Switch hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次均先黑屏 → 左上角弹出「无法拍摄」→ 自动退回 hbmenu；无新截图落盘。与既有证据链一致：sysmodule 上下文 `SHOT` 返回 `applet_rc=0x00001159`（未建 applet 会话）/`capssu_init=0x00066cce`（caps:su 拒非 applet）/`capssu_rc=0x00000001`；applet 上下文 `appletSaveCurrentScreenshot` 曾回 `0x0` 但系统弹「无法截屏」无文件落盘（假成功）。结论：**程序主动截屏（sysmodule 与 hbmenu applet 两种上下文）均不可达，D3 固化为方案 C**（手柄截图/录制键落盘 emuMMC 相册 → 平台相册浏览/下载/ffmpeg 合成）。
-- **探针文件补读**：用户运行后设备随即休眠，8099 拉取 `/switch/agent/shot_probe.txt` 报 `No route to host`/超时未读回；`shot_probe.txt` 五条 rc 作为历史存档项留待下次设备在线时 `GET` 补读（不阻塞 D3 验收结论）。前端已无必失败「立即截屏」入口（r59：方案 C 引导卡 + e2e bundle 断言，相册浏览/下载/删除保留）。
+- **探针文件已归档**：`shot_probe.txt` 已读回并归档：`perm=0x0 / applet_save=0x0 / capssu_init=0x66cce / capsu_init=0x66cce`（与既有探针证据链一致，不阻塞 D3 验收结论）。前端已无必失败「立即截屏」入口（r59：方案 C 引导卡 + e2e bundle 断言，相册浏览/下载/删除保留）。

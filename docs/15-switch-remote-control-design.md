@@ -1123,8 +1123,8 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **遗留观察**：
 - TTL 真机未等待 1 h；下载 1 h / 传输 2 h 过期与巡检惰性清理由单测 `test_ticket_ttl_constants_are_short`、`test_download_ticket_expired_and_maintenance_sweep_redacts` 覆盖。
-- r61 之前终态的 install 任务 #7–#12 未回刷脱敏，DB 内仍存明文 `nsp_url`/`command`；未做一次性迁移回刷，不阻塞 D24 结论。
-- 下载传输记录终态后 `sha256` 列留空（摘要已由独立 GET 对账一致），属记录展示小缺口。
+- **（r62 已收口）** r61 之前终态的 install 任务 #7–#12 历史明文 `nsp_url`/`command` 由迁移 `019_redact_terminal_task_urls.sql` + 启动幂等回刷一次性脱敏为 `<redacted>`（单测：只动终态行、在途/非 HTTP 命令不误伤、幂等）。
+- **（r62 已收口）** 下载传输终态 `sha256` 留空问题：设备未上报摘要时保留暂存阶段落库摘要，暂存记录缺失则从暂存文件重算，都不可得才留空（单测覆盖）。
 - 配置复核：`retry_failed=false`、`on_install_done_action=none`；本轮未开启自动关机、未下发关机/重启指令。
 
 ### 13.26 第七轮窗口：D4 安装完成自动关机真机全链路闭环（2026-12-22，设备已关机，需手动开机）
@@ -1157,4 +1157,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **结论 / 遗留**：
 - 全链路真机通过：`install done → 平台自动 shutdown 任务 → 审计 device.auto_shutdown → 活动 auto_action → 设备执行关机并离线`；D4 安装完成自动关机验收闭环。
 - **设备现已关机，需用户手动开机**；关机为系统电源动作，本轮未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达（与既有离线口径一致）。
-- 已知小缺口：代码仅在开启时写 `settings.auto_shutdown_enabled` 审计，恢复 `none` 只落 `settings.update`，无独立关闭审计事件；不阻塞本轮结论。
+- **（r62 已收口）** 关闭审计事件缺口：恢复 `none` 时落独立审计 `settings.auto_shutdown_disabled`（含单测），开启审计 `settings.auto_shutdown_enabled` 不变。
+- **（待真机补）** 关机未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达；目视确认待设备下次开机后补。

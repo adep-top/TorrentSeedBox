@@ -854,4 +854,15 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **7. 结论 / 遗留**
 - 全链路真机通过：`install done → 平台自动 shutdown 任务 → 审计 device.auto_shutdown → 活动 auto_action → 设备执行关机并离线`；D4 安装完成自动关机验收闭环。
 - **设备现已关机，需用户手动开机**；关机为系统电源动作，本轮未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达（与既有离线口径一致）。
-- 已知小缺口：代码仅在开启时写 `settings.auto_shutdown_enabled` 审计，恢复 `none` 只落 `settings.update`，无独立关闭审计事件；不阻塞本轮结论。
+- 已知小缺口：代码仅在开启时写 `settings.auto_shutdown_enabled` 审计，恢复 `none` 只落 `settings.update`，无独立关闭审计事件；不阻塞本轮结论。**（r62 已收口）** 关闭审计事件缺口已补：恢复 `none` 时落独立审计 `settings.auto_shutdown_disabled`（含单测）。
+
+### r62 发布（2026-12-22，历史终态任务明文回刷 + 下载传输摘要留存 + 自动关机关闭审计；未改设备端）
+
+**平台侧收口项**：
+1. **历史终态任务明文回刷**：新增迁移 `019_redact_terminal_task_urls.sql`，把 r61 之前已终态（`done`/`failed`）install 任务行遗留的明文 `nsp_url`/`command` 一次性脱敏为 `<redacted>`；启动时 `DeviceService.redact_legacy_terminal_tasks` 幂等复核（只扫终态行，在途任务与非 HTTP 命令不误伤）。覆盖历史 #7–#12 类模式；标题/TitleID 等审计字段保留。
+2. **下载传输终态摘要留存**：`report_transfer` 下载分支在设备未上报 `sha256` 时，保留暂存阶段落库的摘要；暂存记录缺失则从暂存文件重算；三者均不可得才留空。
+3. **自动关机关闭审计**：恢复 `automation.on_install_done_action=none` 时落独立审计 `settings.auto_shutdown_disabled`（审计标签表同步）；开启审计 `settings.auto_shutdown_enabled` 不变。
+
+**门禁**：`pytest` 262 passed、`ruff check app` 通过；本轮未改前端，未触发 `bun run build` / `e2e:readonly`。新增单测：`test_legacy_terminal_tasks_redacted_once`（终态脱敏/在途保留/非 HTTP 命令保留/幂等）、`test_download_transfer_keeps_staged_sha_when_device_omits`（设备缺摘要时保留暂存摘要）、`test_auto_shutdown_disabled_audit_recorded`（关闭审计事件落库）。
+
+**生产部署与线上验证**：见本节末尾「r62 生产部署记录」与 `docs/06-deployment.md` §r62。

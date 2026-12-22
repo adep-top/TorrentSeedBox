@@ -293,5 +293,5 @@
 
 ### 设备传输（迁移 `013_device_transfers.sql`、`018_device_ticket_binding.sql`）
 
-- `device_transfers`：设备 ↔ 平台文件传输。`id`、`device_id`、`direction`（`upload`/`download`）、`device_path`、`file_name`、`size`、`progress`、`sha256`、`staged_path`、`state`（`queued`/`uploading`/`downloading`/`done`/`failed`/`canceled`）、`ticket_hash`（仅哈希）、`device_task_id`（迁移 018 新增，任务发起传输时回填；手工传输为空）、`error`、`created_at`、`updated_at`、`expires_at`。
+- `device_transfers`：设备 ↔ 平台文件传输。`id`、`device_id`、`direction`（`upload`/`download`）、`device_path`、`file_name`、`size`、`progress`、`sha256`、`staged_path`、`state`（`queued`/`uploading`/`downloading`/`done`/`failed`/`canceled`）、`ticket_hash`（仅哈希）、`device_task_id`（迁移 018 新增，任务发起传输时回填；手工传输为空）、`error`、`created_at`、`updated_at`、`expires_at`。`sha256`：upload 终态由平台从临时文件重算；download 优先取设备上报摘要，设备未上报时保留暂存阶段落库摘要（暂存记录缺失则从暂存文件重算），三者均不可得才留空。
 - 传输票据 TTL 2 h（`_TRANSFER_TTL_SEC`）；终态（`done`/`failed`/`canceled`）清空 `ticket_hash`。设备端点按 `device_id` 隔离，token 不匹配拒绝。

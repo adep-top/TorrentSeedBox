@@ -366,6 +366,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         notify_service = NotificationService(resolved)
         app.state.notify = notify_service
         app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
+        # 一次性回刷：r61 之前已终态任务行遗留的明文票据 URL / 命令脱敏（幂等）
+        app.state.devices.redact_legacy_terminal_tasks()
         task_service.restore_on_startup()
         scheduler_task: asyncio.Task[None] | None = None
         ops_task: asyncio.Task[None] | None = None
@@ -1242,6 +1244,22 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 actor_user_id=actor_user_id,
                 actor_role=actor_role,
                 detail="开启安装完成后自动关机；自动下发的关机任务走既有二次确认门禁",
+            )
+        elif (
+            old["automation.on_install_done_action"] == "shutdown"
+            and new["automation.on_install_done_action"] != "shutdown"
+        ):
+            record_event(
+                resolved.db_path,
+                action="settings.auto_shutdown_disabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="关闭安装完成后自动关机；恢复默认 none，不再自动下发关机任务",
             )
         return {"settings": result["settings"]}
 

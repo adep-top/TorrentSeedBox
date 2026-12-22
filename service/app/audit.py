@@ -74,6 +74,7 @@ ACTION_LABELS: dict[str, str] = {
     "settings.retry_failed_enabled": "开启失败任务自动重试",
     "settings.retry_failed_disabled": "关闭失败任务自动重试",
     "settings.auto_shutdown_enabled": "开启安装完成自动关机",
+    "settings.auto_shutdown_disabled": "关闭安装完成自动关机",
     "notify.test": "测试通知发送",
     "api.write": "写操作",
 }

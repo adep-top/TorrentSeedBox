@@ -323,7 +323,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `automation.retry_window_sec` | int 0–86400 | 0 | 重试时间窗：>0 只重派最近 N 秒内失败的任务；0 = 仅重试策略快照之后新失败的任务（不回放历史） |
 | `automation.retry_max_concurrent` | int 1–20 | 2 | 在途重试任务并发上限；巡检时按 `dispatched/downloading/installing 且 retries>0` 计数，超出预算本轮不再重派 |
 | `automation.timeout_cleanup_sec` | int 0–86400 | 1800 | 非终态任务超时阈值；0 = 关闭；超时置 `failed` 并记事件 |
-| `automation.on_install_done_action` | enum `none`/`shutdown` | `none` | 安装成功后自动动作；默认关闭；切到 `shutdown` 须 `confirmed=true` 并写审计 `settings.auto_shutdown_enabled`；自动下发的关机任务走既有二次确认门禁并写审计 `device.auto_shutdown` |
+| `automation.on_install_done_action` | enum `none`/`shutdown` | `none` | 安装成功后自动动作；默认关闭；切到 `shutdown` 须 `confirmed=true` 并写审计 `settings.auto_shutdown_enabled`；恢复 `none` 写独立审计 `settings.auto_shutdown_disabled`；自动下发的关机任务走既有二次确认门禁并写审计 `device.auto_shutdown` |
 
 **自动重试错误分类（fail-closed，`app/retry_policy.py`）**：先命中不可重试黑名单（`nomem/out of memory/内存不足/rc=-5`、`ticket/票据/expired/过期`、`permission/denied/forbidden/权限`、`invalid/参数错误/bad request`、`not found/不存在`、`already/已安装`）即不重试；再命中瞬时白名单（`timeout/timed out/超时`、`offline/离线/unreachable/network/connection/reset/断连`）才放行；其余未知失败默认不重试。`note` 纯备注不重试。
 

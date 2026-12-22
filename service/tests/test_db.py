@@ -43,6 +43,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "016_device_download_ticket_hash",
         "017_device_sd_status",
         "018_device_ticket_binding",
+        "019_redact_terminal_task_urls",
     ]
     for directory in (
         settings.config_dir,
@@ -78,6 +79,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "016_device_download_ticket_hash",
             "017_device_sd_status",
             "018_device_ticket_binding",
+            "019_redact_terminal_task_urls",
         ]
         names = table_names(settings.db_path)
         assert {
