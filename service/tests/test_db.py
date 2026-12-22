@@ -44,6 +44,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "017_device_sd_status",
         "018_device_ticket_binding",
         "019_redact_terminal_task_urls",
+        "020_device_nsz_convert",
     ]
     for directory in (
         settings.config_dir,
@@ -80,6 +81,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "017_device_sd_status",
             "018_device_ticket_binding",
             "019_redact_terminal_task_urls",
+            "020_device_nsz_convert",
         ]
         names = table_names(settings.db_path)
         assert {

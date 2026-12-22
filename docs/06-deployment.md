@@ -179,6 +179,7 @@ secrets:
 - **密钥注入（清债 D1）**：Agent 支持 `ADEP_GATEWAY_SECRET`（环境变量优先）或 `ADEP_GATEWAY_SECRET_FILE`；配置了 secret 文件但不可读/为空时 Agent 启动 fail loud；Service 声明 `secretRefs: ["ADEP_GATEWAY_SECRET"]` 而 Agent 未配置密钥时该 Service 对账失败并记错误（不创建容器）。Agent 仅在 `secretRefs` 含 `ADEP_GATEWAY_SECRET` 时把值注入容器环境变量，并允许该白名单名通过敏感 env 校验；不按 Service 生成/轮换（Phase 2）。
 - **镜像重建（清债 D3）**：Agent 镜像自单元 H 后未重建，1b 联调前必须用当前源码重建并 `docker load` 到 NAS，否则缺失 `secretRefs` 注入、健康检查等修复；`packages/agent/deploy/` 模板与 compose 需同步更新。
 - **NAS 构建依赖（清债 D9，2026-12-19 实测 done）**：Service 镜像基础 `python:3.11-slim-bookworm`（本地已有）+ apt 默认源 + 清华 pip 源（`PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`，阿里云备用；`libtorrent==2.1.3` manylinux 轮子可装可 import）+ npmmirror（npm）+ `oven/bun:1.3.14-alpine`（本地已有，前端 builder）；两阶段 buildx 冒烟 16s 成功。默认 PyPI 的 `files.pythonhosted.org` 在 NAS 上超时，不可用于 Dockerfile；预构建基础镜像兜底保留备选但不启用。
+- **NSZ 转换 Python 依赖（2026-12-22，迁移 020）**：`service/requirements.txt` 新增 `zstandard==0.26.0`（NCZ zstd 解压/块表）与 `pycryptodome==4.8.0`（段 AES-CTR 重加密）；Dockerfile 沿用 `pip install -r requirements.txt`，镜像内自动安装，无需额外系统包。转换器默认路径**不依赖平台持有 `prod.keys`/`title.keys`**（段密钥内嵌 NCZ 段表）；密钥只走环境变量/只读 secret 挂载，不入库、日志、文档示例。转换产物写在数据卷 `data/convert/<job_id>/`，随现有暂存清理口径回收。
 
 - `adep-net` 是共享 bridge 网络：Agent 容器与 Agent 创建的 TorrentSeedBox 容器都接入该网络，Agent 按容器名访问 Service 的 8080 端口；默认不向宿主机/LAN 暴露 8080。
 - Agent 镜像获取：Phase 1 可先在开发机/CI 构建后通过 NAS 本机 `docker load` 导入（镜像 `adep-agent:local`），或放私有 registry/GHCR；镜像本身较小，不占阿里云磁盘。

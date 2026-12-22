@@ -1704,6 +1704,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc: DeviceService = request.app.state.devices
         return {"items": svc.list_download_jobs(device_id)}
 
+    @app.post("/api/device-download-jobs/{job_id}/retry")
+    def api_device_download_job_retry(job_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        return {"job": svc.retry_convert_job(job_id)}
+
     @app.post("/api/devices/{device_id}/magnet", status_code=201)
     async def api_device_magnet(device_id: str, request: Request) -> dict[str, Any]:
         _require_admin(request)

@@ -28,6 +28,7 @@ from .audit import record_event
 from .config import Settings
 from .db import connect
 from .errors import ApiError
+from .nsz_convert import ConvertError, convert_nsz_to_nsp, detect_format
 from .retry_policy import (
     DEFAULT_RETRYABLE_ACTIONS,
     classify_failure,
@@ -1327,6 +1328,12 @@ class DeviceService:
             "dl_rate": 0,
             "device_task_id": row["device_task_id"],
             "file_name": row["file_name"],
+            "source_format": str(row["source_format"] or "unknown"),
+            "converted_format": str(row["converted_format"] or ""),
+            "convert_state": str(row["convert_state"] or "none"),
+            "convert_error": str(row["convert_error"] or ""),
+            "source_sha256": str(row["source_sha256"] or ""),
+            "product_sha256": str(row["product_sha256"] or ""),
             "error": row["error"] or row["torrent_error"] or "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -1346,8 +1353,12 @@ class DeviceService:
             conn.close()
         return [self._download_job_view(int(r["id"])) for r in rows]
 
-    def _find_nsp(self, torrent_task_id: int) -> tuple[Path, str]:
-        """在 torrent 任务的保存目录中定位要推给 Switch 的 NSP 文件（返回绝对路径、相对数据根路径）。"""
+    def _find_source_file(self, torrent_task_id: int) -> tuple[Path, str, str]:
+        """在 torrent 任务保存目录定位可安装源文件（`.nsp`/`.nsz`）。
+
+        返回 `(绝对路径, 相对数据根路径, 格式)`。XCI/XCZ/未知扩展名显式报
+        `TSB_CONVERT_FORMAT_UNSUPPORTED`，不静默当作 NSP。
+        """
         conn = self._connect()
         try:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (torrent_task_id,)).fetchone()
@@ -1360,40 +1371,158 @@ class DeviceService:
         save_dir = (root / save_rel).resolve()
         if root not in save_dir.parents and save_dir != root:
             raise ApiError(500, "TSB_TASK_PATH_INVALID", "任务保存路径越界")
+
+        def _accept(path: Path) -> str | None:
+            fmt = detect_format(path.name)
+            return fmt if fmt in ("nsp", "nsz") else None
+
         selected = str(row["selected_file"] or "").strip()
         if selected:
             candidate = (save_dir / selected).resolve()
-            if root in candidate.parents and candidate.is_file() and candidate.suffix.lower() == ".nsp":
-                return candidate, candidate.relative_to(root).as_posix()
-        if save_dir.is_file() and save_dir.suffix.lower() == ".nsp":
-            return save_dir, save_dir.relative_to(root).as_posix()
+            if root in candidate.parents and candidate.is_file():
+                fmt = _accept(candidate)
+                if fmt:
+                    return candidate, candidate.relative_to(root).as_posix(), fmt
+        if save_dir.is_file():
+            fmt = _accept(save_dir)
+            if fmt:
+                return save_dir, save_dir.relative_to(root).as_posix(), fmt
         candidates: list[Path] = []
         if save_dir.is_dir():
             for path in save_dir.rglob("*"):
                 try:
-                    if path.is_file() and path.suffix.lower() == ".nsp":
+                    if path.is_file() and _accept(path):
                         resolved = path.resolve()
                         if root in resolved.parents:
                             candidates.append(resolved)
                 except OSError:
                     continue
         if not candidates:
-            raise ApiError(400, "TSB_DEVICE_NO_NSP", "下载完成但未找到可安装的 .nsp 文件")
+            raise ApiError(400, "TSB_CONVERT_FORMAT_UNSUPPORTED", "暂不支持该容器格式（XCI/XCZ 或未知安装包）")
         best = max(candidates, key=lambda item: item.stat().st_size)
-        return best, best.relative_to(root).as_posix()
+        return best, best.relative_to(root).as_posix(), detect_format(best.name)
+
+    def _product_dir(self, job_id: int) -> Path:
+        return self.settings.data_root / "data" / "convert" / f"{job_id:010d}"
+
+    def _stage_ticket_for_product(
+        self, job: Mapping[str, Any], rel_path: str, file_name: str, size: int, now: int
+    ) -> str:
+        """为转换产物/直通 NSP 签发下载票据并回填 job；返回票据明文（仅内存存活）。"""
+        ticket_plain = secrets.token_urlsafe(24)
+        ticket_hash = _hash_token(ticket_plain)
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO device_download_tickets"
+                " (ticket_hash, device_id, device_task_id, file_path, file_name, size, expires_at, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ticket_hash,
+                    str(job["device_id"]),
+                    None,
+                    rel_path,
+                    file_name,
+                    size,
+                    now + _DOWNLOAD_TICKET_TTL_SEC,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE device_download_jobs SET ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
+                (ticket_hash, file_name, now, int(job["id"])),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return ticket_plain
+
+    def _run_conversion(self, job: Mapping[str, Any], now: int) -> str:
+        """执行 NSZ→NSP 转换并签票据；返回票据明文。失败抛 `ConvertError`/`ApiError`。"""
+        job_id = int(job["id"])
+        src_abs, src_rel, fmt = self._find_source_file(int(job["torrent_task_id"]))
+        if fmt != "nsz":
+            # 直通 NSP：不应进入 converting，按直签票据处理（保持原链路行为）。
+            size = (self.settings.data_root / src_rel).stat().st_size
+            return self._stage_ticket_for_product(job, src_rel, Path(src_rel).name, size, now)
+
+        result = convert_nsz_to_nsp(src_abs, self._product_dir(job_id), self.settings.data_root, job_id=job_id)
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET state = 'dispatching', convert_state = 'done',"
+                " converted_format = 'nsp', product_path = ?, product_sha256 = ?, source_sha256 = ?,"
+                " file_name = ?, error = '', updated_at = ? WHERE id = ?",
+                (
+                    result.product_rel,
+                    result.product_sha256,
+                    result.source_sha256,
+                    result.product_path.name,
+                    now,
+                    job_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self._stage_ticket_for_product(
+            job, result.product_rel, result.product_path.name, result.product_size, now
+        )
+
+    def _mark_convert_failed(self, job_id: int, exc: ConvertError) -> None:
+        """转换失败回退：保留源 NSZ，job 置 failed/convert_failed，错误码+脱敏摘要入库。"""
+        summary = f"{exc.code}: {exc.message}"[:_MAX_TEXT]
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET state = 'failed', convert_state = 'convert_failed',"
+                " convert_error = ?, error = ?, updated_at = ? WHERE id = ?",
+                (summary, exc.message[:_MAX_TEXT], _now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def retry_convert_job(self, job_id: int) -> dict[str, Any]:
+        """重试转换失败的 job：清陈旧产物，回到 converting/pending，等待下一轮转换。"""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM device_download_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DOWNLOAD_JOB_NOT_FOUND", "下载任务不存在")
+            if str(row["state"]) != "failed" or str(row["convert_state"]) != "convert_failed":
+                raise ApiError(409, "TSB_CONVERT_RETRY_NOT_ALLOWED", "仅转换失败的任务可重试")
+            product_path = str(row["product_path"] or "")
+            if product_path:
+                stale = (self.settings.data_root / product_path).resolve()
+                root = self.settings.data_root.resolve()
+                if root in stale.parents and stale.is_file():
+                    stale.unlink()
+            conn.execute(
+                "UPDATE device_download_jobs SET state = 'converting', convert_state = 'pending',"
+                " convert_error = '', error = '', product_path = '', product_sha256 = '', updated_at = ?"
+                " WHERE id = ?",
+                (_now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self._download_job_view(job_id)
 
     def sync_download_jobs(self) -> dict[str, int]:
-        """后台推进磁力流水线：下载完成 -> 生成下载票据 -> 下发 install 任务；同步设备任务终态。"""
+        """后台推进磁力流水线：下载完成 ->（NSZ 转换）-> 生成下载票据 -> 下发 install 任务；同步设备任务终态。"""
         if self.tasks is None:
-            return {"dispatched": 0, "done": 0, "failed": 0}
+            return {"dispatched": 0, "done": 0, "failed": 0, "converted": 0}
         conn = self._connect()
         try:
             jobs = conn.execute(
-                "SELECT * FROM device_download_jobs WHERE state IN ('downloading','dispatching','dispatched') ORDER BY id ASC LIMIT 50"
+                "SELECT * FROM device_download_jobs"
+                " WHERE state IN ('downloading','converting','dispatching','dispatched')"
+                " ORDER BY id ASC LIMIT 50"
             ).fetchall()
         finally:
             conn.close()
-        stats = {"dispatched": 0, "done": 0, "failed": 0}
+        stats = {"dispatched": 0, "done": 0, "failed": 0, "converted": 0}
         for job in jobs:
             job_id = int(job["id"])
             device_id = str(job["device_id"])
@@ -1424,7 +1553,7 @@ class DeviceService:
                     stats["failed"] += 1
                 elif task_row["state"] == "dispatched" and "<redacted>" in str(task_row["nsp_url"] or ""):
                     # 失败/超时任务重试回到 dispatched：旧票据已撤销、任务 URL 已脱敏，
-                    # 用仍在平台上的 NSP 重新签发新票据并回填任务 nsp_url。
+                    # 用仍在平台上的产物/NSP 重新签发新票据并回填任务 nsp_url。
                     conn = self._connect()
                     try:
                         self._reissue_download_ticket(conn, job, task_row, now)
@@ -1452,31 +1581,40 @@ class DeviceService:
                 if not ready:
                     continue
                 try:
-                    _abs_path, rel_path = self._find_nsp(int(job["torrent_task_id"]))
+                    _abs_path, rel_path, fmt = self._find_source_file(int(job["torrent_task_id"]))
                 except ApiError as exc:
                     self._set_job_failed(job_id, exc.message)
                     stats["failed"] += 1
                     continue
-                ticket_plain = secrets.token_urlsafe(24)
-                ticket_hash = _hash_token(ticket_plain)
+                if fmt == "nsz":
+                    # 进入转换子状态；转换在下一轮 converting 分支执行（避免长转换阻塞本批轮询）。
+                    conn = self._connect()
+                    try:
+                        conn.execute(
+                            "UPDATE device_download_jobs SET state = 'converting', source_format = 'nsz',"
+                            " convert_state = 'pending', updated_at = ? WHERE id = ?",
+                            (now, job_id),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    continue
                 size = (self.settings.data_root / rel_path).stat().st_size
-                file_name = Path(rel_path).name
-                conn = self._connect()
-                try:
-                    conn.execute(
-                        "INSERT INTO device_download_tickets"
-                        " (ticket_hash, device_id, device_task_id, file_path, file_name, size, expires_at, created_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (ticket_hash, device_id, None, rel_path, file_name, size, now + _DOWNLOAD_TICKET_TTL_SEC, now),
-                    )
-                    conn.execute(
-                        "UPDATE device_download_jobs SET state = 'dispatching', ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
-                        (ticket_hash, file_name, now, job_id),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+                ticket_plain = self._stage_ticket_for_product(job, rel_path, Path(rel_path).name, size, now)
                 state = "dispatching"
+            if state == "converting":
+                try:
+                    ticket_plain = self._run_conversion(job, now)
+                    stats["converted"] += 1
+                    state = "dispatching"
+                except ConvertError as exc:
+                    self._mark_convert_failed(job_id, exc)
+                    stats["failed"] += 1
+                    continue
+                except ApiError as exc:
+                    self._set_job_failed(job_id, exc.message)
+                    stats["failed"] += 1
+                    continue
             if state == "dispatching":
                 conn = self._connect()
                 try:
@@ -1568,14 +1706,22 @@ class DeviceService:
     def _reissue_download_ticket(self, conn, job: Mapping[str, Any], task_row: Mapping[str, Any], now: int) -> None:
         """为重试回到 dispatched 的安装任务重新签发下载票据，并回填任务 nsp_url。
 
-        旧票据已在终态撤销、任务行 URL 已脱敏；平台上的 NSP 文件仍在，按原文件重签。
+        旧票据已在终态撤销、任务行 URL 已脱敏；平台上的产物/NSP 文件仍在，按原文件重签。
         调用方负责提交事务。
         """
-        try:
-            _abs_path, rel_path = self._find_nsp(int(job["torrent_task_id"]))
-        except ApiError as exc:
-            self._set_job_failed(int(job["id"]), exc.message)
-            return
+        product_path = str(job["product_path"] or "")
+        root = self.settings.data_root.resolve()
+        rel_path = ""
+        if product_path:
+            candidate = (root / product_path).resolve()
+            if root in candidate.parents and candidate.is_file():
+                rel_path = candidate.relative_to(root).as_posix()
+        if not rel_path:
+            try:
+                _abs_path, rel_path, _fmt = self._find_source_file(int(job["torrent_task_id"]))
+            except ApiError as exc:
+                self._set_job_failed(int(job["id"]), exc.message)
+                return
         ticket_plain = secrets.token_urlsafe(24)
         ticket_hash = _hash_token(ticket_plain)
         size = (self.settings.data_root / rel_path).stat().st_size

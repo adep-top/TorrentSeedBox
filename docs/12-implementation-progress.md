@@ -866,3 +866,24 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：`pytest` 262 passed、`ruff check app` 通过；本轮未改前端，未触发 `bun run build` / `e2e:readonly`。新增单测：`test_legacy_terminal_tasks_redacted_once`（终态脱敏/在途保留/非 HTTP 命令保留/幂等）、`test_download_transfer_keeps_staged_sha_when_device_omits`（设备缺摘要时保留暂存摘要）、`test_auto_shutdown_disabled_audit_recorded`（关闭审计事件落库）。
 
 **生产部署与线上验证**：r62 镜像 `adep/torrentseedbox:r62`（build `2502a77c-e8d8-4377-9a6d-a75b6cd0337d`，imageId `sha256:9b4d89f4…fc80a`），Release rev 140 running；`/healthz` `ref=r62`、`commit=0935747` MATCH；管理员会话只读冒烟 `GET /api/devices` / `/api/devices/stats` 200（传输 done=6/399,273,570 B、failed=1/4,600 B、canceled=2/0 B、total=9/399,278,170 B、avg 283.8s）；历史 install #7–#12 `nsp_url`/`command` 复核均 `<redacted>`，非安装命令未误伤；迁移 019 随启动应用，日志无异常。详见 `docs/06-deployment.md` §r62。
+
+### r63 候选（2026-12-22，平台侧 NSZ→NSP 预转换闭环；未改设备端，真机部署/闭环留第 3 步）
+
+**平台侧落地项**：
+1. **格式识别与迁移字段（迁移 020）**：`device_download_jobs` 新增 `source_format`（nsp/nsz/xci/xcz/unknown）、`converted_format`、`convert_state`（none/pending/converting/done/convert_failed）、`convert_error`、`source_sha256`、`product_sha256`、`product_path`；状态机新增 `converting`；历史行按 `unknown/none` 回填。
+2. **转换器 `app/nsz_convert.py`**：PFS0 解析；`NCZSECTN` 段表 + 可选 `NCZBLOCK` 块表；整包 zstd 流与块表两种读取；段 `cryptoType=1` 直通、`3/4` AES-CTR 重加密（nonce=段计数器前 8 字节，初始计数器=段偏移 `>>4`）；`0x4000` 保留头原样；重建 NCA 逐条 SHA-256 与文件名前缀 32 hex 校验，不符即失败、不产半成品；64 KiB 分块流式、内存有界；失败删除 `.part`、保留源 NSZ；磁盘水位不足报 `507`。
+3. **下载流水线集成（`app/devices.py`）**：BT 完成后识别源格式；NSZ 走 `converting → done → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过转换；产物写数据卷 `data/convert/<job_id>/`，沿用现有票据签发与 `PUSH` 链路；`GET /api/device-download-jobs` 返回全部转换字段；`POST /api/device-download-jobs/{job_id}/retry` 仅重试 `convert_failed` 任务（清陈旧产物回 `converting/pending`，其他状态 409 `TSB_CONVERT_RETRY_NOT_ALLOWED`）。
+4. **错误码**：`TSB_CONVERT_FORMAT_UNSUPPORTED`(400) / `TSB_CONVERT_NCZ_HASH_MISMATCH`(409) / `TSB_CONVERT_KEY_MISSING`(500，预留) / `TSB_CONVERT_INSUFFICIENT_SPACE`(507) / `TSB_CONVERT_DECOMPRESS_ERROR`(500)。XTS/未识别加密类型、非 PFS0、段表截断均显式拒绝，不静默失败。
+
+**本机真实样本实测**（只读素材，二进制/密钥未入库、未上传平台；对照 nsz 5.0.0 参考解压）：
+
+| 样本（脱敏） | 源 NSZ | 产物 NSP | 耗时 | NCA SHA-256 |
+| --- | --- | --- | --- | --- |
+| Boomerang Fu 补丁 `010081A00EE62800` v1.3.6 | 175.5 MB | 249.2 MB | 0.91 s | `ebb8029c…e2f2b9c5`，与参考解压逐字节一致 |
+| Biped 2 更新 `01004240237F6800` v1.8.6 | 918.2 MB | 1.329 GB | 5.11 s | `deb4c5e9…00e3b3`，与参考解压完整哈希一致 |
+
+**门禁**：`pytest` 275 passed、`ruff check app` 通过；本轮未改前端，未触发 `bun run build` / `e2e:readonly`。新增单测：`tests/test_nsz_convert.py`（格式识别/明文与 CTR 段重建哈希/流式分块/失败清理与源保留/哈希不符/空间不足/非 PFS0/2 MiB 段）、`tests/test_devices.py`（NSZ 转换后派发与票据下载、转换失败 `convert_failed` + 重试复位、XCI/未知格式显式拒绝）。
+
+**边下边转结论**：阶段 B 未实现——本批样本为 solid zstd 流，解压须从帧头顺序读取，BT 分片乱序到达且缺前缀无法解出任意段；增量解压需先开顺序下载再重组字节流，收益相对复杂度不划算。阶段 A 保留「下载完成即自动转换 → 票据 → `PUSH`」最小闭环；口径与遗留见 15 §14.10。
+
+**遗留**：① 候选镜像 r63 构建/生产部署与真机闭环（产物推送 `rc=0`、`APP LIST` 可见）留第 3 步；② `NCZBLOCK` 块表路径已实现但本批样本无块压缩 NCZ，块表正确性待更多样本/真机补测；③ 设备端未改动，阶段 C 流式解压仍为远期 R&D。

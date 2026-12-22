@@ -156,7 +156,7 @@
 
 - 目录中大量本体/补丁以 NSZ（外层 PFS0，内含压缩 NCA 即 NCZ）分发；设备内置安装器 `tseed_install_nsp` 只解析标准 PFS0/NSP，**不感知 NCZ**（无 zstd 解压/段表解析分支）。
 - 第一版闭环：**平台侧预转换保底**——BT 完成后在平台容器内把 NSZ 离线转成标准 NSP 入暂存，再沿用现有设备 `PUSH` 下载 + 内置安装器链路；设备端不做解压。
-- 平台侧转换器首选复用 nsz CLI（PyPI `nsz 5.0.0`，依赖 zstandard/pycryptodome）；解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys；确需密钥时只从环境变量/只读 secret 文件注入，不入库/日志/文档示例。
+- 平台侧转换器为纯 Python 最小实现（`app/nsz_convert.py`，依赖 `zstandard`/`pycryptodome`），口径对照 nsz 参考解压；解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys；确需密钥时只从环境变量/只读 secret 文件注入，不入库/日志/文档示例。**2026-12-22 阶段 A 已落地**：格式识别、NSZ→NSP 转换（整包 zstd + NCZBLOCK、AES-CTR 重加密、NCA SHA-256 校验、分块流式、失败清理/重试）、下载流水线集成；直通 NSP 不变；真机闭环待第 3 步。
 - 路线对比（平台侧流式转换 / 设备端流式解压 / 预转换保底）、状态机与错误码、失败回退见 15 §14.4–§14.6；设备端 sysmodule 自做 zstd+流式安装列为远期 R&D，不进 v1。
 - 信任边界：设备本地 `/switch/prod.keys`、`/switch/title.keys` 不上传平台；平台转换产物须过 NCA SHA-256 校验（`VERIFIED` 口径），失败保留源 NSZ 并置 `convert_failed`，不产生半成品 NSP。
 

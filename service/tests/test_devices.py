@@ -14,6 +14,7 @@ from app.db import connect, write_settings
 from app.engine import FakeTorrentEngine
 from app.main import create_app
 from tests.conftest import sign_headers
+from tests.nsz_fixture import NCA_HEADER_SIZE, write_nsz
 
 
 def _signed(method: str, path: str, **extra: str) -> dict[str, str]:
@@ -613,6 +614,136 @@ def test_magnet_job_downloads_to_switch_and_serves_ticket(client: TestClient, se
     ).json()["items"]
     assert next(item for item in jobs if item["id"] == job_id)["state"] == "done"
     assert task_id > 0
+
+
+def _get_job(client: TestClient, job_id: int) -> dict[str, Any]:
+    jobs = client.get(
+        "/api/device-download-jobs",
+        headers=_signed("GET", "/api/device-download-jobs"),
+    ).json()["items"]
+    return next(job for job in jobs if job["id"] == job_id)
+
+
+def _product_nca_body(data: bytes) -> bytes:
+    import struct
+
+    file_count, strtab_size, _ = struct.unpack_from("<III", data, 4)
+    entry_table_off = 0x10
+    strtab_off = entry_table_off + file_count * 0x18
+    data_off = strtab_off + strtab_size
+    for index in range(file_count):
+        offset, size, name_off = struct.unpack_from("<QQI", data, entry_table_off + index * 0x18)
+        nul = data.index(b"\x00", strtab_off + name_off)
+        name = data[strtab_off + name_off : nul].decode("utf-8")
+        if name.endswith(".nca"):
+            return data[data_off + offset : data_off + offset + size]
+    raise AssertionError("产物 NSP 内没有 .nca 条目")
+
+
+def test_magnet_job_converts_nsz_then_dispatch(client: TestClient, settings: Settings, engine: Any) -> None:
+    reg = _register(client, "switch-nsz")
+    token = reg["token"]
+    btih = "b" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-nsz/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Boomerang Fu", "title_id": "010081a00ee62800"},
+    )
+    assert resp.status_code == 201, resp.text
+    job_id = resp.json()["job"]["id"]
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    plaintext = b"NSZ-PIPELINE-" * 200
+    write_nsz(save_dir / "update.nsz", plaintext)
+    engine.set_snapshot(btih, has_metadata=True, name="Boomerang Fu")
+    engine.complete(btih, files=[])
+
+    client.app.state.devices.sync_download_jobs()
+    job = _get_job(client, job_id)
+    assert job["state"] == "converting"
+    assert job["source_format"] == "nsz"
+    assert job["convert_state"] == "pending"
+
+    client.app.state.devices.sync_download_jobs()
+    job = _get_job(client, job_id)
+    assert job["state"] == "dispatched"
+    assert job["convert_state"] == "done"
+    assert job["converted_format"] == "nsp"
+    assert job["product_sha256"]
+    assert job["file_name"].endswith(".nsp")
+
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    install = next(item for item in pending if item["action"] == "install")
+    ticket = install["nsp_url"].rsplit("/", 1)[-1]
+    full = client.get(f"/api/device-downloads/{ticket}")
+    assert full.status_code == 200
+    nca = _product_nca_body(full.content)
+    assert nca[NCA_HEADER_SIZE:] == plaintext
+
+
+def test_magnet_job_nsz_failure_marks_convert_failed_and_retry(
+    client: TestClient, settings: Settings, engine: Any
+) -> None:
+    _register(client, "switch-nsz-fail")
+    btih = "c" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-nsz-fail/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Bad Pack", "title_id": "010081a00ee62801"},
+    )
+    job_id = resp.json()["job"]["id"]
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    bad_nsz = save_dir / "bad.nsz"
+    write_nsz(bad_nsz, b"X" * 128)
+    raw = bad_nsz.read_bytes()
+    bad_nsz.write_bytes(raw[:-24])  # 截断 zstd 流，制造解压失败
+    engine.set_snapshot(btih, has_metadata=True, name="Bad Pack")
+    engine.complete(btih, files=[])
+
+    client.app.state.devices.sync_download_jobs()
+    client.app.state.devices.sync_download_jobs()
+    job = _get_job(client, job_id)
+    assert job["state"] == "failed"
+    assert job["convert_state"] == "convert_failed"
+    assert job["convert_error"].startswith("TSB_CONVERT_")
+
+    convert_dir = settings.data_root / "data" / "convert"
+    assert not list(convert_dir.rglob("*.nsp")) if convert_dir.exists() else True
+
+    retry = client.post(
+        f"/api/device-download-jobs/{job_id}/retry",
+        headers=_signed("POST", f"/api/device-download-jobs/{job_id}/retry"),
+    )
+    assert retry.status_code == 200, retry.text
+    job = retry.json()["job"]
+    assert job["state"] == "converting"
+    assert job["convert_state"] == "pending"
+    assert job["convert_error"] == ""
+
+
+def test_magnet_job_unsupported_format_rejected(client: TestClient, settings: Settings, engine: Any) -> None:
+    _register(client, "switch-xci")
+    btih = "d" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-xci/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Xci Pack", "title_id": "010081a00ee62802"},
+    )
+    job_id = resp.json()["job"]["id"]
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    (save_dir / "game.xci").write_bytes(b"XCI-CONTAINER" * 16)
+    engine.set_snapshot(btih, has_metadata=True, name="Xci Pack")
+    engine.complete(btih, files=[])
+
+    client.app.state.devices.sync_download_jobs()
+    job = _get_job(client, job_id)
+    assert job["state"] == "failed"
+    assert job["error"] == "暂不支持该容器格式（XCI/XCZ 或未知安装包）"
 
 
 def test_screenshot_failure_report_is_marked_failed(client: TestClient) -> None:

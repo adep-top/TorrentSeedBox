@@ -1349,3 +1349,27 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - Tinfoil NUT 网络安装文档：https://blawar.github.io/tinfoil/network/
 - DBI 格式支持说明（NSP/NSZ/XCI/XCZ）：https://dbiswitch.com/dbi-for-nintendo-switch-guide/
 - Awoo Installer（GBAtemp 发布帖，基于 Tinfoil）：https://gbatemp.net/threads/awoo-installer-a-no-bullshit-nsp-nsz-xci-xcz-installer-based-on-tinfoil.551923/
+
+### 14.10 落地记录（2026-12-22，阶段 A 平台侧预转换；未改设备端）
+
+**已落地**：
+- 转换器 `service/app/nsz_convert.py`：PFS0 解析；NCZ 段表 `NCZSECTN` 与可选块表 `NCZBLOCK` 解析；整包 zstd 流与块表两种读取；段 `cryptoType=1` 明文直通、`3/4` AES-CTR 重加密（nonce=段计数器前 8 字节，初始计数器=段偏移 `>>4`）；`0x4000` 保留头原样；重建后逐条 NCA 计算 SHA-256，与 NCZ 文件名前缀 32 hex 比对，不符即失败且不产出半成品。全程 64 KiB 分块流式、内存有界，不整包读入。
+- 迁移 `020_device_nsz_convert.sql`：`device_download_jobs` 新增 `source_format/converted_format/convert_state/convert_error/source_sha256/product_sha256/product_path`；状态机新增 `converting`；历史行按 `unknown/none` 回填。
+- 下载流水线集成（`app/devices.py`）：BT 完成后识别源格式；NSZ 进入 `converting → done → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过转换，行为不变；产物 NSP 写入数据卷 `data/convert/<job_id>/`，沿用现有票据签发与 `PUSH` 安装链路；`GET /api/device-download-jobs` 返回全部转换字段。
+- 失败回退与重试：转换失败置 `failed/convert_failed`，错误码+脱敏摘要入库，保留源 NSZ；`POST /api/device-download-jobs/{job_id}/retry` 仅允许 `convert_failed` 任务重试，清陈旧产物后回到 `converting/pending`。
+- 依赖：`requirements.txt` 新增 `zstandard==0.26.0`、`pycryptodome==4.8.0`，Dockerfile 沿用 `pip install -r requirements.txt`；转换器默认路径不依赖平台持有 prod.keys。
+
+**本机真实样本实测**（样本为只读本地素材，二进制/密钥未入库、未上传平台；哈希口径对照 nsz 5.0.0 参考解压结果）：
+
+| 样本（脱敏） | 源 NSZ 体积 | 产物 NSP 体积 | 耗时 | NCA SHA-256 校验 |
+| --- | --- | --- | --- | --- |
+| Boomerang Fu 补丁 `010081A00EE62800` v1.3.6 | 175.5 MB | 249.2 MB | 0.91 s | 单条 NCA `ebb8029c…e2f2b9c5`，与参考解压逐字节一致 |
+| Biped 2 更新 `01004240237F6800` v1.8.6 | 918.2 MB | 1.329 GB | 5.11 s | 单条 NCA `deb4c5e9…00e3b3`，与参考解压完整哈希一致 |
+
+**「边下边转」结论（阶段 B 未实现，如实记录）**：本批 75 个样本全为整包 solid zstd 流——解压必须从 zstd 帧头顺序读到段尾，BT 分片按热度/peer 乱序到达，且 solid 流无法在缺前缀的情况下解出任意段内容；在下载完成前做增量解压需要先开启顺序下载（`sequential_download`）、再按已落盘字节流重组并增量喂给 zstd 解码器，收益（省一次落盘/双占）相对实现复杂度与乱序风险不划算。阶段 A 保留「下载完成即自动转换 → 票据 → `PUSH`」最小闭环；阶段 B 若重启，前置 R&D：顺序下载开关实测、solid zstd 增量读、断点/损坏回退口径，且不得在未验证时声称边下边转。
+
+**未覆盖变体（显式拒绝，不报静默失败）**：段加密类型 `2`（XTS）与未识别 cryptoType、非 PFS0 容器、段表/块表截断，均报 `TSB_CONVERT_FORMAT_UNSUPPORTED` / `TSB_CONVERT_DECOMPRESS_ERROR`；`NCZBLOCK` 块表路径已实现，但本批样本无块压缩 NCZ，块表正确性待更多样本或真机闭环补测。
+
+**遗留与下一步**：
+1. 第 3 步真机闭环：候选镜像部署后，对在线设备（示例 `10.0.99.229:8099`）走「磁力下载 → 自动转换 → 票据推送 → 内置安装器 `rc=0` → `APP LIST` 可见」，观测大体积 NSP 搬运时长与 `timeout_cleanup_sec=1800` 是否充足。
+2. 阶段 C（设备端流式解压）仍为远期 R&D，本轮未改设备端；设备端任何改动按 §15 规则须容器构建 + 真机验证后才能提交。

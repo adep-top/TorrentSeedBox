@@ -11,6 +11,8 @@ dependencies = [
   "libtorrent==2.1.3",
   "websockets==17.4",
   "pillow==11.3.0",
+  "zstandard==0.26.0",
+  "pycryptodome==4.8.0",
 ]
 
 [project.optional-dependencies]
