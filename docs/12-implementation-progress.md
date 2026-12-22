@@ -887,3 +887,44 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **边下边转结论**：阶段 B 未实现——本批样本为 solid zstd 流，解压须从帧头顺序读取，BT 分片乱序到达且缺前缀无法解出任意段；增量解压需先开顺序下载再重组字节流，收益相对复杂度不划算。阶段 A 保留「下载完成即自动转换 → 票据 → `PUSH`」最小闭环；口径与遗留见 15 §14.10。
 
 **遗留**：① 候选镜像 r63 构建/生产部署与真机闭环（产物推送 `rc=0`、`APP LIST` 可见）留第 3 步；② `NCZBLOCK` 块表路径已实现但本批样本无块压缩 NCZ，块表正确性待更多样本/真机补测；③ 设备端未改动，阶段 C 流式解压仍为远期 R&D。
+
+### r63 第 3 步真机窗口（2026-12-22；转换→票据→PUSH 部分闭环，主包安装未达成）
+
+> 本节为本轮真机实测记录；未拿到 `rc=0` / `APP LIST` 命中 / 落盘证据的项一律不标 done，阻塞与复现命令见 `docs/13` D26–D29 与 `docs/17` B5/B6/B7。
+
+**环境与基线核对**
+- 起始生产 `https://box.adep.top` 为 r62（commit `0935747`，Release rev 140）；设备 `sw-qodznsrvkt`（示例内网 `10.0.99.229:8099`）在线：`PONG v40 sd=1 sdfree≈35.65 GiB sdtotal≈996.5 GiB wok=1 tls=on`；`GET /api/devices` 返回 `firmware=v40`、`sd_mounted=1`、充电中。
+- 设置核对：`on_install_done_action=none`、`retry_failed=false`、`max_retries=1`（本轮未下发任何关机/重启）。`automation.timeout_cleanup_sec` 由 `1800` 调整为 `3600`：427.7 MB NSP 在家宽上行 0.25–0.5 MB/s 量级，1800 s 余量不足；该值为运行时设置，**未改代码默认值**（代码默认仍为 1800，见 `settings.py`/`db.py`/`notifications.py`）。节点恢复后需 `GET /api/settings` 复核读回值。
+
+**r63 构建与部署**
+- 首版 r63（`BUILD_COMMIT=eea94be`）Hub 构建 `c77dfffb-e39e-4439-aef7-31b89739c9a9` 成功，imageId `sha256:2deea5ee492d8b2346b820834d06844c9b14f89adf615ca768fc67d0d58ba819`；`adep services deploy` 为 Release **rev 142**，`/healthz` 返回 `ref=r63 commit=eea94be`，commit MATCH。
+- 代码提交 `af76c22`（选片 `selected_file` 支持 PATCH 复位 + 瞬时传输失败纳入可重试）后重打包 `/tmp/tsb-r63.tar` 触发两次构建：`95ab6a8c-6193-46af-8c88-4d5b953888a1` **failed**（构建流 `connection_closed`，103 s）；`adb1d699-c413-48a1-8416-d31b992fb67a` **queued**，等待离线构建节点（fevm1 `100.64.0.2` Tailscale offline、rx 0）。截至本节记录时该镜像未构建成功、未部署；**生产当前运行镜像仍为 eea94be r63 rev 142，不含 af76c22 的分类器/选片改动**。
+
+**真机链路 job #6（Boomerang Fu 主包 `010081a00ee62000`）**
+- 种子任务 #38，btih `1DD5FBB4F2F03D6A92EDF1AA4E8243A0609EF3D5`（292.2 MB 合集，seeding）。为锁定主包 NSZ，给任务 #38 写入 `selected_file = "Boomerang Fu [NSZ]/Boomerang Fu [010081A00EE62000][v0] (0.41 GB).nsz"`（受控夹具，容器内 sqlite 直写，`selection_applied=0`；代码侧补 `update_task` 支持 PATCH `selected_file`）。
+- 容器内预转换主包 NSZ 成功：源 `93,550,455 B` → 产物 `427,721,476 B`，耗时 `1.881 s`；`source_sha256=645dbe250831c4317ea0679ba6d910e6a39447fe6c75de352b0ac27e6f85ecd4`；`product_sha256=a703104f84f32fde68fd2db9e16be9a3f92e4a72f6fdf37715727de6d25f76f2`；产物 7 条目（cert/tik/cnmt.nca/cnmt.xml/main NCA 426,754,048/logo NCA 176,128/nacp NCA 783,360），1 条 NCZ NCA 哈希前缀 `55fd023a…` 匹配。
+- 正式 job #6（`POST /api/devices/sw-qodznsrvkt/magnet`，`title_id=010081a00ee62000`）状态机 `downloading→converting→dispatched`；`source_format=nsz`、`converted_format=nsp`、`convert_state=done`；`device_task_id=39`；产物文件名 `Boomerang Fu [010081A00EE62000][v0] (0.41 GB).nsp`；创建 `1797926890`、派发 `1797926902`。
+- PUSH 传输：票据 URL 形如 `https://box.adep.top/api/device-downloads/<opaque>`（终态已撤销脱敏）。设备 `dl=` 从 5.4 MB 爬到 `154,613,840/427,721,476`（约 36%），速率 67→262→477→522 KB/s 爬坡；容器本机拉票据约 654 MiB/s（后端不慢，瓶颈在家宽上行/设备链路）。约 9.1 min 后平台记 `device_offline`（event #62，`machine_state=installing`），任务 #39 报失败 `ERR no response`（`result_code=1`，event #63）。
+- 设备侧断点：`/switch/agent/push.nsp` `154,613,840 B` 保留；`PUSH` 命令自动按现有文件大小发起 Range 续传，服务器 206 支持。本轮未完成续传安装闭环。
+
+**失败恢复 / 清理核查**
+- job #6：`state=failed`、`convert_state=done`；产物保留在 `data/convert/0000000006/…nsp`；**无 `.part` 残留**；源 NSZ 保留；DB `product_path` 已落库。
+- job #9 `convert_failed` 夹具：卷内 `data/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/broken.nsz`（20,480 B 随机字节）。受控夹具直写 DB 置 `converting/pending`；sync 循环转换后 `state=failed`、`convert_state=convert_failed`；`convert_error=TSB_CONVERT_FORMAT_UNSUPPORTED: 源文件不是标准 PFS0 容器（NSP/NSZ）`；夹具源文件保留 20,480 B，convert 目录无 `.part`。`POST /api/device-download-jobs/9/retry` 返回 200：复位 `state=converting`、`convert_state=pending`，`convert_error/error` 清空，`source_format=nsz` 保留（重试后再次转换仍会因夹具损坏失败，属预期）。
+- 清理口径：转换失败保留源 NSZ、不产半成品；安装失败产物暂存保留到超时清理。本轮受控夹具（`data/aaaaaaaa…/`、任务 #41、job #9）待真机闭环后清理；旧 FEVM1 产物备份在 `data/_backup/1dd5…/Boomerang Fu [NSP]/`（未删除）。
+
+**超时阈值观察（已知限制）**
+- 平台任务行 `updated_at` 不因传输进度刷新（设备只回终态），超时清理只看 `updated_at`；长传输在阈值内未回终态会被清理。传输进度纳入存活判定属后续项（见 13 D27）。
+
+**代码改动与门禁（commit `af76c22`）**
+- `service/app/tasks.py`：`update_task` 接受 `selected_file`（走 `_validate_selected_file`，空值清空；变更时 `selection_applied=0` 让巡检重挂文件优先级）。
+- `service/app/retry_policy.py`：白名单补 `no response`、`short \d`（瞬时通道中断/截断传输，重试可从 Range 续传）；确定性黑名单不变，fail-closed 口径保留。
+- 配套单测：`test_task_patch_selected_file_validates_and_persists`（合法持久化 + 绝对路径/`..`/反斜杠 400 + 空白清空）；`test_retry_policy` 补 `"ERR no response"`、`"short 154613840/427721476"` 两例。
+- 门禁：`pytest` **278 passed**（改动前 275，+3 新例）；`ruff check app` 全过；未改前端，未触发 `bun run build` / `e2e:readonly`。
+
+**未闭环项（不标 done）**
+1. 主包安装 `rc=0`、`APP LIST` 命中 `010081a00ee62000`、落盘证据：未达成；`af76c22` 镜像构建/部署被离线节点阻塞；新镜像部署后重试任务 #39 可从 154.6 MB 断点续传。
+2. `ERR no response` 根因未在设备端定位：sysmodule `taskThread` 经 loopback 8099 命令通道执行 `PUSH`，`main.c` recv 得 0 字节即 `ERR no response`；设备日志心跳/任务轮询 `rc=28`（curl 超时），早前 `BOX_GATEWAY_NO_NODE 503`；平台侧日志不足以区分 sysmodule/bridge 阻塞还是网络断连；设备端日志未读回。
+3. `NCZBLOCK` 块表路径无样本验证；阶段 B 边下边转未实现（solid zstd 受 BT 分片乱序约束，当前实际为「下载完成→自动转换→票据→`PUSH`」，不得写成边下边装）；设备端流式解压阶段 C 未立项；大文件带宽/通道稳定性待解。
+
+**复现 / 取数指针**
+- 容器内脚本经 `ssh wyq@100.64.0.2 "docker exec adep-torrentseedbox python3 /var/lib/torrentseedbox/config/tsb_admin.py GET <path>"` 调 admin API（响应可经 `TSB_OUT` 落盘再 scp 回 Mac 解析）；DB 直连容器内 `sqlite3 /var/lib/torrentseedbox/config/app.db`；设备直连 `tools/switch_ctl.py`（`ping`/`raw`/`ls`/`get`）。

@@ -1371,5 +1371,22 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **未覆盖变体（显式拒绝，不报静默失败）**：段加密类型 `2`（XTS）与未识别 cryptoType、非 PFS0 容器、段表/块表截断，均报 `TSB_CONVERT_FORMAT_UNSUPPORTED` / `TSB_CONVERT_DECOMPRESS_ERROR`；`NCZBLOCK` 块表路径已实现，但本批样本无块压缩 NCZ，块表正确性待更多样本或真机闭环补测。
 
 **遗留与下一步**：
-1. 第 3 步真机闭环：候选镜像部署后，对在线设备（示例 `10.0.99.229:8099`）走「磁力下载 → 自动转换 → 票据推送 → 内置安装器 `rc=0` → `APP LIST` 可见」，观测大体积 NSP 搬运时长与 `timeout_cleanup_sec=1800` 是否充足。
+1. 第 3 步真机闭环：候选镜像部署后，对在线设备（示例 `10.0.99.229:8099`）走「磁力下载 → 自动转换 → 票据推送 → 内置安装器 `rc=0` → `APP LIST` 可见」，观测大体积 NSP 搬运时长与 `timeout_cleanup_sec` 是否充足。
 2. 阶段 C（设备端流式解压）仍为远期 R&D，本轮未改设备端；设备端任何改动按 §15 规则须容器构建 + 真机验证后才能提交。
+
+#### 14.10.1 第 3 步真机窗口记录（2026-12-22，r63；主包安装未闭环）
+
+> 口径：本轮实际链路是「**BT 下载完成 → 平台自动转换 → 票据 → `PUSH` → 内置安装器**」；阶段 B 边下边转未实现（见上节），任何文档/界面不得表述为边下边装或边下边转。
+
+**已真机验证（生产 r63 eea94be / Release rev 142，设备 `sw-qodznsrvkt` v40）**：
+- 格式识别与转换闭环：job #6（Boomerang Fu 主包 `010081a00ee62000`，合集 btih `1DD5FBB4…`）`source_format=nsz` → `converted_format=nsp`、`convert_state=done`；源 `93,550,455 B` → 产物 `427,721,476 B`，`1.881 s`；`source_sha256=645dbe25…85ecd4`、`product_sha256=a703104f…d25f76f2` 落库；产物 7 条目，main NCA 426,754,048 B / logo NCA 176,128 B / nacp NCA 783,360 B。
+- 票据 → `PUSH` 下发：job 状态机 `downloading→converting→dispatched`，`device_task_id=39`；设备凭票据 URL 拉取产物，断点 `154,613,840/427,721,476`（约 36%），速率 67→522 KB/s 爬坡；容器本机拉票据约 654 MiB/s（后端非瓶颈，瓶颈在家宽上行/设备链路）。
+- 失败回退与夹具：job #9 损坏 NSZ 夹具（20,480 B 随机字节）转换后 `state=failed`、`convert_state=convert_failed`，`convert_error=TSB_CONVERT_FORMAT_UNSUPPORTED: 源文件不是标准 PFS0 容器（NSP/NSZ）`；源夹具保留、无 `.part` 半成品；`POST /api/device-download-jobs/9/retry` 200 复位 `converting/pending`，错误清空、`source_format=nsz` 保留。
+- 超时阈值：生产 `automation.timeout_cleanup_sec` 由 `1800` 调到 `3600`（运行时设置；代码默认值未改）。观察到口径缺口：任务行 `updated_at` 不随传输进度刷新，超时清理只看 `updated_at`，长传输未回终态会被清理（见 13 D27）。
+
+**未闭环 / 未验证（不标 done）**：
+1. 主包安装 `rc=0`、`APP LIST/APP NAME` 命中 `010081a00ee62000`、落盘与存储变化证据：未达成；产物 NSP 尚未被内置安装器真机接受验证。`af76c22`（选片 PATCH + 瞬时失败可重试）镜像构建等待离线节点，生产当前仍跑 eea94be 镜像。
+2. `ERR no response` 根因未定位：sysmodule 经 loopback 8099 跑 `PUSH`，recv 0 字节即报错；设备日志心跳/任务轮询 `rc=28`（curl 超时），早前 `BOX_GATEWAY_NO_NODE 503`；平台日志不足以区分 sysmodule/bridge 阻塞还是网络断连，设备端日志未读回。
+3. `NCZBLOCK` 块表路径无样本验证；阶段 B 边下边转未实现；阶段 C 设备端流式解压未立项；大文件带宽与通道稳定性待解。
+
+**受控夹具与数据来源说明**：job #9 / 任务 #41 / 卷内 `data/aaaaaaaa…/broken.nsz` 为本轮受控测试夹具（DB 直写置 `converting/pending`，非自然 BT 任务），真机闭环后清理；合集样本为本地只读素材，二进制/密钥未入库、未上传平台；旧 FEVM1 解压产物备份在卷内 `data/_backup/1dd5…/`，未删除。
