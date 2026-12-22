@@ -1190,12 +1190,17 @@ class TaskService:
             updates["title"] = payload["title"].strip()[:_TITLE_MAX]
         if "priority" in payload and payload["priority"] is not None:
             updates["priority"] = parse_priority(payload["priority"])
+        if "selected_file" in payload:
+            updates["selected_file"] = _validate_selected_file(payload["selected_file"])
         if not updates:
             raise ApiError(400, "TSB_INVALID_REQUEST", "没有可更新的字段")
         conn = self._connect()
         try:
             self._find(conn, task_id)
             updates["updated_at"] = _now()
+            if "selected_file" in updates:
+                # 重选文件后让巡检重新把文件优先级应用到引擎。
+                updates["selection_applied"] = 0
             columns = ", ".join(f"{name} = ?" for name in updates)
             conn.execute(f"UPDATE tasks SET {columns} WHERE id = ?", [*updates.values(), task_id])
             fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()

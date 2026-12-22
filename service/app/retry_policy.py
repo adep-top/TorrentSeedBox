@@ -69,7 +69,7 @@ _NON_RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
-# 可重试失败报文特征（瞬时 / 环境类：网络、超时、离线）。
+# 可重试失败报文特征（瞬时 / 环境类：网络、超时、离线、通道中断、截断传输）。
 _RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
@@ -85,6 +85,9 @@ _RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"reset",
         r"econnreset",
         r"断连",
+        # 设备侧本地命令通道未回包 / 下载流截断（瞬时传输故障，重试可从 Range 续传）。
+        r"no response",
+        r"short \d",
     )
 )
 

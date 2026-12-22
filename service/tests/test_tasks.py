@@ -225,6 +225,37 @@ def test_task_pause_resume_recheck_patch_and_errors(
     assert missing.json()["error"]["code"] == "TSB_TASK_NOT_FOUND"
 
 
+def test_task_patch_selected_file_validates_and_persists(client: TestClient) -> None:
+    task = _create_task(client)
+    task_id = task["id"]
+    patch_path = f"/api/tasks/{task_id}"
+
+    ok = client.patch(
+        patch_path,
+        json={"selected_file": "sub/pkg.nsp"},
+        headers=_signed("PATCH", patch_path),
+    )
+    assert ok.status_code == 200
+    assert ok.json()["task"]["selected_file"] == "sub/pkg.nsp"
+
+    for bad in (
+        {"selected_file": "/abs/pkg.nsp"},
+        {"selected_file": "a/../b.nsp"},
+        {"selected_file": "a\\b.nsp"},
+    ):
+        resp = client.patch(patch_path, json=bad, headers=_signed("PATCH", patch_path))
+        assert resp.status_code == 400, bad
+        assert resp.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+    clear = client.patch(
+        patch_path,
+        json={"selected_file": "   "},
+        headers=_signed("PATCH", patch_path),
+    )
+    assert clear.status_code == 200
+    assert clear.json()["task"]["selected_file"] is None
+
+
 def test_task_delete_keeps_or_removes_data(
     client: TestClient, settings: Settings, engine: FakeTorrentEngine
 ) -> None:

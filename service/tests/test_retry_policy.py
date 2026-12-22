@@ -26,6 +26,8 @@ from app.retry_policy import (
         "network unreachable",
         "connection reset by peer",
         "ECONNRESET",
+        "ERR no response",
+        "short 154613840/427721476",
     ],
 )
 def test_retryable_transient_failures(msg: str) -> None:
