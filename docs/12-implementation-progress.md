@@ -739,7 +739,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁与审计**：`PUT /api/settings` 顶层 `confirmed`；retry_failed false→true、开启期间调范围键、`on_install_done_action`→shutdown 均为危险操作，未确认 400 `TSB_CONFIRM_REQUIRED`。审计 `settings.retry_failed_enabled`（带范围摘要）/`settings.retry_failed_disabled`/`settings.auto_shutdown_enabled`/`device.task_retry`。新增单任务手动重试 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（须 `confirmed=true`，拒绝确定性失败与次数上限，不强制动作白名单）。
 - **前端**：自动化面板风险提示（仅限定范围瞬时错误、不回放历史、并发/次数上限、危险动作与确定性失败不自动重派）+ 并发/时间窗/动作/设备范围控件 + 保存前二次确认弹窗（开启重试、开启关机、调整范围三类情形）。
 - **本地门禁**：`cd service && .venv/bin/python -m pytest` → 253 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 成功；`bun run e2e:readonly` 全过。
-- **生产验证**：生产保持 `retry_failed=false`，本轮未触发任何真实任务重派；`/healthz` 与镜像信息回填于本条目下方（见 06 §r60 记录）。
+- **生产验证**：生产保持 `retry_failed=false`，本轮未触发任何真实任务重派。Hub 构建 `adep/torrentseedbox:r60`（build `51388be5-17e2-440a-92e0-aaf50ef46602`，imageId `sha256:73d2f1c8024bc0ccc4f910659a2d81e146a903ba431024e209887f54f0b449a3`，源码归档 2,488,320 B / 76 文件）→ `adep services deploy` 声明 Release **rev 136** 并部署 `running`；`/healthz` 返回 `ref=r60`、`commit=21c0675`，commit MATCH；前端 bundle `index-fE5qIXrK.js` / `index-2k4b_PGi.css` 含重试风险文案。管理员会话 `GET /api/settings` 复核：`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`、`on_install_done_action=none`，范围键安全默认；历史 install nomem 失败任务 #7/#8/#9/#11 与 screenshot #27 仍 `failed`、retries 未变（详见 06 §r60 记录）。
 
 
 ### v0.2.1 发布（2026-12-22，SD 卡一键安装包「解压即拖」+ 平台部署包改为卡上最终目录结构）
