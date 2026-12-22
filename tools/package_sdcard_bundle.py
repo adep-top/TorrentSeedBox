@@ -8,7 +8,7 @@
 
 包内结构（与 device-agent/GUIDE.md §1 的部署路径一一对应）：
 
-    tseed-sdcard-v41/
+    tseed-sdcard-v43/
     ├── 安装说明.txt                                  ← 三步安装说明（给小白看的）
     ├── atmosphere/
     │   └── contents/010000000000bda2/
@@ -24,7 +24,7 @@
 用法：
     python3 tools/package_sdcard_bundle.py                     # 默认读 device-agent/dist/
     python3 tools/package_sdcard_bundle.py --source /tmp/dist --out /tmp
-    python3 tools/package_sdcard_bundle.py --sys-version v41 --no-awake
+    python3 tools/package_sdcard_bundle.py --sys-version v43 --no-awake
 
 输出：`<out>/tseed-sdcard-<sys版本>.zip`，并打印包内条目清单与大小。
 """
@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         help="产物来源目录（默认 device-agent/dist）",
     )
     parser.add_argument("--out", default="", help="zip 输出目录（默认与 --source 相同）")
-    parser.add_argument("--sys-version", default="v41", help="sysmodule 版本号，用于包名与说明（默认 v41）")
+    parser.add_argument("--sys-version", default="v43", help="sysmodule 版本号，用于包名与说明（默认 v43）")
     parser.add_argument("--bridge-version", default="v2", help="bridge 版本号（默认 v2）")
     parser.add_argument("--root-name", default="", help="包根目录名（默认 tseed-sdcard-<sys版本>）")
     parser.add_argument("--no-awake", action="store_true", help="不写 awake.flag（不开启保活）")
