@@ -728,7 +728,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **r58 生产发布**：提交 `c86f4f9`；Hub 构建 `adep/torrentseedbox:r58`（build `3eb93f8b-af32-4127-b072-532d487c93fc`，imageId `sha256:b5dcd45c…`），`adep services deploy --image adep/torrentseedbox:r58 --wait` → Release rev 132 / running；`/healthz` 返回 `ref=r58`、`commit=c86f4f9`；镜像内 device-assets 为 v40（527,680 B / `3bc0eba4…`）。
 - **真机闭环（2026-12-22）**：`deploy` v40 后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912`；100 MiB `bigdown.bin` 拉回 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` 与 staged 一致；64 KiB 小文件 PUT/GET/DEL 回归 MATCH；5/5 `LS` 无 `0xd401`。D23 标 done，证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。
 
-### r59 发布（2026-12-22，D3 前端方案 C 收口；D2/D3/D4 真机复核保持 in_progress）
+### r59 发布（2026-12-22，D3 前端方案 C 收口；以下 D2/D3/D4 状态为第四轮窗口当时记录，已被后续窗口取代：D2 闭环见 §13.18、D3 方案 C 固化见 §13.19、D4 闭环见 §13.26）
 
 - **提交**：`c7ae431`（feat(devices): D3 收口前端必失败截屏入口为方案 C 引导，回填 D2/D3/D4 第四轮窗口状态）。源码 tar `python3 tools/package_service_tar.py -o /tmp/tsb-r59.tar` 1,955,840 B（75 个服务文件 + 5 个 `device-assets`）；本轮未改 sysmodule/bridge/设备资产，镜像内资产沿用 v40。
 - **构建与部署**：Hub 构建 `adep/torrentseedbox:r59`（build `8fd71100-ac4d-4516-b035-1df9a754530f`，`BUILD_REF=r59`、`BUILD_COMMIT=c7ae431`、`BUILD_TIME=2026-12-22T10:54:42+0800`）成功；声明 Release **rev 134**，`adep services deploy` 后 Service `running`（desiredRev 135），未回滚。
@@ -811,16 +811,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - `device_download_tickets` 表结构仅 `ticket_hash` 列（无明文票据列）；终态后表内 **0 行**（done/failed 全终态撤销删除）。
   - job #4 `state=done`、`ticket_hash` 清空；任务 #36 `nsp_url`/`command` 均已脱敏为 `<redacted>`。
   - 终态后重放旧安装票据 URL → `404 TSB_DOWNLOAD_TICKET_NOT_FOUND`（票据行已删，不可复用）；伪造票据同样 404。过期 `410`、跨设备/跨任务 `403` 分支由单测覆盖（`test_download_ticket_expired_and_maintenance_sweep_redacts`、`test_download_ticket_binding_rejects_cross_device_task`、`test_download_ticket_revoked_on_timeout_cleanup`）。
-  - 历史遗留：r61 之前终态的 install 任务 #7–#12 未回刷脱敏，DB 内仍存明文 `nsp_url`/`command`；不属本轮新链路，未做迁移回刷，记入残余观察（见 13 D24 备注）。
+  - 历史遗留（**r62 已收口**）：r61 之前终态的 install 任务 #7–#12 当时未回刷脱敏；r62 迁移 019 + 启动幂等回刷已将明文 `nsp_url`/`command` 一次性脱敏为 `<redacted>`（见 12 r62 发布）。
 - **统计 API 前后对比**（`GET /api/devices/stats`）：
   - 前：done=5 / 395,079,266 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=8 / 395,083,866 B，avg 307.2s。
   - 后（#9 done）：done=6 / 399,273,570 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=9 / 399,278,170 B，avg 283.8s；字节增量 +4,194,304 与传输 #9 一致。
 - **TTL 真机未等待 1 h**：下载票据 1 h / 传输票据 2 h 的过期判定与巡检惰性清理由单测 `test_ticket_ttl_constants_are_short`、`test_download_ticket_expired_and_maintenance_sweep_redacts` 覆盖。
 - 配置复核：`retry_failed=false`、`on_install_done_action=none`；本轮未开启自动关机、未下发任何关机/重启指令。
 
-**3. 观察 / 待补**
-- 下载传输记录终态后 `sha256` 列为空（设备上报 download 链路未回填已校验摘要；staged 摘要与设备文件已由独立 GET 对账一致），属记录展示小缺口，非链路缺陷。
-- 历史 #7–#12 旧 install 任务明文敏感列未回刷；如需可补一次性迁移脱敏，不阻塞 D24 结论。
+**3. 观察 / 待补**（两项均已于 r62 收口，见 12 r62 发布）
+- 下载传输记录终态后 `sha256` 列为空（设备上报 download 链路未回填已校验摘要；staged 摘要与设备文件已由独立 GET 对账一致），属记录展示小缺口，非链路缺陷。r62 起设备未上报摘要时平台保留暂存摘要/重算。
+- 历史 #7–#12 旧 install 任务明文敏感列未回刷；r62 已补一次性迁移 019 脱敏，不阻塞 D24 结论。
 - 审计：#68 `device.transfer.create`（传输 #9）、#69/#70 `api.write`（传输 #9 分片暂存/完成；job #4 → 任务 #36 install 派发），均 `result=ok`；#65/#66/#67 `device.dispatch` 对应任务 #33/#34/#35 `album_list`（非本链路，前轮/窗口内其它操作）。
 
 ### 2026-12-22 第七轮窗口：D4 安装完成自动关机真机触发闭环（设备已关机，需手动开机）
@@ -865,4 +865,4 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **门禁**：`pytest` 262 passed、`ruff check app` 通过；本轮未改前端，未触发 `bun run build` / `e2e:readonly`。新增单测：`test_legacy_terminal_tasks_redacted_once`（终态脱敏/在途保留/非 HTTP 命令保留/幂等）、`test_download_transfer_keeps_staged_sha_when_device_omits`（设备缺摘要时保留暂存摘要）、`test_auto_shutdown_disabled_audit_recorded`（关闭审计事件落库）。
 
-**生产部署与线上验证**：见本节末尾「r62 生产部署记录」与 `docs/06-deployment.md` §r62。
+**生产部署与线上验证**：r62 镜像 `adep/torrentseedbox:r62`（build `2502a77c-e8d8-4377-9a6d-a75b6cd0337d`，imageId `sha256:9b4d89f4…fc80a`），Release rev 140 running；`/healthz` `ref=r62`、`commit=0935747` MATCH；管理员会话只读冒烟 `GET /api/devices` / `/api/devices/stats` 200（传输 done=6/399,273,570 B、failed=1/4,600 B、canceled=2/0 B、total=9/399,278,170 B、avg 283.8s）；历史 install #7–#12 `nsp_url`/`command` 复核均 `<redacted>`，非安装命令未误伤；迁移 019 随启动应用，日志无异常。详见 `docs/06-deployment.md` §r62。

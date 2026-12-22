@@ -987,17 +987,17 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 小文件回归：随机 64 KiB `v40_reg.bin` → `PUT OK rc=0x0` → `GET 65536 B`，sha256 `bcd7d52aece4b724421ca77e649c2f51b772ffab525eaceba7280966f8e936a6` MATCH → `DEL rc=0x0` 清理。
 - 稳定性：5/5 次 `LS /switch/agent` 成功，无 `0xd401`；日志末段 v40 启动后 PUT/GET/DEL/LS 任务均落 `job:` 记录，无新 FS 错误；历史 `0xd401` 仅见于 v30 任务 #3 与 v39 泄漏窗口。
 
-### 13.20 第四轮窗口：D2/D3/D4 复核与截图触发入口收口（2026-12-22，v40 间歇在线；D2/D3/D4 保持 in_progress）
+### 13.20 第四轮窗口：D2/D3/D4 复核与截图触发入口收口（2026-12-22，v40 间歇在线；以下为当时阻塞记录，状态已被后续窗口取代：D2 闭环见 §13.18、D3 方案 C 固化见 §13.19/§13.23、D4 闭环见 §13.26）
 
 **窗口背景**：设备 `sw-qodznsrvkt`（10.0.99.229:8099）v40 间歇在线，`PONG v40 sd=1 sdfree≈35.8 GiB sdtotal≈996.5 GiB wok=1 tls=on`，`fg=0000000000000000`；连接抖动，PING 间隙 `ENETUNREACH`/`TimeoutError`。本轮未改 sysmodule/bridge/设备资产，仅平台前端与文档收口。
 
-**D2 应用管理（复核，in_progress）**
+**D2 应用管理（第四轮窗口复核状态：in_progress；现已闭环，见 §13.18）**
 - 桌面态复核：raw `APP EXIT` 回传 `APP EXIT status=no_foreground rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000000 pgl_term=0x0000f601` / `APP EXIT psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601` / `APP EXIT END`，与生产任务 #25 一致。
 - 权限墙复核：无合法远程拉起前台应用路径——`pmshellLaunchProgram` 18 组服务全拒；bridge 是 LibraryApplet nro，须 hbmenu 手动驻留前台后才消费启动队列。当前桌面态无法远程构造前台游戏。
 - 三态语义（sysmodule `APP EXIT` 分支，源码在 `device-agent/sysmodule/source/main.c`）：`no_foreground`（双路径 pid=0，未终止）/ `exited`（任一路径 terminate 返回 0）/ `failed`（取到 pid 但 terminate 均非 0，`rc=` 优先 pgl 错误码）。`exited` 在 v28 原始探针层已有证据（D17：PICO PARK 前台 `pgl_pid=0x86 pgl_term=0x0`，探针后 `fg=0`）；平台 `app_exit` 任务级前台 `exited` 复核与 `failed` 真机分支仍待真机前台游戏时补测。
 - **人工步骤（解锁后）**：用户在主机启动任意已装游戏进入画面 → 平台下发 `app_exit` → 观察 `status=exited` 与「软件已关闭」弹窗，按 OK 回桌面。`failed` 为异常分支，实操难以自然构造，按代码/单测语义记录。
 
-**D3 截图与录屏（探针阻塞；前端触发入口收口，in_progress）**
+**D3 截图与录屏（第四轮窗口：探针阻塞；前端触发入口收口。现已 blocked-with-evidence + 方案 C 固化，见 §13.19/§13.23）**
 - 探针复核：`GET /switch/agent/shot_probe.txt` → `ERR open 0x00000202`（文件不存在，探针未运行）；`/switch/sshots.nro` 在位 155,648 B（sha256 `f50d6b19e0561edde6ce9f4836d6b9d0422cf3fae0b6867e14793cdd7ebe161d`）。五条 rc（`perm`/`applet_save`/`capssu_init`/`capssu_save`/`capsu_init`）仍待 hbmenu 手动运行回填。
 - **前端收口（本轮落地）**：设备工作台「系统控制」弹窗移除「截屏到相册 / 立即截屏」卡片与 `runScreenshot` 下发路径，替换为方案 C 引导卡——程序主动截屏在当前架构不可达（sysmodule 上下文无 applet 会话，既有探针 `applet_rc=0x1159`、`capssu_init=0x66cce`），素材由手柄截图/录制键落盘 emuMMC 相册，再经「相册管理」浏览、下载与批量搬运；相册浏览/下载/删除入口保留。
 - **回归锁定**：`service/web/e2e/readonly-audit.mjs` 新增构建产物静态断言——bundle 不含「立即截屏」、不匹配 `runTask('screenshot'` 调用、包含方案 C 引导文案；后端 `screenshot` 动作白名单与失败语义回归用例 `test_screenshot_failure_report_is_marked_failed` 保留（失败仍落 `failed`，无假成功）。
