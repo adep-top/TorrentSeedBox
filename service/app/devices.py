@@ -65,6 +65,20 @@ _TERMINAL_STATES = ("done", "failed")
 _MACHINE_STATES = ("idle", "in_game", "installing", "sleeping", "unknown")
 _MAX_TEXT = 256
 _SHOT_RC_PATTERN = re.compile(r"(?:applet_rc|capssu_rc)=0x([0-9a-fA-F]+)")
+# D30：每次安装使用独立的设备侧临时路径，避免固定 /switch/agent/push.nsp 的跨产物前缀污染；
+# 任务完成后平台自动下发 fs_delete 清理（仅清理由平台生成的 tsb_push_* 路径）。
+_PUSH_PATH_PREFIX = "/switch/agent/tsb_push_"
+_PUSH_PATH_PATTERN = re.compile(r"^/switch/agent/tsb_push_[A-Za-z0-9_-]{1,80}\.nsp$")
+
+
+def _new_push_path() -> str:
+    """手动下发 install 未指定 path 时生成唯一临时路径。"""
+    return f"{_PUSH_PATH_PREFIX}{secrets.token_hex(8)}.nsp"
+
+
+def _job_push_path(job_id: int) -> str:
+    """下载 job 的唯一安装路径（重试同一任务时保持不变，便于同任务断点续传）。"""
+    return f"{_PUSH_PATH_PREFIX}job_{int(job_id)}.nsp"
 
 
 def _screenshot_saved(result_msg: str) -> bool:
@@ -831,6 +845,9 @@ class DeviceService:
         nsp_url = _clean_text(nsp_url, _MAX_URL, "nsp_url")
         if title_id and not _TITLE_ID_PATTERN.fullmatch(title_id):
             raise ApiError(400, "TSB_INVALID_REQUEST", "title_id 须为 16 位十六进制 TitleID")
+        if action == "install" and not str(params.get("path") or "").strip():
+            # D30：未显式指定路径时也使用唯一路径，杜绝多个产物复用固定 push.nsp 前缀。
+            params = {**dict(params), "path": _new_push_path()}
         command, norm_params = _build_device_command(action, title_id, nsp_url, params)
         protected_key = _protected_target(norm_params)
         if protected_key and not bool(confirmed):
@@ -996,9 +1013,51 @@ class DeviceService:
                 finally:
                     conn.close()
 
-        # 安装完成后可选自动关机（默认 none；危险动作经任务下发并写审计）
+        # 安装完成后的自动化：先清理本任务唯一的临时推送文件，再按配置决定是否关机
+        if state == "done" and action == "install":
+            self._dispatch_auto_cleanup(row)
         if state == "done" and action == "install" and cfg.get("on_install_done_action") == "shutdown":
             self._dispatch_auto_shutdown(row)
+
+    def _dispatch_auto_cleanup(self, row: Mapping[str, Any]) -> None:
+        """D30：安装成功后自动下发 fs_delete 清理平台生成的唯一临时推送文件。
+
+        仅匹配平台 `tsb_push_*.nsp` 路径，不触碰旧任务或管理员显式指定的其它路径；
+        清理失败不影响安装终态（设备下次轮询仍可人工重发 fs_delete）。
+        """
+        task_id = int(row["id"])
+        device_id = str(row["device_id"])
+        try:
+            raw_params = row.get("params") or "{}"
+            params = json.loads(raw_params) if raw_params else {}
+            if not isinstance(params, Mapping):
+                return
+            path = str(params.get("path") or "")
+            if not _PUSH_PATH_PATTERN.fullmatch(path):
+                return
+            cleanup = self.dispatch(
+                device_id=device_id,
+                action="fs_delete",
+                title=f"清理临时推送文件（源任务 #{task_id}）",
+                params={"path": path},
+                confirmed=True,
+            )
+            cleanup_id = int(cleanup["id"])
+            try:
+                record_event(
+                    self.settings.db_path,
+                    action="device.auto_cleanup",
+                    method="POST",
+                    path=f"/api/devices/{device_id}/dispatch",
+                    target=str(cleanup_id),
+                    status_code=200,
+                    actor_role="guest",
+                    detail=f"安装完成自动清理临时推送文件：源任务 #{task_id}，自动任务 #{cleanup_id}，path={path}",
+                )
+            except Exception:  # 审计失败不影响清理任务已入队
+                _logger.warning("自动清理审计记录失败（源任务 #%s）", task_id)
+        except Exception:  # 自动化失败不影响安装主流程
+            _logger.warning("自动清理任务下发失败（任务 #%s）", task_id)
 
     def _dispatch_auto_shutdown(self, row: Mapping[str, Any]) -> None:
         """自动化规则下发关机任务；写审计事件并通知活动流。失败不抛异常。"""
@@ -1929,6 +1988,7 @@ class DeviceService:
                         title_id=str(fresh["title_id"] or ""),
                         title=str(fresh["title"] or ""),
                         nsp_url=nsp_url,
+                        params={"path": _job_push_path(int(job_id))},
                     )
                 except ApiError as exc:
                     if ticket_plain:
