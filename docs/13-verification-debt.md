@@ -130,3 +130,5 @@
 - **教训/修复版本**：sysmodule 任务命令必须做栈预算审计（大数组禁放递归栈帧），深目录树命令增加边界测试；v43 修复 `treeWalk` 后再构建、真机验证 TREE（含 depth 4）及 D31 并发 PING 回包，v42 产物仅留事故证据。
 
 - **r69 平台资产回滚验证**：commit `f008aa6`，build `5ab97a8d-8e6b-40ee-aa07-b120aa3dee0b`（image `sha256:8fc1d880...857d93`）部署 **rev 157 running**，`/healthz` `r69/f008aa6`；`/api/device-assets` 确认 sysmodule v41 527,412 B / `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`、bridge v2；settings `on_install_done_action=none`/`timeout_cleanup_sec=3600`/`retry_failed=false`；DB pending 任务为空、#47 failed。设备侧未再执行任何远程操作，待用户用 SD 卡覆盖 v41 `exefs.nsp` 恢复；v42 禁止再部署，等待 v43 修复 `treeWalk` 栈溢出后重新构建/真机验证。
+
+- **v41 回滚真机恢复（2026-12-23 01:08 CST）**：用户经 Switch FTP 5000 写入 v41 `exefs.nsp`（527,412 B / `98d2c259…3e5c`，回读校验一致），旧 v42 改名为 `exefs.ns_` 禁用；用户重启后 `PONG v41 sd=1 ... hbcode=200 tls=on boot=6678`，平台状态 `online/firmware=v41`、心跳新鲜；`/api/device-assets` v41、无 pending 任务。D32 事故止损并恢复，D31 保持 open（设备端 v42 不再部署，待 v43 修复 D32 后重验）；后续若需重新部署应先修复 `treeWalk` 栈溢出并补测试。
