@@ -1437,3 +1437,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 阶段 C（设备端流式解压 / 下载中安装）未立项，不在本轮范围；设备端代码未改。
 
 **回退口径**：流式 worker 任何异常（取消、超时、哈希不符、格式不支持、块表）→ job 置 `after_download/pending`，下载完成后走阶段 A 整包转换；阶段 A 失败再按既有 `convert_failed`/重试口径处理。
+
+**部署进展（2026-12-22 19:55 CST）**：平台已部署 r64（rev 147，`BUILD_COMMIT=41c4458`，含阶段 B 代码与迁移 021，生产 `GET /api/device-download-jobs` 已透出 `convert_mode/convert_progress/convert_bytes/convert_total`）；节点 `fevm1` 自恢复并经 `placement.node=nas-agent-d3` 固定承载旧 49 GB 数据卷，`/healthz` commit MATCH。**仍未真机验证**：尚无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测（D29 维持 partial）；设备休眠离线，任务 #39 待唤醒后 retry 续传，阶段 B 真机端到端不得标 done。

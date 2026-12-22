@@ -68,3 +68,11 @@
 2. 标 `done` 必须附可复现命令或真机证据摘要（不能只写「已测试」）。
 3. 新增未验证项立即在本表登记，禁止只在路线图 `[x]` 里写「未验证」。
 4. `1c` 验收前逐项核对 P1 表；`exempt` 必须写明 ADR 或决策依据。
+
+## 五、2026-12-22 19:55 收尾复核（r64 已部署，D26/D27/D29 状态更新）
+
+- **D26（Boomerang Fu 主包生产闭环）维持 partial**：平台已恢复并部署 r64（rev 147，`BUILD_COMMIT=41c4458`），fevm1 旧 49 GB 数据卷与 job #6 / 任务 #39 / 设备记录完整保留，迁移 021 已应用；`/healthz` 200/commit MATCH，`/api/settings` 读回 `timeout_cleanup_sec=3600`、`on_install_done_action=none`，`/api/device-assets` 为 v41（`98d2c259…`）。**仍未取得**：任务 #39 未重试/续传，`install rc=0`、`APP LIST/APP NAME` 命中 `010081a00ee62000`、落盘/存储变化、job #6 终态；原因设备 `sw-qodznsrvkt` 休眠离线（`ping` 多次 `TimeoutError`，无 ARP 项），`push.nsp` 154,613,840 B 断点保留。设备唤醒后管理员 `POST /api/devices/sw-qodznsrvkt/tasks/39/retry {"confirmed":true}` 即可接手；不得标 done。
+- **D27（大文件 PUSH 稳定性）维持 partial（仅生产链路续传待验）**：设备端 v41 自动重试/Range 续传已真机闭环；平台 r64 已部署（含超时清理与重试分类加固）；生产 job #6 续传仍待设备唤醒后验证，显示口径遗留项不变。
+- **D29（阶段 B 边下边转）维持 partial**：r64 已部署阶段 B 代码与迁移 021，生产 job 列表可见 `convert_mode/convert_progress/convert_bytes/convert_total` 字段；但真实 BT 顺序下载与转换重叠的耗时/收益仍未真机观测（`NCZBLOCK` 样本缺、性能调优未做）。
+- **清理完成**：受控夹具 job #9 / 任务 #41 / `data/aaaaaaaa…/` 已删除（`cleaned rows: 2`，`dir_exists False`）；`data/_backup` 为空目录；job #6 产物 `data/convert/0000000006/` 暂留待真机闭环后处置。
+- **节点**：`nas-agent-d3`（fevm1，自恢复）、`fn-agent-d4`、`hp2-agent-d5` 均 online，`arch=amd64`；服务已 pin `placement.node=nas-agent-d3`。节点接入细节见 `docs/06` r64 记录与 `docs/12` 同节。
