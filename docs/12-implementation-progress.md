@@ -751,3 +751,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **Release v0.2.1 资产**（`gh release create --target main`，因本机 github.com:443 git 端口不可达改用 API 通道）：`tseed-sdcard-v40.zip`（506,931 B，sha256 `62eeb650ee2ab4d40d238f598660a61691cd5635e4b8b8cdaf3d0155f968a5ad`）、`tseed-sysmodule.nsp`（527,680 B，`3bc0eba4…`）、`tseed-bridge.nro`（221,184 B，`5582bfb9…`）、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json`。
 - **交付验证**：从 Release 重新下载 zip 解压 → 得到 `tseed-sdcard-v40/{atmosphere,switch,安装说明.txt}`；两个 flag 均为 0 字节；`exefs.nsp`/`tseed-bridge.nro` sha256 与 `SHA256SUMS.txt` 一致。本地门禁：`test_devices.py` 35 passed、`bun run build` 成功（全量 pytest 受并发改动的 notifications 用例影响未作为本轮门禁）。
 - **待做**：平台侧「设备工作台 → 下载部署包」的新拖拽结构随下一次服务构建（r60）上线；本轮未触发部署以免与并行改动冲突。
+
+### 2026-12-22 第五轮窗口：D2 前台游戏 `app_exit` 真机闭环（D2 → done）
+
+- 用户配合在 Switch 启动游戏进入前台后，从平台「应用管理 → 退出当前游戏」二次确认下发。生产任务 **#32**（`action=app_exit`、`command=APP EXIT`）回传 `state=done`、`result_code=0`、`retries=0`：
+  `APP EXIT status=exited rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000086 pgl_term=0x00000000` / `APP EXIT psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601` / `APP EXIT END`。
+- 用户确认 Switch 弹出「由于发生错误，软件已关闭。」并按 OK 关闭；随后 `PING` 显示 `fg=0000000000000000`、`last=APP EXIT`；审计 #64 记录操作者 `adep@foxmail.com`（admin）`device.dispatch`（`POST /api/devices/sw-qodznsrvkt/dispatch`，201），与任务 #32 创建时间一致（2026-12-22 14:29:36 +08:00）。
+- 至此 D2 验收项「应用列表名称匹配 / 退出运行中游戏明确状态 / 危险操作审计」全部闭环；`failed` 态（取到 pid 但两条 terminate 均非 0）属异常分支，实操未自然触发，按 sysmodule 分支语义与后端失败语义单测覆盖记录。D2 状态：**done**（回填 `docs/13` D17、`docs/15` §13.20、`docs/17` §D2、`docs/07`）。

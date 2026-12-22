@@ -1032,3 +1032,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 手动重试：`POST /api/devices/{device_id}/tasks/{task_id}/retry`，须 `confirmed=true`，拒绝确定性失败与次数上限；不强制动作白名单（管理员显式决策）。
 
 **回归锁定**：`tests/test_retry_policy.py` 覆盖分类器/白名单参数化；`tests/test_devices.py` 覆盖门禁与审计、旧配置不回放历史、动作/设备/时间窗/错误码/次数过滤、并发预算、手动重试门禁与拒绝分支、范围键校验、开启期间调范围需确认。前端自动化面板增加风险提示文案、范围配置控件与保存前二次确认弹窗。
+
+**第五轮窗口补充（2026-12-22，D2 → done）**：用户配合在 Switch 启动游戏进入前台后，从平台「应用管理 → 退出当前游戏」二次确认下发。生产任务 #32 回传 `state=done`、`result_code=0`：`APP EXIT status=exited rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000086 pgl_term=0x00000000` / `APP EXIT psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601` / `APP EXIT END`；主机弹「由于发生错误，软件已关闭。」，用户按 OK 回桌面。随后 `PING` 显示 `fg=0000000000000000`、`last=APP EXIT`；审计 #64 记录管理员 `device.dispatch` 201。`failed` 为异常分支未自然触发，由 sysmodule 分支语义/单测覆盖。D2 验收闭环。
