@@ -406,7 +406,7 @@ WebSocket 消息示例：
 
 ## 五、运维增强接口（2026-12-19 r25/r26）
 
-- `POST /api/tasks` 新增可选字段：`priority`（0/1/2 或 low/normal/high）、`variant_id`（与 `game_id` 搭配，选择复古 schema v2 变体）、`selected_file`（种子内相对路径，用于 romset 单文件下载）；`PATCH /api/tasks/{id}` 新增 `priority`。任务对象新增 `priority`、`auto_paused_reason`（`seed_slot` / `seed_lifecycle` / `low_space` / `slow_metadata` / `download_slot`）、`selected_file`、`selection_applied`、`seeding_since`。
+- `POST /api/tasks` 新增可选字段：`priority`（0/1/2 或 low/normal/high）、`variant_id`（与 `game_id` 搭配，选择复古 schema v2 变体）、`selected_file`（种子内相对路径，用于 romset 单文件下载）；`PATCH /api/tasks/{id}` 新增 `priority` 与 `selected_file`（种子内相对路径，可改选合集内其他文件，如更新补丁 NSZ；空值清空，合法持久化并复位 `selection_applied`）。任务对象新增 `priority`、`auto_paused_reason`（`seed_slot` / `seed_lifecycle` / `low_space` / `slow_metadata` / `download_slot`）、`selected_file`、`selection_applied`、`seeding_since`。
 - 系统与告警：`GET /api/system/stats` 增加 `min_free_space_gb`、`low_space`；`GET /api/system/alerts?limit=` 返回开关、Webhook 是否配置（不返回 URL）、活跃告警与最近事件；`POST /api/system/alerts/check` 立即评估并发送；`GET /api/system/media-health` 返回图片代理缓存与各主机冷却状态。
 - 发布版本化：`GET /api/publish/releases?lang=&limit=` 返回版本列表（`added_count`/`updated_count`/`deleted_count`、`active` 标记）；`POST /api/publish/releases/{release_id}/rollback` 回滚并返回最新发布状态。
 - 新增可热生效设置：`bt.slow_skip_hours`、`bt.seed_ratio_limit`、`bt.seed_time_limit_hours`、`publish.keep_releases`、`alert.enabled`、`alert.cooldown_minutes`。
