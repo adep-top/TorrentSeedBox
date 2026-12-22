@@ -792,3 +792,33 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **遗留/待真机**：设备离线窗口过后再按脚本清单补 PING/探针读回/大文件 sha256/小文件上传下载；自动关机为人工步骤，脚本不代触发；残余风险见 19 §5（TTL 窗口内重放、分享 token 未哈希化、内网 8099 通道鉴权）。
 
 - **D3 探针 rc 补读归档（设备在线窗口）**：`GET /switch/agent/shot_probe.txt`（84 B）回读：`perm=0x00000000`、`applet_save=0x00000000`、`capssu_init=0x00066cce`、`capsu_init=0x00066cce`（`capssu_save` 因 init 失败未执行）。结论与用户两次运行现象一致：`applet_save=0x0` 属假成功（系统「无法拍摄」无文件落盘），`caps:su` 路径在 applet 上下文亦被拒 `0x66cce`；D3 方案 C 固化证据闭合。
+
+### 2026-12-22 第六轮窗口：r61 票据链路 + 传输/安装真机闭环（D24 真机回归通过）
+
+> 生产 `https://box.adep.top` 运行 r61（commit `b010798`，Release rev 138）；设备 `sw-qodznsrvkt`（示例内网地址 `10.0.99.229:8099`）sysmodule v40 在线。本轮未改平台/设备代码，仅真机验证与文档回填；无代码改动故未跑构建门禁、未部署 r62。
+
+**1. `tools/verify_after_unlock.py` 基础状态复核（实跑输出）**
+- PING：`PONG v40 sd=1 sdfree=35,811,295,232 sdtotal=996,512,038,912 wok=1 hbcode=200 tls=on fg=0`——sysmodule 在线、心跳 200、TLS 校验开启、SD 已挂载。
+- `shot_probe.txt`（84 B）读回：`perm=0x00000000`、`applet_save=0x00000000`、`capssu_init=0x00066cce`、`capsu_init=0x00066cce`（`capssu_save` 因 init 失败未执行）。
+- `bigdown.bin` 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` **MATCH**。
+- 小文件往返：7 B 探针上传→回读→删除，sha256 `7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a` **MATCH**。
+
+**2. r61 新票据链路真机验证（平台→设备下载 + 设备安装）**
+- 新下载传输 **#9**：目标 `/switch/agent/tsb_r61_dl.bin`，4,194,304 B（4 MiB，单次 4 MiB 分片暂存，规避上一轮 8 MiB 分片超时）；`stage/complete` 记 sha256 `2b07811057df887086f06a67edc6ebf911de8b6741156e7a2eb1416a4b8b1b2e`；设备轮询领取下载后记录 `state=done`、`size=4,194,304`、`error=ok 4194304 B`；终态后平台 DB `ticket_hash` 已清空。
+- 设备侧对账：GET 回 `/switch/agent/tsb_r61_dl.bin` 4,194,304 B，sha256 与 staged 一致（`2b078110…8b1b2e`）；无残留 `.tsbtmp` 临时文件。
+- 安装闭环：下载 job **#4**（2048 nxjs NSP，TitleID `01179e9b38a60000`）→ 设备任务 **#36** `state=done`、`result_code=0`，回传 `PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`；设备 `APP LIST` 见 `A 01179e9b38a60000 v=0 st=sd type=80`；`push.nsp` 331,480 B 落盘。此前同种子 job #1/#2 为 `install rc=-5 nomem` 失败，本轮安装成功。
+- **票据/脱敏 DB 核对**（生产容器内只读 SQL，凭据不入库）：
+  - `device_download_tickets` 表结构仅 `ticket_hash` 列（无明文票据列）；终态后表内 **0 行**（done/failed 全终态撤销删除）。
+  - job #4 `state=done`、`ticket_hash` 清空；任务 #36 `nsp_url`/`command` 均已脱敏为 `<redacted>`。
+  - 终态后重放旧安装票据 URL → `404 TSB_DOWNLOAD_TICKET_NOT_FOUND`（票据行已删，不可复用）；伪造票据同样 404。过期 `410`、跨设备/跨任务 `403` 分支由单测覆盖（`test_download_ticket_expired_and_maintenance_sweep_redacts`、`test_download_ticket_binding_rejects_cross_device_task`、`test_download_ticket_revoked_on_timeout_cleanup`）。
+  - 历史遗留：r61 之前终态的 install 任务 #7–#12 未回刷脱敏，DB 内仍存明文 `nsp_url`/`command`；不属本轮新链路，未做迁移回刷，记入残余观察（见 13 D24 备注）。
+- **统计 API 前后对比**（`GET /api/devices/stats`）：
+  - 前：done=5 / 395,079,266 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=8 / 395,083,866 B，avg 307.2s。
+  - 后（#9 done）：done=6 / 399,273,570 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=9 / 399,278,170 B，avg 283.8s；字节增量 +4,194,304 与传输 #9 一致。
+- **TTL 真机未等待 1 h**：下载票据 1 h / 传输票据 2 h 的过期判定与巡检惰性清理由单测 `test_ticket_ttl_constants_are_short`、`test_download_ticket_expired_and_maintenance_sweep_redacts` 覆盖。
+- 配置复核：`retry_failed=false`、`on_install_done_action=none`；本轮未开启自动关机、未下发任何关机/重启指令。
+
+**3. 观察 / 待补**
+- 下载传输记录终态后 `sha256` 列为空（设备上报 download 链路未回填已校验摘要；staged 摘要与设备文件已由独立 GET 对账一致），属记录展示小缺口，非链路缺陷。
+- 历史 #7–#12 旧 install 任务明文敏感列未回刷；如需可补一次性迁移脱敏，不阻塞 D24 结论。
+- 审计：#68 `device.transfer.create`（传输 #9）、#69/#70 `api.write`（传输 #9 分片暂存/完成；job #4 → 任务 #36 install 派发），均 `result=ok`；#65/#66/#67 `device.dispatch` 对应任务 #33/#34/#35 `album_list`（非本链路，前轮/窗口内其它操作）。

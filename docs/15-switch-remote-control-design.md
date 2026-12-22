@@ -1094,4 +1094,34 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **解锁后真机验证脚本**：`tools/verify_after_unlock.py`（环境变量 `TSEED_HOST/PORT/EXPECT_VERSION/...`）串起 PING 版本/SD 状态、读回 `shot_probe.txt`、复拉 `bigdown.bin` 校验 sha256、小文件上传/下载回归，并打印 D4 自动关机人工步骤清单；脚本不自动触发关机/重启/PWR OFF。设备离线时输出清晰指引、退出码 2、不抛栈。
 
-**遗留/待真机**：设备当前离线休眠，上述真机回归项解锁后按脚本清单执行；自动关机为人工步骤，脚本不代触发。安全威胁模型、信任边界与残余风险见 `docs/19-security-assessment.md`。
+**遗留/待真机**：上述真机回归项已于 2026-12-22 第六轮窗口补齐（见 §13.25）；自动关机为人工步骤，脚本不代触发。安全威胁模型、信任边界与残余风险见 `docs/19-security-assessment.md`。
+
+### 13.25 第六轮窗口：r61 票据链路 + 传输/安装真机闭环（2026-12-22，真机已回归通过）
+
+**背景**：§13.24 的平台侧收紧（TTL/绑定/全终态撤销脱敏/统计 API）此前缺真机回归；本轮设备 `sw-qodznsrvkt` v40 在线，在生产 r61（commit `b010798`，rev 138）完成一次新下载传输 + 一次 NSP 安装闭环，并直连生产容器 DB 做只读 SQL 核对。本轮未改代码，无构建/部署。
+
+**verify 脚本基础状态（`tools/verify_after_unlock.py` 实跑）**：
+- `PONG v40 sd=1 sdfree=35,811,295,232 sdtotal=996,512,038,912 wok=1 hbcode=200 tls=on fg=0`；`shot_probe.txt` 84 B 读回 `perm=0x00000000 / applet_save=0x00000000 / capssu_init=0x00066cce / capsu_init=0x00066cce`（`capssu_save` 未执行）；`bigdown.bin` 104,857,600 B sha256 `7264223e…d45cdb` MATCH；7 B 小文件往返 sha256 `7d1a5412…d4da9a` MATCH。
+
+**新下载传输 #9（平台→设备）**：
+- 目标 `/switch/agent/tsb_r61_dl.bin`，4,194,304 B（4 MiB 单次分片暂存）；`stage/complete` 记 sha256 `2b07811057df887086f06a67edc6ebf911de8b6741156e7a2eb1416a4b8b1b2e`。
+- 设备轮询领取下载；平台记录 `state=done`、`size=4,194,304`、`error=ok 4194304 B`，终态后 `ticket_hash` 清空。
+- 设备侧对账：GET 回该文件 4,194,304 B，sha256 与 staged 一致；无 `.tsbtmp` 残留。
+
+**安装闭环（job #4 → 任务 #36）**：
+- 2048 nxjs NSP（TitleID `01179e9b38a60000`）经下载 job 派发，设备任务 `state=done`、`result_code=0`，回传 `PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`；`APP LIST` 见 `A 01179e9b38a60000 v=0 st=sd type=80`；`push.nsp` 331,480 B 落盘。同种子历史 job #1/#2 为 `install rc=-5 nomem`，本轮安装成功。
+
+**票据/脱敏 DB 核对（生产容器只读 SQL）**：
+- `device_download_tickets` 表结构仅 `ticket_hash` 列（无明文票据列）；终态后表内 0 行。
+- job #4 `state=done`、`ticket_hash` 清空；任务 #36 `nsp_url`/`command` 均脱敏为 `<redacted>`。
+- 终态后重放旧安装票据 URL → `404 TSB_DOWNLOAD_TICKET_NOT_FOUND`（票据行已删，不可复用）；伪造票据同 404。过期 `410`、跨设备/跨任务 `403`、超时清理撤销由单测覆盖（见 §13.24 与 13 D24）。
+
+**统计 API 前后对比**：
+- 前：done=5 / 395,079,266 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=8 / 395,083,866 B，avg 307.2s。
+- 后：done=6 / 399,273,570 B，failed=1 / 4,600 B，canceled=2 / 0 B，total=9 / 399,278,170 B，avg 283.8s；字节增量 +4,194,304 与传输 #9 一致。
+
+**遗留观察**：
+- TTL 真机未等待 1 h；下载 1 h / 传输 2 h 过期与巡检惰性清理由单测 `test_ticket_ttl_constants_are_short`、`test_download_ticket_expired_and_maintenance_sweep_redacts` 覆盖。
+- r61 之前终态的 install 任务 #7–#12 未回刷脱敏，DB 内仍存明文 `nsp_url`/`command`；未做一次性迁移回刷，不阻塞 D24 结论。
+- 下载传输记录终态后 `sha256` 列留空（摘要已由独立 GET 对账一致），属记录展示小缺口。
+- 配置复核：`retry_failed=false`、`on_install_done_action=none`；本轮未开启自动关机、未下发关机/重启指令。
