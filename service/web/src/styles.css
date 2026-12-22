@@ -2015,6 +2015,9 @@ code {
 .device-actions {
   margin-top: 10px;
 }
+.sd-warn {
+  color: #f0a0a0;
+}
 .device-created-head {
   display: flex;
   align-items: center;

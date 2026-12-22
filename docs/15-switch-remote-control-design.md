@@ -953,3 +953,23 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **设备离线证据**：阶段测试后 PING 超时、平台 `/api/devices` `link_state=offline`；#8 保持 queued。补测清单见 `docs/17` §D1–§D4。
 
 **窗口续（设备再次上线）**：设备复连后自动领取 100 MiB 下载 transfer #8，`PING` 观测进度 47,850,238 → 104,792,696 → `dl=104857600/104857600 dst=2`；`GET /transfers` 返回 `state=done`、`err=ok 104857600 B`（设备端大小与 SHA-256 校验通过后原子改名）。随后设备 SD 访问报 `ERR open 0x0000d401`，执行 8099 重启命令后 `PONG v39 sd=0 wok=0`（SD 未挂载）并再次离线，本地复拉 `/switch/agent/bigdown.bin` 未成功；`trDownloadFile` 代码审阅确认各路径均 `fsFsClose`，现象与待复核项记入 `docs/13` D23。
+
+### 13.19 第三轮窗口：D23 复核与 v40（SD 状态透出 + 写盘前置失败 + FS 会话泄漏修复，2026-12-22，**待真机部署验收**）
+
+**本轮真机实测（设备在线窗口）**
+- `PING`：`PONG v39 sd=1 wok=1 lines=52 sent=36 ql=0 reopen=8 conns=15 jobs=9 peer=192.168.2.1 up=1 ue=114 up_s=487 boot=6716 dl=0/0 dst=0 fg=0… hb=20/27 hbcode=200 tq=27/0 rep=0 busy=0 ti=8 tri=10 tls=on`；复连后 `reopen=9 conns=17 hb=23/31 tri=40`。SD 已挂载（`sd=1`）。
+- `LS /switch/agent`：`bigdown.bin 104857600`（100 MiB 大小与 staged 一致，文件在位）。
+- 本地复拉：首轮回传 `65,047,024/104,857,600 B` 后连接断开；按 8 MiB 分片续传拿到 `90,212,848 B` 后桥接掉线（`Errno 51 ENETUNREACH`，ICMP 100% 丢包）。**100 MiB 二次 sha256 对账本轮未完成**，本地部分文件哈希不作为结论；staged sha256 仍为 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`。
+
+**0xd401 解码与根因定位**
+- 按 libnx 结果码拆解：`0xd401` → module=`R_MODULE`=1（`Module_Kernel`）、description=`R_DESCRIPTION`=106（`KernelError_InvalidMemoryState`），属内核态内存/会话状态错误，不是 FS 模块自有的“文件不存在”类描述码。
+- 代码审阅定位到真实缺陷：`cmdCopy`、`PUT`、`DEL`、`MKDIR`、`MV` 五条 8099 命令在 `fsOpenSdCardFileSystem` 成功后**未配对 `fsFsClose`**，FS 会话逐条泄漏（`__nx_fs_num_sessions = 8`）；会话池耗尽后后续 FS 打开落到内核错误（与 0xd401 现象吻合）。此前“`trDownloadFile` 无句柄泄漏”的结论只覆盖该函数自身路径，兄弟命令的泄漏本轮补齐。
+
+**v40 协议与代码变更**
+- 新增 `sdRefreshStatus()`：探测 SD 挂载与总/剩余空间（`fsFsGetTotalSpace`/`fsFsGetFreeSpace`），全局缓存 `g_sd_mounted/g_sd_total/g_sd_free`。
+- `PING` 在 `sd=` 后新增 `sdfree=`、`sdtotal=` 字段（向后兼容，旧字段保留）；心跳 JSON 新增 `sd`、`sd_free`、`sd_total`，`storage_free` 保留兼容。
+- 写盘前置检测 `sdReadyForWrite(need, msg, msgl)`：未挂载回 `sd not mounted 0x…`，剩余空间不足回 `sd free <need> <need>`；`httpDownload`/`curlDownload`/`trDownloadFile`/`trUploadFile` 进入写盘路径前先过检，不再落成笼统的 `ERR open 0x…`；失败路径句柄照旧释放。
+- 五条泄漏命令补齐 `fsFsClose(&sd)`；版本串（`firmware`/User-Agent/`PONG`/boot log）升 v40。
+- 平台侧：心跳解析并落库 `sd_mounted/sd_free/sd_total`（迁移 `017_device_sd_status.sql`），设备列表/详情透出；`sd_mounted=0` 时创建上传/下载传输前置失败（409 `TSB_DEVICE_SD_UNAVAILABLE`）；前端设备卡片「SD 未挂载」告警标签与剩余空间展示。
+
+**待真机闭环**：设备在线后 `deploy` v40 产物，核对 `PONG v40 sd=1 sdfree=… sdtotal=…`；复测 `bigdown.bin` 拉回 sha256 与 staged 值一致；小文件上传/下载回归；证据回填 `docs/13` D23、`docs/17` §D。

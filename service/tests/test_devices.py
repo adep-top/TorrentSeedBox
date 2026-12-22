@@ -1070,3 +1070,86 @@ def test_download_ticket_expired_and_maintenance_sweep_redacts(
         conn.close()
     assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 404
     assert token_exp
+
+
+def test_heartbeat_reports_sd_mount_and_space(client: TestClient) -> None:
+    reg = _register(client, "switch-sd")
+    token = reg["token"]
+    hb = client.post(
+        "/api/devices/me/heartbeat",
+        json={
+            "machine_state": "idle",
+            "sd": 1,
+            "sd_free": 123456789,
+            "sd_total": 23456789012,
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert hb.status_code == 200, hb.text
+    row = next(
+        item
+        for item in client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+        if item["device_id"] == "switch-sd"
+    )
+    assert row["sd_mounted"] == 1
+    assert row["sd_free"] == 123456789
+    assert row["sd_total"] == 23456789012
+
+    # 布尔与字符串 0/1 同样接受；缺字段保留上一次值
+    hb2 = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "sd": False, "sd_free": 0},
+        headers={"X-Device-Token": token},
+    )
+    assert hb2.status_code == 200
+    row = next(
+        item
+        for item in client.get("/api/devices", headers=_signed("GET", "/api/devices")).json()["items"]
+        if item["device_id"] == "switch-sd"
+    )
+    assert row["sd_mounted"] == 0
+    assert row["sd_free"] == 0
+    assert row["sd_total"] == 23456789012
+
+
+def test_heartbeat_rejects_invalid_sd_flag(client: TestClient) -> None:
+    reg = _register(client, "switch-sd-bad")
+    token = reg["token"]
+    bad = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "sd": "maybe"},
+        headers={"X-Device-Token": token},
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_transfer_blocked_when_sd_unmounted(client: TestClient) -> None:
+    reg = _register(client, "switch-sd0")
+    token = reg["token"]
+    client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "sd": 0, "sd_free": 0, "sd_total": 0},
+        headers={"X-Device-Token": token},
+    )
+
+    blocked = client.post(
+        "/api/devices/switch-sd0/transfers",
+        json={"direction": "download", "device_path": "/switch/agent/big.bin"},
+        headers=_signed("POST", "/api/devices/switch-sd0/transfers"),
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "TSB_DEVICE_SD_UNAVAILABLE"
+
+    # 重新挂载后允许创建传输
+    client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "idle", "sd": 1, "sd_free": 9_000_000_000, "sd_total": 60_000_000_000},
+        headers={"X-Device-Token": token},
+    )
+    ok = client.post(
+        "/api/devices/switch-sd0/transfers",
+        json={"direction": "download", "device_path": "/switch/agent/big.bin"},
+        headers=_signed("POST", "/api/devices/switch-sd0/transfers"),
+    )
+    assert ok.status_code == 201, ok.text

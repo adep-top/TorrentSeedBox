@@ -522,6 +522,17 @@ class DeviceService:
             raise ApiError(400, "TSB_INVALID_REQUEST", "charging 须为布尔或 0/1")
         storage_free = _optional_int(payload.get("storage_free"), 0, 1 << 50, "storage_free")
         uptime_s = _optional_int(payload.get("uptime_s"), 0, 1 << 40, "uptime_s")
+        sd_raw = payload.get("sd")
+        sd_mounted: int | None = None
+        if sd_raw is not None and sd_raw != "":
+            if isinstance(sd_raw, bool):
+                sd_mounted = 1 if sd_raw else 0
+            elif sd_raw in (0, 1, "0", "1"):
+                sd_mounted = int(sd_raw)
+            else:
+                raise ApiError(400, "TSB_INVALID_REQUEST", "sd 须为布尔或 0/1")
+        sd_free = _optional_int(payload.get("sd_free"), 0, 1 << 50, "sd_free")
+        sd_total = _optional_int(payload.get("sd_total"), 0, 1 << 50, "sd_total")
         firmware = _clean_text(payload.get("firmware"), _MAX_TEXT, "firmware")
         capabilities_raw = payload.get("capabilities")
         cap_text: str | None = None
@@ -616,6 +627,23 @@ class DeviceService:
                         now,
                         device_id,
                     ),
+                )
+            sd_fields: list[str] = []
+            sd_params: list[Any] = []
+            if sd_mounted is not None:
+                sd_fields.append("sd_mounted = ?")
+                sd_params.append(sd_mounted)
+            if sd_free is not None:
+                sd_fields.append("sd_free = ?")
+                sd_params.append(sd_free)
+            if sd_total is not None:
+                sd_fields.append("sd_total = ?")
+                sd_params.append(sd_total)
+            if sd_fields:
+                sd_params.append(device_id)
+                conn.execute(
+                    f"UPDATE devices SET {', '.join(sd_fields)} WHERE device_id = ?",
+                    tuple(sd_params),
                 )
             conn.commit()
         finally:
@@ -1442,7 +1470,13 @@ class DeviceService:
         file_name = _safe_transfer_name(file_name)
         conn = self._connect()
         try:
-            self._get_row(conn, device_id)
+            row = self._get_row(conn, device_id)
+            if row["sd_mounted"] == 0:
+                raise ApiError(
+                    409,
+                    "TSB_DEVICE_SD_UNAVAILABLE",
+                    "该设备 SD 卡未挂载（sd=0），无法发起上传/下载传输",
+                )
             ticket = "tsbt_" + secrets.token_urlsafe(32)
             now = _now()
             cur = conn.execute(
@@ -2025,6 +2059,9 @@ class DeviceService:
             "battery": row["battery"],
             "charging": None if row["charging"] is None else bool(row["charging"]),
             "storage_free": row["storage_free"],
+            "sd_mounted": None if row["sd_mounted"] is None else int(row["sd_mounted"]),
+            "sd_free": row["sd_free"],
+            "sd_total": row["sd_total"],
             "uptime_s": row["uptime_s"],
             "state_updated_at": row["state_updated_at"],
             "token_hint": str(row["token_hint"] or ""),

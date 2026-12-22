@@ -81,6 +81,38 @@ static bool g_tls_verify_on = false;
 static volatile u32 g_task_interval_s = TASK_POLL_BASE;
 static volatile u32 g_tr_interval_s = TR_POLL_BASE;
 static volatile bool g_wake_pending = false;
+/* v40：SD 挂载/空间状态（心跳与 PING 透出；传输写盘前置检测用） */
+static volatile u8 g_sd_mounted = 0;
+static volatile u64 g_sd_total = 0, g_sd_free = 0;
+
+/* 重新探测 SD 挂载状态与总/剩余空间；失败时清零并回填错误码。 */
+static Result sdRefreshStatus(void) {
+    FsFileSystem sd;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) { g_sd_mounted = 0; g_sd_total = 0; g_sd_free = 0; return rc; }
+    s64 tv = 0, fv = 0;
+    fsFsGetTotalSpace(&sd, "/", &tv);
+    fsFsGetFreeSpace(&sd, "/", &fv);
+    g_sd_mounted = 1; g_sd_total = (u64)tv; g_sd_free = (u64)fv;
+    fsFsClose(&sd);
+    return 0;
+}
+
+/* 写盘前置检测：未挂载或剩余空间不足 need 字节时快速失败，回传明确错误，
+ * 不再让上层落到笼统的 `ERR open 0x…`。need<=0 只查挂载。 */
+static bool sdReadyForWrite(s64 need, char* msg, size_t msgl) {
+    Result rc = sdRefreshStatus();
+    if (R_FAILED(rc) || !g_sd_mounted) {
+        snprintf(msg, msgl, "sd not mounted 0x%08x", (unsigned)rc);
+        return false;
+    }
+    if (need > 0 && (u64)need > g_sd_free) {
+        snprintf(msg, msgl, "sd free %llu < need %lld",
+                 (unsigned long long)g_sd_free, (long long)need);
+        return false;
+    }
+    return true;
+}
 
 static void applyTlsOpts(CURL* curl);
 
@@ -288,12 +320,12 @@ static void cmdCopy(int c, const char* src, const char* dst) {
     Result rc = fsOpenSdCardFileSystem(&sd);
     if (R_FAILED(rc)) { tseed_send(c, "ERR sd\n", 7); return; }
     rc = fsFsOpenFile(&sd, src, FsOpenMode_Read, &fs);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); fsFsClose(&sd); tseed_send(c, m, n); return; }
     s64 total = 0; fsFileGetSize(&fs, &total);
     logf_("cpy: src=%s total=%ld", src, (long)total); flushQ();
     fsFsCreateFile(&sd, dst, 0, 0);
     rc = fsFsOpenFile(&sd, dst, FsOpenMode_Write, &fd);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); fsFsClose(&sd); tseed_send(c, m, n); return; }
     rc = fsFileSetSize(&fd, total);
     logf_("cpy: setsize %ld rc=0x%08x", (long)total, rc); flushQ();
     char* buf = malloc(32768);
@@ -310,7 +342,7 @@ static void cmdCopy(int c, const char* src, const char* dst) {
     logf_("cpy: written %ld/%ld, flushing", (long)off, (long)total); flushQ();
     rc = fsFileFlush(&fd);
     logf_("cpy: flush 0x%08x", rc); flushQ();
-    fsFileClose(&fd); fsFileClose(&fs); free(buf);
+    fsFileClose(&fd); fsFileClose(&fs); fsFsClose(&sd); free(buf);
     char m[160]; int n = snprintf(m, sizeof(m), ok ? "OK %ld\n" : "ERR copy @%ld rr=0x%08x wr=0x%08x\n", (long)off, rr, wr);
     tseed_send(c, m, n);
 }
@@ -406,9 +438,10 @@ static bool httpDownload(const char* url, const char* path, s64 off, const char*
     if (status == 206 && total <= 0) total = off + (clen > 0 ? clen : 0);
     if (clen < 0 && total > 0) clen = total - off;
     if (clen < 0) { snprintf(msg, msgl, "no length"); close(s); free(hb); free(buf); return false; }
+    if (!sdReadyForWrite(off + clen, msg, msgl)) { close(s); free(hb); free(buf); return false; }
 
     FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd"); close(s); free(hb); free(buf); return false; }
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); close(s); free(hb); free(buf); return false; }
     fsFsCreateFile(&sd, path, 0, 0);
     FsFile f;
     Result rc = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
@@ -545,8 +578,9 @@ static size_t dlCurlHeaderCb(char* buffer, size_t size, size_t nitems, void* use
 }
 
 static bool curlDownload(const char* url, const char* path, s64 off, const char* token, char* msg, size_t msgl) {
+    if (!sdReadyForWrite(0, msg, msgl)) return false;
     FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd"); return false; }
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
     fsFsCreateFile(&sd, path, 0, 0);
     CURL* curl = curl_easy_init();
     if (!curl) { fsFsClose(&sd); snprintf(msg, msgl, "curl init"); return false; }
@@ -584,7 +618,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -795,9 +829,11 @@ static void cmdAppExit(int c) {
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
-        char r[480]; int n = snprintf(r, sizeof(r),
-            "PONG v39 sd=%d wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
-            (int)g_w_sd, (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
+        sdRefreshStatus();
+        char r[640]; int n = snprintf(r, sizeof(r),
+            "PONG v40 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
+            (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
             (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
@@ -893,7 +929,7 @@ static void dispatch(int c, const char* cmd) {
             FsFileSystem sd; char msg[128] = "?"; bool ok = false;
             Result rc = fsOpenSdCardFileSystem(&sd);
             if (R_FAILED(rc)) snprintf(msg, sizeof(msg), "sd 0x%08x", rc);
-            else ok = putFile(&sd, c, path, size, msg, sizeof(msg));
+            else { ok = putFile(&sd, c, path, size, msg, sizeof(msg)); fsFsClose(&sd); }
             char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK %s\n" : "ERR %s\n", msg);
             tseed_send(c, r, n);
         } else tseed_send(c, "ERR args\n", 9);
@@ -929,6 +965,7 @@ static void dispatch(int c, const char* cmd) {
         char* path = malloc(512); FsFileSystem sd;
         if (path && sscanf(cmd + 4, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
             Result rc = fsFsDeleteFile(&sd, path);
+            fsFsClose(&sd);
             char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); tseed_send(c, r, n);
         } else tseed_send(c, "ERR args\n", 9);
         free(path);
@@ -969,6 +1006,7 @@ static void dispatch(int c, const char* cmd) {
         char* path = malloc(512); FsFileSystem sd;
         if (path && sscanf(cmd + 6, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
             Result rc = fsFsCreateDirectory(&sd, path);
+            fsFsClose(&sd);
             char r[96]; int n = snprintf(r, sizeof(r), "MKDIR rc=0x%08x\n", rc); tseed_send(c, r, n);
         } else tseed_send(c, "ERR args\n", 9);
         free(path);
@@ -978,6 +1016,7 @@ static void dispatch(int c, const char* cmd) {
             FsDirEntryType t; Result rc;
             if (R_SUCCEEDED(fsFsGetEntryType(&sd, ma, &t)) && t == FsDirEntryType_Dir) rc = fsFsRenameDirectory(&sd, ma, mb);
             else rc = fsFsRenameFile(&sd, ma, mb);
+            fsFsClose(&sd);
             char r[96]; int n = snprintf(r, sizeof(r), "MV rc=0x%08x\n", rc); tseed_send(c, r, n);
         } else tseed_send(c, "ERR args\n", 9);
         free(ma); free(mb);
@@ -1177,17 +1216,8 @@ static bool sendHeartbeat(CURL* curl) {
             pmdmntGetProgramId(&tid, pid);
         pmdmntExit();
     }
-    u64 sd_free = 0;
-    {
-        FsFileSystem sdi;
-        if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sdi))) {
-            s64 tv = 0, fv = 0;
-            fsFsGetFreeSpace(&sdi, "/", &fv);
-            if (fv > 0) sd_free = (u64)fv;
-            (void)tv;
-            fsFsClose(&sdi);
-        }
-    }
+    sdRefreshStatus();
+    u64 sd_free = g_sd_free;
     u64 up_s = (armGetSystemTick() - g_t0) / 19200000ULL;
     int battery = -1, charging = -1;
     getPowerBrief(&battery, &charging);
@@ -1197,23 +1227,26 @@ static bool sendHeartbeat(CURL* curl) {
     } else {
         snprintf(power_part, sizeof(power_part), "\"battery\":null,\"charging\":null,");
     }
-    char body[512];
+    char sd_part[112];
+    snprintf(sd_part, sizeof(sd_part), "\"sd\":%d,\"sd_free\":%llu,\"sd_total\":%llu,",
+             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total);
+    char body[768];
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v39\",%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v40\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
+            (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v39\",%s\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
+            "\"firmware\":\"v40\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v39\",%s\"capabilities\":[\"install\",\"remote\"]}",
-            (unsigned long long)sd_free, (unsigned long long)up_s, power_part);
+            "\"firmware\":\"v40\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     char url[256];
     snprintf(url, sizeof(url), "%s/api/devices/me/heartbeat", g_platform_url);
@@ -1235,7 +1268,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1454,7 +1487,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1485,7 +1518,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1687,6 +1720,7 @@ static bool trSha256File(FsFileSystem* sd, const char* path, char* hex, size_t h
 static bool trDownloadFile(CURL* curl, int id, const char* target, const char* expect_sha,
                            long long expect_size, char* msg, size_t msgl) {
     (void)curl;
+    if (!sdReadyForWrite((s64)expect_size, msg, msgl)) return false;
     FsFileSystem sd;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
     char temp[270];
@@ -1740,6 +1774,7 @@ static bool trDownloadFile(CURL* curl, int id, const char* target, const char* e
 /* 设备→平台：分块 POST 到 /upload?offset=，409 按平台期望偏移回退重试。 */
 static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_sha, size_t shasz,
                          s64* out_size, char* msg, size_t msgl) {
+    if (!sdReadyForWrite(0, msg, msgl)) return false;
     FsFileSystem sd;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
     s64 total = 0;
@@ -1785,7 +1820,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1846,7 +1881,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1875,7 +1910,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v39");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1962,7 +1997,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v39 boot ====");
+    logf_("==== tseed-sys v40 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

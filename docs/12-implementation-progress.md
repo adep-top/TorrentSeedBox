@@ -708,3 +708,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 线上验证：`https://box.adep.top/healthz` → `{"status":"ok","build":{"ref":"r57","commit":"59ff939"}}`；管理员会话 `/api/device-assets` 显示 sysmodule v39（527,209 B、sha256 `5df27b74…`）与 bridge v2；迁移 016 应用后 `/api/devices/sw-qodznsrvkt/transfers` 正常返回 8 条，旧明文票据表已重建（在途旧票据失效），transfer #8 仍 `queued` 等待设备解锁领取。
 
 - **窗口续（r57 后设备复连）**：设备解锁后自动领取 100 MiB 下载 transfer #8：`PING` `dl=104857600/104857600 dst=2`，`/transfers` → `done`、`err=ok 104857600 B`（设备端大小/SHA-256 校验通过后原子改名，staged sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`）；**D1 验收闭环（上传小/40 MB/248 MB、下载小/100 MiB、取消、进度）**。随后 SD 打开报 `ERR open 0x0000d401`，重启设备后 `PONG v39 sd=0`（SD 未挂载）并离线，本地复拉 100 MiB 未完成；`trDownloadFile` 句柄均已 `fsFsClose`，记 `docs/13` D23 待解锁复核。D2 `exited`、D3 hbmenu 探针、D4 自动关机仍待设备解锁补测。
+
+### 2026-12-22 第三轮 D23 复核与 v40（SD 状态透出 + 写盘前置失败 + FS 会话泄漏修复，待真机部署）
+
+- **真机实测（设备在线窗口）**：`PONG v39 sd=1 wok=1 reopen=8/9 boot=6716 tls=on`；`LS /switch/agent` 见 `bigdown.bin 104857600`（100 MiB 大小在位）。分段复拉：首轮 `65,047,024/104,857,600 B` 后断连；8 MiB 分片续传到 `90,212,848 B` 后桥接掉线（`Errno 51 ENETUNREACH`、ICMP 100% 丢包）。**100 MiB 二次 sha256 对账本轮未完成**，staged sha256 仍为 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`。
+- **根因**：`0xd401` 按 libnx 解码为 module=1（Kernel）/ description=106（`KernelError_InvalidMemoryState`）。代码审阅定位 `cmdCopy`/`PUT`/`DEL`/`MKDIR`/`MV` 五条 8099 命令 `fsOpenSdCardFileSystem` 成功后未配对 `fsFsClose`，FS 会话逐条泄漏（`__nx_fs_num_sessions=8`），会话池耗尽后落到内核错误；`trDownloadFile` 自身各路径关闭齐全。
+- **sysmodule v40**：新增 `sdRefreshStatus()`（挂载 + 总/剩余空间）与 `sdReadyForWrite(need,…)` 前置检测；`PING` 增 `sdfree=`/`sdtotal=`；心跳 JSON 增 `sd`/`sd_free`/`sd_total`（`storage_free` 兼容保留）；`httpDownload`/`curlDownload`/`trDownloadFile`/`trUploadFile` 写盘前过检，未挂载/空间不足回明确错误码；五处会话泄漏补齐 `fsFsClose`；版本串升 v40。容器构建 `tseed-sys.nsp` 527,680 B / sha256 `3bc0eba49b76aa1392c91dc68fb02acc05ea7f81c96b7fec948c989a7b155aab`。
+- **平台**：迁移 `017_device_sd_status.sql` 落库 `sd_mounted/sd_free/sd_total`；心跳解析并透出；`sd_mounted=0` 时创建上传/下载传输前置失败（409 `TSB_DEVICE_SD_UNAVAILABLE`）；前端设备卡片「SD 未挂载/已挂载」标签 + 剩余空间展示 + 告警文案。新增单测：心跳 SD 字段存取、非法 sd 400、sd=0 传输前置失败、迁移清单。
+- **本地门禁**：`cd service && .venv/bin/python -m pytest` → 212 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 与 `bun run e2e:readonly` 全通过；sysmodule devkitPro 容器构建通过。
+- **待真机闭环**：设备回归后 `deploy` v40，核对 `PONG v40 sd=1 sdfree=… sdtotal=…`，复测 `bigdown.bin` sha256 对账与小文件上传/下载回归；证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。

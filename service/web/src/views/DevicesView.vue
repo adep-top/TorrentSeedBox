@@ -103,6 +103,22 @@
           >
             {{ machineLabel(dev) }}
           </n-tag>
+          <n-tag
+            v-if="dev.link_state === 'online' && dev.sd_mounted === 0"
+            type="error"
+            size="small"
+            :bordered="false"
+          >
+            SD 未挂载
+          </n-tag>
+          <n-tag
+            v-else-if="dev.link_state === 'online' && dev.sd_mounted === 1"
+            type="success"
+            size="small"
+            :bordered="false"
+          >
+            SD 已挂载
+          </n-tag>
           <n-tag v-for="cap in dev.capabilities" :key="cap" size="small" :bordered="false">{{ cap }}</n-tag>
         </div>
       </div>
@@ -116,9 +132,10 @@
           <span v-if="dev.battery !== null && dev.battery !== undefined">
             电量 {{ dev.battery }}%{{ dev.charging ? ' 充电中' : '' }}
           </span>
-          <span v-if="dev.storage_free !== null && dev.storage_free !== undefined">
-            SD 剩余 {{ fmtBytes(dev.storage_free) }}
+          <span v-if="sdSpace(dev) !== null && sdSpace(dev) !== undefined">
+            SD 剩余 {{ fmtBytes(sdSpace(dev)) }}
           </span>
+          <span v-if="dev.sd_mounted === 0" class="sd-warn">SD 卡未挂载，上传/下载将被拒绝</span>
           <span v-if="dev.uptime_s !== null && dev.uptime_s !== undefined">
             已运行 {{ fmtDuration(dev.uptime_s) }}
           </span>
@@ -426,6 +443,10 @@ function machineType(state) {
   if (state === 'in_game') return 'info'
   if (state === 'installing') return 'warning'
   return 'default'
+}
+function sdSpace(dev) {
+  if (dev.sd_free !== null && dev.sd_free !== undefined) return dev.sd_free
+  return dev.storage_free
 }
 
 function relTime(ts) {
