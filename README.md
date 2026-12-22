@@ -47,7 +47,9 @@
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
 | 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`，TREE 深度上限 4） |
 
-> **设备端版本状态**：线上稳定版本 **v43**（2026-12-23 r70/rev 159 部署并真机闭环 D31/D32：`PONG v43`、`TREE /switch 4` 正常、任务期间并发 PING 无污染；v42 因 D32 栈溢出事故已撤回，v41 回滚产物保留在 `device-agent/sysmodule/tseed-sys-v41.nsp`）。
+> **设备端版本状态**：线上稳定版本 **v43**（2026-12-23 r71/rev 161 平台侧维持该资产并真机闭环 D31/D32：`PONG v43`、`TREE /switch 4` 正常、任务期间并发 PING 无污染；v42 因 D32 栈溢出事故已撤回，v41 回滚产物保留在 `device-agent/sysmodule/tseed-sys-v41.nsp`）。
+>
+> **转换/流式状态（2026-12-23 r71）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done；产物 NCA/整包 SHA-256 与阶段 A 一致）；大样本流式 RSS/耗时优化与设备端阶段 C 仍为后续项。遗留空测试目录 `/switch/agent/tsb_v43_probe` 因 Switch FTP 5000 拒连待清理。
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
 | 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
 | 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |

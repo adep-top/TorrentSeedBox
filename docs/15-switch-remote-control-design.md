@@ -1502,3 +1502,10 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 - r70（commit `8183ba5`，rev 159 running）资产为 v43（`527,990 B` / `00fda357…4208`）；设备一次 `switch_ctl.py deploy tseed-sys-v43.nsp` 后重启 `PONG v43 sd=1 tls=on boot=3919`，心跳 `firmware=v43 hbcode=200`。
 - `TREE /switch 4` 直接执行 0.57s/74 行及平台任务 #48 执行均成功，8099 持续在线无蓝屏；任务 #48 期间 84 次并发普通 PING 全为单行 `PONG v43` 无污染，`result_msg` 无 PONG 且含 `TREE END lines=73`；#49 MKDIR done、#50 DEL 空目录 rc=0x202 平台 failed 一致，#47 未复活。D31/D32 真机闭环，回滚 v41 产物保留。
+
+
+### §13.35 2026-12-23 r71 D28/D29 实测闭环（B7 收口）
+
+- **真实 NCZ 首段 overlap 修正**：真实 nsz 5.0.0 生成的 NCZ 首段 offset=0xc00、跨 0x4000 不可压缩头边界；阶段 A `_decompress_ncz` 与阶段 B `_stream_ncz_body` 现在跳过 header 已覆盖的 overlap 前缀，`_decompressed_size` 改为 header 与各段末尾最大值（不再 `0x4000 + sum(section.size)` 重复计数），流式进度改为跨条目累计。真实 NCZBLOCK 样本（220,966 B / `f4349325…353e`）转换产物 331,468 B / `15d62934…b791`，3 条 NCA SHA-256 与原始 2048 NSP 逐条一致（nsz 5.0.0 `-D` 参考 NSP 自身也有同源 PFS0 尺寸膨胀，已如实以原始有效 NSP 为基准）。
+- **真实 BT 在线重叠**：真实 solid NSZ（220,935 B / `59b0e436…94e5`）构造新 torrent（btih `c7ab6494…a706`，14×16KiB）与独立 seeder 容器/本地 tracker，限速 4096 B/s；生产 job #17/task #44 下载 120 s 期间 DB 持续可见 `convert_mode=streaming/convert_state=converting`，`convert_progress 0→0.049→0.178→0.474→0.729→0.778→1.0` 与 `downloaded_bytes` 同步增长；转换完成时 task 仍显示 204,551/220,935（1–2 s 后下载完成、2 s 后 job dispatched），产物 331,468 B / `15d62934…b791` 与阶段 A/本地流式一致；所有测试夹具、torrent、seeder 容器与产物已清理，未接触真实 Switch。
+- **收口**：D28/D29 done，B7 done；r71（commit `c036187`，rev 161）已部署且 `/healthz` `r71/c036187`、设备资产仍 v43、settings 安全项不变。大样本 RSS/耗时优化与设备端阶段 C（流式解压/下载中安装）仍为后续演进项；设备空目录 `/switch/agent/tsb_v43_probe` 因 FTP 5000 拒连待清理。
