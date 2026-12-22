@@ -558,7 +558,7 @@ Web 侧对应 `/api/launch`：
 - 内置安装器 `tseed_install_nsp` 解析 PFS0 头、流式写 NCA；源码无 NSZ/zstd 解包分支。NSZ 须在平台侧（Python）解压为标准 NSP 后再分享。
 - 解压产物须过 `NSPI`/内置安装器校验；合集内选片主包 `010081a00ee62000`，补丁/DLC 按需要随附。
 - **格式调研结论（2026-12-21，只读未写实现）**：NSZ 外层仍是 PFS0，内部条目为 NCZ（压缩 NCA）。NCZ 前 `0x4000` 字节与原 NCA 头一致（仍加密）；`0x4000` 起为 NCZ Header，含若干 `NCZSECTN` 段（offset/size/cryptoType/cryptoKey/cryptoCounter）与可选 `NCZBLOCK` 块压缩头；其后是 zstd 流，解压回 `0x4000` 偏移。解压不是单纯 zstd：NCA 当初是先解密再压缩，解压后须按段密钥/计数器**重新加密**回标准 NCA，再重建 PFS0 头（更新各文件大小）打包成 NSP。
-- **密钥依赖（待选型确认）**：重加密需要 `prod.keys` / `title.keys`（现仅在真机 SD `/switch/prod.keys`、`/switch/title.keys`）。密钥属敏感凭据，禁止入库/进提示词；平台侧解压若需密钥，只经环境变量或 NAS 本地配置文件注入，不外泄。备选优先复用现成转换器 `nsz`（nicoboss/nsz，MIT）：CLI `nsz -D <file>.nsz` 解压，密钥走 `--keys` 参数或 `$HOME/.switch/prod.keys`、`~/.config/nsz/`，提供 amd64 多架构 Docker 镜像（密钥只读挂载进容器），Python 3.7+；不自研 AES 段处理，最终以真实样本校准产物能否被内置安装器接受。
+- **密钥依赖（2026-12-22 调研修正，详见 §14.2）**：NCZ 段密钥与计数器已嵌入 `NCZSECTN` 段表，**解压重建 NSP 本身不需要** `prod.keys`/`title.keys`；keys 仅在压缩 NSP→NSZ、解包 NCA 头（header key 解 key area）或校验标题权利（rightsId/titlekey）时需要。现真机 SD `/switch/prod.keys`、`/switch/title.keys` 属敏感凭据，禁止入库/进提示词/进日志；平台侧转换若需密钥，只经环境变量或 NAS 本地配置文件只读注入，不外泄。备选优先复用现成转换器 `nsz`（nicoboss/nsz，MIT，PyPI `nsz 5.0.0`，依赖 zstandard/pycryptodome）：CLI `nsz -D <file>.nsz` 解压，密钥走 `--keys` 参数或 `$HOME/.switch/prod.keys`、`~/.config/nsz/`；不自研 AES 段处理，最终以真实样本校准产物能否被内置安装器接受。
 - 无真实 NSZ 样本前不写解压实现；块/结构解析以样本校准，不臆造格式。
 - **实证（2026-12-21，FEVM1 100.64.0.2）**：现成 `nsz 5.0.0` 装于独立 venv `~/.nsz-tool`（隔离生产容器；依赖 pycryptodome+zstandard，清华镜像安装）。真机 keys 经本机中转注入 `~/.switch/`（目录 700 / 文件 600，不入库、不进文档与提示词）。主包 `010081A00EE62000` v0 → NSP 427,753,790 B、补丁 `010081A00EE62800` v1507328 → NSP 303,362,840 B；每条 NCA 均 `VERIFIED`，PFS0 magic 正确，产物落数据卷 `data/1dd5…/Boomerang Fu [NSP]/`。仍待段⑥真机内置安装器实测接受该 NSP；跨机搬运受 tailscale 中继约 16 KB/s（RTT 48ms）阻塞，408 MB 主包短时传不过去。
 
@@ -1159,3 +1159,193 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **设备关机已由用户确认**：用户反馈 Switch 确实被关机，并重新短接 + payload 注入开机；离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达 + 用户确认（与既有离线口径一致）。
 - **（r62 已收口）** 关闭审计事件缺口：恢复 `none` 时落独立审计 `settings.auto_shutdown_disabled`（含单测），开启审计 `settings.auto_shutdown_enabled` 不变。
 - **主机侧确认已补齐（2026-12-22 用户反馈）**：用户确认设备确实被关机并重新开机；离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达 + 用户确认。
+
+## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
+
+> 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
+> 本步只做调研、设计与文档，未改业务代码；可复现的原型脚本在 `/tmp`（未入库，见 §14.2.5）。
+> 术语：**NSZ** = 压缩 NSP 容器（外层 PFS0）；**NCZ** = 压缩后的 NCA；**XCZ** = 压缩 XCI 容器；
+> **NSPZ/XCIZ** = nsZip 块压缩变体（本仓不支持）。未发现名为 **NSV** 的标准 Switch 安装格式；
+> 若目录/种子出现 `.nsv`，需单独识别（可能是视频容器或误标），不得按 NSZ 解析。
+
+### 14.1 背景与问题定义
+
+- 线上目录 7,387 条聚合条目里大量本体/补丁以 **NSZ** 分发（任务 28/30「[NSZ]」、Boomerang Fu 合集 `1dd5fbb4…` 主包+补丁均为 NSZ，见 17 B5/B6）。
+- 现有安装闭环：平台 BT 下载 → 下载票据 → 设备 `PUSH <url> <path>` → 内置 `tseed_install_nsp` 解析安装。该安装器只解析标准 PFS0/NSP，**遇到 NCZ 无法解包**（源码证据见 §14.3.1）。
+- 目标：在不破坏现有 `PUSH` 链路与安全边界的前提下，让 NSZ 内容可被安装；明确三条候选路线的取舍、推荐路线、分阶段实施计划与失败回退。
+
+### 14.2 NSZ/NCZ 格式调研结论
+
+#### 14.2.1 外层容器：与标准 NSP 同构
+
+- NSZ 外层就是 **PFS0**（magic `PFS0`，文件计数 u32、字符串表大小 u32、保留 u32、条目表 `{offset:u64, size:u64, nameOffset:u32, reserved:u32}`，后跟字符串表与文件数据），与标准 NSP 一致（来源：nsz `Pfs0.py`、Switchbrew `PFS0` 段）。
+- 同一容器内 **NCZ 与未压缩 NCA 可以混存**：不可压缩/已压缩/过小的 NCA 直通为 `.nca`，可压缩 NCA 变成 `.ncz`。
+- 非 NCA 文件原样保留：`.tik`（票据，内含 titlekey/rightsId）、`.cert`（证书）、`.cnmt.xml`（元信息 XML）；控制 NCA 内的图标/nacp 不单独拆出。
+
+#### 14.2.2 NCZ 内部布局（压缩 NCA）
+
+依据 nicoboss/nsz `BlockCompressor.py`（写入侧）、`IndependentNczDecompressor.py` / `IndependentNczDecompressorConcise.py`（读取侧）与 Switchbrew NCA 规范核实：
+
+1. **保留的 NCA 头**：NCZ 前 `0x4000` 字节与原 NCA 头逐字节一致（仍加密，不解开）。解压重建时这一段原样拷回。
+2. **`NCZSECTN` 段表**（`0x4000` 起，magic 8B `NCZSECTN`）：
+   - 段计数 u64；每个段 64B：`offset:u64`（在 NCA 内偏移，0x200 扇区粒度）、`size:u64`、`cryptoType:u64`、`padding:u64`、`cryptoKey:16B`、`cryptoCounter:16B`。
+   - `cryptoType`（nsz `Crypto` 枚举）：`0`=错误/保留、`1`=明文 NONE、`2`=AES-XTS、`3`=AES-CTR、`4`=BKTR/AES-CTR EX；14.0.0+ 另有 SkipLayerHash 变体（见 Switchbrew `EncryptionType`）。解压侧对 `3/4` 走 AES-CTR 重加密，`1` 明文直通，`2` 按 XTS 口径。
+   - **`cryptoKey`/`cryptoCounter` 已在压缩时派生并写入段表**；解压侧直接用，不再回解 NCA 头/key area。
+3. **可选 `NCZBLOCK` 块表**（magic 8B `NCZBLOCK`）：版本 u8、类型 u8、保留 u8、块大小指数 u8（默认 2^14 = 16 KiB）、块数 u32、解压后大小 u64、每块压缩后大小 u32 列表。某块若压缩后 ≥ 原始大小则**直通不压**（块表大小记为原始值）。无 `NCZBLOCK` 时，段数据整体是**一条 zstd 流**（solid 压缩）。
+4. **zstd 解压与重加密**：按段顺序消费 zstd 流；`cryptoType ∈ {3,4}` 的段按 AES-CTR 重新加密。CTR 计数器：nonce 取 `cryptoCounter[0:8]`，初始值 = `offset >> 4`（扇区/16 字节粒度）；解压输出偏移即 NCA 内偏移。
+5. **校验**：重建后的整条 NCA 做 SHA-256，与文件名前缀的 32 hex 比对（`VERIFIED`/`MISMATCH`）；这是 nsz CLI 既有校验口径。
+
+#### 14.2.3 密钥与 key generation
+
+- 压缩侧（NSP→NSZ）需要：NCA 头 XTS 用的 `header_key`、key area 解包用的各代 `key_area_key`（按 NCA 头 `KeyGeneration`/`KeyAreaEncryptionKeyIndex` 选）、rights-managed NCA 的 titlekey（来自票据 `title.keys`/rightsId）。密钥清单与解析见 nsz `nut/Keys.py`、`Fs/Nca.py`。
+- **解压侧（NSZ→NSP）**：段密钥/计数器已在 `NCZSECTN` 内嵌，独立解压参考实现全程不加载 `prod.keys`/`title.keys`（`IndependentNczDecompressor.py` 无 keys 引用）。
+- key generation 处理在压缩侧完成；解压侧不做代际推导，直接消费内嵌段参数。
+
+#### 14.2.4 哪些 NCA 不能被压缩 / 直通规则
+
+- nsz 压缩条件（`BlockCompressor.py`）：内容类型为 `Program(0)` / `PublicData(5)`、大小 > `0x4000`、且已打包为 PFS0/ROMFS；不满足则直通为标准 NCA。
+- Data 类型 delta 片段、CNMT NCA、控制 NCA 等通常直通；已压缩/不可压缩段在块级直通。
+- 未压缩 NCA 在 NSZ 内就是标准 NCA，平台/设备无需任何解压即可交给现有安装器。
+
+#### 14.2.5 本地样本实测（2026-12-22，只读 + /tmp 原型）
+
+- 本机 `/Volumes/data/nsp/` 下 75 个 `.nsz` 样本批量扫描：**全部使用整包 zstd 流（无 `NCZBLOCK` 块表）**；每个 NSZ 含 1 个 `.ncz` + 若干直通 `.nca`/`.tik`/`.cert`/`.cnmt.xml`。
+- 原型脚本（`/tmp/nsz_proto2.py`，`/tmp/nsz-proto-venv`，zstandard + pycryptodome，未入库）对 Boomerang Fu 补丁 NSZ（`010081A00EE62800` v1376256）端到端解包：
+  - NCZ `174,300,590 B` → 解压 `247,974,400 B`，本机约 `1.05 s`；cert/tik/control/cnmt 等条目原样读出。
+  - **原型局限（如实记录）**：原型重建 NCA 的 SHA-256 前缀与文件名 32 hex 未对齐，说明原型的段重组/CTR 口径仍有缺陷；**原型不作为生产转换器**，生产路线复用 nsz CLI 或经严格校验的最小实现（§14.5）。
+- 既有实证：2026-12-21 FEVM1 用 `nsz 5.0.0` 解压主包/补丁 NSP，每条 NCA `VERIFIED`（见 §12.7、17 B6），证明现成转换器路径可用。
+
+#### 14.2.6 第三方安装器现状（对照）
+
+| 实现 | NSZ/XCZ 支持 | 运行形态 | 与本仓架构的关系 |
+| --- | --- | --- | --- |
+| Tinfoil（blawar/tinfoil） | 自带 NSZ/XCZ 解压安装，需 `keys.txt` | hbmenu nro | §9 权限墙下 sysmodule 不能远程拉起；不能作为本仓自动安装器 |
+| DBI（rashevskyv/dbi） | 支持 NSP/NSZ/XCI/XCZ 本机/USB/HTTP 解压安装 | hbmenu nro | 同上；只能用户手动在 hbmenu 运行 |
+| Awoo Installer（Huntereb，已停更） | 基于 Tinfoil，NSP/NSZ/XCI/XCZ | hbmenu nro | 同上，且项目 dead |
+| nxdumptool | 从运行中标题导出未加密 NSP/NCA（生产侧工具，不消费 NSZ） | hbmenu nro | 与本仓下载→安装链路不相交 |
+
+> 结论：第三方安装器都在设备上自带解压，但都是 hbmenu nro，受 §9 启动权限墙约束无法被 sysmodule 远程拉起；本仓全自动闭环仍需「NSZ 先变标准 NSP，再走内置安装器」，或在 sysmodule 内自做解压（路线②）。
+
+### 14.3 现有链路盘点（源码证据）
+
+#### 14.3.1 平台 `PUSH` 与内置安装器：只吃标准 PFS0 NSP
+
+- 平台侧 `service/app/devices.py`：install 任务组装命令 `PUSH <nsp_url> <target>`（`_build_device_command`，action=`install` 必须带 `nsp_url`）；下载 job 经 `sync_download_jobs` 签发下载票据、回填任务 `nsp_url`，设备出站轮询领取。
+- 设备侧 `device-agent/sysmodule/source/main.c`：`PUSH` 分支调 `curlDownload` 落盘后调用 `tseed_install_nsp(path, …)`（main.c 675/880/906/918 行）。
+- 安装器源码（`tseed_install.cpp`、`nsp_header.cpp`、`cnmt_parser.cpp`）：
+  - 入口只认 `PFS0` 外层；`nsp_header.cpp` 分类器虽识别 `.ncz` 扩展名，但安装循环按标准 NCA 字节直接写入占位内容，**没有 zstd 解压、没有 `NCZSECTN/NCZBLOCK` 解析、没有段密钥/CTR 处理分支**。
+  - NCA 头解析、CNMT 解析、内容元数据比对均基于标准 NCA 布局；NCZ 在 `0x4000` 之后结构完全不同，直接喂入必然解析失败或装出损坏内容。
+- 结论：**当前链路从平台到设备都没有 NSZ 感知**；NSZ 必须在到达内置安装器之前被转成标准 NSP。
+
+#### 14.3.2 设备端能力与约束
+
+- 已有：libcurl（TLS 校验、Range 续传、空闲退避，v38/v40 已真机闭环，见 15 §13.17/§13.19）、文件系统读写、内置 `ncm` 安装器、mbedTLS、zlib。
+- 未链接：**zstd 库**（`Makefile.sysmodule` 当前 `LIBS = -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx`，无 `-lzstd`）；devkitPro 构建容器 portlib 已含 zstd（`device-agent/tools/build_in_docker.sh` 注释），链上补 `-lzstd` 可行，但解压+重加密+流式安装的实现量与内存占用需单独 R&D。
+- 约束（历史真机观测）：sysmodule 无 applet 会话（§9/§13.15）；内存/堆有限（2048 曾 `rc=-5 nomem`，后成功）；SD 剩余约 33 GiB（v40 `sdfree=35,814,309,888`）；Wi-Fi/桥接带宽约 1–3 MB/s 且间歇抖动；平台到设备支持 4 MiB 分片 Range 续传。
+
+#### 14.3.3 平台端能力与约束
+
+- libtorrent 2.1.3 引擎：任务/做种/分享/Range 下载链路成熟；下载产物落数据卷，可被后续步骤读取转换。
+- 现状：服务镜像 `python:3.11-slim-bookworm`，依赖仅 `libtorrent/fastapi/uvicorn` 等；**无 zstandard/pycryptodome，也无 nsz 转换器**（`requirements.txt`、Dockerfile 核实）。
+- 平台到设备的搬运仍受家庭内网/桥接带宽限制；NSZ 体积更小（压缩比常见 50–80%，见 nsz 文档），对下载侧有利，但转换后的 NSP 体积是安装/搬运口径。
+
+### 14.4 三条路线对比
+
+| 维度 | ① 平台侧边下边转 NSZ→NSP（平台解压/流式） | ② Switch sysmodule 端边下边解压/流式安装 | ③ 预转换保底（BT 完成后平台离线转 NSP 再推送） |
+| --- | --- | --- | --- |
+| 解压位置 | 平台 NAS/容器 | 设备 SD/内存 | 平台 NAS/容器（离线批处理） |
+| 设备端改动 | 无（沿用现有 `PUSH`+内置安装器） | 大：新增 zstd 链接、NCZ 解析、段解密/重加密、流式 `ncm` 安装；需真机逐段验证 | 无 |
+| 平台端改动 | 中：转换任务状态机、产物暂存、错误回退 | 小：下载链接不变 | 中：BT 完成后挂转换步骤，产物入暂存 |
+| 内存压力 | 平台内存充足，可整包/分块解压 | 高：sysmodule 堆有限，历史 `nomem` 前科；zstd 解压缓冲 + 段缓冲叠加风险 | 低：离线转换，不占设备内存 |
+| SD 占用 | 转换后 NSP 落 SD 一份（与现链路相同）；边下边转可避免 SD 双写 NSZ | 可流式不落整包 NSZ，但实现复杂；中途失败残留需清理 | 平台侧存 NSZ 源 + 转换 NSP；SD 仅装 NSP |
+| 断点续传 | 平台下载已有 BT 续传；转换产物可重跑；设备搬运沿用 Range 续传 | 解压/流式安装中途断点恢复口径未定，风险高 | 转换可重跑；设备搬运 Range 续传 |
+| 密钥暴露面 | 小：解压可消费内嵌段密钥；若复用 nsz CLI，keys 从环境变量/只读 secret 文件注入，不入库/日志/文档 | 最小：keys 读设备本地 `/switch/prod.keys`，**不上传平台**；但设备被攻破即暴露 | 同 ① |
+| 失败回退 | 转换失败保留源 NSZ，任务置 `convert_failed`，可转 ③ 离线重转或报错 | 解压/安装失败需清理半成品，回退口径待定 | 转换失败保留源 NSZ + 报错状态，人工/重试重转 |
+| 兼容性 | 产物是标准 NSP，内置安装器已实证可装（2048 NSP `rc=0`） | 需自证重建 NCA 与官方一致；第三方解压逻辑（Tinfoil/DBI）成熟但不可直接移植到 sysmodule | 同 ① |
+| 实现复杂度 | 中（可先复用 nsz CLI，再评估内嵌最小解压） | 高（受限环境 + 密码学 + 流式安装 + 真机验证） | 中低（最稳的第一版） |
+| 主要风险 | 平台转换依赖密钥注入口径；大体积 NSP 搬运慢 | 内存/稳定性/可维护性；sysmodule 改动必须真机闭环 | 平台磁盘双占；转换串行拖慢安装 |
+
+### 14.5 推荐路线与分阶段实施计划
+
+**总体推荐：以 ③ 预转换保底作为第一版最小闭环，平台侧转换后沿用现有 `PUSH` 链路；阶段 B 再做平台侧边下边转（①）降双占；阶段 C 把设备端流式解压（②）列为远期 R&D，不立项、不进入 v1 交付。**
+
+理由：内置安装器已真机可装标准 NSP；平台侧解压内存/工具链成熟、密钥可控；设备端在 sysmodule 受限环境里自做 zstd+密码学+流式安装，风险与验证成本最高，放最后。
+
+#### 阶段 A：预转换保底（最小闭环，优先落地）
+
+1. **识别格式**：下载 job/任务记录源格式（`.nsp/.nsz/.xci/.xcz`）；NSZ 条目在下载完成后进入转换步骤。
+2. **平台离线转换**：BT 完成 → 平台容器内调转换器（首选 nsz CLI `nsz -D`，PyPI `nsz 5.0.0`，镜像补 `zstandard/pycryptodome`；密钥只从环境变量/只读 secret 文件读取，见 §14.7）→ 产物标准 NSP 入暂存目录，算 SHA-256，过 nsz 既有 `VERIFIED` 口径校验。
+3. **沿用现有推送**：转换产物生成无密码 HTTP 直链（分享票据口径同现有下载票据），设备 `PUSH` 下载 + 内置安装器，链路与 2048 NSP 闭环一致。
+4. **失败回退**：
+   - 转换失败/哈希不匹配/空间不足：**保留源 NSZ**，job 置 `convert_failed`（错误码见 §14.6），不产生半成品 NSP；允许重试重跑转换；连续失败转人工/报错状态。
+   - 转换成功但设备安装失败：按现有安装失败口径回写，源 NSZ 与产物 NSP 暂存保留到超时清理。
+5. **第一版验收**：Boomerang Fu 主包 NSZ → 平台转 NSP → 设备安装 `rc=0`、`APP LIST` 可见、启动不报错（对齐 B5 验收）。
+
+#### 阶段 B：平台侧边下边转（优化，减双占/提速）
+
+- 在阶段 A 转换器稳定后，评估流式/分块解压：边下载 NSZ 边按段解压重建 NSP，减少平台磁盘与 SD 的双写；保留整包预转换作为降级路径。
+- 任务状态机新增 `converting` 态（§14.6）；转换产物与源 NSZ 的生命周期、断点重跑、磁盘水位纳入巡检。
+- 边界：平台侧仍不暴露密钥；流式实现须保证重建 NCA 可被内置安装器接受，先小样本真机验证再放量。
+
+#### 阶段 C：设备端流式解压（远期 R&D，备选，不进 v1）
+
+- 仅当平台侧路线受带宽/存储持续阻塞时再评估：sysmodule 链 `-lzstd`，实现 `NCZSECTN/NCZBLOCK` 解析、段 AES-CTR 重加密、流式 `ncm` 安装；密钥读设备本地 `/switch/prod.keys`，**不上传平台、不入库**。
+- 前置 R&D：堆占用实测、zstd 解压缓冲与段缓冲上限、半成品清理、断点口径；所有设备端改动按 §15 规则必须真机验证后才算完成。
+- 现状结论：阶段 C 暂不立项，保留为架构备选。
+
+### 14.6 任务状态机、字段与错误码（设计口径，落地时回填 05/迁移）
+
+**下载/安装 job 建议新增字段**（具体 DDL 随阶段 A 迁移落地）：
+
+| 字段 | 含义 | 取值示例 |
+| --- | --- | --- |
+| `source_format` | 下载源容器格式 | `nsp` / `nsz` / `xci` / `xcz` / `unknown` |
+| `converted_format` | 转换产物格式 | `nsp` / 空（直通） |
+| `convert_state` | 转换子状态 | `none` / `pending` / `converting` / `done` / `convert_failed` |
+| `convert_error` | 转换失败错误码与摘要（不含密钥/URL 明文） | 见下表 |
+| `source_sha256` / `product_sha256` | 源 NSZ 与产物 NSP 摘要 | hex，空值允许 |
+
+**状态机（阶段 A 口径）**：`downloading → converting → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过 `converting`。转换失败进入 `convert_failed`，可重试回 `pending`；终态/过期按现有票据撤销与脱敏口径处理。
+
+**新增错误码（提案，API 契约落地时入 05）**：
+
+| 错误码 | 含义 | 触发 |
+| --- | --- | --- |
+| `TSB_CONVERT_FORMAT_UNSUPPORTED` | 容器格式不支持（如未知 `.nsv`、XCI/XCZ 未开放） | 识别到不可转换格式 |
+| `TSB_CONVERT_NCZ_HASH_MISMATCH` | 重建 NCA SHA-256 与文件名校验不符 | nsz/校验口径 `MISMATCH` |
+| `TSB_CONVERT_KEY_MISSING` | 转换器需要的密钥未注入（环境变量/secret 文件缺失） | 压缩侧/标题权利校验缺 key |
+| `TSB_CONVERT_INSUFFICIENT_SPACE` | 暂存/产物空间不足 | 转换前水位检查失败 |
+| `TSB_CONVERT_DECOMPRESS_ERROR` | zstd 解压/段结构解析失败 | NCZ 损坏或结构不支持 |
+
+> 错误摘要不得包含密钥、内网地址明文、票据明文；URL 终态脱敏沿用 D22/D24 口径。
+
+### 14.7 安全与凭据边界
+
+- 设备端 `/switch/prod.keys`、`/switch/title.keys` 只留在设备本地；**禁止上传平台、入库、进日志、进文档示例、进提示词**。
+- 平台侧转换若需密钥：只经环境变量（如 `NSZ_PROD_KEYS` 文件路径）或 NAS 本地只读配置文件注入；容器以只读挂载；密钥不写镜像、不进提交历史。
+- 解压重建所需段密钥已内嵌 NCZ；默认路径优先不依赖平台持有 prod.keys。
+- 文档/示例中的设备 IP、TitleID 之外的设备标识一律用示例值（对齐 AGENTS.md §3）。
+
+### 14.8 待确认假设与风险
+
+1. **NCZ 变体覆盖**：本地 75 样本全为整包 zstd、无 `NCZBLOCK`；块压缩 NCZ（`-B` 选项/XCZ 默认）与 14.0.0+ SkipLayerHash 段类型在本批样本中未出现，转换器实现需兼容或显式拒绝并报 `TSB_CONVERT_FORMAT_UNSUPPORTED`。
+2. **原型 NCA 哈希未对齐**：`/tmp` 原型重建 NCA 校验未过，不能作为生产解压依据；阶段 A 以 nsz CLI `VERIFIED` 为准，后续若自研最小解压必须先过真实样本哈希校验。
+3. **大体积搬运带宽**：转换后 NSP（本体常见数百 MB）经家庭内网/桥接到设备，1–3 MB/s 抖动带宽下安装时长与超时阈值需真机观测后调参（现有 `timeout_cleanup_sec=1800`）。
+4. **合集选片**：种子内含本体+补丁+多 DLC 时，哪些条目随装、版本匹配口径沿用现有目录/CNMT 比对；NSZ 补丁与 NSP 主包混装的兼容性需真机验证。
+5. **密钥注入运维**：平台侧 prod.keys 的注入、轮换、失效告警流程尚未设计；阶段 A 落地时补到 06 部署文档。
+6. **NSV 归属**：未在 nsz 家族中查到 NSV；若线上出现该扩展名，先识别来源再定解析口径，禁止猜测实现。
+
+### 14.9 参考来源
+
+- nicoboss/nsz 仓库：https://github.com/nicoboss/nsz
+- 段表/块表写入侧：https://raw.githubusercontent.com/nicoboss/nsz/master/nsz/BlockCompressor.py
+- 独立 NCZ 解压参考（无 keys 引用）：https://raw.githubusercontent.com/nicoboss/nsz/master/nsz/IndependentNczDecompressor.py
+- 精简解压参考：https://raw.githubusercontent.com/nicoboss/nsz/master/nsz/IndependentNczDecompressorConcise.py
+- NCA 头/key area/titlekey 派生：https://raw.githubusercontent.com/nicoboss/nsz/master/nsz/Fs/Nca.py
+- 密钥清单解析：https://raw.githubusercontent.com/nicoboss/nsz/master/nsz/nut/Keys.py
+- 格式文档（NSZ/NCZ/XCZ/NSPZ）：https://raw.githubusercontent.com/nicoboss/nsz/master/docs/formats.md
+- Switchbrew NCA 规范（头/段/加密类型/key generation）：https://switchbrew.org/wiki/NCA_Format
+- nsz PyPI（5.0.0，依赖 zstandard/pycryptodome）：https://pypi.org/project/nsz/
+- Tinfoil NUT 网络安装文档：https://blawar.github.io/tinfoil/network/
+- DBI 格式支持说明（NSP/NSZ/XCI/XCZ）：https://dbiswitch.com/dbi-for-nintendo-switch-guide/
+- Awoo Installer（GBAtemp 发布帖，基于 Tinfoil）：https://gbatemp.net/threads/awoo-installer-a-no-bullshit-nsp-nsz-xci-xcz-installer-based-on-tinfoil.551923/

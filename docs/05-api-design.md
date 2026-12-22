@@ -264,6 +264,34 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 `link_state`（`pending/online/offline`，TTL `max(45s, 3×poll_interval_s)`）与 `machine_state`（`idle/in_game/installing/sleeping/unknown`）分离；详情见 `docs/15` §13.2–13.5。
 
+### 安装包格式与 NSZ 转换（2026-12-22 设计定稿；ADR 见 `docs/15` §14）
+
+> 背景：目录中大量本体/补丁以 NSZ 分发（外层 PFS0，内含压缩 NCA 即 NCZ）；设备内置安装器只吃标准 PFS0 NSP，不感知 NCZ。第一版闭环走**平台侧预转换保底**：BT 完成后平台把 NSZ 转成标准 NSP 入暂存，再沿用现有 `PUSH` 下载 + 内置安装器；设备端不做解压。以下为落地契约口径，具体 DDL/接口随阶段 A 迁移实现。
+
+- **下载 job 建议字段**（`device_download_jobs`，阶段 A 迁移落地）：
+
+| 字段 | 含义 | 取值 |
+| --- | --- | --- |
+| `source_format` | 下载源容器格式 | `nsp` / `nsz` / `xci` / `xcz` / `unknown` |
+| `converted_format` | 转换产物格式 | `nsp` / 空（直通） |
+| `convert_state` | 转换子状态 | `none` / `pending` / `converting` / `done` / `convert_failed` |
+| `convert_error` | 转换失败错误码 + 摘要（不含密钥/URL/票据明文） | 见下表 |
+| `source_sha256` / `product_sha256` | 源 NSZ 与产物 NSP 摘要 | hex，空值允许 |
+
+- **状态机扩展**：`downloading → converting → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过 `converting`。转换失败进入 `convert_failed`，可重试回 `pending`；终态/过期按现有票据撤销与脱敏口径（D22/D24）。`install` 分发接口契约不变：`nsp_url` 仍指向标准 NSP 直链（转换产物），设备侧无格式感知。
+- **新增错误码（提案）**：
+
+| 错误码 | HTTP | 含义 |
+| --- | --- | --- |
+| `TSB_CONVERT_FORMAT_UNSUPPORTED` | 400 | 容器格式不支持（未知 `.nsv`、未开放的 XCI/XCZ、块压缩 NCZ 等） |
+| `TSB_CONVERT_NCZ_HASH_MISMATCH` | 409 | 重建 NCA SHA-256 与文件名校验不符（`MISMATCH`） |
+| `TSB_CONVERT_KEY_MISSING` | 500 | 转换器需要的密钥未注入（环境变量/secret 文件缺失） |
+| `TSB_CONVERT_INSUFFICIENT_SPACE` | 507 | 暂存/产物空间不足，转换前水位检查失败 |
+| `TSB_CONVERT_DECOMPRESS_ERROR` | 500 | zstd 解压/段结构解析失败（NCZ 损坏或结构不支持） |
+
+- **失败回退**：转换失败/哈希不符/空间不足时**保留源 NSZ**，不产生半成品 NSP；允许重试重跑转换；连续失败转报错/人工。转换成功但设备安装失败按现有安装失败口径回写，源 NSZ 与产物 NSP 暂存保留到超时清理。
+- **凭据边界**：设备本地 `/switch/prod.keys`、`/switch/title.keys` 不上传平台；平台转换器若需密钥，只从环境变量或只读 secret 文件注入（解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys）；密钥不入库/日志/文档示例/提交历史。
+
 ### 设备文件传输（D1，2026-12-22；实现见 `docs/17` §D1）
 
 > 方向：`upload` = 设备 → 平台（从 SD/相册拉到平台，admin 再下载到本机）；`download` = 平台 → 设备（admin 选本机文件暂存后，设备下载到 SD）。传输票据 `tsbt_<32 位>` 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发一次；**TTL 2 h**（`_TRANSFER_TTL_SEC`），过期/终态拒绝继续写入，终态清空票据哈希。票据绑定 `device_id` + `device_task_id`（迁移 018）；设备端点按设备隔离，token 不匹配拒绝。设备端点走 `X-Device-Token` 自鉴权；管理端点沿用 admin/只读身份，只读账号创建/取消/清空已结束返回 403。
@@ -422,6 +450,6 @@ WebSocket 消息示例：
 - `POST /api/devices/{device_id}/dispatch`：`{action, title_id?, title?, nsp_url?, params?, confirmed?}`，`action` 白名单见 `012_device_remote_actions.sql` / `014_device_app_exit.sql`；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 须 `confirmed=true`；受保护路径缺确认 400 `TSB_CONFIRM_REQUIRED`。
 - `GET /api/devices/{device_id}/apps`（admin/只读）：取最近一次 `app_list` 回传并按目录库 `games.title_id`（大小写不敏感）关联，返回 `{device_id, updated_at, items:[{title_id, version, storage, type, type_label, matched, name, cover, catalog_version, size_bytes}]}`；未命中 `matched=false`、`name/cover` 为空、`size_bytes=null`，保留 TitleID 不伪造信息；设备不存在 404 `TSB_DEVICE_NOT_FOUND`。
 - `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
-- `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`。
+- `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`；NSZ 转换子状态见上文「安装包格式与 NSZ 转换」（`source_format/converted_format/convert_state/convert_error`，阶段 A 迁移落地）。
 - `GET /api/device-downloads/{ticket}`（公开读）：按 1 h TTL 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。（D22 加固：`device_download_tickets.ticket_hash` 与 `device_download_jobs.ticket_hash` 仅存 SHA-256 哈希，明文票据不再落库。D24 收紧：票据绑定 `device_id` + `device_task_id`，跨设备/跨任务 403 `TSB_DOWNLOAD_TICKET_FORBIDDEN`；任一终态（done/failed/超时清理/取消）立即删哈希吊销并把任务行 `nsp_url`/`command` 脱敏为 `<redacted>`；过期由巡检清理；有效期内允许重复 GET/Range 续传。）
 - 设备端任务：`GET /api/devices/me/tasks` 返回项新增 `params` 与 `command`（sysmodule 8099 文本命令）；`POST /api/devices/me/tasks/{id}/report` 回传多行 `result_msg`（上限 12000 字符）与结构化 `detail`（上限 60000 字符）。
