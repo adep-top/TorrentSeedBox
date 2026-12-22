@@ -1199,6 +1199,14 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - `POST /api/devices/sw-qodznsrvkt/magnet` 同磁力创建 job #12（产物 427,721,476 B / `a703104f…d25f76f2`，`after_download`），自动派发任务 #43。结果：`cdl: done 427721476/427721476 code=200` → `install: nsp size=427721476 files=7` → 4 NCA 注册 → `esImportTicket rc=0` → `meta committed` → `nsPushApplicationRecord rc=0` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3` → `report #43 ok state=done`；任务 #43 `done/rc=0`、job #12 `done`。
 - `APP LIST` 仅 `A 010081a00ee62000 v=0 st=sd type=80`（无旧 patch/DLC 记录）；`APP NAME` → `rc=0x0 v=1.0 name=Boomerang Fu`；Vivitter 保留；`sdfree=35,610,165,248`，`PING busy=0`；`push.nsp` 暂留。**未验证**：桌面占位是否消失、启动是否正常需用户确认；若仍异常，下一步对比正常标题的 NS/NCM 元数据，不擅自重启或部署 v42。本轮无代码变更，未构建/部署 r67。
 
+### 13.30 第十一轮窗口：Boomerang Fu 更新补丁安装（2026-12-22 23:06，job #13 / 任务 #44；启动待用户确认）
+
+- **用户确认**：任务 #43 后桌面图标已正常（无「需下载」标记）；启动提示「需要更新软件。将开始下载更新数据。退出｜下载」，退出回桌面——仅 base v0 不足。
+- **补丁样本核对**：torrent #38 `Boomerang Fu [NSZ]/Boomerang Fu [010081A00EE62800][v1507328] (0.29 GB).nsz`，212,451,601 B，sha256 `0c8fe2ac0503f979efc5aca76ac44ad78bd055b0ec40fc69dc64a9394ed8cb21`（区别于本地旧目录 `v1376256` 175.5 MB 补丁）。采用既有平台 API 选片：`PATCH /api/tasks/38 {"selected_file":"…[010081A00EE62800][v1507328]…nsz"}`，转换完成后恢复为 base NSZ。
+- **转换/下发/安装**：`POST /api/devices/sw-qodznsrvkt/magnet`（title_id `010081a00ee62800`）→ job #13（`source_format=nsz`、`convert_mode=after_download`、产物 303,362,830 B、`source_sha256=0c8fe2ac…d8cb21`、`product_sha256=ee0b9adf…c4f3e`）→ 任务 #44。首次约 33.5 MB 处 `ERR push dl http 0 rc=7`；管理员 retry（r66 重签票据）后 `cdl: done 303362830/303362830 code=206 attempt=0` → `install: nsp size=303362830 files=7` → 4 NCA（9,216 / 157,696 / 302,322,688 / 868,864 B）注册 → `esImportTicket rc=0` → `cnmt title=0x010081A00EE62800 ver=1507328 type=0x81 contents=8` → `meta committed` → `nsPushApplicationRecord rc=0` → `push: install rc=0 id=0x010081A00EE62800 v1507328 type=0x81 contents=8` → `report #44 ok state=done http=200`。任务 #44 done（`retries=1`、`result_code=0`、`result_msg` 干净），job #13 done。
+- **设备/清理**：`APP LIST` 含 `A 010081a00ee62000 v=0 st=sd type=80` 与 `A 010081a00ee62000 v=1507328 st=sd type=81`；`APP NAME` → `rc=0 v=1.4.0 name=Boomerang Fu`；Vivitter type80/type81 保留；`/switch/agent/push.nsp` 已删，`PWR` `sdfree=35,733,307,392`。旧重复转换产物 `convert/0000000010`、`0000000011` 已清理，保留 `0000000012`（base）与 `0000000013`（patch）；`/api/settings` `on_install_done_action=none`、`timeout_cleanup_sec=3600` 未变。平台无代码改动（既有 `selected_file` PATCH + magnet 流水线已覆蓋），未构建/部署 r67。
+- **未验证**：用户点击启动是否不再要求更新并能进入游戏；D26/B5 仍 partial。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
