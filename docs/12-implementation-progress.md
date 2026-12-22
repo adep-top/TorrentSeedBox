@@ -1129,3 +1129,14 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **平台构建部署 r71**：`tools/package_service_tar.py` 打包 2,590,720 B（87 文件，assets=6，设备资产保持 v43 527,990 B / `00fda357…4208`），Hub build 成功（image `sha256:e0c8a71b3c05eb09014df74439c126554098a32499eccd59eb1fa45458a90756`），`services deploy --image adep/torrentseedbox:r71 --wait` → **rev 161 running**（desiredRevision 162，placement `nas-agent-d3`）；`https://box.adep.top/healthz` 200 `r71/c036187`；`/api/device-assets` 仍 v43；`/api/settings` 四项安全配置复核一致。
 - **门禁**：`service` pytest **321 passed**；`ruff check app tests` **All checks passed**（历史 11 条告警清零，含 F841）；前端 `npm run build` 成功（vite 2695 modules，1.99 s）；`node e2e/readonly-audit.mjs` 全部通过；设备 v43 无代码变更、无重启。
 - **状态**：D28 done、D29 done（功能验收；大样本内存/耗时优化另列 docs/17 后续项）、B7 done；D31/D32 维持 done；遗留仅设备空目录 `/switch/agent/tsb_v43_probe` 待 FTP/RMDIR 清理。
+
+## 十三、2026-12-23 Phase 5 规划（docs/17 §E E1–E6，全 open）
+
+- 在 `docs/17-backlog.md` 新增 §E「Switch 远程管理体验与可靠性扩展（2026-12-23 规划）」，并在 `docs/07-roadmap.md` 新增 Phase 5 对照表；本轮仅落规划文档，不改代码、不部署、不操作设备。
+- **E1 大样本流式转换性能/内存优化**：1.3 GB Biped2 及更大真实 NSZ 压测（峰值 RSS/耗时/临时盘/进度刷新），消除 NCZ 前缀重复读取、zstd 缓冲/内存上限、进度 ETA 与阶段 A 一致性回归；免重启。
+- **E2 合集一键安装 base+patch+DLC**：解析 ContentMeta（TitleID/版本/base-patch-DLC），跳过已装同版本，按序复用转换→票据→PUSH→安装→续传/重试/自动清理；前端合集入口与时间线；不得动 Boomerang，测试用安全样本/夹具；免重启。
+- **E3 设备升级与崩溃防护**：sysmodule v44 新增 RMDIR 清理空目录；升级前备份旧版/失败回滚；读取并上报 crash_reports/sys25.log 到平台事件与飞书告警；为唯一可能需部署 sysmodule 并重启一次的任务，部署前须向主代理报备并保留 v43 回滚产物。
+- **E4 可观测性与告警面板**：任务成功率/失败原因、传输速度、转换耗时与峰值内存、Switch 存储趋势、离线/崩溃事件时间线、一键重试；免重启。
+- **E5 权限与安全加固**：设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、所有删除/卸载/关机二次确认+审计；免重启。
+- **E6 阶段 C 设备端流式解压/边下边装 R&D 评估**：先出技术可行性与风险/收益评估文档，不直接实施、不改 sysmodule。
+- 执行口径：按 E1→E2→E3→E4→E5→E6 逐项派发独立子代理；每项完成后由主代理验收 pytest/ruff/前端 build/e2e、按需按 r72+ 流程部署并核对 `/healthz`/`/api/device-assets`/settings、回填 docs/12/13/17 与 README、提交并推送 origin/github 后再派下一项。全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏；未实测闭环不得标 done。

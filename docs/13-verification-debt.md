@@ -143,3 +143,14 @@
 - **D29（真实 BT 顺序下载在线重叠）**：真实 solid NSZ 220,935 B / sha256 `59b0e436…94e5` 生成新 torrent btih `c7ab6494…a706`（14×16KiB），独立 seeder 容器（独立 IP，避免 self-connection）+ 本地 HTTP tracker 限速 4096 B/s，生产 job #17 / task #44 `download_limit=4096`；下载窗口 120 s（created_at 1797961806 → completed_at 1797961926）。下载未完成时 DB 已进入 `convert_mode=streaming/convert_state=converting`，进度随下载前缀增长：`convert_progress 0→0.049→0.178→0.474→0.729→0.778→1.0`、`convert_bytes 16384→58880→157184→241401→257785→331468`，对应 `downloaded_bytes 32768→…→204551/220935`；t=117.11 s 已见 `convert_state=done` / `product_sha256=15d62934…b791`，此时 task DB 仍显示 downloaded 204,551/220,935（1–2 s 后 task 完成、2 s 后 job dispatched）。产物 331,468 B / sha256 `15d629347202fc71ee8c5e4bc3ee8ea71df777a98d390fab31eacb43e1b791` 与阶段 A/本地流式逐字节一致，3 条 NCA 与原始 NSP 一致，`source_sha256=59b0e436…94e5`；测试 device/job/task/torrent/产物/seeder 容器/临时目录已全部清理。大样本 RSS/耗时未在本次窗口重采，性能调优仍列 docs/17 后续项，阶段 C 未立项。**结论：D29 done**（真实在线重叠验收）。
 - **B7 收口**：D28/D29 残余闭环，B7 更新为 **done**；性能优化、阶段 C 与设备空目录 `/switch/agent/tsb_v43_probe`（FTP 5000 仍拒连，DEL 不支持空目录）作为后续/运维遗留记录，不影响 B7 功能闭环。
 - **部署与安全**：r71（commit `c036187`，rev 161 running，image `sha256:e0c8a71b…90756`）`/healthz` 200、`/api/device-assets` 仍 v43、settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；全程未重启/关机/安装 Switch，只读 ping `PONG v43 ... tls=on`，未触碰设备游戏文件。
+
+## 十三、2026-12-23 Phase 5 规划引用（docs/17 §E E1–E6，全 open）
+
+- 本轮只更新规划文档，不新增已验收代码/真机证据；以下 6 项在 `docs/17-backlog.md` §E 与 `docs/07-roadmap.md` Phase 5 建账，状态均为 **open**，后续逐项派发独立子代理实施、验收、回填与部署：
+  - **E1 大样本流式转换性能/内存优化**（免重启）：1.3 GB Biped2 及更大真实样本峰值 RSS/耗时/临时盘基线，NCZ 前缀重复读取、zstd 缓冲/内存上限、进度 ETA、阶段 A 一致性回归。
+  - **E2 合集一键安装 base+patch+DLC**（免重启）：ContentMeta 解析/排序、已装同版本跳过、逐项转换→票据→PUSH→安装→续传/重试/自动清理、前端合集入口与时间线；不动 Boomerang，测试用安全样本/夹具。
+  - **E3 设备升级与崩溃防护**（唯一可能需一次重启）：sysmodule v44 新增 RMDIR 清理 `/switch/agent/tsb_v43_probe`；升级前备份/失败回滚；crash_reports/sys25.log 上报平台事件与飞书告警；部署前报备主代理并保留 v43 回滚产物。
+  - **E4 可观测性与告警面板**（免重启）：任务成功率/失败原因、传输速度、转换耗时/峰值内存、Switch 存储趋势、离线/崩溃时间线、一键重试。
+  - **E5 权限与安全加固**（免重启）：设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、所有删除/卸载/关机二次确认+审计。
+  - **E6 阶段 C 设备端流式解压/边下边装 R&D 评估**（不实施）：先出技术可行性与风险/收益评估文档，不改 sysmodule。
+- 约束：全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏；每项完成须验收 pytest/ruff/前端 build/e2e、按需部署 r72+ 并核对 `/healthz`/`/api/device-assets`/settings、回填文档并推送双远端后才可标 done。
