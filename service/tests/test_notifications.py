@@ -234,10 +234,10 @@ def test_auto_shutdown_dispatch_when_enabled(tmp_path: Path) -> None:
     )
     task_id = task["id"]
 
-    # 默认关闭：安装完成不下发关机
+    # 默认关闭：安装完成不下发关机（仅 D30 自动清理唯一临时文件任务）
     devices.report_task("switch-d4", task_id, "done")
     rows = devices.device_tasks("switch-d4")
-    assert [t["action"] for t in rows if t["state"] == "dispatched"] == []
+    assert [t["action"] for t in rows if t["state"] == "dispatched"] == ["fs_delete"]
 
     # 开启自动关机：下一条安装完成下发关机任务并写审计
     _write(settings, {"automation.on_install_done_action": "shutdown"})

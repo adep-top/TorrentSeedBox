@@ -95,7 +95,10 @@ def test_dispatch_and_poll_and_report_flow(client: TestClient) -> None:
 
     history = client.get("/api/devices/switch-01/tasks", headers=_signed("GET", "/api/devices/switch-01/tasks"))
     assert history.status_code == 200
-    assert history.json()["items"][0]["state"] == "done"
+    history_items = history.json()["items"]
+    assert next(item for item in history_items if item["id"] == task_id)["state"] == "done"
+    # D30：安装成功后额外下发一条清理唯一临时文件的 fs_delete 任务，不改变原任务终态
+    assert any(item["action"] == "fs_delete" and item["state"] == "dispatched" for item in history_items)
 
 
 def test_task_isolated_per_device(client: TestClient) -> None:
@@ -2105,3 +2108,117 @@ def test_auto_shutdown_disabled_audit_recorded(client: TestClient) -> None:
     assert off.status_code == 200
     logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
     assert any(e["action"] == "settings.auto_shutdown_disabled" for e in logs)
+
+
+def test_install_job_uses_unique_push_path_and_auto_cleans_on_done(
+    client: TestClient, settings: Settings, engine: Any
+) -> None:
+    """D30：下载 job 的安装使用 job 唯一路径；完成后自动下发 fs_delete 清理该路径。"""
+    _ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-d30", "f")
+    path = install["params"]["path"]
+    assert path != "/switch/agent/push.nsp"
+    assert path.startswith("/switch/agent/tsb_push_job_")
+    assert path.endswith(".nsp")
+    assert install["command"].endswith(" " + path)
+
+    done = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert done.status_code == 200, done.text
+
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    cleanups = [item for item in pending if item["action"] == "fs_delete"]
+    assert len(cleanups) == 1
+    cleanup = cleanups[0]
+    assert cleanup["params"]["path"] == path
+    assert cleanup["command"] == f"DEL {path}"
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(
+        entry["action"] == "device.auto_cleanup" and entry["target"] == str(cleanup["id"])
+        for entry in logs
+    )
+
+    reported = client.post(
+        f"/api/devices/me/tasks/{cleanup['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "DEL rc=0x00000000"},
+        headers={"X-Device-Token": token},
+    )
+    assert reported.status_code == 200, reported.text
+    assert client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"] == []
+
+
+def test_manual_install_unique_default_path_and_non_platform_path_not_cleaned(client: TestClient) -> None:
+    """D30：手动 install 未给 path 也生成唯一路径；显式非平台路径不自动删除。"""
+    reg = _register(client, "switch-d30m")
+    token = reg["token"]
+    base = "/api/devices/switch-d30m/dispatch"
+
+    first = client.post(
+        base,
+        json={"action": "install", "nsp_url": "https://box.adep.top/s/x/a.nsp"},
+        headers=_signed("POST", base),
+    )
+    assert first.status_code == 201, first.text
+    task = first.json()["task"]
+    auto_path = task["params"]["path"]
+    assert auto_path.startswith("/switch/agent/tsb_push_")
+    assert auto_path != "/switch/agent/push.nsp"
+    assert auto_path.endswith(".nsp")
+    done = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert done.status_code == 200, done.text
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    cleanup = next(item for item in pending if item["action"] == "fs_delete")
+    assert cleanup["params"]["path"] == auto_path
+    client.post(
+        f"/api/devices/me/tasks/{cleanup['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "DEL rc=0x00000000"},
+        headers={"X-Device-Token": token},
+    )
+
+    second = client.post(
+        base,
+        json={
+            "action": "install",
+            "nsp_url": "https://box.adep.top/s/x/b.nsp",
+            "params": {"path": "/switch/agent/custom.nsp"},
+        },
+        headers=_signed("POST", base),
+    )
+    assert second.status_code == 201, second.text
+    second_task = second.json()["task"]
+    assert second_task["command"].endswith(" /switch/agent/custom.nsp")
+    done2 = client.post(
+        f"/api/devices/me/tasks/{second_task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert done2.status_code == 200, done2.text
+    assert client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"] == []
+
+
+def test_failed_install_keeps_unique_path_for_manual_retry(
+    client: TestClient, settings: Settings, engine: Any
+) -> None:
+    """D30：失败安装保留唯一路径供同任务断点续传；失败时不自动清理。"""
+    _ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-d30r", "c")
+    path = install["params"]["path"]
+    failed = client.post(
+        f"/api/devices/me/tasks/{install['id']}/report",
+        json={"state": "failed", "result_code": 1, "result_msg": "ERR push dl http 0 rc=7"},
+        headers={"X-Device-Token": token},
+    )
+    assert failed.status_code == 200, failed.text
+    assert client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"] == []
+
+    retry_path = f"/api/devices/switch-d30r/tasks/{install['id']}/retry"
+    retried = client.post(retry_path, json={"confirmed": True}, headers=_signed("POST", retry_path))
+    assert retried.status_code == 200, retried.text
+    fresh = retried.json()["task"]
+    assert fresh["params"]["path"] == path
+    assert fresh["command"].endswith(" " + path)
