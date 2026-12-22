@@ -83,6 +83,7 @@
 | 命令 | 语义 | 阶段 |
 | --- | --- | --- |
 | `MKDIR <path>` | 建目录 | P6 |
+| `RMDIR <path>` | 删 `/switch/agent/` 下**空目录**（v44；非空/文件/越界拒绝，不递归删除） | E3 |
 | `MOVE <src> <dst>` | 移动/重命名 | P6 |
 | `APP LIST` | 已安装应用（TitleID、类型、版本、大小、名字） | P6 |
 | `APP UNINSTALL <title_id>` | 卸载（默认连 DLC/更新一起清） | P6 |
@@ -109,6 +110,12 @@
   - **TLS 校验**：七处出站 curl（心跳/任务回写/任务拉取/上传分片/上传回写/下载拉取/下载 NSP）统一经 `applyTlsOpts`；`tls_verify=on/auto` 开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。`auto` 模式下 SD 无 bundle 时回落不校验（兼容未配 bundle 的旧卡）；bundle 缺失时握手不会因缺根 CA 直接失败。设备 RTC 时间明显偏差会触发证书有效期校验失败。
   - **空闲轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `"wake":true` / `"command"` 时立即回基值。`PING` 末尾新增 `ti=<任务线程当前间隔 s> tri=<传输线程当前间隔 s> tls=on|off`。`firmware=v38`，`PING` 返回 `PONG v38 ...`。
   - **保活 R&D**：见 §13.16；sysmodule 上下文无可用系统级保活接口，本轮不提供「远程保持唤醒」开关。
+
+- **v44 升级/崩溃防护协议补充（E3，2026-12-23，本地候选；待真机验收）**：
+  - **`RMDIR <path>`**：仅允许删除 `/switch/agent/` 下空目录（可清理探针残留 `/switch/agent/tsb_v43_probe`）。先 `fsFsGetEntryType` 判类型（文件回 `RMDIR ERR notdir`），再枚举条目确认非空（非空回 `RMDIR ERR nonempty`），最后 `fsFsDeleteDirectory`；不递归删除。拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径，分别回 `RMDIR ERR path_scope / path_escape / path_empty / path_long`。成功 `RMDIR rc=0x00000000`。
+  - **心跳崩溃现场**：`POST /api/devices/me/heartbeat` payload 可选 `crash`（字符串或 `{source, text}`），平台解析错误码（如 `2168-0002`）/hex 结果码（如 `0x4a8`）/Program ID，脱敏限长后落 `device_events`；解析失败隔离为 `device_crash_parse_failed`（info），不阻塞心跳。
+  - **设备自上报端点**：`POST /api/devices/me/crash`，body `{text, source?, firmware?}`（设备 token 鉴权）；预留供后续 sysmodule 主动上报崩溃现场。当前 sysmodule（v43/v44）尚未主动发送。
+  - **升级/回滚纪律**：deploy 前先备份当前 `exefs.nsp`（版本/大小/sha256 入清单与审计 JSONL）；升级后核对 `PONG v44`/心跳 `firmware=v44`/`sd=1`/`tls=on`；失败回滚到保留的 v43（v41 兜底）；**严禁自动关机**，8099 未恢复先等待重试、不二次重启。
 
 ## 4. 控制台（Web）信息架构
 
@@ -839,7 +846,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 ### 13.14 D4 通知与自动化落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
 
-- **设备事件口径（平台侧，不改 sysmodule 协议）**：平台把设备生命周期与任务/传输结果归一为 `device_events` 事件——`device_online/device_offline`（注册/心跳上线；心跳超 90 s 巡检对账置离线）、`install_done/install_failed`（任务终态；截图失败归类 `screenshot_failed`）、`transfer_done/transfer_failed`（传输终态）、`auto_action`（自动化动作已下发）、`notify_test`（测试通知）。事件只记录设备 ID、类型、级别、文案与结构化 detail，不携带设备敏感标识；投递结果 `delivery` 随事件留痕。
+- **设备事件口径（平台侧，不改 sysmodule 协议）**：平台把设备生命周期与任务/传输结果归一为 `device_events` 事件——`device_online/device_offline`（注册/心跳上线；心跳超 90 s 巡检对账置离线）、`install_done/install_failed`（任务终态；截图失败归类 `screenshot_failed`）、`transfer_done/transfer_failed`（传输终态）、`auto_action`（自动化动作已下发）、`notify_test`（测试通知）、`device_crash`（崩溃现场：错误码/Program ID/摘要）、`device_crash_parse_failed`（崩溃报告解析失败，info 隔离）。事件只记录设备 ID、类型、级别、文案与结构化 detail，不携带设备敏感标识；投递结果 `delivery` 随事件留痕。
 - **通知与脱敏**：飞书机器人 Webhook 地址/token 只走环境变量 `TSB_FEISHU_WEBHOOK` 或 `config.toml [alert].feishu_webhook`，不入库、API 不回显完整地址、不写日志；外发前经分类开关、去重窗口、每分钟限流门禁；发送异常吞掉不影响设备回写主流程，事件标 `failed`，异常文案去除 URL。
 - **自动化规则**：`retry_failed` 开启时失败任务在 `max_retries`（0–5，`device_tasks.retries` 计数）内重置为 `dispatched` 重试（`note` 纯备注不重试）；非终态任务超 `timeout_cleanup_sec`（0=关闭）置 `failed` 并记事件；`on_install_done_action=shutdown`（默认 `none`）时安装成功后自动下发关机任务，写审计 `device.auto_shutdown`，关机动作仍走既有二次确认门禁。
 - **接口**：`GET /api/settings/notify`（配置只读回显，含 `webhook_configured` 布尔）、`POST /api/settings/notify/test`（管理员测试发送，审计 `notify.test`）、`GET /api/devices/{id}/activity?limit=20`（最近活动时间线）；契约详见 `docs/05`「设备活动事件与通知自动化」。

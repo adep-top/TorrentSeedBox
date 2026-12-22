@@ -1,0 +1,11 @@
+==== tseed-sys v43 crash report (representative sample, D32 复盘) ====
+Report version: 0x0
+Error code: 2168-0002 (0x4a8)
+Program ID: 010000000000DBA2
+Program Name: tseed-hF
+PC: 0x0000000000123456
+LR: 0x000000000012378a
+SP: 0x0000000040010000
+Abort reason: stack overflow / memory access violation
+Thread: main
+System Version: 19.0.0

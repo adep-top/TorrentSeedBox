@@ -243,6 +243,7 @@ _DEVICE_SELF_PATHS = frozenset({
     "/api/devices/register",
     "/api/devices/me/tasks",
     "/api/devices/me/heartbeat",
+    "/api/devices/me/crash",
     "/api/devices/me/transfers",
 })
 _DEVICE_SELF_TRANSFER_RE = re.compile(
@@ -1373,6 +1374,16 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc, dev = _authenticate_device(request)
         payload = await _json_body(request)
         return svc.heartbeat(dev["device_id"], payload)
+
+    @app.post("/api/devices/me/crash")
+    async def api_device_crash(request: Request) -> dict[str, Any]:
+        """设备自上报崩溃现场（预留；当前 sysmodule 未接入，平台侧解析/入库/去重已就绪）。"""
+        svc, dev = _authenticate_device(request)
+        payload = await _json_body(request)
+        text = str(payload.get("text") or "")
+        source = str(payload.get("source") or "crash_report")
+        return svc.crash.ingest(dev["device_id"], text, source=source,
+                                firmware=str(payload.get("firmware") or ""))
 
     @app.post("/api/devices/register", status_code=201)
     async def api_device_register(request: Request) -> dict[str, Any]:

@@ -1,4 +1,8 @@
-"""D32/v43 静态回归：treeWalk 不得在递归栈帧放大数组；版本串升到 v43。"""
+"""D32/v43 静态回归：treeWalk 不得在递归栈帧放大数组。
+
+版本串断言已移至 test_sysmodule_v44_static.py（当前基线 v44）；v43 稳定产物哈希见
+device-agent/sysmodule/backups/artifact-manifest.json。
+"""
 from __future__ import annotations
 
 import pathlib
@@ -35,12 +39,3 @@ def test_treewalk_stack_safe_bounds() -> None:
     ):
         assert needle in MAIN.read_text()
     assert "if (depth > TREE_MAX_DEPTH) depth = TREE_MAX_DEPTH;" in MAIN.read_text()
-
-
-def test_sysmodule_version_bumped_to_v43() -> None:
-    text = MAIN.read_text()
-    assert "PONG v43 sd=" in text
-    assert '\\"firmware\\":\\"v43\\"' in text
-    assert "tseed-sys/v43" in text
-    assert "PONG v42" not in text
-    assert '\\"firmware\\":\\"v42\\"' not in text

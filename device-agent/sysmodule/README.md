@@ -27,6 +27,7 @@
 | `CPY <src> <dst>` | 卡内复制（用于「暂存 → 安装」两段式） |
 | `LS <path>` | 列目录，逐行 `F/D name size`，以 `END` 结束 |
 | `DEL <path>` | 删文件 |
+| `RMDIR <path>` | 删 `/switch/agent/` 下**空目录**（v44；非空/文件/越界拒绝，不递归删除；错误码 `notdir/nonempty/path_scope/path_escape/path_empty/path_long`） |
 | `REBOOT` | `bpcRebootSystem()` 远程重启 |
 
 UDP 9999 同时回传日志；**对端地址从最近一次 TCP 连接自动学习**，网段变化也不会失联。
@@ -362,3 +363,11 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
   - `cd service && .venv/bin/python -m pytest -q tests/test_sysmodule_v43_static.py`：2 passed（栈安全/边界/版本串）。
   - 容器构建 `bash device-agent/tools/build_in_docker.sh sysmodule` 成功无编译 warning；产物保留为 `device-agent/sysmodule/tseed-sys-v43.nsp`：**527,990 B**，sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。
 - **已部署与真机验证（2026-12-23）**：经用户授权，r70/rev 159 部署后资产为 v43（`device-agent/dist`/manifest/平台 `/api/device-assets` 均 v43）；设备执行一次 `tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v43.nsp` 后重启，核验 `PONG v43 sd=1 tls=on boot=3919`、心跳 `firmware=v43`。直接 `TREE /switch 4` 0.57s/74 行成功无蓝屏；平台任务 #48 运行期间 84 次并发 PING 全为单行 `PONG v43` 无污染，#48 done/result_code=0/result_msg 含 `TREE END lines=73` 无 PONG；#49/#50 终态与设备 rc 一致，#47 未复活。回滚产物保留 `device-agent/sysmodule/tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`；若需回滚，覆盖 SD `/atmosphere/contents/010000000000bda2/exefs.nsp` 后重启）。
+
+## v44：安全 `RMDIR` + 崩溃防护配套（E3，2026-12-23，**本地候选；未部署、未真机验证**）
+
+- **新增命令 `RMDIR <path>`**：仅允许删除 `/switch/agent/` 下空目录（可清理探针残留 `/switch/agent/tsb_v43_probe`）。先 `fsFsGetEntryType` 判类型（文件回 `RMDIR ERR notdir`），再枚举条目确认非空（非空回 `RMDIR ERR nonempty`），最后 `fsFsDeleteDirectory`；**不递归删除**。拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径，分别回 `RMDIR ERR path_scope / path_escape / path_empty / path_long`；成功 `RMDIR rc=0x00000000`。
+- **版本串**：`PONG`、心跳 `firmware`、User-Agent、boot log 由 v43 升至 v44；D31 回包捕获校验、D32 `treeWalk` 栈问题静态确认不回归。
+- **本地产物（未上传/未部署，线上 `/api/device-assets` 仍 v43）**：`device-agent/sysmodule/tseed-sys-v44.nsp` **528,843 B**，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb65…a781e`）。回滚产物：v43 `tseed-sys-v43.nsp`（527,990 B / `00fda357…4208`，首选）、v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`，兜底）；哈希清单 `backups/artifact-manifest.json`。
+- **测试**：宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py`（空目录删除 / 非空 / 文件 / 越界 / `..` / `.` / 超长 / 缺参）通过；静态回归 `service/tests/test_sysmodule_v44_static.py` 通过；崩溃上报平台单测 `service/tests/test_crash_reports.py` 通过。
+- **待真机验证（主代理报备后）**：部署 v44 一次并核对 `PONG v44 sd=1 tls=on`；`RMDIR` 空目录成功、越界拒绝；`TREE /switch 4` 不蓝屏；并发 PING 无污染；崩溃现场经心跳/`/api/devices/me/crash` 落 `device_crash` 事件；失败按 `docs/06` E3 回滚到 v43（v41 兜底）。

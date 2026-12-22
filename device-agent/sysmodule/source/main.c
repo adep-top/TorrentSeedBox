@@ -731,7 +731,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -977,12 +977,93 @@ static void cmdAppExit(int c) {
         psh_init, (unsigned long long)psh_pid, psh_term);
 }
 
+/* v44：安全 RMDIR。只允许删除 `/switch/agent/` 下的空目录；禁止系统路径、根目录、
+ * `..`/`.` 穿越、非空目录与文件。删除前先用 FS 枚举确认目录为空；不递归删除。
+ * 返回 0 允许；非 0 时 reason 给出明确错误码（path_empty/path_scope/path_escape/
+ * path_long）。 */
+#define AGENT_DIR_PREFIX "/switch/agent/"
+#define AGENT_DIR_ROOT "/switch/agent"
+
+static int agentDirAllowed(const char* path, const char** reason) {
+    if (!path || !path[0]) { *reason = "path_empty"; return 1; }
+    size_t len = strlen(path);
+    if (len >= FS_MAX_PATH) { *reason = "path_long"; return 4; }
+    if (strcmp(path, AGENT_DIR_ROOT) == 0 ||
+        strncmp(path, AGENT_DIR_PREFIX, strlen(AGENT_DIR_PREFIX)) != 0) {
+        *reason = "path_scope"; return 2;
+    }
+    if (path[strlen(AGENT_DIR_PREFIX)] == 0) {  /* 尾随斜杠的 agent 根也禁止 */
+        *reason = "path_scope"; return 2;
+    }
+    size_t i = 0;
+    while (i < len && path[i] == '/') i++;  /* 跳过前导斜杠 */
+    while (i < len) {
+        size_t seg = i;
+        while (i < len && path[i] != '/') i++;
+        size_t n = i - seg;
+        if (n == 0) { *reason = "path_escape"; return 3; }
+        if (n == 2 && strncmp(path + seg, "..", 2) == 0) { *reason = "path_escape"; return 3; }
+        if (n == 1 && path[seg] == '.') { *reason = "path_escape"; return 3; }
+        if (memchr(path + seg, '\\', n) != NULL) { *reason = "path_escape"; return 3; }
+        if (i < len) i++;  /* 跳过分隔符 */
+    }
+    return 0;
+}
+
+static void cmdRmdir(int c, const char* cmd) {
+    char* path = malloc(512);
+    if (!path) { dispSend(c, "RMDIR ERR mem\n", 14); return; }
+    if (sscanf(cmd + 6, "%511s", path) != 1) {
+        free(path); dispSend(c, "RMDIR ERR args\n", 14); return;
+    }
+    const char* reason = "";
+    if (agentDirAllowed(path, &reason) != 0) {
+        char r[128]; int n = snprintf(r, sizeof(r), "RMDIR ERR %s\n", reason);
+        dispSend(c, r, n); free(path); return;
+    }
+    FsFileSystem sd;
+    Result rc = fsOpenSdCardFileSystem(&sd);
+    if (R_FAILED(rc)) {
+        char r[128]; int n = snprintf(r, sizeof(r), "RMDIR ERR sd 0x%08x\n", (unsigned)rc);
+        dispSend(c, r, n); free(path); return;
+    }
+    FsDirEntryType type = FsDirEntryType_File;
+    Result trc = fsFsGetEntryType(&sd, path, &type);
+    if (R_FAILED(trc)) {
+        fsFsClose(&sd);
+        char r[128]; int n = snprintf(r, sizeof(r), "RMDIR rc=0x%08x\n", (unsigned)trc);
+        dispSend(c, r, n); free(path); return;
+    }
+    if (type != FsDirEntryType_Dir) {
+        fsFsClose(&sd);
+        dispSend(c, "RMDIR ERR notdir\n", 17); free(path); return;
+    }
+    FsDir d;
+    Result orc = fsFsOpenDirectory(&sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
+    if (R_FAILED(orc)) {
+        fsFsClose(&sd);
+        char r[128]; int n = snprintf(r, sizeof(r), "RMDIR rc=0x%08x\n", (unsigned)orc);
+        dispSend(c, r, n); free(path); return;
+    }
+    s64 nr = 0; FsDirectoryEntry ent; int count = 0;
+    while (R_SUCCEEDED(fsDirRead(&d, &nr, 1, &ent)) && nr > 0) { count++; }
+    fsDirClose(&d);
+    if (count > 0) {
+        fsFsClose(&sd);
+        dispSend(c, "RMDIR ERR nonempty\n", 19); free(path); return;
+    }
+    Result drc = fsFsDeleteDirectory(&sd, path);
+    fsFsClose(&sd);
+    char r[128]; int n = snprintf(r, sizeof(r), "RMDIR rc=0x%08x\n", (unsigned)drc);
+    dispSend(c, r, n); free(path);
+}
+
 static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         sdRefreshStatus();
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v43 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v44 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
@@ -1153,6 +1234,8 @@ static void dispatch(int c, const char* cmd) {
         cmdAwake(c, cmd);
     } else if (!strncmp(cmd, "SHOT", 4)) {
         tseed_shot(c);
+    } else if (!strncmp(cmd, "RMDIR ", 6)) {
+        cmdRmdir(c, cmd);
     } else if (!strncmp(cmd, "MKDIR ", 6)) {
         char* path = malloc(512); FsFileSystem sd;
         if (path && sscanf(cmd + 6, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
@@ -1385,18 +1468,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v43\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v44\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v43\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v44\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v43\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v44\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     char url[256];
@@ -1419,7 +1502,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1603,7 +1686,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1634,7 +1717,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1936,7 +2019,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1997,7 +2080,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -2026,7 +2109,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v44");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -2113,7 +2196,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v43 boot ====");
+    logf_("==== tseed-sys v44 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

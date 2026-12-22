@@ -296,3 +296,24 @@ secrets:
 - **2026-12-23 r71 生产部署（D28 真实 NCZBLOCK 修复 + D29 流式进度累计；未改设备端）**：commit `c036187`（`service/app/nsz_convert.py` 首段 overlap/输出尺寸/流式进度修复 + tests 回归与 ruff 清理）；`tools/package_service_tar.py -o /tmp/tsb-r71.tar` 打包 2,590,720 B（87 文件，assets=6：sysmodule v43 527,990 B / `00fda357…4208`、bridge v2 等）。Hub build `adep/torrentseedbox:r71` 成功（imageId `sha256:e0c8a71b3c05eb09014df74439c126554098a32499eccd59eb1fa45458a90756`），`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r71 --wait` → **rev 161 running**（desiredRevision 162，placement `nas-agent-d3`）；`https://box.adep.top/healthz` 200 `r71/c036187`。`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）；`/api/settings` 保持 `automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`。生产 D28/D29 实测证据见 `docs/13` D28/D29 与第十二节、`docs/12` 第十二节；本轮未重启/关机/安装 Switch，未改设备资产。迁移 021 已在既有版本应用，本次无新迁移。
 - **2026-12-23 r72 生产部署（E1 大样本流式转换内存优化 + 转换 ETA；未改设备端）**：commit `578e657`（`service/app/nsz_convert.py` 前缀重复解析消除/阶段 B 直写 `.part`/增量哈希/上下文复用 + `service/app/devices.py` ETA + `service/app/migrations/022_device_convert_eta.sql` + 前端 DevicesView 进度/ETA + 单测/文档）。`tools/package_service_tar.py -o /tmp/tsb-r72.tar` 打包 2,600,960 B（82 文件，assets=6：sysmodule v43 527,990 B / `00fda357…4208`、bridge v2 等）。Hub build `adep/torrentseedbox:r72`（build `4dddef89-4ae2-4969-81d5-646352560bf5`，`BUILD_REF=r72`、`BUILD_COMMIT=578e657`）成功，imageId `sha256:d4c0c5abd01f127d0b303e22de58bbe7a980c3e6f25dd56e51e6ab697fa94b9e`；`services deploy` → **rev 163 running**（desiredRevision 164，placement `nas-agent-d3`）。线上复核：`https://box.adep.top/healthz` 200 `r72/578e657`（commit MATCH）；迁移 `022_device_convert_eta` 已应用、`convert_started_at` 列存在；`/api/device-assets` 仍 v43；`/api/settings` 保持 `automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`；DB 历史 job 仅 #1–#14（`id>14` 为 0）。E1 隔离压测数据与残余观察项见 `docs/12` §14、`docs/13` §14、`docs/17` E1；本轮未改设备、未重启/关机/安装 Switch。
 - **2026-12-23 r73 生产部署（E2 合集一键安装 base+patch+DLC；未改设备端）**：commit `536cb4e`（新增 `contentmeta.py`/`bundles.py`/迁移 023/合集路由/前端合集面板 + 测试与文档）。`tools/package_service_tar.py -o /tmp/tsb-r73.tar` 打包 2,672,640 B（85 文件，assets=6 仍 v43）。Hub build `adep/torrentseedbox:r73`（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，`BUILD_REF=r73`、`BUILD_COMMIT=536cb4e`）成功，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`；`services deploy` → **rev 165 running**（desiredRevision 166，placement `nas-agent-d3`）。线上复核：`/healthz` 200 `r73/536cb4e`（commit MATCH）；迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表与 `device_download_jobs.source_file_rel` 列存在、合集表 0 行、历史 job 仅 #1–#14；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）；`/api/settings` 保持 `automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`；未改设备、未重启/关机/安装 Switch。E2 详情/验证债见 `docs/12` §15、`docs/13` §15、`docs/17` E2。
+
+### E3 sysmodule 升级 / 备份 / 回滚步骤（草稿，2026-12-23；待主代理报备后真机验证）
+
+> 基线：线上稳定 sysmodule v43（527,990 B / sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`）；v44 仅本地候选，未上传/未部署。回滚产物与哈希清单见 `device-agent/sysmodule/backups/artifact-manifest.json`。以下命令均为文档草稿，本轮未对真机执行。
+
+**前置只读核对（不改设备）**：
+1. `python3 tools/switch_ctl.py ping` → 确认 `PONG v43 sd=1 tls=on`。
+2. `python3 tools/switch_ctl.py preflight --expect v43 --nsp device-agent/sysmodule/tseed-sys-v44.nsp` → 核对基线版本与候选产物大小/可读。
+3. `python3 tools/switch_ctl.py backup` → 拉取当前 `exefs.nsp` 到 `device-agent/sysmodule/backups/`，记版本/大小/sha256 到 `manifest.jsonl`，审计写 `audit.jsonl`。
+
+**升级（部署 v44，需主代理授权；只重启一次）**：
+1. `python3 tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v44.nsp --want v44`：自动备份基线 → 暂存上传/sha1 校验 → `CPY` 到 `exefs.nsp.new` 校验 → 旧版 `MV` 为 `exefs.old.nsp`、新版 `MV` 为 `exefs.nsp` 校验 → 发一次 `REBOOT`。
+2. 等待 150s 内 `PONG v44`，并核对 `sd=1`、`tls=on`；心跳 `firmware=v44`。
+3. 真机验证项：`RMDIR /switch/agent/tsb_v43_probe` 成功；`TREE /switch 4` 不蓝屏；任务期间并发 `PING` 不污染回包（D31）；崩溃现场经心跳/`/api/devices/me/crash` 落 `device_crash` 事件（用既有事故日志/可控错误码夹具，不故意制造蓝屏）。
+
+**失败回滚（显式执行，不自动关机）**：
+1. 若升级后 8099 未恢复 / PONG 版本不符 / `sd=0` / `tls=off`：先等待重试，**不要二次重启**，更不要关机。
+2. 回滚首选 v43：`python3 tools/switch_ctl.py rollback v43 --want v43`（先备份现场取证，再切回保留的 v43 产物并重启一次，核对 `PONG v43 sd=1 tls=on`）；v43 不可用时兜底 v41：`python3 tools/switch_ctl.py rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。
+3. 每次 deploy/rollback 都落 `backups/audit.jsonl`（动作、结果、版本、大小、sha256、基线版本）；回滚后把实测结果回填 `docs/12`/`docs/13`/`docs/17`。
+
+**纪律**：禁止自动关机；不改 `on_install_done_action=none`；不删除用户正式游戏；未授权前不 deploy/重启/安装 Switch。

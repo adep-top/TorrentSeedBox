@@ -174,3 +174,14 @@
 | D35 | 加密/不可读 NCA 段的元数据回退口径 | 解析顺序：明文 `*.cnmt.xml` → 二进制 CNMT NCA（NCA3/2 魔数 0x100、段记录 0x4000）→ 文件名正则/后缀兜底；夹具覆盖 XML 直读与回退路径，但未用真实加密段样本核验。回退识别结果置信度低于 CNMT/XML 直读；`needs_review` 与「未识别」口径待真机样本复核 | 真实合集样本上回退口径不误判 base/patch/DLC；不可识别条目进 `needs_review` 而不是静默跳过；冲突/缺本体有明确失败原因 | open |
 | D36 | 合集生产部署与线上复核 | **done（r73/rev 165，commit `536cb4e`）**：image `sha256:25b88c69…1ee77`；`/healthz` `r73/536cb4e`；迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、合集表 0 行；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch | 已闭环；线上真实合集安装数据出现后再补实测 | done |
 | D37 | `needs_review` 人工复核/放行 UX | 设备应用列表未同步时条目进 `needs_review`，聚合时阻止自动安装（无其他可执行项则合集 failed）；当前没有前端「人工确认已装版本/放行安装」的操作入口，也未提供单条复核后重排计划的后端路径。待复核项会一直阻塞合集，直到 APP LIST 回传快照 | 明确复核闭环：要么 APP LIST 同步后自动解除复核，要么提供受控的人工放行/标记已装操作（二次确认 + 审计），并在前端展示阻塞原因 | open |
+
+## 十六、2026-12-23 E3 设备升级与崩溃防护（本地候选；真机验证 open）
+
+> 对应 `docs/17` §E3。平台/工具/单测/本地 v44 构建已落地；真机部署、重启、回滚演练与崩溃上报联调未执行，不得标 done。
+
+| ID | 债项 | 现状 / 证据 | 验收标准 | 状态 |
+| --- | --- | --- | --- | --- |
+| D38 | v44 真机部署 + RMDIR 边界 | v44 本地候选 528,843 B / sha256 `e8620665…bcfd6f`；宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py` 通过（空目录删除、非空/文件/越界/`..`/`.`/超长/缺参拒绝）；静态回归 `test_sysmodule_v44_static.py` 通过。未真机：未部署 v44、未重启；`RMDIR` 空目录成功与越界拒绝、`TREE /switch 4` 不蓝屏、并发 PING 不污染（D31）均待真机观察 | 授权后部署 v44 一次，核对 `PONG v44 sd=1 tls=on`；`RMDIR /switch/agent/tsb_v43_probe` 成功；危险路径/文件/非空目录回明确错误码；`TREE` 不蓝屏；任务期间并发 PING 回包单行无污染；实测数据回填 12/13/17 | open |
+| D39 | 升级失败回滚演练 | `tools/switch_ctl.py` 已实现 `backup`/`preflight`/`deploy`/`rollback`，审计落 `backups/audit.jsonl`；本机只读验证基线 `PONG v43`、备份拉回 v43（527,990 B / `00fda357…4208`）。未真机：未演练升级失败后回滚 v43（v41 兜底）；回滚后版本/SD/TLS 核对、现场取证留存未实测 | 模拟/真实升级失败场景：8099 未恢复先等待重试、不二次重启/不关机；`rollback v43 --want v43` 切回并核对 `PONG v43 sd=1 tls=on`；v43 不可用兜底 v41；审计记录动作/结果/版本/哈希/基线；步骤见 `docs/06` E3 节 | open |
+| D40 | 崩溃上报真机联调 | 平台 `crash_reports.py` 解析错误码/hex/Program ID、脱敏限长、去重、失败隔离；10 例单测通过；心跳 `crash` 字段与预留 `/api/devices/me/crash` 端点已接入；夹具为历史复盘样例。未真机：设备实际崩溃报告路径（`crash_reports/` 或 `sys25.log`）可读性/容量上限未在真机确认；真实蓝屏/重启事件的错误码、Program ID、摘要落库与通知去重限流未联调 | 确认真机崩溃现场路径与读取口径（尾部上限、脱敏）；可控错误码夹具上报后落 `device_crash` 事件（级别/错误码/Program ID/摘要）；重复崩溃在去重窗口内不刷屏；无通知配置时仅落事件；解析失败隔离为 `device_crash_parse_failed` 不阻塞心跳 | open |
+| D41 | 设备端主动崩溃上报接入 | 当前 sysmodule（v43/v44）尚未在崩溃/重启前主动上报现场；平台侧仅支持心跳附带与预留自上报端点。设备端在崩溃时把最近日志/错误码回传平台的通道未实现 | 后续 sysmodule 增加最小可靠上报（崩溃前写现场到 SD → 下次心跳/轮询随附，或直连端点）；平台按 D40 口径解析入库；真机验证离线/崩溃恢复后补报不丢事件 | open |

@@ -65,3 +65,11 @@ storage=sd                        ; sd | nand
 - 只支持文件源；HTTP 下载后安装（`RemoteDataSource` + switch-curl）已落地；边下边流式解压安装未实现（口径见 15 §14.10，阶段 B/C）。
 - 退出用 `_exit(0)` + 系统默认 exit-to-home，不经 hbmenu 回收链。
 - `result.txt` 只有结论，过程在 `log.txt`。
+
+## 常驻 sysmodule 与远程协议（E3）
+
+常驻 sysmodule 在 `sysmodule/`（TCP 8099 命令通道 + UDP 9999 日志回传），协议口径与版本历史见 `sysmodule/README.md`。截至 E3（2026-12-23）：
+
+- 线上稳定 **v43**；**v44 为本地候选**，新增安全 `RMDIR <path>`（仅 `/switch/agent/` 下空目录，越界/文件/非空拒绝，不递归），未上传/未部署。
+- 升级前备份、失败回滚（首选 v43、兜底 v41）与审计脚本在仓库 `tools/switch_ctl.py`，步骤草稿见 `docs/06` E3 节；崩溃解析/脱敏/去重/上报在平台侧 `service/app/crash_reports.py`，事件 `device_crash`，真机联调债见 `docs/13` §16。
+- 纪律：部署/重启/关机/安装均需主代理报备后执行；不自动关机、不改 `on_install_done_action=none`、不删用户正式游戏。

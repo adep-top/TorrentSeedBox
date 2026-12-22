@@ -1200,3 +1200,29 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - **r73 生产部署（2026-12-23）**：commit `536cb4e`；`/tmp/tsb-r73.tar` 2,672,640 B（85 文件，assets=6 仍 v43）；Hub build `adep/torrentseedbox:r73` 成功（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`）；`services deploy` → **rev 165 running**（desiredRevision 166）；`/healthz` `r73/536cb4e`（commit MATCH）。线上复核：迁移 `023_device_install_bundles` 已应用、两张合集表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、`GET /api/devices/sw-qodznsrvkt/bundles` 200 空列表；`/api/device-assets` 仍 v43、settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch。
 - **未闭环/验证债（D33–D35、D37，见 docs/13 §15）**：真机合集端到端（本轮按用户指示用夹具/mock 验收，未触碰 Boomerang/真实游戏）；加密 NCA 段不可读时回退文件名口径待真实样本复核；只读身份的合集计划/进度浏览与下载超时模型未完善；`needs_review` 人工复核/放行 UX 未提供。E2 按夹具口径标记 done，以上列为持续验证债。
+
+## 十六、2026-12-23 E3 设备升级与崩溃防护（本地候选；未 commit/push、未部署生产、未操作 Switch）
+
+> 状态：**open**。代码/本地构建/自动测试/备份回滚脚本/崩溃上报管线已落地；真机部署、重启与崩溃链路联调待主代理报备后执行。基线 HEAD `1e7f4d4`（E2/r73 已上线），线上 sysmodule 仍 v43。
+
+### sysmodule v44（源码 + 容器构建，未部署）
+
+- 新增安全 `RMDIR <path>`：仅允许删除 `/switch/agent/` 下空目录；拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径；先 `fsFsGetEntryType` 判目录类型（文件回 `RMDIR ERR notdir`），再枚举条目确认非空（非空回 `RMDIR ERR nonempty`），最后 `fsFsDeleteDirectory`；不递归删除。错误码/消息明确（`path_scope/path_escape/path_empty/path_long`）。
+- 版本串 v43→v44（`PONG`、心跳 `firmware`、六处 User-Agent、boot 日志）；D31 回包捕获校验、D32 treeWalk 堆上 `subs` 与深度/子节点/路径边界静态确认不回归。
+- 本地 devkitPro 容器构建：`device-agent/sysmodule/tseed-sys-v44.nsp` **528,843 B**，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb651d64d2f2a2ed91572061055b624790a6997c12132db19bddc6ca781e`）。v43/v41 回滚产物保留，哈希清单 `device-agent/sysmodule/backups/artifact-manifest.json`；线上 `/api/device-assets` 未改，仍 v43。
+
+### 升级前备份与失败回滚（工具脚本，未真机执行）
+
+- `tools/switch_ctl.py` 新增：`backup`（拉当前 `exefs.nsp`，记版本/大小/sha256 入 `backups/manifest.jsonl` + 审计 `audit.jsonl`）、`preflight`（只读核对基线版本与候选产物）、`deploy`（备份基线→暂存/校验/原子切换→重启一次→等待并核对 `PONG v44`/`sd=1`/`tls=on`）、`rollback`（显式回滚到保留产物，先备份现场取证；不自动关机）。
+- 本机只读验证：`preflight --expect v43` 核对设备基线 `PONG v43`；`backup` 拉回线上 v43（527,990 B / sha256 `00fda357…4208`，与基线一致）。回滚命令与步骤草稿见 `docs/06` E3 节；本轮未对真机 deploy/重启/关机/安装。
+
+### 崩溃感知与上报（平台侧）
+
+- 新增 `service/app/crash_reports.py`：解析 Switch 错误码（如 `2168-0002`）/hex 结果码（如 `0x4a8`）/Program ID，提取摘要；URL/密钥/内网 IPv4 脱敏；尾部 16 KiB 限长；去重键按设备+错误码+Program ID+摘要哈希；解析失败隔离为 `device_crash_parse_failed`（info），不抛异常、不阻塞心跳。
+- 心跳可选 `crash` 字段接入；预留设备自上报端点 `POST /api/devices/me/crash`；事件类型 `device_crash` 接入既有通知渠道（去重/限流/脱敏，无通知配置仅落事件）。
+- 单测 `service/tests/test_crash_reports.py` 10 例：解析/脱敏/限长/去重/失败隔离/心跳与端点接入；夹具 `tests/fixtures/switch_crash_report.txt`、`sys25_tail.txt` 为历史复盘样例，不伪造真机新崩溃。静态回归 `service/tests/test_sysmodule_v44_static.py`（RMDIR 边界/版本/D31·D32 不回归/产物哈希核对）。
+
+### 门禁（本机，未触真机）
+
+- `pytest -q` 全绿；`ruff check app tests` 全过；前端 `vite build` 成功；`e2e/readonly-audit.mjs` 全过；宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py` 通过、`tools/test_sysmodule_treewalk.py` 不回归。
+- **待真机验证（主代理报备后）**：v44 部署一次并核对 `PONG v44 sd=1 tls=on`；`RMDIR` 空目录成功/越界拒绝；`TREE /switch 4` 不蓝屏；并发 PING 无污染；崩溃现场上报链路；失败按 `docs/06` E3 回滚到 v43（v41 兜底）。

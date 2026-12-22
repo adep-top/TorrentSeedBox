@@ -198,10 +198,17 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 ### E3 设备升级与崩溃防护（open；唯一可能需部署 sysmodule 并重启一次）
 
-- [ ] **sysmodule v44**：在 v43 基础上新增 `RMDIR` 命令（安全限定 `/switch/agent/` 下空目录/测试目录，非空拒绝、危险路径拒绝），可清理 `/switch/agent/tsb_v43_probe`；补充命令边界/越界/栈占用静态与宿主机测试；版本串升 v44；保留 v41/v43 回滚 NSP。
-- [ ] **升级前备份与失败回滚**：平台/工具在 deploy 前备份当前 `exefs.nsp`/版本信息；升级后核对 `PONG v44`/心跳 `firmware=v44`/`sd=1`/`tls=on`，异常自动或一键回滚到保留的 v43（并保留 v41 兜底），记录审计与事件；严禁自动关机。
-- [ ] **崩溃感知与上报**：读取 sysmodule 的 `crash_reports` / `sys25.log`（按设备实际路径与容量上限读取/读取尾部/脱敏），上传/解析失败与蓝屏错误码/Program ID/时间线，平台事件时间线 + 飞书/Webhook 告警（复用通知去重限流，不外泄敏感信息），设备离线/崩溃恢复后补报。
-- [ ] **真机验证**：部署前向主代理报备；经授权可自行执行一次 `tools/switch_ctl.py deploy`/重启并等待 `PONG v44`，验证 `RMDIR /switch/agent/tsb_v43_probe` 成功、`TREE /switch 4` 不蓝屏、D31 并发 PING 不污染、崩溃日志上报链路（可用既有事故日志/可控错误码夹具，不能故意制造蓝屏）；保留 v43 回滚产物与回滚步骤，若 8099 未恢复先等待重试、不二次重启，并如实记录。
+> 2026-12-23 本轮状态：**代码/本地构建/自动测试已完成，真机部署与重启未执行**（子代理禁止对真实 Switch 做 deploy/重启/关机/安装）。v44 仅为本地候选；线上 `/api/device-assets` 仍 v43。真机验证清单与回滚步骤见本节末尾、`docs/06` 与 `device-agent/sysmodule/backups/artifact-manifest.json`。
+
+- [x] **sysmodule v44**：在 v43 基础上新增安全 `RMDIR` 命令——仅允许删除 `/switch/agent/` 下空目录（可清理 `/switch/agent/tsb_v43_probe`）；拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径；先 `fsFsGetEntryType` 判目录类型（文件回 `notdir`），再枚举条目确认非空（非空回 `nonempty`），最后 `fsFsDeleteDirectory`；不递归删除；错误码/消息明确。版本串升 v44（PONG/firmware/User-Agent/boot 日志同步）；保留 v41/v43 回滚 NSP。边界/越界有宿主机 C 测试（`tools/test_sysmodule_rmdir.py`）与静态回归（`service/tests/test_sysmodule_v44_static.py`）；D31 回包捕获校验、D32 treeWalk 栈问题静态确认不回归。
+- [x] **升级前备份与失败回滚**：`tools/switch_ctl.py` 补齐 `backup`（拉取当前 `exefs.nsp`，记版本/大小/sha256 到清单与审计 JSONL）、`preflight`（只读核对基线版本与候选产物）、`deploy`（备份基线 → 暂存/校验/原子切换 → 重启一次 → 等待并核对 `PONG v44`/`sd=1`/`tls=on`）、`rollback`（显式回滚到保留产物，备份现场取证后切换；不自动关机）。审计落 `backups/audit.jsonl`；回滚执行不在本轮真机进行，脚本与文档供主代理使用。
+- [x] **崩溃感知与上报**：平台新增 `app/crash_reports.py`——解析 Switch 错误码（如 `2168-0002`）/hex 结果码（如 `0x4a8`）/Program ID，提取摘要，URL/密钥/内网 IP 脱敏，按尾部 16 KiB 限长；去重键按设备+错误码+Program ID+摘要哈希；解析失败隔离为 `device_crash_parse_failed`（info），不抛异常、不阻塞心跳主循环。心跳可选 `crash` 字段接入；预留设备自上报端点 `POST /api/devices/me/crash`；事件类型 `device_crash` 接入既有通知渠道（去重/限流/脱敏，无通知配置时仅落事件）。单测覆盖解析/脱敏/限长/去重/失败隔离/心跳与端点接入（夹具为历史复盘样例，不伪造真机新崩溃）。
+- [ ] **真机验证（待主代理报备后执行）**：经授权执行一次 `tools/switch_ctl.py deploy`（v44 候选）/重启并等待 `PONG v44`；验证 `RMDIR /switch/agent/tsb_v43_probe` 成功、`TREE /switch 4` 不蓝屏、D31 并发 PING 不污染、崩溃日志上报链路（用既有事故日志/可控错误码夹具，不故意制造蓝屏）；保留 v43 回滚产物与回滚步骤；若 8099 未恢复先等待重试、不二次重启，并如实记录到 `docs/12`/`docs/13`。
+
+**本地构建与门禁证据（2026-12-23，未部署）**：
+- v44 候选：`device-agent/sysmodule/tseed-sys-v44.nsp`，528,843 B，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb65…a781e`）。
+- v43 线上稳定：`tseed-sys-v43.nsp`，527,990 B，sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`（回滚首选）；v41 兜底：`tseed-sys-v41.nsp`，527,412 B，sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`。
+- 门禁：`pytest -q` 全绿（含新增崩溃/静态用例）、`ruff check app tests` 全过、前端 `vite build` 成功、`e2e/readonly-audit.mjs` 全过；宿主机 C 边界测试 `test_sysmodule_rmdir.py` 通过、`test_sysmodule_treewalk.py` 不回归。
 
 ### E4 可观测性与告警面板（open，免重启）
 

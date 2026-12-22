@@ -53,3 +53,6 @@ device-agent/console/devices.json
 device-agent/console/config.json
 device-agent/console/scenes.json
 device-agent/**/*.log
+
+# E3 设备升级本地备份/审计（含设备地址，不入库）
+device-agent/sysmodule/backups/

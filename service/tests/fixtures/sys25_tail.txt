@@ -1,0 +1,5 @@
+[sys25] tick=1024 heartbeat ok
+[sys25] tick=1025 PONG v43 sd=1 tls=on
+[sys25] tick=1026 abort=0x4a8 program=010000000000DBA2
+[sys25] tick=1027 reboot requested after fatal crash
+[sys25] ==== tseed-sys v43 boot ====

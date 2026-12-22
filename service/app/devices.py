@@ -27,6 +27,7 @@ from typing import Any
 
 from .audit import record_event
 from .config import Settings
+from .crash_reports import CrashReportService
 from .db import connect
 from .errors import ApiError
 from .nsz_convert import (
@@ -447,6 +448,7 @@ class DeviceService:
         self.settings = settings
         self.tasks = tasks
         self.notifier = notifier
+        self.crash = CrashReportService(notifier)
         # 阶段 B 流式转换后台线程注册表（job_id -> thread/取消事件/结果）。
         self._stream_lock = threading.RLock()
         self._stream_threads: dict[int, threading.Thread] = {}
@@ -650,6 +652,16 @@ class DeviceService:
             cap_text = ",".join(capabilities_raw)
             if len(cap_text) > _MAX_CAP_LEN:
                 raise ApiError(400, "TSB_INVALID_REQUEST", "capabilities 过长")
+        # 可选崩溃现场：心跳附带一次未恢复的崩溃报告（字符串或 {source, text}）。
+        crash_payload = payload.get("crash")
+        crash_text = ""
+        crash_source = "crash_report"
+        if isinstance(crash_payload, str):
+            crash_text = crash_payload.strip()
+        elif isinstance(crash_payload, Mapping):
+            crash_text = str(crash_payload.get("text") or "").strip()
+            crash_source = str(crash_payload.get("source") or "crash_report")
+
         now = _now()
         conn = self._connect()
         try:
@@ -754,6 +766,13 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        if crash_text:
+            try:
+                self.crash.ingest(
+                    device_id, crash_text, source=crash_source, firmware=firmware
+                )
+            except Exception as exc:  # 崩溃上报失败不得影响心跳主流程
+                _logger.warning("崩溃上报隔离：%s", type(exc).__name__)
         if old_status != "online" and self.notifier is not None:
             self.notifier.notify(
                 device_id=device_id,
