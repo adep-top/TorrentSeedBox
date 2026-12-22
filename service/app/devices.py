@@ -121,6 +121,9 @@ _PROTECTED_PATH_PREFIXES = (
     "/Nintendo/Contents/registered/",
 )
 
+# sysmodule 在 SD 卡上的 TitleID 目录名（部署包按此结构生成卡上的最终目录）
+_SD_SYS_ID = "010000000000bda2"
+
 # 平台侧可下载的设备端文件白名单：文件名 → (展示名, MIME)
 ASSET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("tseed-sysmodule.nsp", "后台 sysmodule（部署为卡上 exefs.nsp）", "application/octet-stream"),
@@ -1972,7 +1975,12 @@ class DeviceService:
         return path, label, mime
 
     def build_bundle(self, device_id: str) -> tuple[bytes, str]:
-        """生成单设备部署包 ZIP（含专属 remote.conf），返回 (bytes, 文件名)。"""
+        """生成单设备部署包 ZIP（含专属 remote.conf），返回 (bytes, 文件名)。
+
+        包内直接是 **SD 卡上的最终目录结构**（`atmosphere/...` + `switch/...`），
+        用户解压后把两个文件夹整体拖到卡根目录即可完成安装，不用改名、不用新建空 flag、
+        不用再跑安装脚本；空 flag 与 remote.conf 都由本方法写进包内。
+        """
         conn = self._connect()
         try:
             row = self._get_row(conn, device_id)
@@ -1982,40 +1990,48 @@ class DeviceService:
             conn.close()
         root = f"tsb-switch-{device_id}"
         base = self.assets_dir()
-        files: list[tuple[str, bytes]] = [("remote.conf", config_text.encode("utf-8"))]
-        for name, _label, _mime in ASSET_SPECS:
-            if name == "SHA256SUMS.txt":
-                continue  # 包内按实际携带文件重新生成校验和
+        sys_dir = f"atmosphere/contents/{_SD_SYS_ID}"
+        files: list[tuple[str, bytes]] = []
+        for name, dst in (
+            ("tseed-sysmodule.nsp", f"{sys_dir}/exefs.nsp"),
+            ("tseed-bridge.nro", "switch/tseed-bridge.nro"),
+        ):
             path = base / name
-            if path.is_file():
-                try:
-                    files.append((name, path.read_bytes()))
-                except OSError:
-                    continue
-        sums_lines = [
-            f"{hashlib.sha256(data).hexdigest()}  {name}"
-            for name, data in files
-            if name != "SHA256SUMS.txt"
-        ]
+            if not path.is_file():
+                continue
+            try:
+                files.append((dst, path.read_bytes()))
+            except OSError:
+                continue
+        files.append((f"{sys_dir}/flags/boot2.flag", b""))
+        files.append(("switch/agent/awake.flag", b""))
+        files.append(("switch/agent/remote.conf", config_text.encode("utf-8")))
+        sums_lines = [f"{hashlib.sha256(data).hexdigest()}  {dst}" for dst, data in files]
         readme = (
             f"TorrentSeedBox Switch 接入包 — {display_name}\n"
             f"设备 ID：{device_id}\n\n"
-            "使用方法：\n"
-            "  1. 把本目录整个复制到一台装有 Python 3 的电脑；\n"
-            "  2. 取出 Switch 的 SD 卡插到电脑；\n"
-            "  3. 在本目录执行：python3 install_sdcard.py --source .\n"
-            "     （或手工复制：tseed-sysmodule.nsp → atmosphere/contents/010000000000bda2/exefs.nsp，\n"
-            "       tseed-bridge.nro → switch/tseed-bridge.nro，remote.conf → switch/agent/remote.conf，\n"
-            "       并新建空文件 atmosphere/contents/010000000000bda2/flags/boot2.flag 与 switch/agent/awake.flag）\n"
-            "  4. 插回 SD 卡开机重启 Switch，约 15 秒后回到平台「设备接入」页面查看是否已连接。\n\n"
+            "怎么装（3 步，不用改名、不用找子目录）：\n"
+            f"  1. 解压这个 zip，得到 {root}/ 目录，里面有 atmosphere 与 switch 两个文件夹；\n"
+            "  2. 把这两个文件夹整个拖到 Switch SD 卡根目录（能看到 Nintendo 文件夹的那一层）；\n"
+            "     卡上已有同名目录时会问你「是否合并/替换」：选「合并」（Windows 选「是」），\n"
+            "     只覆盖同名文件，不会动卡上其它插件的目录；\n"
+            "  3. 插回 SD 卡开机（已经在跑就重启一次），约 15 秒后回到平台「设备接入」页面，\n"
+            "     设备会从「待接入」变成「已连接」。\n\n"
+            "包里都是什么：\n"
+            f"  {sys_dir}/exefs.nsp          后台服务（sysmodule 本体）\n"
+            f"  {sys_dir}/flags/boot2.flag   0 字节空文件，开机自启开关\n"
+            "  switch/tseed-bridge.nro      伴生程序（远程启动游戏；相册 hbmenu 里能看到图标）\n"
+            "  switch/agent/awake.flag      0 字节空文件，开机后关自动休眠（保活）\n"
+            "  switch/agent/remote.conf     本机专属配置（含 token）\n\n"
+            "想卸载：删掉 atmosphere/contents/" + _SD_SYS_ID + "/ 与 switch/tseed-bridge.nro、switch/agent/ 即可。\n"
             "注意：remote.conf 内含本设备专属 token，请勿分享给他人。\n"
         )
-        files.append(("SHA256SUMS.txt", ("\n".join(sums_lines) + "\n").encode("utf-8")))
-        files.append(("安装说明.txt", readme.encode("utf-8")))
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for name, data in files:
-                archive.writestr(f"{root}/{name}", data)
+            archive.writestr(f"{root}/安装说明.txt", readme.encode("utf-8"))
+            for dst, data in files:
+                archive.writestr(f"{root}/{dst}", data)
+            archive.writestr(f"{root}/SHA256SUMS.txt", ("\n".join(sums_lines) + "\n").encode("utf-8"))
         return buffer.getvalue(), f"tsb-switch-{device_id}.zip"
 
     # —— 视图 ——

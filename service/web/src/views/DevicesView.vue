@@ -30,15 +30,15 @@
             <strong>添加设备：</strong>点右上角「添加 Switch 设备」，填写名称，平台生成 <code>device_id</code> 与专属 token。
           </li>
           <li>
-            <strong>拿配置和固件：</strong>在设备行点「复制配置」粘贴到 SD 卡 <code>switch/agent/remote.conf</code>，或直接「下载配置」/「下载部署包」。
+            <strong>拿配置和固件：</strong>在设备行点「下载部署包」，一次拿到专属 <code>remote.conf</code> 与设备端文件；只想拿配置时点「复制配置」/「下载配置」。
           </li>
           <li v-if="canWrite">
-            <strong>安放到 SD 卡：</strong>单独下载 sysmodule 等文件时，把 <code>tseed-sysmodule.nsp</code> 放
-            <code>atmosphere/contents/010000000000bda2/exefs.nsp</code>，新建空文件
-            <code>flags/boot2.flag</code>；或把部署包解压后执行 <code>python3 install_sdcard.py --source .</code>。
+            <strong>解压拖进 SD 卡：</strong>解压下载的 <code>tsb-switch-&lt;device_id&gt;.zip</code>，把里面的 <code>atmosphere</code> 与
+            <code>switch</code> 两个文件夹整个拖到 SD 卡根目录（已有同名目录时选「合并」）；
+            空文件 <code>flags/boot2.flag</code>、<code>awake.flag</code> 与 <code>remote.conf</code> 已在包里摆好，不用改名、不用新建。
           </li>
           <li v-else>
-            <strong>安放到 SD 卡：</strong>把平台下载的 sysmodule 与 <code>remote.conf</code> 放到 SD 卡对应目录，插回 Switch 重启。
+            <strong>解压拖进 SD 卡：</strong>把部署包里的 <code>atmosphere</code> 与 <code>switch</code> 两个文件夹拖到 SD 卡根目录，插回 Switch 重启。
           </li>
           <li>
             <strong>重启上线：</strong>插回 SD 卡重启 Switch，约 15 秒内设备会从「待接入」变为「已连接」，并显示空闲 / 游戏中 / 安装中等机器状态。
@@ -269,8 +269,8 @@
         <div class="panel" style="margin-top: 14px">
           <h2 class="panel-title">接下来</h2>
           <ol class="guide-steps" style="margin-bottom: 0">
-            <li>把 <code>remote.conf</code> 放到 SD 卡 <code>switch/agent/remote.conf</code>（或下载部署包由安装脚本自动放置）。</li>
-            <li>sysmodule 放到 <code>atmosphere/contents/010000000000bda2/exefs.nsp</code>，新建空文件 <code>flags/boot2.flag</code>。</li>
+            <li>点「下载一键部署包」拿到 <code>tsb-switch-&lt;device_id&gt;.zip</code>，解压后里面有 <code>atmosphere</code> 与 <code>switch</code> 两个文件夹。</li>
+            <li>把这两个文件夹整个拖到 SD 卡根目录（已有同名目录时选「合并」）；<code>remote.conf</code>、<code>boot2.flag</code>、<code>awake.flag</code> 已在包里摆好。</li>
             <li>插卡重启 Switch，约 15 秒后回到本页，设备会变为「已连接」。</li>
           </ol>
         </div>

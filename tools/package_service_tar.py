@@ -95,6 +95,10 @@ def main() -> int:
             candidate = DEVICE_DIST / name
             if candidate.is_file():
                 assets.append((f"device-assets/{name}", candidate))
+        # 版本号在文件名里的「SD 卡一键安装包」（tseed-sdcard-vXX.zip），按 glob 收
+        for candidate in sorted(DEVICE_DIST.glob("tseed-sdcard-*.zip")):
+            if candidate.is_file():
+                assets.append((f"device-assets/{candidate.name}", candidate))
 
     with tarfile.open(output, "w", format=tarfile.GNU_FORMAT) as tar:
         for arcname, path in files:

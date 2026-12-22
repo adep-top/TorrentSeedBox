@@ -53,10 +53,15 @@
 | 游戏内自动截图/录屏 | ❌ | 系统只把这套接口给 qlaunch；素材要走手柄录制键 + 相册回收 |
 | 开机后的「选择用户」锁屏 | ❌ | 那一步在 sysmodule 之前 |
 
-> **新用户入门**：按 [`device-agent/GUIDE.md`](device-agent/GUIDE.md) 的步骤部署即可
-> （前置条件 → SD 卡摆文件 → 启动电脑控制台 → 添加设备 → 日常远程管理），面向第一次使用的用户。
-> 部署设备端产物可用一键脚本 `tools/install_sdcard.py`（自动探测 SD 卡、摆目录、哈希校验与备份），
-> 用法见 GUIDE.md §3 方式 A。
+> **新用户入门（3 步）**：① 到 [Releases](https://github.com/adep-top/TorrentSeedBox/releases) 下载
+> `tseed-sdcard-vXX.zip`；② 解压后把里面的 `atmosphere` 与 `switch` 两个文件夹整个拖到 Switch SD 卡根目录
+> （已有同名目录选「合并」）；③ 插卡开机。
+> 包里已经按卡上最终目录摆好文件（含 0 字节的 `boot2.flag` / `awake.flag`），
+> **不用改名、不用自己建空文件、不用装 Python**。
+>
+> 细节与其它安装方式见 [`device-agent/GUIDE.md`](device-agent/GUIDE.md)：
+> 前置条件 → SD 卡摆文件（方式 A 拖拽包 / 方式 B 脚本 / 方式 C 手工 / 方式 D FTP）→ 启动电脑控制台 → 添加设备 → 日常远程管理。
+> 平台「设备接入」页的「下载部署包」是同一套拖拽结构（额外带上本机 `remote.conf`）。
 
 详情见 [`device-agent/GUIDE.md`](device-agent/GUIDE.md)（小白上手指南）、
 [`device-agent/README.md`](device-agent/README.md)、
@@ -157,7 +162,7 @@ cd service
 ## CI 与发版
 
 - **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：推送到 `main` 或提 PR 时跑后端 pytest 与前端生产构建。
-- **Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：打 `v*` tag 后跑测试把关并创建 Release；设备端二进制（`.nsp` / `.nro`）不进仓库，由本地脚本打包后随 Release 分发。
+- **Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：打 `v*` tag 后跑测试把关并创建 Release；设备端二进制（`.nsp` / `.nro`）不进仓库，由 `tools/package_device_assets.sh` 打包后随 Release 分发——其中 `tseed-sdcard-vXX.zip` 是给用户的「SD 卡一键安装包」（解压后整目录拖到卡根目录即可）。
 - 发版流程、资产清单与校验和核对见 [`docs/16-release-and-ci.md`](docs/16-release-and-ci.md)。
 
 ## 配置
@@ -194,7 +199,7 @@ cd service
 | `TSB_DATA_ROOT` | `/var/lib/torrentseedbox` | 数据根目录（须为绝对路径）；容器内建议挂载持久卷 |
 | `TSB_PUBLIC_BASE_URL` | standalone: `http://localhost:8080`；gateway: `https://box.adep.top` | 对外地址前缀，用于分享 `page_url` 与目录发布地址 |
 | `TSB_STATIC_DIR` | `service/static`（容器内 `/app/static`） | 前端构建产物目录 |
-| `TSB_DEVICE_ASSETS_DIR` | 仓库 `device-agent/dist` | Switch 设备端部署文件目录（`tseed-sysmodule.nsp` / `tseed-bridge.nro` / `install_sdcard.py` / `SHA256SUMS.txt` / `manifest.json`），供 `/devices` 页下载与打包部署包；Docker 部署只读挂载 `./device-agent/dist:/app/device-assets:ro` |
+| `TSB_DEVICE_ASSETS_DIR` | 仓库 `device-agent/dist` | Switch 设备端部署文件目录（`tseed-sdcard-vXX.zip` / `tseed-sysmodule.nsp` / `tseed-bridge.nro` / `install_sdcard.py` / `SHA256SUMS.txt` / `manifest.json`），供 `/devices` 页下载与打包部署包（部署包内按 SD 卡最终目录结构组织，可解压拖拽安装）；Docker 部署只读挂载 `./device-agent/dist:/app/device-assets:ro` |
 | `TSB_FEISHU_WEBHOOK` | 空 | 可选，运行告警与设备事件通知（安装完成/失败、设备上下线、传输完成、截图失败等）的飞书机器人 Webhook；只走环境变量或 `config.toml [alert].feishu_webhook`，不入库、不回显完整地址、不入日志 |
 | `TSB_BUILD_REF` / `TSB_BUILD_COMMIT` / `TSB_BUILD_TIME` | `dev` / `unknown` / `unknown` | 写入 `/healthz` 的构建信息 |
 

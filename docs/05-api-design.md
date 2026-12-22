@@ -254,7 +254,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | PATCH | `/api/devices/{device_id}` | admin | 改显示名 `{name}` |
 | POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token，返回新 `{token, config}`，旧 token 立即失效 |
 | GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计）；自注册设备未保存 token 时 409 `TSB_DEVICE_CONFIG_UNAVAILABLE`，需先重置 Token |
-| GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（配置 + sysmodule + bridge + 安装脚本 + 校验和，`no-store`，写审计） |
+| GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（**包内即为 SD 卡最终目录结构**：`atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`、`switch/tseed-bridge.nro`、`switch/agent/{awake.flag,remote.conf}`、`安装说明.txt`、`SHA256SUMS.txt`；解压后整目录拖到卡根目录即可；`no-store`，写审计） |
 | DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |
 | GET | `/api/devices` | admin/只读 | 视图新增 `name/display_name/link_state/machine_state/foreground_title_id/foreground_title/battery/charging/storage_free/uptime_s/state_updated_at/token_hint/source/has_config` |
 | GET | `/api/device-assets`、`/api/device-assets/{file}` | admin | 设备端部署文件清单与白名单下载 |

@@ -45,45 +45,68 @@
 
 ## 1. 文件放到 Switch 的哪里
 
-先把目录约定记下来，后面「部署」一步照着摆即可。所有路径都在 SD 卡根目录下：
+**用「一键安装包」的话这一节可以跳过**——包里的目录结构已经就是这个样子，解压拖拽即可（见 §3 方式 A）。
+下面这张表是给你核对、或手工安装时对照用的。所有路径都在 SD 卡根目录下：
 
-| 文件 | 放置路径 | 作用 |
-| --- | --- | --- |
-| 后台服务二进制 `exefs.nsp` | `/atmosphere/contents/010000000000bda2/exefs.nsp` | 常驻 sysmodule 本体 |
-| 空文件 `boot2.flag` | `/atmosphere/contents/010000000000bda2/flags/boot2.flag` | 存在即开机自启后台服务；**文件内容留空，不要写字进去** |
-| 空文件 `awake.flag` | `/switch/agent/awake.flag` | 存在即开机后自动关闭自动休眠（保活，见 §7） |
-| 伴生程序 `tseed-bridge.nro` | `/switch/tseed-bridge.nro` | 远程启动游戏用 |
-| （自动生成） | `/switch/agent/` | 队列、心跳、日志、临时安装包都在这里，不用手动建 |
+| 文件 | 放置路径 | 包内是否已摆好 | 作用 |
+| --- | --- | --- | --- |
+| 后台服务二进制 `exefs.nsp` | `/atmosphere/contents/010000000000bda2/exefs.nsp` | ✅ | 常驻 sysmodule 本体 |
+| 空文件 `boot2.flag` | `/atmosphere/contents/010000000000bda2/flags/boot2.flag` | ✅（0 字节） | 存在即开机自启后台服务；**文件内容留空，不要写字进去** |
+| 空文件 `awake.flag` | `/switch/agent/awake.flag` | ✅（0 字节） | 存在即开机后自动关闭自动休眠（保活，见 §7） |
+| 伴生程序 `tseed-bridge.nro` | `/switch/tseed-bridge.nro` | ✅ | 远程启动游戏用 |
+| （自动生成） | `/switch/agent/` | — | 队列、心跳、日志、临时安装包都在这里，不用手动建 |
 
 > 注意：`010000000000bda2` 这个目录名必须是 16 位十六进制、大小写照抄；少一位或写错都可能导致
-> 后台服务静默不起（不开端口、不写日志、桌面一切正常）。
+> 后台服务静默不起（不开端口、不写日志、桌面一切正常）。用一键安装包就不会踩这个坑。
 
 ---
 
 ## 2. 拿到设备端产物
 
-源码仓库**不打包** Switch 二进制（`*.nsp` / `*.nro` 已被忽略，避免大文件入库），获取方式二选一：
+源码仓库**不打包** Switch 二进制（`*.nsp` / `*.nro` 已被忽略，避免大文件入库），获取方式：
 
-1. **从 Release 下载（推荐）**：打开项目 GitHub 的 [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases)，
-   下载对应版本的文件到**同一个文件夹**（如下载目录）：
-   - `tseed-sysmodule.nsp`：后台服务二进制（部署后在卡上叫 `exefs.nsp`）
-   - `tseed-bridge.nro`：伴生程序
-   - `install_sdcard.py`：一键安装脚本（可选；不跑脚本、手工摆目录就不用下）
-   - `SHA256SUMS.txt`：建议一并下载，安装脚本会据此校验文件是否完整。
-2. **自行编译**：如果 Release 未附带对应产物，需要在 devkitPro（devkitA64 + libnx）环境下编译，
+1. **下载「SD 卡一键安装包」（推荐，小白只看这一条）**：打开项目 GitHub 的
+   [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases)，下载最新版本的
+   `tseed-sdcard-vXX.zip`（例如 `tseed-sdcard-v40.zip`）。包里已经按 SD 卡上的最终目录结构摆好了文件，
+   解压后整目录拖到卡根目录即可，**不需要改名、不需要自己建空 flag、不需要找子目录**。
+2. **单文件 + 脚本（兜底）**：不想用 zip（比如要自己挑文件）时，把
+   `tseed-sysmodule.nsp`、`tseed-bridge.nro`、`install_sdcard.py`（建议连 `SHA256SUMS.txt`）下载到**同一个文件夹**，
+   再按 §3 方式 B 用脚本自动摆目录。
+3. **自行编译**：如果 Release 未附带对应产物，需要在 devkitPro（devkitA64 + libnx）环境下编译，
    步骤见 [`sysmodule/README.md`](sysmodule/README.md) 的「构建」一节与
    [`bridge/README.md`](bridge/README.md) 的「构建」一节。
-
-下载/编译后你应当拿到：一个 sysmodule 二进制（`.nsp`）和一个 `tseed-bridge.nro`，放在同一目录即可。
 
 ---
 
 ## 3. 第一步：把文件部署进 SD 卡
 
-### 方式 A：一键脚本（推荐，自动摆目录 + 校验 + 备份）
+### 方式 A：一键安装包，解压后整目录拖进去（推荐）
+
+前置：一台能读 SD 卡的电脑（macOS / Windows 都行，**不用装 Python**）。
+
+1. 从 [Releases 页面](https://github.com/adep-top/TorrentSeedBox/releases) 下载 `tseed-sdcard-vXX.zip`。
+2. 解压它（Windows：右键 →「全部解压缩」；macOS：双击）。得到一个文件夹，里面是
+   `atmosphere`、`switch` 两个目录和一份 `安装说明.txt`。
+3. Switch 关机，拔出 SD 卡插到电脑。
+4. 把解压出来的 **`atmosphere` 和 `switch` 两个文件夹**，整个拖到 **SD 卡根目录**
+   （能看到 `Nintendo` 文件夹的那一层，不是放进哪个子目录）。
+
+   - 卡上本来就有 `atmosphere` / `switch`（装过别的插件）：系统会问是否合并/替换，
+     **选「合并」**（macOS 合并、Windows 是/替换）。只会覆盖同名文件，不会动别人的目录。
+5. 弹出卡、插回 Switch，正常开机（已经在跑就重启一次）。不用看见任何界面，约 15 秒后
+   后台服务自己起起来。
+
+装完核对：卡上应有 `atmosphere/contents/010000000000bda2/exefs.nsp`（含 `flags/boot2.flag`）、
+`switch/tseed-bridge.nro`、`switch/agent/awake.flag`。包里的 `安装说明.txt` 也是同样的步骤，
+可以直接转给朋友。
+
+> 包里不带你的设备配置。要接平台（`remote.conf`）时，用平台「设备接入」页的「下载部署包」，
+> 那个 zip 同样是拖拽结构，`remote.conf` 已经放在 `switch/agent/remote.conf` 里。
+
+### 方式 B：一键脚本（自动摆目录 + 校验 + 备份）
 
 仓库自带一个跨平台 Python 脚本 `tools/install_sdcard.py`，零第三方依赖，macOS / Linux / Windows 都能跑。
-它会自动把两个产物放到 §1 的正确路径、写好自启/保活空 flag，复制前后核对哈希，覆盖旧文件前自动留备份，
+它会自动把两个单文件产物放到 §1 的正确路径、写好自启/保活空 flag，复制前后核对哈希，覆盖旧文件前自动留备份，
 **不会删除卡上的其他任何文件**。脚本也会作为 Release 资产随产物一起分发，**不用克隆仓库也能用**。
 
 前置：电脑已装好 Python 3（和跑控制台是同一个）。
@@ -132,7 +155,7 @@
 > 脚本识别 SD 卡的依据是目录里存在 `atmosphere/` 或 `switch/`；找不到时会提示你用 `--sd` 手动指定，
 > 不会往系统盘里乱写。
 
-### 方式 B：关机拔卡插电脑，手工摆目录（脚本兜底方案）
+### 方式 C：关机拔卡插电脑，手工摆目录（不用压缩包也不用脚本时）
 
 如果不方便跑脚本，也可以照 §1 的目录表手动摆放。最终卡上关键结构如下（已有的 `switch/`、
 `atmosphere/` 目录直接合并，**不要整目录覆盖**别人的文件）：
@@ -154,7 +177,7 @@ SD 卡根目录/
 > 两个 flag 都是**内容留空的 0 字节文件**：在对应目录新建文本文件，把名字改成 `boot2.flag` /
 > `awake.flag` 即可；Windows 上注意别让系统偷偷加上 `.txt` 后缀。
 
-### 方式 C：用 FTP 推送到卡上
+### 方式 D：用 FTP 推送到卡上
 
 如果你已经在 Switch 上跑着 ftpd 之类的 Homebrew，也可以直接把文件传到上述路径，
 再重启一次 Switch 让后台服务加载。

@@ -318,10 +318,15 @@ def test_config_download_and_bundle(client: TestClient) -> None:
     assert bundle.headers["cache-control"] == "no-store"
     archive = zipfile.ZipFile(io.BytesIO(bundle.content))
     names = archive.namelist()
-    assert f"tsb-switch-{device_id}/remote.conf" in names
+    # 部署包内直接是 SD 卡最终目录结构：解压后整目录拖到卡根目录即可
+    assert f"tsb-switch-{device_id}/switch/agent/remote.conf" in names
+    assert f"tsb-switch-{device_id}/atmosphere/contents/010000000000bda2/flags/boot2.flag" in names
+    assert f"tsb-switch-{device_id}/switch/agent/awake.flag" in names
     assert f"tsb-switch-{device_id}/SHA256SUMS.txt" in names
     assert f"tsb-switch-{device_id}/安装说明.txt" in names
-    assert f"token={token}" in archive.read(f"tsb-switch-{device_id}/remote.conf").decode()
+    assert archive.getinfo(f"tsb-switch-{device_id}/switch/agent/awake.flag").file_size == 0
+    assert archive.getinfo(f"tsb-switch-{device_id}/atmosphere/contents/010000000000bda2/flags/boot2.flag").file_size == 0
+    assert f"token={token}" in archive.read(f"tsb-switch-{device_id}/switch/agent/remote.conf").decode()
 
     # 下载操作写入审计日志（GET 也留痕）
     logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
@@ -468,8 +473,8 @@ def test_device_assets_served_from_configured_dir(tmp_path: Path) -> None:
         zpath = f"/api/devices/{device_id}/bundle"
         bundle = client.get(zpath, headers=_signed("GET", zpath))
         names = zipfile.ZipFile(io.BytesIO(bundle.content)).namelist()
-        assert f"tsb-switch-{device_id}/tseed-sysmodule.nsp" in names
-        assert f"tsb-switch-{device_id}/install_sdcard.py" in names
+        assert f"tsb-switch-{device_id}/atmosphere/contents/010000000000bda2/exefs.nsp" in names
+        assert f"tsb-switch-{device_id}/switch/tseed-bridge.nro" in names
 
 
 # —— B7：远程动作命令翻译、二次确认与磁力链流水线 ——

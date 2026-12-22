@@ -13,10 +13,11 @@
 #     bash tools/package_device_assets.sh
 #
 # 输出（device-agent/dist/）：
+#   tseed-sdcard-v40.zip  SD 卡一键安装包（包内已是卡上最终目录结构，解压后整目录拖到卡根目录即可）
 #   tseed-sysmodule.nsp   常驻后台服务（部署到 atmosphere/contents/010000000000bda2/exefs.nsp）
 #   tseed-bridge.nro      applet 伴生程序（部署到 /switch/tseed-bridge.nro）
-#   install_sdcard.py     一键 SD 卡部署脚本（随产物同目录分发，可不放仓库克隆）
-#   SHA256SUMS.txt        上述二进制资产的 sha256 校验和
+#   install_sdcard.py     一键 SD 卡部署脚本（脚本化兜底路径，自动探测卡并摆目录）
+#   SHA256SUMS.txt        上述资产的 sha256 校验和
 #   manifest.json         资产来源、大小、哈希与版本元信息
 
 set -euo pipefail
@@ -45,8 +46,18 @@ cp "$BRIDGE_SRC" "$DIST/tseed-bridge.nro"
 # 一键安装脚本随资产分发：小白把 Release 里的脚本与产物放同一目录即可直接运行
 cp "tools/install_sdcard.py" "$DIST/install_sdcard.py"
 
-# 校验和（在 dist 目录内生成，文件名不带路径前缀；只覆盖二进制产物，脚本不纳入）
-( cd "$DIST" && shasum -a 256 tseed-sysmodule.nsp tseed-bridge.nro > SHA256SUMS.txt )
+# SD 卡一键安装包：包内已经是卡上的最终目录结构，用户解压后整目录拖到卡根目录即可，
+# 不用改名、不用自己建空 flag、不用猜目录层级（首选分发方式，脚本留作兜底）。
+echo "==> 生成 SD 卡一键安装包…"
+python3 tools/package_sdcard_bundle.py \
+  --source "$DIST" \
+  --sys-version "$SYS_VERSION" \
+  --bridge-version "$BRIDGE_VERSION"
+
+BUNDLE_NAME="tseed-sdcard-${SYS_VERSION}.zip"
+
+# 校验和（在 dist 目录内生成，文件名不带路径前缀；二进制产物 + 一键安装包，脚本不纳入）
+( cd "$DIST" && shasum -a 256 tseed-sysmodule.nsp tseed-bridge.nro "$BUNDLE_NAME" > SHA256SUMS.txt )
 
 # manifest.json：记录来源与哈希，便于核对 Release 资产与本地产物一致
 commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -77,8 +88,20 @@ PY
   echo "  \"note\": \"设备端产物由本地 devkitPro 环境构建并经真机验证；源码仓库不随附二进制。\","
   echo "  \"assets\": ["
   echo "    $(asset_entry tseed-sysmodule.nsp    "$SYS_SRC"    "$SYS_VERSION"),"
-  echo "    $(asset_entry tseed-bridge.nro "$BRIDGE_SRC" "$BRIDGE_VERSION")"
-  echo "  ]"
+  echo "    $(asset_entry tseed-bridge.nro "$BRIDGE_SRC" "$BRIDGE_VERSION"),"
+  echo "    $(asset_entry "$BUNDLE_NAME"        "tools/package_sdcard_bundle.py" "$SYS_VERSION")"
+  echo "  ],"
+  echo "  \"sdcard_bundle\": {"
+  echo "    \"name\": \"$BUNDLE_NAME\","
+  echo "    \"root\": \"tseed-sdcard-${SYS_VERSION}\","
+  echo "    \"note\": \"解压后把 atmosphere 与 switch 整个拖到 SD 卡根目录即可完成安装；空 flag 已随包带上。\","
+  echo "    \"layout\": ["
+  echo "      \"atmosphere/contents/010000000000bda2/exefs.nsp\","
+  echo "      \"atmosphere/contents/010000000000bda2/flags/boot2.flag\","
+  echo "      \"switch/tseed-bridge.nro\","
+  echo "      \"switch/agent/awake.flag\""
+  echo "    ]"
+  echo "  }"
   echo "}"
 } > "$DIST/manifest.json"
 

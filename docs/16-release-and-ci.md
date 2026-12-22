@@ -28,7 +28,7 @@
 ### 1.2 Release 作业
 
 1. 拉取全量历史，装后端依赖并跑 `pytest -q`（发版前把关）。
-2. 调 `tools/package_device_assets.sh` 打包设备端资产；**CI 环境没有设备端二进制时该步跳过**（`continue-on-error`），不阻断发版。
+2. 调 `tools/package_device_assets.sh` 打包设备端资产（含 `tseed-sdcard-vXX.zip` 一键安装包）；**CI 环境没有设备端二进制时该步跳过**（`continue-on-error`），不阻断发版。
 3. `softprops/action-gh-release@v2` 创建/更新 Release：自动生成变更说明，
    挂载 `device-agent/dist/*`；`fail_on_unmatched_files: false`，资产缺失不报错。
 
@@ -36,12 +36,16 @@
 
 | 资产 | 来源（本地） | 部署位置 / 用途 | 进源码仓库 |
 | --- | --- | --- | --- |
-| `tseed-sysmodule.nsp` | `device-agent/sysmodule/` 下真机验证过的 sysmodule 产物 | 常驻后台服务；部署为 `atmosphere/contents/010000000000bda2/exefs.nsp` | 否 |
-| `tseed-bridge.nro` | `device-agent/bridge/` 下真机验证过的伴生程序 | applet 伴生；部署为 `/switch/tseed-bridge.nro` | 否 |
-| `install_sdcard.py` | `tools/install_sdcard.py`（入库脚本，打包时拷入 dist） | 一键 SD 卡部署：自动摆目录、写 flag、哈希校验与备份；用法见 GUIDE.md §3 | 是（脚本本体） |
-| `SHA256SUMS.txt` | 打包脚本生成 | 上述两个二进制的 sha256 校验和（脚本不纳入校验和） | 否 |
-| `manifest.json` | 打包脚本生成 | 资产来源、版本、大小、哈希与打包 commit | 否 |
+| **`tseed-sdcard-vXX.zip`** | `tools/package_sdcard_bundle.py` 生成（打包脚本内调用） | **默认分发物**：包内已是 SD 卡最终目录结构（`atmosphere/…` + `switch/…` + `安装说明.txt`），解压后整目录拖到卡根目录即可完成安装，不用改名 / 不用建空 flag | 否 |
+| `tseed-sysmodule.nsp` | `device-agent/sysmodule/` 下真机验证过的 sysmodule 产物 | 常驻后台服务；部署为 `atmosphere/contents/010000000000bda2/exefs.nsp`（单文件 / 脚本路径用） | 否 |
+| `tseed-bridge.nro` | `device-agent/bridge/` 下真机验证过的伴生程序 | applet 伴生；部署为 `/switch/tseed-bridge.nro`（单文件 / 脚本路径用） | 否 |
+| `install_sdcard.py` | `tools/install_sdcard.py`（入库脚本，打包时拷入 dist） | 脚本化兜底：自动探测 SD 卡、摆目录、写 flag、哈希校验与备份；用法见 GUIDE.md §3 方式 B | 是（脚本本体） |
+| `SHA256SUMS.txt` | 打包脚本生成 | 上述三个资产的 sha256 校验和（脚本不纳入校验和） | 否 |
+| `manifest.json` | 打包脚本生成 | 资产来源、版本、大小、哈希、打包 commit，以及 `sdcard_bundle` 包内目录结构 | 否 |
 | 源码归档（tarball/zip） | GitHub 自动生成 | 平台侧服务源码 | — |
+
+> 一键安装包的包名带 sysmodule 版本（如 `tseed-sdcard-v40.zip`），方便用户核对装的是哪一版；
+> 生成逻辑在 `tools/package_sdcard_bundle.py`（零第三方依赖，`zipfile` 写包，空 flag 以 0 字节条目写入）。
 
 > 设备端二进制不进 git（`.gitignore` 覆盖 `device-agent/**/*.nsp`、`*.nro`、`device-agent/dist/`），
 > 原因见 §4。

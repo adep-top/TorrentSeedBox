@@ -582,7 +582,7 @@ Web 侧对应 `/api/launch`：
 1. **无设备也能用**：设备列表为空时页面仍展示「三步接入教程 + 下载区 + 添加按钮」，不是空白空态。
 2. **添加设备 = 预配一行 token**：admin 填 Switch 名称 → 平台生成 `device_id` 与专属 token → 行状态 `pending / 待接入`。
 3. **令牌旁两个操作**：`复制配置`（剪贴板拿 `remote.conf` 全文）、`下载配置`（`remote.conf` 文件）；
-   另给 `下载一键部署包`（配置 + sysmodule + bridge + 安装脚本 + 校验和，单个 ZIP）。
+   另给 `下载一键部署包`（配置 + sysmodule + bridge + 校验和，单个 ZIP；包内直接是 SD 卡最终目录结构，解压拖拽即装）。
 4. **可改名称**：设备卡片上可直接重命名（`PATCH`），设备自报的 hostname 不覆盖用户命名。
 5. **连接状态**：`待接入`（从未心跳）/ `已连接`（心跳在 TTL 内）/ `离线`（超过 TTL 没心跳）。
 6. **机器状态**：`空闲` / `游戏中`（带前台 TitleID，平台反查游戏名）/ `安装中` / `休眠` / `未知`，离线时灰显并标注最后上报时间。
@@ -650,17 +650,26 @@ poll_interval_s=15
 | `tls_verify` | 否 | `on|off|auto`（默认 `auto`）：`auto` 仅当 SD 存在 CA bundle 时开启 HTTPS 证书校验；`on` 强制开启，`off` 关闭（内网调试兜底） |
 | `ca_bundle_path` | 否 | CA bundle（PEM）路径，默认 `/switch/agent/ca-bundle.crt`；bundle 可单独换卡，无需重发 NSO |
 
-**一键部署包 ZIP（`tsb-switch-<device_id>.zip`）目录结构**（解压后与现有 `tools/install_sdcard.py` 兼容，可直接一条命令装卡）：
+**一键部署包 ZIP（`tsb-switch-<device_id>.zip`）目录结构**：包内**直接是 SD 卡上的最终目录结构**，
+解压后把 `atmosphere` 与 `switch` 两个文件夹整体拖到卡根目录即可完成安装（不需要改名、不需要新建空 flag、
+不需要装 Python 或跑脚本）：
 
 ```
 tsb-switch-<device_id>/
-├── remote.conf                          # 本设备专属配置
-├── tseed-sysmodule.nsp                  # 后台 sysmodule（取 device-agent/dist 最新构建）
-├── tseed-bridge.nro                     # 伴生程序（远程启动游戏用）
-├── install_sdcard.py                    # 复制/校验/写 flag 的安装脚本（tools/install_sdcard.py，检测到 remote.conf 时一并复制到 switch/agent/）
-├── SHA256SUMS.txt                       # 以上文件的 sha256
-└── 安装说明.txt                          # 解压后执行：python3 install_sdcard.py --source .
+├── 安装说明.txt                              # 三步拖拽说明（含合并/替换提示）
+├── atmosphere/contents/010000000000bda2/
+│   ├── exefs.nsp                            # 后台 sysmodule（由 dist 的 tseed-sysmodule.nsp 改名而来）
+│   └── flags/boot2.flag                     # 0 字节空文件（开机自启开关）
+├── switch/
+│   ├── tseed-bridge.nro                     # 伴生程序（远程启动游戏用）
+│   └── agent/
+│       ├── awake.flag                       # 0 字节空文件（开机后关自动休眠）
+│       └── remote.conf                      # 本设备专属配置（含 token）
+└── SHA256SUMS.txt                           # 包内二进制与配置的 sha256（按卡上路径列出）
 ```
+
+`tools/install_sdcard.py` 仍是「只下载单文件」场景的脚本化兜底路径（页面「设备端文件」区单独提供），
+不再塞进部署包，避免包内出现两种互相矛盾的安装方式。
 
 安装结果（沿用 GUIDE.md §1 路径）：
 
@@ -673,8 +682,8 @@ SD:/switch/agent/awake.flag                                   （历史兼容文
 SD:/switch/tseed-bridge.nro                                   （可选）
 ```
 
-- 设备端文件来源：服务配置项 `device_assets_dir`（默认指向 `device-agent/dist/`，Docker 部署时只读挂载），页面读取其中 `tseed-sysmodule.nsp`、`tseed-bridge.nro`、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json` 展示版本/大小/哈希。
-- 包内文件按当前 `dist` 实时打包（约 420 KB，不缓存、`Cache-Control: no-store`）；每个设备的 ZIP 含其专属 token，**只能 admin 下载且写审计日志**，不进静态资源。
+- 设备端文件来源：服务配置项 `device_assets_dir`（默认指向 `device-agent/dist/`，Docker 部署时只读挂载），页面读取其中 `tseed-sdcard-vXX.zip`、`tseed-sysmodule.nsp`、`tseed-bridge.nro`、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json` 展示版本/大小/哈希。
+- 包内文件按当前 `dist` 实时打包（约 750 KB，不缓存、`Cache-Control: no-store`）；每个设备的 ZIP 含其专属 token，**只能 admin 下载且写审计日志**，不进静态资源。
 
 ### 13.5 API 设计（管理端 + 设备端）
 
@@ -686,7 +695,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 | `PATCH` | `/api/devices/{device_id}` | 改显示名 `{name}`；404 `TSB_DEVICE_NOT_FOUND` |
 | `POST` | `/api/devices/{device_id}/token/rotate` | 重置 token：返回新 `{token, config}`，旧 token 立即失效、状态回 `pending` |
 | `GET` | `/api/devices/{device_id}/config` | 下载 `remote.conf`（`text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="remote.conf"`，`Cache-Control: no-store`，写审计） |
-| `GET` | `/api/devices/{device_id}/bundle` | 下载一键部署包 ZIP（`application/zip`，`Cache-Control: no-store`，写审计） |
+| `GET` | `/api/devices/{device_id}/bundle` | 下载一键部署包 ZIP（包内为 SD 卡最终目录结构：`atmosphere/…` + `switch/…` + `安装说明.txt`；`application/zip`，`Cache-Control: no-store`，写审计） |
 | `DELETE` | `/api/devices/{device_id}` | 删除/吊销设备；需请求体 `{"confirm": "<device_id>"}`（沿用危险操作二次确认口径），写审计 |
 | `GET` | `/api/devices` | 返回项新增：`name`、`display_name`、`link_state`、`machine_state`、`foreground_title_id`、`foreground_title`、`battery`、`charging`、`storage_free`、`uptime_s`、`state_updated_at`、`token_hint`、`source`、`has_config`（是否可复制配置）；保留旧字段 `hostname/firmware/capabilities/status/last_seen_at` |
 | `GET` | `/api/device-assets` | 部署文件清单：`[{file, label, size, sha256, version, url}]`，从 `device_assets_dir` 读取 |
@@ -713,8 +722,8 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 ├──────────────────────────────────────────────────────────────────────────┤
 │ ▸ 接入教程（无设备时默认展开，有设备时可折叠）                            │
 │  ① 点「添加 Switch 设备」，填名称，得到专属配置（device_id + token）      │
-│  ② 下载一键部署包，或分别下载 sysmodule / bridge / 安装脚本              │
-│  ③ 解压到 SD 卡（或在电脑运行 python3 install_sdcard.py），插卡重启       │
+│  ② 下载一键部署包（包内已按卡上目录摆好），或分别下载单文件 + 脚本        │
+│  ③ 把包里 atmosphere / switch 两个文件夹拖到卡根目录，插卡重启            │
 │  ④ 回到本页，约 15 秒内设备变为「已连接」                                 │
 │  [下载 sysmodule] [下载 tseed-bridge.nro] [下载安装脚本] [SHA256SUMS]     │
 │  当前固件：tseed-sysmodule.nsp  v28 · 197 KB · sha256 3b1fe7fb…           │
@@ -731,7 +740,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 - **添加入口**：页头主按钮「添加 Switch 设备」（admin 可见；只读账号隐藏）。弹窗两步：
   1. 输入 Switch 名称（默认「我的 Switch」）→「创建」；
-  2. 创建成功页展示 `device_id` + token（默认掩码 `tsbd_ab12…k9x2`，点眼睛显示全文）+ `[复制 Token] [复制配置] [下载 remote.conf] [下载一键部署包]`，并附三行 SD 卡放置说明。关闭后设备卡片操作区仍可随时再复制/下载。
+  2. 创建成功页展示 `device_id` + token（默认掩码 `tsbd_ab12…k9x2`，点眼睛显示全文）+ `[复制 Token] [复制配置] [下载 remote.conf] [下载一键部署包]`，并附三行「解压后把 atmosphere / switch 拖到卡根目录」说明。关闭后设备卡片操作区仍可随时再复制/下载。
 - **token 旁两个操作**（按需求）：
   - `复制配置`：把 `remote.conf` 全文写入剪贴板，toast「配置已复制，粘贴到 SD 卡 switch/agent/remote.conf」；
   - `下载配置`：下载 `remote.conf` 文件。
@@ -791,7 +800,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **鉴权与审计**：`/api/devices/me/heartbeat` 加入设备自鉴权路径（`X-Device-Token`）；管理端点全部要求 admin（只读 403）；`audit.py` 新增设备动作标签（create/rename/token.rotate/delete/dispatch/config.download/bundle.download），GET 下载通过 `record_event` 显式留痕；配置/部署包响应 `Cache-Control: no-store`。
 - **部署文件**：`Settings.device_assets_dir`（`TSB_DEVICE_ASSETS_DIR` / `[device].assets_dir`，默认仓库 `device-agent/dist`）；`Dockerfile` 内置 `COPY device-assets ./device-assets` + `ENV TSB_DEVICE_ASSETS_DIR=/app/device-assets`，Hub 构建用 `tools/package_service_tar.py` 把 `device-agent/dist/*` 打进构建上下文 `device-assets/`（本地 compose 仍可只读挂载 `./device-agent/dist:/app/device-assets:ro` 覆盖）；目录缺失时 `/api/device-assets` 返回 `available=false` + 提示文案，页面不阻塞添加设备。
 - **页面**：`DevicesView.vue` 重做——页头「添加 Switch 设备」、接入教程卡（无设备默认展开 + 设备端文件下载/版本/大小/sha256）、添加弹窗两步（名称 → 创建成功展示 token 显示/隐藏、复制 Token、复制配置、下载 remote.conf、下载一键部署包）、设备卡片（已连接/离线/待接入 + 空闲/游戏中/安装中/休眠/未知、电量/充电/SD 剩余/运行时长/前台 TitleID、最近心跳）、复制配置/下载配置/下载部署包/重置 Token/重命名/二次确认删除、10 s 轮询刷新状态；只读账号隐藏全部管理按钮并显示只读横幅。
-- **安装脚本**：`tools/install_sdcard.py`（同步到 `device-agent/dist/`）支持把源目录 `remote.conf` 复制到 `switch/agent/remote.conf` 并参与哈希校验；本机假 SD 卡实测部署+校验通过。
+- **安装方式**：部署包改为 SD 卡最终目录结构（`build_bundle` 直接写入 `atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`、`switch/tseed-bridge.nro`、`switch/agent/{awake.flag,remote.conf}`），解压后整目录拖拽即可；`tools/install_sdcard.py`（同步到 `device-agent/dist/`）保留为单文件场景的脚本兜底，仍支持把源目录 `remote.conf` 复制到 `switch/agent/remote.conf` 并参与哈希校验；本机假 SD 卡实测部署+校验通过。
 - **验证**：`pytest` 全量通过（含 `tests/test_devices.py` 新增预配/心跳/配置下载/部署包/ZIP/重命名/重置/删除/只读越权/资产目录/路径穿越 10 例）；`ruff` 新改文件通过；`bun run build` 成功；`node e2e/readonly-audit.mjs` 通过（只读 /devices 管理控件全隐藏且 0 写请求；管理员 /devices 可添加设备并展示 token/配置/部署包操作）。
 - **未做**：S2 设备端 `remote.conf` + `pollThread`（真机）、S3 前台应用探测仍待后续；生产发布未执行。
 
