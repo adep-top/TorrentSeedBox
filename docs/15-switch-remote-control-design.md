@@ -1353,7 +1353,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 ### 14.10 落地记录（2026-12-22，阶段 A 平台侧预转换；未改设备端）
 
 **已落地**：
-- 转换器 `service/app/nsz_convert.py`：PFS0 解析；NCZ 段表 `NCZSECTN` 与可选块表 `NCZBLOCK` 解析；整包 zstd 流与块表两种读取；段 `cryptoType=1` 明文直通、`3/4` AES-CTR 重加密（nonce=段计数器前 8 字节，初始计数器=段偏移 `>>4`）；`0x4000` 保留头原样；重建后逐条 NCA 计算 SHA-256，与 NCZ 文件名前缀 32 hex 比对，不符即失败且不产出半成品。全程 64 KiB 分块流式、内存有界，不整包读入。
+- 转换器 `service/app/nsz_convert.py`：PFS0 解析；NCZ 段表 `NCZSECTN` 与可选块表 `NCZBLOCK` 解析；整包 zstd 流与块表两种读取；段 `cryptoType=1` 明文直通、`3/4` AES-CTR 重加密（nonce=段计数器前 8 字节，初始计数器=段偏移 `>>4`）；`0x4000` 保留头原样；重建后逐条 NCA 计算 SHA-256，与 NCZ 文件名前缀 32 hex 比对，不符即失败且不产出半成品。64 KiB 分块流式落盘/解密，不整包读入；实测 1.33 GB 产物样本峰值 RSS 约 157 MiB（主要为 zstd 解压窗口/原生库占用，非整包缓存），容器 1 GiB 限额内可承受，后续若压测超限再按段释放 zstd 上下文。
 - 迁移 `020_device_nsz_convert.sql`：`device_download_jobs` 新增 `source_format/converted_format/convert_state/convert_error/source_sha256/product_sha256/product_path`；状态机新增 `converting`；历史行按 `unknown/none` 回填。
 - 下载流水线集成（`app/devices.py`）：BT 完成后识别源格式；NSZ 进入 `converting → done → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过转换，行为不变；产物 NSP 写入数据卷 `data/convert/<job_id>/`，沿用现有票据签发与 `PUSH` 安装链路；`GET /api/device-download-jobs` 返回全部转换字段。
 - 失败回退与重试：转换失败置 `failed/convert_failed`，错误码+脱敏摘要入库，保留源 NSZ；`POST /api/device-download-jobs/{job_id}/retry` 仅允许 `convert_failed` 任务重试，清陈旧产物后回到 `converting/pending`。
