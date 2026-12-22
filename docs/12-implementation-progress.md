@@ -672,10 +672,19 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - TLS：`remote.conf` `tls_verify=on|off|auto`（默认 `auto`，SD 存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`，七处出站 curl 统一走 `applyTlsOpts`。
   - 空闲退避：任务线程基值 4 s / 上限 60 s、传输线程基值 5 s / 上限 60 s，空闲指数翻倍；待回写、任务或心跳响应 `wake:true`/`command` 立即回基值；`PING` 末尾新增 `ti=<任务间隔> tri=<传输间隔> tls=on|off`。
   - 版本串 v37→v38（心跳 `firmware`、User-Agent、`PONG`、boot log）。devkitPro 容器构建通过：`tseed-sys.nsp` 526,706 B，sha256 `a24c1433749e574e4832d6e6e441c7f66a27fd53abd91d0e1c390ccf1523f002`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`manifest.json`、`SHA256SUMS.txt` 随 `tools/package_device_assets.sh`（`SYS_VERSION=v38`）同步。
-  - 保活 R&D：容器 libnx 头文件核实候选 applet 接口均挂 applet IPC 会话，sysmodule 上下文不可用（证据 `docs/15` §13.16、`docs/13` D21）；未保留假实现/假开关。
+  - 保活 R&D：容器 libnx 头文件核实候选 applet 接口均挂 applet IPC 会话，sysmodule 上下文不可用（证据 `docs/15` §13.16、`docs/13` D21）；未保留假实现/假开关。二次评估已于 2026-12-22 固化（§13.23）：不做保活探针、不做假开关。
 - **本地门禁**：`pytest` 207 passed（`test_devices.py` 新增 1 例确认门禁）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
-- **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，TLS 正常请求通过/错误证书被拒、退避实跑间隔与请求量、保活接口真机 rc 均未跑通。待设备解锁上线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38`/`firmware=v38`，回填 TLS 双向验证、退避观测与保活探针结论到本节与 `docs/15`/`docs/17`。
+- **阻塞（未真机验证，不计 done）**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，TLS 正常请求通过/错误证书被拒、退避实跑间隔与请求量均未跑通。待设备解锁上线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38`/`firmware=v38`，回填 TLS 双向验证与退避观测到本节与 `docs/15`/`docs/17`（保活探针复测项已按 §13.23 关闭，不再列入待真机清单）。
 - **凭据/内网信息自检**：改动代码与文档未写入 token/密钥/完整 Webhook；扫描未发现真实凭据或内网地址新增（`192.168.2.1` 为既有 UDP 调试默认值，本轮未改动）。
+
+### D5 保活二次评估固化（2026-12-22，文档收敛；未改 sysmodule/bridge/平台业务代码）
+
+- **评估结论（15 §13.23）**：
+  - **远程保活正在运行的游戏**——结构性不可行，固化：applet/application 互斥，游戏一起来伴生 bridge/applet 即被系统关闭；sysmodule 无 applet 会话（`0x1159`）；SleepLock/自动休眠关闭等状态绑定前台上下文、不转移给游戏；设备休眠后断网，远程无法下发保活指令；sysmodule 侧 `spsm` cmd2 已证伪为 `Unknown2` 空操作。
+  - **前台 hbmenu/相册防休眠**——残余价值低，不立项：只能是手动拉起的保活 nro（非远程能力）；系统设置可手动关自动休眠；D3 已证明 applet 上下文 rc=0 可能假成功，真防休眠须静置锁屏观测（`AWAKE ON` 陷阱）；设备离线无法真机验证。
+- **处置**：不新增保活探针代码、不做假开关；`docs/13` D21 探针复测项关闭；`docs/17` D5 状态按事实回填（保活部分固化，不把未验证项标 done）。
+- **门禁/构建**：本轮未改后端业务逻辑、前端 bundle 与设备资产，未触发 pytest/ruff/build/e2e 回归；无设备端容器构建，不打 r61 部署包。唯一代码文本收敛：安装包说明里 `awake.flag` 的旧描述（「开机后关自动休眠（保活）」）更正为历史兼容空操作文件，与 sysmodule README 口径一致。
+- **待真机验证清单**：无（保活方向已固化；D3 `shot_probe.txt` 五条 rc 文本仅作历史存档项，待设备在线时 `GET` 补读，不改变方案 C 结论）。
 
 ### r56 发布（2026-12-22，D1–D5 生产构建部署 + 设备传输通道网关白名单上线）
 

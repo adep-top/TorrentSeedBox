@@ -2152,7 +2152,7 @@ class DeviceService:
             f"  {sys_dir}/exefs.nsp          后台服务（sysmodule 本体）\n"
             f"  {sys_dir}/flags/boot2.flag   0 字节空文件，开机自启开关\n"
             "  switch/tseed-bridge.nro      伴生程序（远程启动游戏；相册 hbmenu 里能看到图标）\n"
-            "  switch/agent/awake.flag      0 字节空文件，开机后关自动休眠（保活）\n"
+            "  switch/agent/awake.flag      历史兼容文件（spsm 空操作命令，无实际保活效果，见 sysmodule README）\n"
             "  switch/agent/remote.conf     本机专属配置（含 token）\n\n"
             "想卸载：删掉 atmosphere/contents/" + _SD_SYS_ID + "/ 与 switch/tseed-bridge.nro、switch/agent/ 即可。\n"
             "注意：remote.conf 内含本设备专属 token，请勿分享给他人。\n"

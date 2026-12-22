@@ -303,10 +303,10 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 
 - **TLS 证书校验**：七处出站 curl（心跳/任务回写/任务拉取/上传分片/上传回写/下载拉取/下载 NSP）统一走 `applyTlsOpts`。`remote.conf` 新增 `tls_verify=on|off|auto`（默认 `auto`）与 `ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。`auto` 模式 SD 无 bundle 时回落不校验；设备 RTC 时间明显偏差会触发证书有效期校验失败。
 - **空闲轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `wake:true`/`command` 时立即回基值。`PING` 末尾新增 `ti=<任务间隔 s> tri=<传输间隔 s> tls=on|off`。
-- **保活 R&D**：sysmodule 上下文未确认有可用系统级保活接口（证据 `docs/15` §13.16、`docs/13` D21）；本轮不保留假实现/假开关。
+- **保活 R&D（2026-12-22 二次评估固化，15 §13.23）**：sysmodule 上下文 `AppletType_None`、无 applet 会话，保活候选接口不可用；远程保活正在运行的游戏结构性不可行，前台 hbmenu 防休眠残余价值低、不立项；不保留假实现/假开关，真机探针复测项关闭（`docs/13` D21）。
 - **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v37 升至 v38；`PING` 返回 `PONG v38 ...`。
 - **构建产物（devkitPro 容器，未部署真机）**：`tseed-sys.nsp` 526,706 B，sha256 `a24c1433749e574e4832d6e6e441c7f66a27fd53abd91d0e1c390ccf1523f002`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v38`）同步。
-- **阻塞证据**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，正常请求通过/错误证书被拒、退避实跑间隔与请求量、保活接口真机 rc 均未跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38` 与心跳 `firmware=v38`，回填 TLS 双向验证、退避观测与保活探针结论到 `docs/12`/`docs/15`/`docs/17`。在此之前本版本不计入真机验收。
+- **阻塞证据**：本轮 Switch 息屏休眠离线，`10.0.99.229` 8099 TCP 超时、ICMP 丢包；v38 未部署，正常请求通过/错误证书被拒、退避实跑间隔与请求量均未跑通。待设备在线后：`python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v38` 与心跳 `firmware=v38`，回填 TLS 双向验证与退避观测到 `docs/12`/`docs/15`/`docs/17`（保活探针复测项已按 §13.23 关闭，不列入待真机清单）。在此之前本版本不计入真机验收。
 
 
 ## v39：平台→设备文件下载补设备鉴权头（D1，2026-12-22，**真机已部署验收**）

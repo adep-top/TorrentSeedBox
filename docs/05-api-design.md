@@ -287,7 +287,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 > 设备 sysmodule v38 的出站 HTTPS 证书校验与空闲轮询退避在设备侧实现，平台接口契约不变：
 > - **TLS 校验**：`remote.conf` `tls_verify=on|off|auto`（默认 `auto`，SD 存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时平台域名证书须链到 bundle 内根 CA，否则握手失败。设备 RTC 时间明显偏差会导致证书有效期校验失败。
 > - **空闲退避**：任务线程基值 4 s / 上限 60 s、传输线程基值 5 s / 上限 60 s，空闲指数翻倍；心跳响应带 `wake:true` 或 `command` 时立即回基值。平台侧 `/me/tasks`、`/me/transfers` 为只读 GET，无副作用。
-> - **保活 R&D**：sysmodule 上下文无可用的系统级睡眠/唤醒接口（证据见 `docs/15` §13.15），本轮不提供「远程保持唤醒」开关。
+> - **保活 R&D**：sysmodule 上下文无可用的系统级睡眠/唤醒接口（证据见 `docs/15` §13.16；2026-12-22 二次评估固化 §13.23：远程保活游戏结构性不可行，前台保活不立项），不提供「远程保持唤醒」开关。
 
 ### 设备活动事件与通知自动化（D4，2026-12-22；实现见 `docs/17` §D4）
 

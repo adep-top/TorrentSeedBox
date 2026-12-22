@@ -889,7 +889,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 上述接口走 applet IPC 会话（`ICommonStateGetter` / `IGlobalStateController` / `ISelfController`）；sysmodule `__nx_applet_type = AppletType_None`，未调 `appletInitialize`，会话为空，libnx 本地即返回 `0x1159`（NotInitialized）；既有真机探针同类服务拒绝回 `0x66cce`。
 - 伴生 bridge nro 是 LibraryApplet，须 hbmenu 手动拉起、不在前台常驻，不能作为 sysmodule 的常驻保活路径；applet 与 application 互斥，游戏一起来 bridge 即被系统关掉（§9）。
 
-**待真机复测（设备上线后）**：可在 `probe/sshots` 同类探针里逐条调用上表接口记录 rc；仅当某接口在 sysmodule 上下文回 `0x0` 且实测休眠被阻止，才把「远程保持唤醒」做成默认关的可选开关（提示耗电/风险）；全拒则固化本结论。
+**复测项处置（2026-12-22 二次评估，详见 §13.23）**：原计划在 `probe/sshots` 同类探针里逐条调用上表接口记录 rc；评估后固化——远程保活正在运行的游戏结构性不可行，前台 hbmenu 防休眠残余价值低，**不新增探针、不做假开关**；下表各接口在两种上下文的逐条判断见 §13.23。
 
 **遗留风险**：R&D 仅到头文件级，未做真机 IPC 复测；设备休眠断网期间远程无法下发任何保活指令，保活诉求本质受系统自动休眠策略约束。
 
@@ -908,7 +908,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **D5 空闲退避（done）**
 - 同一次运行中 `PING` 观测：启动 `ti=4 tri=5` → 空闲后 `ti=8 tri=5` → `ti=16` → `ti=32 tri=20`（任务线程 4→8→16→32 s，传输线程 5→…→20 s，均按指数翻倍、上限 60 s）；重启后回到 `ti=4 tri=5`。平台 `/api/devices/me/tasks`、`/api/devices/me/transfers` 复核为只读 GET，无副作用。
-- 保活 R&D 结论不变（§13.16）：sysmodule 无 applet 会话，未保留假开关；真机 IPC 探针复测留 `docs/13` D21。
+- 保活 R&D 结论不变（§13.16）：sysmodule 无 applet 会话，未保留假开关；真机 IPC 探针复测项已于 2026-12-22 二次评估后关闭（§13.23、`docs/13` D21）。
 
 **D2 应用目录关联（部分真机验证）**
 - 生产 r56 `GET /api/devices/sw-qodznsrvkt/apps`（真机最近一次 `app_list` 回传）：312 条安装项 / 81 个 TitleID，`matched=true` 246 条（名称/封面/目录版本命中，如 Super Mario Odyssey、Unruly Heroes、Celeste 等），未收录项保留 TitleID 且 `matched=false`、名称/封面为空；`app_exit` 三态要求前台运行游戏，窗口内未执行。
@@ -1040,3 +1040,40 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 用户在 Switch 相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 退回 hbmenu；无新图落盘。
 - 与既有证据合并：sysmodule 上下文 `SHOT` → `applet_rc=0x00001159 / capssu_init=0x00066cce / capssu_rc=0x00000001`（无 applet 会话、caps:su 拒非 applet）；applet 上下文 `appletSaveCurrentScreenshot` 曾回 0x0 但系统「无法截屏」无落盘（假成功）；本次 hbmenu applet 系统级「无法拍摄」。结论：程序主动截屏在本架构不可达，**D3 固化为方案 C**（§10：手柄截图/录制键落盘 emuMMC 相册，平台相册浏览/下载 + ffmpeg 合成/搬运），前端不保留「立即截屏」必失败入口（r59 已移除，方案 C 引导卡 + e2e bundle 断言）。
 - `shot_probe.txt` 五条 rc 文本因设备运行后休眠未能即时 `GET` 读回，留待下次在线补读存档（不改变结论）。
+
+### 13.23 伴生 applet 防休眠/保活接口评估：远程保活游戏结构性不可行，前台保活不立项（2026-12-22，代码/头文件级；设备离线未真机复测）
+
+**背景**：D3 截图路径已由真机两次实测证伪并固化方案 C（§13.22）。本节对 D5 保活候选接口做最终价值收敛，判断是否还值得做真机探针验证与产品化。
+
+**两个产品场景拆开判断**：
+
+#### S1：远程保活正在运行的游戏 —— 结构性不可行，固化结论，不做探针
+
+1. 伴生 bridge/applet 是 LibraryApplet，与 application 互斥：游戏一起来，applet 即被系统关闭（§9、§13.15）；不存在后台常驻 applet 可持有保活锁。
+2. sysmodule 是唯一常驻组件，但 `__nx_applet_type = AppletType_None`、未调 `appletInitialize`，上表接口在 libnx 本地即返回 `0x1159`（NotInitialized），IPC 未发出；既有真机证据 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce`。
+3. sysmodule 侧唯一试过的 `spsm` 命令 2 经核对 SwIPC 为 `Unknown2`，真机 set_rc=0x0 为空操作，无保活效果（§13.4、§13.16）。
+4. SleepLock / 自动休眠关闭 / 覆盖休眠时间 / 扩展空闲窗口等状态均绑定前台 applet 生命周期；applet 退出或被系统关闭后不转移给随后启动的游戏，游戏空闲计时由系统按前台应用独立维护。
+5. 设备一旦进入休眠即断网，远程无法下发任何保活指令（鸡生蛋问题）；自动休眠策略由 qlaunch/系统侧执行，第三方后台进程无法绕过。
+
+#### S2：停留在 hbmenu/相册时不自动休眠（前台保活） —— 残余价值低，不立项、不落探针
+
+逐接口在 hbmenu applet 上下文（LibraryApplet nro，手动拉起）的判断：
+
+| 接口 | 所属会话 | applet 上下文可能表现 | 产品判断 |
+| --- | --- | --- | --- |
+| `appletRequestToAcquireSleepLock` / `appletReleaseSleepLock` / `appletReleaseSleepLockTransiently` | ICommonStateGetter | nro 启动后会话应可打开；成功后等待 SleepLock 事件；锁只属于当前前台 nro | 不能保活后台游戏；仅在 nro 前台时有效；产品形态是手动拉起的保活 nro，非远程能力 |
+| `appletSetAutoSleepDisabled(bool)` / `appletIsAutoSleepDisabled(bool*)` | IGlobalStateController | 会话应可打开；语义为「当前前台请求系统不关自动休眠」，随前台上下文失效 | 同上 |
+| `appletReportUserIsActive(void)` | ICommonStateGetter | 等价上报一次 HID 输入，只重置一次空闲计时；不是持续锁 | 即使周期调用，applet 不在前台时不可达；延缓休眠不等于保活 |
+| `appletOverrideAutoSleepTimeAndDimmingTime(...)` | ISelfController | 覆盖当前 applet 休眠/亮度时间，绑定前台上下文 | 同上 |
+| `appletSetIdleTimeDetectionExtension(ext)` | IGlobalStateController | 扩展空闲检测窗口，绑定前台上下文 | 同上 |
+| `appletSuppressDisablingSleepTemporarily(u64)` | applet 服务（11.0.0+） | 按入参纳秒临时抑制休眠，到期失效 | 一次性窗口，不可持续保活 |
+
+**为什么仍不做探针**：
+1. 唯一未实证的 applet 上下文 rc 对产品决策零影响：无论回 0 还是拒绝，都不会做远程保活游戏，也不会做手动保活 nro。
+2. D3 已证明 applet 上下文 rc=0 可能是假成功（截图 IPC 通但系统拒落盘）；真防休眠必须静置锁屏观测，正是 `AWAKE ON` 陷阱（set_rc=0 但无效果）——探针 rc 不可信，观测成本高。
+3. 该诉求系统设置即可覆盖：主机设置里手动关闭自动休眠；自研 nro 不提供增量价值。
+4. 设备当前离线休眠，探针即便写了也无法真机验证；留死代码无收益。
+
+**遗留可选方向（不立项，仅记录）**：`set:sys` 服务（`ChangeAutoSleepEnabled` / `ChangeAutoSleepTime` / `ChangeScreenDimmingTime`）属系统设置面，理论上不依赖 applet 会话；但它是全局配置变更而非「远程保活」，服务权限未核实，本轮不探。`appletDisableSleepTillShutdown`（11.0.0+）同属前台绑定，不在候选。
+
+**结论**：不新增保活探针代码、不保留假开关；sysmodule 维持现状（`AWAKE`/`awake.flag` 为历史兼容空操作，见 sysmodule README）。真机保活探针复测项关闭，不再排期。

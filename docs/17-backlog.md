@@ -67,7 +67,7 @@ GitHub Actions 暂不可复现该构建链。
 | D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | done（`/apps` 目录匹配真机 312 条 / 246 命中；`app_exit` 桌面态 `no_foreground` 与前台运行游戏 `exited` 真机任务级回传均完成——2026-12-22 用户配合启动游戏后生产任务 #32 `done`/`result_code=0`，回传 `status=exited rc=0x0 pgl_pid=0x86 pgl_term=0x0`，主机弹「由于发生错误，软件已关闭。」并按 OK 回桌面，`PING fg=0`、`last=APP EXIT`，审计 `device.dispatch` 已记录；`failed` 为异常分支按代码/单测语义记录。见 13 D17、15 §13.20） |
 | D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | done（方案 C 固化，带真机证据）：程序主动截屏在本架构不可达。2026-12-22 用户在 Switch hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 退回 hbmenu（未落盘新图，`shot_probe.txt` 五条 rc 因设备随即休眠离线暂未读回，待下次在线补读存档）；与 sysmodule 上下文 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001` 及既有 applet「假成功/无法截屏」证据一致。素材采集维持方案 C（手柄截图/录制键落盘 + 相册搬运/合成）；前端必失败截屏入口已于 r59 移除并改方案 C 引导卡 + e2e bundle 断言，见 13 D19、15 §13.15/§13.22） |
 | D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；**r60 已收口失败重试全局重放风险**：错误码白/黑名单 + 设备/动作/时间窗范围限定 + 并发/次数上限 + 二次确认与审计 + 单任务手动重试接口，后端单测/前端提示/文档闭环；后端自动关机链路单测覆盖（`test_auto_shutdown_dispatch_when_enabled`：install done→自动下发 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`）；**剩余**：安装完成自动关机真机触发——本轮无管理员写会话且受控环境禁止下发关机/重启类系统控制指令，设备在线窗口抖动，未执行；解锁后按 §D4 清单补测） |
-| D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；保活 R&D 结论与阻塞证据已回填 15 §13.16，见证据记录） |
+| D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；**保活二次评估固化（15 §13.23）**：远程保活游戏结构性不可行，前台保活不立项，不落地探针/假开关；sysmodule 侧 `spsm` cmd2 为空操作） |
 
 ### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
 
@@ -104,18 +104,18 @@ GitHub Actions 暂不可复现该构建链。
 
 ### D3 截图与录屏能力（P2，done：方案 C 固化，程序主动截屏不可达，2026-12-22）
 
-- [x] **技术探针（源码/证据级）**：已解码两条真机返回码并定位根因（证据与 libnx 源码行号见 `docs/15` §2.4 / §9 与 `device-agent/sysmodule/README.md` 截屏节）：`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`——sysmodule 未建立 applet service 会话，IPC 未发出；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方。**待真机**：新增 applet 上下文探针 `device-agent/probe/sshots/`（`perm` / `applet_save` / `capssu_init` / `capssu_save` / `capsu_init` 五条返回码落盘 `sdmc:/switch/agent/shot_probe.txt`，由 sysmodule `GET` 读回），已经 devkitPro 容器编译通过（`sshots.nro` 155,648 B，sha256 `f50d6b19…`）；本轮 Switch 息屏休眠离线，探针未部署、未在真机运行，各路径返回码待设备上线后回填。
-- [ ] **可行则实现闭环**：平台下发截图请求 → 伴生组件在前台完成截图 → 保存至 SD/相册 → 平台刷新相册缩略图并可下载；如权限仍不可达，在 `docs/15`/`docs/13` 写清证据与替代方案（系统录制键 + 相册搬运，方案 C 已真机取证见 15 §10），不得将失败标为 done。**前置**：探针真机结果先证明 applet 上下文存在可用截图路径；现有证据（15 §9）显示 applet 上下文 `appletSaveCurrentScreenshot` 返回 0x0 但系统弹「无法截屏」且不落盘，闭环能否成立待探针结论。
-- [ ] **设备端产物**：任何 sysmodule/伴生组件改动必须容器构建 + 真机部署验证，刷新 `device-agent/dist` 资产与 manifest，版本号递增；本轮未改 sysmodule/bridge（版本串保持 v37），探针 nro 不进 dist。
-- [ ] **验证**：失败语义回归用例保持通过（`test_screenshot_failure_report_is_marked_failed`）；真机截图成功后回填文件路径、大小与图片可访问证据；文档同步。
-- **2026-12-22 真机窗口进度**：探针 `sshots.nro`（155,648 B，sha256 `f50d6b19…`）已推送至真机 `sdmc:/switch/sshots.nro`；探针需从 hbmenu 手动进入运行，平台无法远程拉起，窗口内未运行，五条 rc 仍待回填。
+- [x] **技术探针（源码/证据级，真机两次实测证伪）**：已解码两条真机返回码并定位根因（证据与 libnx 源码行号见 `docs/15` §2.4 / §9 与 `device-agent/sysmodule/README.md` 截屏节）：`0x1159` = libnx `Module_Libnx(345)/LibnxError_NotInitialized(8)`——sysmodule 未建立 applet service 会话，IPC 未发出；`0x66cce` = 模块 206 / 描述 822，`smGetService("caps:su")` 服务端拒绝该非 applet 调用方。探针 `device-agent/probe/sshots/`（`perm` / `applet_save` / `capssu_init` / `capssu_save` / `capsu_init` 五条返回码落盘 `sdmc:/switch/agent/shot_probe.txt`）经 devkitPro 容器编译通过（`sshots.nro` 155,648 B，sha256 `f50d6b19…`）；2026-12-22 用户在 hbmenu 手动运行两次，均黑屏 → 「无法拍摄」→ 回 hbmenu，无新图落盘。五条 rc 文本因设备随即休眠离线未读回，仅作历史存档项，待下次在线 `GET` 补读（不改变方案 C 结论）。
+- [x] **闭环结论（固化方案 C）**：程序主动截屏在 sysmodule 与 hbmenu applet 两种上下文均不可达（15 §13.22），不实现「平台下发截图 → 伴生组件前台截图 → 相册可见可下载」闭环；素材采集维持方案 C（手柄截图/录制键落 emuMMC 相册，平台相册浏览/下载 + ffmpeg 合成/搬运，见 15 §10）。截图失败语义保持 `failed`，无假成功；前端必失败截屏入口已于 r59 移除。
+- [x] **设备端产物**：本轮未改 sysmodule/bridge（版本串保持 v37），探针 nro 不进 `device-agent/dist/`；后续若有 sysmodule/伴生组件改动，仍须容器构建 + 真机部署验证，刷新 dist 资产与 manifest、版本号递增。
+- [x] **验证**：失败语义回归用例 `test_screenshot_failure_report_is_marked_failed` 保持通过；截图成功路径已被真机两次实测证伪，无需再回填文件路径/图片证据；文档已同步方案 C 口径。
+- **2026-12-22 真机窗口进度**：探针 `sshots.nro`（155,648 B，sha256 `f50d6b19…`）已推送至真机 `sdmc:/switch/sshots.nro`；探针需从 hbmenu 手动进入运行，平台无法远程拉起；第五轮窗口已手动运行两次（见下条终局），五条 rc 文本仅待在线补读存档。
 
 - **2026-12-22 第二轮解锁窗口（v39）真机证据**：sysmodule 上下文 `SHOT` raw 与 screenshot 任务 #20/#27 均回传 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`（失败语义保持 `failed`，无假成功）；`shot_probe.txt` 未生成——仍需在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 后读回五条 rc。
 - **2026-12-22 第三轮窗口（v40）复核与前端收口**：
   - 探针文件仍未生成：`GET /switch/agent/shot_probe.txt` → `ERR open 0x00000202`（文件不存在）；`/switch/sshots.nro` 在位 155,648 B（sha256 `f50d6b19…`）。
   - **前端必失败截屏入口已移除**：设备工作台「系统控制」弹窗删除「截屏到相册 / 立即截屏」卡片与 `runScreenshot` 下发路径，替换为方案 C 引导卡——程序主动截屏在当前架构不可达（sysmodule 无 applet 会话，探针 `applet_rc=0x1159`、`capssu_init=0x66cce`），素材由手柄截图/录制键落盘相册，再到「相册管理」浏览、下载与批量搬运；相册浏览/下载/删除入口保留。
   - **回归锁定**：`e2e/readonly-audit.mjs` 新增 bundle 静态断言——产物不含「立即截屏」、不调用 `runTask('screenshot'`、含方案 C 引导文案；后端 `screenshot` 动作白名单与失败语义回归用例 `test_screenshot_failure_report_is_marked_failed` 保留。
-  - **剩余**：用户在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 一次，读回 `shot_probe.txt` 五条 rc（`perm`/`applet_save`/`capssu_init`/`capssu_save`/`capsu_init`）；任一路径返回 0 且相册可见新图再评估接入 bridge 伴生闭环，全拒则固化「程序主动截屏不可达」、素材采集维持方案 C。
+  - **终局（2026-12-22 第五轮窗口，§13.22）**：用户在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 两次，均黑屏 → 「无法拍摄」→ 回 hbmenu，无新图落盘；结合 sysmodule 上下文 `SHOT` 证据与 applet 假成功证据，固化「程序主动截屏不可达」，素材采集维持方案 C。五条 rc（`perm`/`applet_save`/`capssu_init`/`capssu_save`/`capsu_init`）文本仅作历史存档项，待设备在线 `GET` 补读，不再作为 bridge 伴生闭环的前置条件。
 
 ### D4 通知与自动化（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -144,12 +144,12 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 - [x] **TLS 证书校验**：sysmodule v38 启用可配置 HTTPS 证书校验——`remote.conf` `tls_verify=on|off|auto`（默认 `auto`：SD 上存在 CA bundle 才开启）、`ca_bundle_path`（默认 `/switch/agent/ca-bundle.crt`）；开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`，七处出站 curl 统一走 `applyTlsOpts`。代码 + 容器构建通过，`device-agent/dist`/`manifest.json`/`SHA256SUMS.txt` 已同步；**真机「正常请求通过 / 错误证书被拒」阻塞**：设备离线 8099 不可达，待上线后回填。
 - [x] **任务轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `wake:true`/`command` 时立即回基值；平台侧 `/me/tasks`、`/me/transfers` 为只读 GET，无副作用。真机请求量/设备日志证据待设备上线回填。
-- [x] **保活 R&D**：容器 libnx 头文件核实候选接口（`appletRequestToAcquireSleepLock`/`appletReleaseSleepLock`、`appletSetAutoSleepDisabled`、`appletReportUserIsActive`、`appletOverrideAutoSleepTimeAndDimmingTime`、`appletSetIdleTimeDetectionExtension`、`appletSuppressDisablingSleepTemporarily`）均挂在 applet IPC 会话上；sysmodule 上下文 `AppletType_None`、无 applet 会话，既有探针证据 `0x1159`/`0x66cce`；未保留假实现/假开关。R&D 证据见 `docs/15` §13.15、`docs/13`；真机探针复测待设备上线。
+- [x] **保活 R&D（2026-12-22 二次评估固化，15 §13.23）**：容器 libnx 头文件核实候选接口（`appletRequestToAcquireSleepLock`/`appletReleaseSleepLock`、`appletSetAutoSleepDisabled`、`appletReportUserIsActive`、`appletOverrideAutoSleepTimeAndDimmingTime`、`appletSetIdleTimeDetectionExtension`、`appletSuppressDisablingSleepTemporarily`）均挂在 applet IPC 会话上；sysmodule 上下文 `AppletType_None`、无 applet 会话，既有探针证据 `0x1159`/`0x66cce`；未保留假实现/假开关。二次评估结论：远程保活正在运行的游戏结构性不可行（applet/application 互斥、伴生 applet 游戏一起来即被关；保活状态绑定前台上下文不转移；休眠后断网远程无法指令；`spsm` cmd2 为空操作）；前台 hbmenu 防休眠残余价值低（手动 nro 非远程、系统设置可覆盖、applet 上下文 rc=0 可能假成功、须静置观测），不立项、不新增探针。R&D 证据见 `docs/15` §13.16/§13.23、`docs/13` D21。
 - [x] **安全加固**：危险操作二次确认补齐——`fs_move`（覆盖/移动）纳入确认门禁；`dispatch` 命中受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）缺确认返回 400；传输票据哈希入库、24 h 过期、终态状态机、偏移连续性、路径穿越校验复核通过；提交前凭据/内网信息扫描干净（不回显真实值）。
 - [x] **验证**：本地 `pytest` 207 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；真机（2026-12-22 解锁窗口）已回填：v38 部署后 `PONG v38`；`/switch/agent/ca-bundle.crt`（macOS `/etc/ssl/cert.pem`，322,786 B）+ `remote.conf` `tls_verify=on` `ca_bundle_path=/switch/agent/ca-bundle.crt` 后 `tls=on`、`hbcode=200`、`DL https://box.adep.top/healthz` 151 B OK；`DL https://self-signed.badssl.com/` 与 `DL https://wrong.host.badssl.com/` 均 `ERR dl http 0 rc=60`；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20（`PING` 字段）；保活 R&D 结论与阻塞证据见 15 §13.16/§13.17。
 
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；保活必须有真实证据，无效就如实记录，不保留假实现/假开关；TLS 证书校验需真机验证正常请求通过且错误证书被拒（离线则如实标阻塞）。
-- **状态**：done（2026-12-22）。本地门禁全绿；真机 v38 已部署，TLS 证书校验（正常通过 + 自签/错域名 `rc=60` 拒绝）与空闲退避实测完成，保活 R&D 如实结论（sysmodule 无 applet 会话、未保留假开关）。设备随后再次休眠离线，不影响本项验收；真机保活探针复测留 `docs/13` D21（不阻塞 D5 结论）。证据汇总见 `docs/15` §13.17 与 `docs/12`。
+- **状态**：done（2026-12-22）。本地门禁全绿；真机 v38 已部署，TLS 证书校验（正常通过 + 自签/错域名 `rc=60` 拒绝）与空闲退避实测完成，保活 R&D 如实结论（sysmodule 无 applet 会话、未保留假开关）。设备随后再次休眠离线，不影响本项验收。**保活二次评估已固化（15 §13.23）**：远程保活游戏不可行、前台保活不立项，`docs/13` D21 探针复测项关闭，无待真机验证项。证据汇总见 `docs/15` §13.17/§13.23 与 `docs/12`。
 
 ## 推进顺序建议
 
