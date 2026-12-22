@@ -103,6 +103,17 @@ class ConvertResult:
     nca_hashes: dict[str, str] = field(default_factory=dict)
 
 
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    """读满 `size` 字节；兼容会短读的可增长前缀流（`_PrefixReader`），EOF 时返回已读部分。"""
+    chunks = bytearray()
+    while len(chunks) < size:
+        chunk = stream.read(size - len(chunks))
+        if not chunk:
+            break
+        chunks += chunk
+    return bytes(chunks)
+
+
 def _read_cstr(stream: BinaryIO) -> str:
     chars = bytearray()
     while True:
@@ -118,7 +129,7 @@ def parse_pfs0(stream: BinaryIO) -> tuple[list[PfsEntry], int]:
 
     非 PFS0 容器抛 `TSB_CONVERT_FORMAT_UNSUPPORTED`。
     """
-    header = stream.read(0x10)
+    header = _read_exact(stream, 0x10)
     if len(header) < 0x10 or header[:4] != b"PFS0":
         raise ConvertError(400, "TSB_CONVERT_FORMAT_UNSUPPORTED", "源文件不是标准 PFS0 容器（NSP/NSZ）")
     file_count, strtab_size, _reserved = struct.unpack_from("<III", header, 4)
@@ -128,7 +139,7 @@ def parse_pfs0(stream: BinaryIO) -> tuple[list[PfsEntry], int]:
     entries: list[PfsEntry] = []
     for i in range(file_count):
         stream.seek(entry_table_off + i * 0x18)
-        raw = stream.read(0x18)
+        raw = _read_exact(stream, 0x18)
         if len(raw) < 0x18:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "PFS0 条目表截断")
         offset, size, name_off = struct.unpack_from("<QQI", raw, 0)
@@ -139,16 +150,19 @@ def parse_pfs0(stream: BinaryIO) -> tuple[list[PfsEntry], int]:
 
 def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHeader | None]:
     """解析 NCZ 头/段表/可选块表，返回保留头、段列表、是否块压缩、块表头。"""
-    header = stream.read(NCA_HEADER_SIZE)
+    header = _read_exact(stream, NCA_HEADER_SIZE)
     if len(header) != NCA_HEADER_SIZE:
         raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZ 头部截断")
-    magic = stream.read(8)
+    magic = _read_exact(stream, 8)
     if magic != b"NCZSECTN":
         raise ConvertError(400, "TSB_CONVERT_FORMAT_UNSUPPORTED", "未找到 NCZSECTN 段表（NCZ 结构不受支持）")
-    (section_count,) = struct.unpack("<Q", stream.read(8))
+    count_raw = _read_exact(stream, 8)
+    if len(count_raw) != 8:
+        raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZ 段表截断")
+    (section_count,) = struct.unpack("<Q", count_raw)
     sections: list[_Section] = []
     for _ in range(section_count):
-        record = stream.read(SECTION_RECORD_SIZE)
+        record = _read_exact(stream, SECTION_RECORD_SIZE)
         if len(record) < SECTION_RECORD_SIZE:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZ 段表截断")
         offset, size, crypto_type, _padding = struct.unpack_from("<QQQQ", record, 0)
@@ -156,28 +170,35 @@ def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHea
         counter = record[48:64]
         sections.append(_Section(offset, size, crypto_type, key, counter))
     pos = stream.tell()
-    block_magic = stream.read(8)
+    block_magic = _read_exact(stream, 8)
     use_block = block_magic == b"NCZBLOCK"
     block_header: _BlockHeader | None = None
     if use_block:
         stream.seek(pos + 8)
-        version = stream.read(1)
+        version = _read_exact(stream, 1)
         if len(version) != 1:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZBLOCK 表头截断")
-        _type = stream.read(1)
-        _unused = stream.read(1)
-        exponent_raw = stream.read(1)
+        _type = _read_exact(stream, 1)
+        _unused = _read_exact(stream, 1)
+        exponent_raw = _read_exact(stream, 1)
         if len(exponent_raw) != 1:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZBLOCK 表头截断")
         exponent = exponent_raw[0]
         if exponent < 14 or exponent > 32:
             raise ConvertError(400, "TSB_CONVERT_FORMAT_UNSUPPORTED", "NCZBLOCK 块大小指数不在 14–32 范围")
-        (block_count,) = struct.unpack("<I", stream.read(4))
-        (decompressed_size,) = struct.unpack("<Q", stream.read(8))
-        sizes = tuple(
-            struct.unpack("<I", stream.read(4))[0] for _ in range(block_count)
-        )
-        block_header = _BlockHeader(exponent, block_count, decompressed_size, sizes)
+        block_count_raw = _read_exact(stream, 4)
+        decompressed_raw = _read_exact(stream, 8)
+        if len(block_count_raw) != 4 or len(decompressed_raw) != 8:
+            raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZBLOCK 表头截断")
+        (block_count,) = struct.unpack("<I", block_count_raw)
+        (decompressed_size,) = struct.unpack("<Q", decompressed_raw)
+        sizes: list[int] = []
+        for _ in range(block_count):
+            size_raw = _read_exact(stream, 4)
+            if len(size_raw) != 4:
+                raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZBLOCK 块表截断")
+            sizes.append(struct.unpack("<I", size_raw)[0])
+        block_header = _BlockHeader(exponent, block_count, decompressed_size, tuple(sizes))
     else:
         stream.seek(pos)
     return header, sections, use_block, block_header
