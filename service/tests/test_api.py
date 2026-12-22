@@ -4,9 +4,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app import __version__
 from app.config import Settings
 from app.main import create_app, origin_form_target
-from app import __version__
 from tests.conftest import TEST_SECRET, direct_headers, sign_headers
 
 

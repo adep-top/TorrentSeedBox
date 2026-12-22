@@ -137,9 +137,8 @@ def test_login_rate_limited_after_repeated_failures(standalone_client: TestClien
 
 
 def test_websocket_requires_standalone_session(standalone_client: TestClient) -> None:
-    with pytest.raises(WebSocketDisconnect):
-        with standalone_client.websocket_connect("/api/ws"):
-            pass
+    with pytest.raises(WebSocketDisconnect), standalone_client.websocket_connect("/api/ws"):
+        pass
 
     assert _login(standalone_client).status_code == 200
     with standalone_client.websocket_connect("/api/ws") as websocket:

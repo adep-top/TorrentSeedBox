@@ -341,7 +341,7 @@ def _signed(method: str, path: str) -> dict[str, str]:
 
 def test_settings_service_falls_back_when_tracker_keys_missing(tmp_path: Any) -> None:
     from app.config import Settings
-    from app.db import connect, initialize_database, write_settings
+    from app.db import connect, initialize_database
 
     settings = Settings(
         data_root=tmp_path / "data",

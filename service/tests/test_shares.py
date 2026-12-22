@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -711,8 +710,8 @@ def test_public_pages_carry_open_source_footer() -> None:
     """landing / 密码验证 / 分享三类独立页面都必须带开源源码链接。"""
     from app.web.share import (
         render_landing_page,
-        render_share_password_form,
         render_share_page,
+        render_share_password_form,
     )
 
     pages = {

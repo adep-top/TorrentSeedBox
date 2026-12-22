@@ -26,7 +26,7 @@ from app.nsz_convert import (
     detect_format,
     parse_pfs0,
 )
-from tests.nsz_fixture import NCA_HEADER_SIZE, build_ncz, build_nsz_block, write_nsz
+from tests.nsz_fixture import NCA_HEADER_SIZE, build_ncz, build_nsz, build_nsz_block, write_nsz
 
 
 def _read_pfs0_entries(data: bytes) -> list[tuple[str, int, int, bytes]]:
@@ -260,6 +260,33 @@ def test_convert_nczblock_ctr_reencrypts_and_verifies(tmp_path: Path) -> None:
     assert hashlib.sha256(nca_body).hexdigest()[:32] == expected_hash
 
 
+def test_convert_nczblock_first_section_overlap_does_not_duplicate_prefix(tmp_path: Path) -> None:
+    """真实 nsz 的 NCZ 首段从 0xc00 开始、跨过 0x4000 不可压缩头边界；
+    overlap 已包含在 header 中，块流只解压 0x4000 之后的数据，输出 NCA 与 PFS0 条目长度不能重复计数。
+    """
+    plaintext, _block = _block_plaintext()
+    header_prefix = b"NCA3" + bytes(range(256)) * 12
+    header = (header_prefix + bytes(NCA_HEADER_SIZE - len(header_prefix)))[:NCA_HEADER_SIZE]
+    data, expected_hash, stats = build_nsz_block(
+        plaintext, crypto_type=1, header=header, first_section_offset=0xC00
+    )
+    assert stats["blocks"] == 5
+    src = tmp_path / "overlap.nsz"
+    src.write_bytes(data)
+
+    root = tmp_path / "root"
+    result = convert_nsz_to_nsp(src, root / "data" / "convert" / "00000000281", root, job_id=281)
+    entries = _read_pfs0_entries(result.product_path.read_bytes())
+    name, _off, size, body = next(e for e in entries if e[0].endswith(".nca"))
+    assert size == NCA_HEADER_SIZE + len(plaintext)
+    assert len(body) == size
+    assert body == header + plaintext
+    assert hashlib.sha256(body).hexdigest()[:32] == expected_hash
+    assert result.nca_hashes[name] == hashlib.sha256(body).hexdigest()
+    assert result.product_size == result.product_path.stat().st_size
+    assert all(len(b) == size for _n, _o, size, b in entries)
+
+
 def test_streaming_block_table_fixture_falls_back_without_partials(tmp_path: Path) -> None:
     plaintext, _block = _block_plaintext()
     data, _expected_hash, stats = build_nsz_block(plaintext)
@@ -273,6 +300,40 @@ def test_streaming_block_table_fixture_falls_back_without_partials(tmp_path: Pat
     out_dir = tmp_path / "out"
     assert not list(out_dir.glob("*.nsp")) if out_dir.exists() else True
     assert not list(out_dir.glob("*.part")) if out_dir.exists() else True
+
+
+def test_streaming_first_section_overlap_matches_phase_a(tmp_path: Path) -> None:
+    """真实 nsz 口径首段 offset=0xc00 跨过 0x4000：流式路径同样必须跳过 header 已覆盖的 overlap。"""
+    plaintext = (b"overlap-body-" * 512) + bytes(range(256)) * 8
+    header_prefix = b"NCA3" + bytes(range(256)) * 12
+    header = (header_prefix + bytes(NCA_HEADER_SIZE - len(header_prefix)))[:NCA_HEADER_SIZE]
+    data, expected_hash = build_nsz(plaintext, header=header, first_section_offset=0xC00)
+    src = tmp_path / "overlap-solid.nsz"
+    src.write_bytes(data)
+
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=282)
+    progress: dict[str, int] = {}
+    samples: list[int] = []
+    streaming = convert_nsz_to_nsp_streaming(
+        MemorySourceProvider(data),
+        root / "b",
+        root,
+        job_id=283,
+        product_stem="overlap",
+        progress_cb=lambda written, total: (samples.append(written), progress.update(written=written, total=total)),
+    )
+    assert streaming.nca_hashes == phase_a.nca_hashes
+    assert streaming.product_sha256 == phase_a.product_sha256
+    assert streaming.product_size == phase_a.product_size
+    entries = _read_pfs0_entries(streaming.product_path.read_bytes())
+    nca = next(e for e in entries if e[0].endswith(".nca"))
+    assert nca[2] == NCA_HEADER_SIZE + len(plaintext)
+    assert nca[3] == header + plaintext
+    assert hashlib.sha256(nca[3]).hexdigest()[:32] == expected_hash
+    assert progress["total"] == NCA_HEADER_SIZE + len(plaintext) + len(b"tik-body")
+    assert progress["written"] == progress["total"]
+    assert samples == sorted(samples)
 
 
 # —— 阶段 B：流式（边下边转）转换 ——

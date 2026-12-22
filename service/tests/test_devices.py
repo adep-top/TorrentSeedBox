@@ -1697,7 +1697,7 @@ def test_download_ticket_binding_rejects_cross_device_task(
 ) -> None:
     ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-bind-a", "e")
     # 第二台设备与其任务
-    reg_b = _register(client, "switch-bind-b")
+    _register(client, "switch-bind-b")
     task_b = _dispatch(client, "switch-bind-b", "power_info", "电量")
 
     conn = connect(settings.db_path)

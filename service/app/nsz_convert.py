@@ -321,12 +321,23 @@ def _decompress_ncz(
     else:
         reader = ZstdDecompressor().stream_reader(stream)
 
+    first_section = True
     for section in sections:
         cipher: _CtrCipher | None = None
         if section.crypto_type in (_CRYPTO_CTR, _CRYPTO_CTR_EX):
             cipher = _CtrCipher(section.key, section.counter)
         pos = section.offset
         end = section.offset + section.size
+        if first_section:
+            first_section = False
+            # 与 nsz 的 __decompressNcz 对齐：前 0x4000 字节是不可压缩头原样输出，
+            # 第一条 section 可能从 NCA 偏移 0xc00 开始（跨过 0x4000 边界），
+            # 它落在 0x4000 之前的 overlap 已在 header 中写好，不能再从块流读取。
+            if pos < NCA_HEADER_SIZE:
+                skip = NCA_HEADER_SIZE - pos
+                if skip >= end - pos:
+                    continue
+                pos += skip
         while pos < end:
             if cipher is not None:
                 cipher.seek(pos)
@@ -349,7 +360,13 @@ def _decompress_ncz(
 
 
 def _decompressed_size(header: bytes, sections: Sequence[_Section]) -> int:
-    return NCA_HEADER_SIZE + sum(section.size for section in sections)
+    # sections 的 offset/size 是相对整个 NCA 的绝对布局，可能从 0xc00 开始并跨过
+    # 0x4000 的不可压缩头边界。输出 NCA 长度取 header 与各段末尾的最大值，
+    # 不能简单用 NCA_HEADER_SIZE + sum(section.size)，否则会重复计算 overlap。
+    end = NCA_HEADER_SIZE
+    for section in sections:
+        end = max(end, section.offset + section.size)
+    return end
 
 
 def _build_plans(stream: BinaryIO, entries: list[PfsEntry], data_off: int) -> list[dict[str, object]]:
@@ -618,6 +635,7 @@ def _stream_ncz_body(
     plan: dict[str, object],
     *,
     convert_total: int,
+    progress_base: int,
     progress_cb: Callable[[int, int], None] | None,
 ) -> str:
     """把单个 NCZ 按连续前缀重建为标准 NCA body；返回整条 NCA 的 SHA-256。
@@ -640,15 +658,27 @@ def _stream_ncz_body(
     digest.update(header)
     body_handle.write(header)
     written = len(header)
+    if progress_cb is not None:
+        progress_cb(progress_base + written, convert_total)
 
     reader.seek(int(plan["stream_off"]))
     zreader = ZstdDecompressor().stream_reader(reader)
+    first_section = True
     for section in sections:
         cipher: _CtrCipher | None = None
         if section.crypto_type in (_CRYPTO_CTR, _CRYPTO_CTR_EX):
             cipher = _CtrCipher(section.key, section.counter)
         pos = section.offset
         end = section.offset + section.size
+        if first_section:
+            first_section = False
+            # 与阶段 A _decompress_ncz 同口径：首段可能从 0xc00 开始并跨过 0x4000，
+            # 0x4000 之前的 overlap 已由 header 原样写出，不能再从 zstd 流读取。
+            if pos < NCA_HEADER_SIZE:
+                skip = NCA_HEADER_SIZE - pos
+                if skip >= end - pos:
+                    continue
+                pos += skip
         while pos < end:
             if cipher is not None:
                 cipher.seek(pos)
@@ -671,7 +701,7 @@ def _stream_ncz_body(
             pos += len(chunk)
             written += len(chunk)
             if progress_cb is not None:
-                progress_cb(written, convert_total)
+                progress_cb(progress_base + written, convert_total)
     return digest.hexdigest()
 
 
@@ -733,6 +763,7 @@ def convert_nsz_to_nsp_streaming(
     part_path = product_path.with_suffix(product_path.suffix + ".part")
 
     nca_hashes: dict[str, str] = {}
+    progress_written = 0
     try:
         with body_path.open("wb") as body:
             for plan in plans:
@@ -743,6 +774,7 @@ def convert_nsz_to_nsp_streaming(
                         body,
                         plan,
                         convert_total=convert_total,
+                        progress_base=progress_written,
                         progress_cb=progress_cb,
                     )
                     expected_hash = plan["expected_hash"]
@@ -753,10 +785,10 @@ def convert_nsz_to_nsp_streaming(
                             "重建 NCA SHA-256 与文件名前缀不符，产物不予采用",
                         )
                     nca_hashes[Path(entry.name).stem + ".nca"] = digest
+                    progress_written += int(plan["size"])
                 else:
                     reader.seek(data_off + entry.offset)
                     remaining = entry.size
-                    plain_written = 0
                     while remaining > 0:
                         chunk = reader.read(min(CHUNK_SIZE, remaining))
                         if not chunk:
@@ -765,9 +797,9 @@ def convert_nsz_to_nsp_streaming(
                             )
                         body.write(chunk)
                         remaining -= len(chunk)
-                        plain_written += len(chunk)
+                        progress_written += len(chunk)
                         if progress_cb is not None:
-                            progress_cb(plain_written, convert_total)
+                            progress_cb(progress_written, convert_total)
 
         prefix = _container_prefix(plans)
         with part_path.open("wb") as out:

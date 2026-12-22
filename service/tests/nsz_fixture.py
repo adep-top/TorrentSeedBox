@@ -38,15 +38,22 @@ def build_ncz(
     key: bytes | None = None,
     counter: bytes | None = None,
     header: bytes | None = None,
+    first_section_offset: int = NCA_HEADER_SIZE,
 ) -> tuple[bytes, str]:
     """构造单个 NCZ 字节流；返回 (NCZ 字节, 预期 NCA 文件名前缀 32 hex)。
 
     `crypto_type=1` 明文直通；`crypto_type=3/4` 按 AES-CTR 重加密（段偏移 0x4000 起）。
+    `first_section_offset` 可设为小于 0x4000（真实 nsz 样本默认 0xc00），
+    首段跨过 0x4000 边界时 overlap 已在 header 中，zstd 流只承载 0x4000 之后的数据。
     """
     from Crypto.Cipher import AES
     from Crypto.Util import Counter
 
     header = header or bytes(NCA_HEADER_SIZE)
+    if len(header) != NCA_HEADER_SIZE:
+        raise ValueError("NCZ header 必须是 0x4000 字节")
+    if not 0 <= first_section_offset <= NCA_HEADER_SIZE:
+        raise ValueError("first_section_offset 必须在 0..0x4000 之间")
     key = key or bytes(16)
     counter = counter or bytes(16)
     offset = NCA_HEADER_SIZE
@@ -59,10 +66,11 @@ def build_ncz(
         section = plaintext
 
     compressed = ZstdCompressor().compress(plaintext)
+    section_size = (NCA_HEADER_SIZE - first_section_offset) + len(plaintext)
     out = bytearray(header)
     out += b"NCZSECTN"
     out += struct.pack("<Q", 1)
-    out += struct.pack("<QQQQ", offset, len(plaintext), crypto_type, 0)
+    out += struct.pack("<QQQQ", first_section_offset, section_size, crypto_type, 0)
     out += key
     out += counter
     out += compressed
@@ -79,10 +87,17 @@ def build_nsz(
     tik_body: bytes = b"tik-body",
     key: bytes | None = None,
     counter: bytes | None = None,
+    header: bytes | None = None,
+    first_section_offset: int = NCA_HEADER_SIZE,
 ) -> tuple[bytes, str]:
     """构造一个含直通 `.tik` 与一个 NCZ 条目的 NSZ 容器。返回 (NSZ 字节, NCZ 预期 NCA 哈希前缀)。"""
     ncz, expected_hash = build_ncz(
-        plaintext, crypto_type=crypto_type, key=key, counter=counter
+        plaintext,
+        crypto_type=crypto_type,
+        key=key,
+        counter=counter,
+        header=header,
+        first_section_offset=first_section_offset,
     )
     entries = [(f"{expected_hash}.ncz", ncz), ("demo.tik", tik_body)]
     return _pfs0(entries), expected_hash
@@ -102,6 +117,7 @@ def build_ncz_block(
     counter: bytes | None = None,
     header: bytes | None = None,
     exponent: int = 14,
+    first_section_offset: int = NCA_HEADER_SIZE,
 ) -> tuple[bytes, str, dict[str, int]]:
     """构造带 `NCZBLOCK` 块表的单个 NCZ 字节流（D28 夹具）。
 
@@ -109,12 +125,20 @@ def build_ncz_block(
     不可压缩块按原样存（compressed_size == decompressed_size），覆盖
     `_BlockDecompressorReader` 的压缩/原样两条分支。
 
+    `first_section_offset` 可设为小于 0x4000（真实 nsz 样本默认 0xc00），
+    此时首段跨过 0x4000 边界，落在 0x4000 前的 overlap 已在 header 中，
+    块流只承载 0x4000 之后的数据；用于回归首段 overlap 处理。
+
     返回 `(NCZ 字节, 预期 NCA 文件名前缀 32 hex, 块统计)`。
     """
     from Crypto.Cipher import AES
     from Crypto.Util import Counter
 
     header = header or bytes(NCA_HEADER_SIZE)
+    if len(header) != NCA_HEADER_SIZE:
+        raise ValueError("NCZ header 必须是 0x4000 字节")
+    if not 0 <= first_section_offset <= NCA_HEADER_SIZE:
+        raise ValueError("first_section_offset 必须在 0..0x4000 之间")
     key = key or bytes(16)
     counter = counter or bytes(16)
     offset = NCA_HEADER_SIZE
@@ -143,10 +167,12 @@ def build_ncz_block(
             compressed_sizes.append(len(chunk))
             raw_blocks += 1
 
+    section_offset = first_section_offset
+    section_size = (NCA_HEADER_SIZE - section_offset) + len(plaintext)
     out = bytearray(header)
     out += b"NCZSECTN"
     out += struct.pack("<Q", 1)
-    out += struct.pack("<QQQQ", offset, len(plaintext), crypto_type, 0)
+    out += struct.pack("<QQQQ", section_offset, section_size, crypto_type, 0)
     out += key
     out += counter
     out += b"NCZBLOCK"
@@ -172,7 +198,9 @@ def build_nsz_block(
     tik_body: bytes = b"tik-body",
     key: bytes | None = None,
     counter: bytes | None = None,
+    header: bytes | None = None,
     exponent: int = 14,
+    first_section_offset: int = NCA_HEADER_SIZE,
 ) -> tuple[bytes, str, dict[str, int]]:
     """构造带 `NCZBLOCK` 块表条目的 NSZ 容器（D28 夹具）。"""
     ncz, expected_hash, stats = build_ncz_block(
@@ -180,7 +208,9 @@ def build_nsz_block(
         crypto_type=crypto_type,
         key=key,
         counter=counter,
+        header=header,
         exponent=exponent,
+        first_section_offset=first_section_offset,
     )
     entries = [(f"{expected_hash}.ncz", ncz), ("demo.tik", tik_body)]
     return _pfs0(entries), expected_hash, stats

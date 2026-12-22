@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import time
 from pathlib import Path
@@ -16,7 +15,6 @@ from app.config import Settings
 from app.db import connect, initialize_database, write_settings
 from app.engine import FakeTorrentEngine
 from app.errors import ApiError
-from app.main import create_app
 from app.tasks import TaskService
 from tests.conftest import sign_headers
 
