@@ -28,6 +28,7 @@ from app.retry_policy import (
         "ECONNRESET",
         "ERR no response",
         "short 154613840/427721476",
+        "PUSH dl=59770544 59770544 install rc=-6 nsp read @58728196",
         # D27 实测：206 分段续传中途断流 / 网关瞬时状态码
         "http 206 rc=56",
         "http 503 rc=7",
