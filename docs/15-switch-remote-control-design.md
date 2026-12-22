@@ -951,3 +951,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 测试残留 `/switch/agent/ca-bundle-bad.crt` 已删除（`DEL rc=0x00000000`）。
 
 **设备离线证据**：阶段测试后 PING 超时、平台 `/api/devices` `link_state=offline`；#8 保持 queued。补测清单见 `docs/17` §D1–§D4。
+
+**窗口续（设备再次上线）**：设备复连后自动领取 100 MiB 下载 transfer #8，`PING` 观测进度 47,850,238 → 104,792,696 → `dl=104857600/104857600 dst=2`；`GET /transfers` 返回 `state=done`、`err=ok 104857600 B`（设备端大小与 SHA-256 校验通过后原子改名）。随后设备 SD 访问报 `ERR open 0x0000d401`，执行 8099 重启命令后 `PONG v39 sd=0 wok=0`（SD 未挂载）并再次离线，本地复拉 `/switch/agent/bigdown.bin` 未成功；`trDownloadFile` 代码审阅确认各路径均 `fsFsClose`，现象与待复核项记入 `docs/13` D23。

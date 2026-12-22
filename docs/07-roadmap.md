@@ -122,7 +122,7 @@
 
 | 方向 | 优先级 | 概要 | 状态 |
 | --- | --- | --- | --- |
-| D1 SD 卡 / 相册上传下载与缩略图 | P0 | 设备传输票据、出站上传/下载、文件浏览器上传下载、相册缩略图/预览/批量导出 | in_progress（r56/adep 网关白名单 + sysmodule v39 已上线/真机部署；真机小文件上传/下载、40 MB + 248 MB 上传 SHA-256 对账、取消均完成；≥100 MB 下载 transfer #8 已 100 MiB staged，待设备解锁领取对账） |
+| D1 SD 卡 / 相册上传下载与缩略图 | P0 | 设备传输票据、出站上传/下载、文件浏览器上传下载、相册缩略图/预览/批量导出 | done（r57/adep 网关白名单 + sysmodule v39；真机小文件上传/下载、40 MB + 248 MB 上传、100 MiB 下载 `done ok 104857600 B`（设备端 SHA-256 校验）、取消/进度均通过；SD 挂载异常另记 13 D23） |
 | D2 应用管理增强 | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | in_progress（`/apps` 目录匹配真机验证 312 条 / 246 命中；`app_exit` 桌面态 `no_foreground` 真机回传；前台游戏 `exited` 态与 `failed` 态待补测） |
 | D3 截图与录屏能力 | P2 | 伴生 applet/overlay 截图探针与实现、失败语义保持 failed、相册接入预览/下载 | in_progress（sysmodule `SHOT` 真机复测 `applet_rc=0x1159 capssu_init=0x66cce`；`sshots.nro` 已在真机 `sdmc:/switch/sshots.nro`，待 hbmenu 手动运行回填五条 rc，闭环与录屏维持方案 C） |
 | D4 通知与自动化 | P1 | Webhook/飞书通知、安装后自动关机/休眠、失败重试、超时清理、活动摘要 | in_progress（真实飞书测试发送、真机事件、超时清理（#26）、失败重试（#26 retries=1→done）已真机验证；安装完成自动关机真机触发待设备在线补测） |

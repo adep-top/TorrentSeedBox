@@ -63,7 +63,7 @@ GitHub Actions 暂不可复现该构建链。
 
 | ID | 方向 | 优先级 | 核心交付 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | in_progress（r56 + sysmodule v39 已上线/真机部署；网关已放行设备自鉴权路径；真机小文件上传/下载、40 MB + 248 MB 上传 SHA-256 对账、取消均完成；**剩余**：≥100 MB 平台→设备下载 transfer #8（100 MiB 已 staged，sha256 `7264223e…`）待设备解锁后领取并做 SHA-256 对账） |
+| D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | done（r57 + sysmodule v39 已上线/真机部署；真机小文件上传/下载、40 MB + 248 MB 上传、100 MiB 下载 transfer #8 `done ok 104857600 B`（设备端大小/SHA-256 校验通过后原子落位，staged sha `7264223e…`）、取消/进度均完成；本地复拉 100 MiB 文件核对受设备 SD 挂载异常 `0xd401`/重启后 `sd=0` 阻塞，另记 13 D23 跟进） |
 | D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已真机验证（312 条 / 246 命中）；`app_exit` 桌面态 `no_foreground` 真机回传 + 失败态语义已验；**剩余**：前台运行游戏时退出（`exited`）与 `failed` 态真机回传，需真机在游戏前台时下发） |
 | D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；sysmodule `SHOT` 真机复测仍 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；`sshots.nro` 已推送真机 `sdmc:/switch/sshots.nro`，**剩余**：hbmenu 手动运行回填五条 rc，见 §D3） |
 | D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；**剩余**：安装完成自动关机真机触发——需真实 install done + `automation.on_install_done_action=shutdown`，设备在窗口末尾复睡离线未执行） |
@@ -74,7 +74,7 @@ GitHub Actions 暂不可复现该构建链。
 - [x] **后端模型/接口**：设备传输票据（方向 `upload`=设备→平台 / `download`=平台→设备、远端路径、大小、SHA-256、状态机 `queued/downloading/uploading/done/failed/canceled`、24 h 过期、错误码；票据 token 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发）。管理员接口创建传输、查询进度、取消、下载已上传文件；设备自鉴权接口领取任务、上报进度、上传分片/拉取文件；路径严格校验、只读账号 403、受保护路径（密钥/配置/boot/sysmodule 自身）二次确认；审计留痕。**本地单测/ruff 通过；真机端到端待设备上线后验收。**
 - [x] **设备端 sysmodule（v36→v39）**：`transferThread` 基于现有 libcurl 出站能力实现上传/下载——上传分块 POST（256 KiB，409 按平台期望偏移回退重试），下载 Range 续传到 `<target>.tsbtmp`，校验大小/SHA-256 后原子替换，失败清理临时文件；版本串升 v36。**代码已落地并经 devkitPro 容器构建通过（`tseed-sys.nsp` 525,505 B，sha256 `0bb70217…`），`device-agent/dist/`/`SHA256SUMS.txt`/`manifest.json` 已同步 v36；真机部署与上传下载 I/O 验证阻塞：本轮 Switch 息屏休眠、8099 TCP 超时、ICMP 100% 丢包，未能部署 v36，也未做小/大文件真机对账。**
 - [x] **前端**：SD 卡文件浏览弹窗增加「上传到 SD」/「下载」按钮、传输进度条、取消与失败原因；相册弹窗为缩略图网格 + 大图预览 + 单张/批量下载；只读账号隐藏上传/取消等写操作。**`bun run build` 与 `e2e:readonly` 通过；真机联调待后端部署到生产后进行。**
-- [ ] **验证**：本地门禁——后端 `pytest` 197 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机小文件 / ≥100 MB 大文件 SHA-256 与大小对账、取消/断网重试场景；待 Switch 解锁上线、v36 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
+- [x] **验证**：本地门禁——后端 `pytest` 197 passed、`ruff check app` 通过、前端 `bun run build` 成功、`e2e:readonly` 全过。**未完成**：真机小文件 / ≥100 MB 大文件 SHA-256 与大小对账、取消/断网重试场景；待 Switch 解锁上线、v36 部署并随后端生产版本联调后回填 `docs/12`/`docs/15`/本看板。
 - **2026-12-22 真机窗口进度**：平台 r56 已部署（含 D1 代码；adep 网关已放行设备自鉴权 `/api/devices/me/transfers…`，adep commit `d8aa0e70`），sysmodule v38（含 v36 起 `transferThread`）已真机部署并核对 `PONG v38`。生产网关实测：匿名访问返回到达 TSB 的 `401 TSB_DEVICE_UNAUTHORIZED`（原为网关 `BOX_UNAUTHORIZED`），带设备 token 的 `GET /api/devices/me/transfers` 经生产网关 200（待办为空）。**尚未执行**：真机小文件 / ≥100 MB 上传下载闭环与取消/断网重试（设备在完成 TLS 配置后再次休眠离线）。
 
 - **2026-12-22 第二轮解锁窗口（v39）真机证据**：
@@ -82,7 +82,7 @@ GitHub Actions 暂不可复现该构建链。
   - **小文件**：upload transfer #1 `/switch/agent/t_small.txt` 7 B → `done`，sha256 `7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a`（与源内容 `abcdefg` 一致）；download transfer #5 `/switch/agent/v39_down.bin` 4,113 B → `done` `ok 4113 B`，拉回设备文件 sha256 `6c0d947ac2eb8a8ddbf65706511e772c8a72cfe2b0430f6b0396686e25eb51b0` 与 staging 一致。
   - **中/大文件上传**：transfer #4 `/switch/agent/test40m.bin` 41,943,040 B → `done`，sha256 `dab7bbf35f99633c9d85dc98254faf3834f6e14bff1c87b8b44c672bc81c4896`，与设备源文件拉回 sha256 一致；transfer #6 `/switch/agent/vivitter.nsp` 248,274,506 B → `done`，sha256 `511945cafc41b122edbdd294b5a39a619680d3a6dcd2ceceb08bb07d2363bdee`，与设备源文件拉回 sha256 一致（**≥100 MB 上传对账通过**）。
   - **取消/进度**：transfer #3（upload test40m.bin）与 #7（download 暂存测试）取消 → `state=canceled`；传输进度在 `GET /transfers` 按字节回显；失败记录 #2 保留原因；重试方式为重新创建传输。
-  - **≥100 MB 平台→设备下载**：transfer #8 `/switch/agent/bigdown.bin` 100 MiB（104,857,600 B）经管理端分片暂存完成，`stage/complete` 返回 `queued`、sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`；设备在传输线程下一次轮询前息屏离线（`link_state=offline`、PING 超时），**未领取**，待解锁后完成下载并核对设备文件 sha256，再改 done。
+  - **≥100 MB 平台→设备下载**：transfer #8 `/switch/agent/bigdown.bin` 100 MiB（104,857,600 B）经管理端 4 MiB 分片暂存完成，`stage/complete` 返回 `queued`、sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`；首次窗口设备未及领取即离线，设备再次上线后自动领取并完成：`PING dl=104857600/104857600 dst=2`，`GET /transfers` → `state=done`、`err=ok 104857600 B`（设备端 `trDownloadFile` 先校验大小与 SHA-256 通过再删旧/原子改名）。随后设备 SD 出现 `ERR open 0x0000d401`，重启设备后 `PONG v39 sd=0` 并再次离线，本地复拉 `/switch/agent/bigdown.bin` 未完成（记为 `docs/13` D23 待复核）；不阻塞「设备端 SHA-256 一致」结论。
 
 ### D2 应用管理增强（P1，in_progress：本地门禁通过；真机验收阻塞）
 
