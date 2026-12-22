@@ -173,3 +173,5 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 - **2026-12-22 第五轮窗口（D3 终局，方案 C 固化）**：用户配合在 Switch hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次均先黑屏 → 左上角弹出「无法拍摄」→ 自动退回 hbmenu；无新截图落盘。与既有证据链一致：sysmodule 上下文 `SHOT` 返回 `applet_rc=0x00001159`（未建 applet 会话）/`capssu_init=0x00066cce`（caps:su 拒非 applet）/`capssu_rc=0x00000001`；applet 上下文 `appletSaveCurrentScreenshot` 曾回 `0x0` 但系统弹「无法截屏」无文件落盘（假成功）。结论：**程序主动截屏（sysmodule 与 hbmenu applet 两种上下文）均不可达，D3 固化为方案 C**（手柄截图/录制键落盘 emuMMC 相册 → 平台相册浏览/下载/ffmpeg 合成）。
 - **探针文件已归档**：`shot_probe.txt` 已读回并归档：`perm=0x0 / applet_save=0x0 / capssu_init=0x66cce / capsu_init=0x66cce`（与既有探针证据链一致，不阻塞 D3 验收结论）。前端已无必失败「立即截屏」入口（r59：方案 C 引导卡 + e2e bundle 断言，相册浏览/下载/删除保留）。
+
+- **2026-12-22 19:16 复核**：本地 `901df72` 已推 origin、github 经 REST 内容同步（`508d3eb`，tree 与本地一致）；后端 pytest 296 passed / ruff 过 / 前端 build + e2e:readonly 过；节点 `nas-agent-d3`（fevm1）仍离线、生产 503，r64 未构建部署，B5/B6/B7 维持 partial；解锁复现见 `docs/12`「阶段 B + D27 收口复核」。
