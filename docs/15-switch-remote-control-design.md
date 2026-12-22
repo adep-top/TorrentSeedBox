@@ -955,7 +955,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **D4 通知与自动化**
 - 超时清理：`automation.timeout_cleanup_sec` 临时 1 s → 任务 #26 `album_list` 被标记 `failed`，`result_msg=超时未完成，平台自动清理`；恢复 1800。
-- 失败自动重试：`retry_failed=true`、`max_retries=1` 时历史 failed 任务与 #26 被重派 1 次（`retries=1`），#26/#3 `album_list` 重试后 `done`，#7/#8 `install` 重试仍 `failed`；测试后关闭 `retry_failed`。提醒：该开关全局重派所有 failed 且 retries<max 的任务。
+- 失败自动重试：`retry_failed=true`、`max_retries=1` 时历史 failed 任务与 #26 被重派 1 次（`retries=1`），#26/#3 `album_list` 重试后 `done`，#7/#8 `install` 重试仍 `failed`；测试后关闭 `retry_failed`。提醒：该开关全局重派所有 failed 且 retries<max 的任务。**（该危险全局重放行为已于 r60 收口：限定设备/动作/时间窗/可重试错误码、并发与次数上限、二次确认 + 审计，见 §13.21。）**
 - 安装完成自动关机：窗口末尾设备离线未触发；解锁后按 `docs/17` §D4 补测清单执行（复用 torrent_task#39 2048 NSP 触发真实 install done）。
 - 测试残留 `/switch/agent/ca-bundle-bad.crt` 已删除（`DEL rc=0x00000000`）。
 
@@ -1009,3 +1009,26 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **授权/解锁窗口补测清单**：① 读取并备份 `automation.on_install_done_action` 现值（代码默认 `none`；本轮生产只读基线：`on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`，本轮未改配置）；② 设为 `shutdown`；③ 经既有 2048 NSP（btih `9e5df33e859d4b76bce9a341693042d27133ef52`，title_id `010081a00ee62000`）触发真实 install done；④ 核对自动 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`、设备实际关机/离线；⑤ 恢复配置为 `none`/原值；⑥ 确认 `timeout_cleanup`/`retry_failed` 未在本次误触发（不开全局 `retry_failed` 重派历史 failed 任务）。另注：历史 2048 安装多次回 `install rc=-5 nomem`（任务 #7/#8/#9/#11 及 09:10/09:11 两次），install 侧内存约束排除前，D4 链路难以自然走到 `done`。
 
 **本轮门禁与上线**：`cd service && .venv/bin/python -m pytest` → 212 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 成功；`bun run e2e:readonly` 全过（含新增 bundle 回归断言）。未改 sysmodule/bridge，无设备端容器构建与真机部署动作。前端改动随 **r59** 上线：build `8fd71100-ac4d-4516-b035-1df9a754530f`，Release rev 134，`/healthz` `ref=r59 commit=c7ae431`，`/api/device-assets` 200（v40 sysmodule / v2 bridge）；线上 bundle 实测无「立即截屏」、无 `runTask('screenshot'` 调用、含方案 C 引导文案。
+
+### 13.21 失败任务自动重试收口（r60，平台侧，未改设备端）
+
+**背景**：§13.18 实测发现旧 `automation.retry_failed=true` 会把所有历史 failed 任务（`retries<max_retries`、非 note）批量重置为 dispatched 全局重放；安装任务因旧票据失效必然再失败，风险高。r60 将其改为有边界、可审计、可确认的重试机制。
+
+**策略分类（fail-closed，`service/app/retry_policy.py`）**
+- 不可重试（确定性失败）：报文命中 `nomem/out of memory/内存不足/rc=-5`、`ticket/票据/expired/过期`、`permission/denied/forbidden/权限`、`invalid/参数错误/bad request`、`not found/不存在`、`already/已安装` 即不重试；未知失败默认不重试。
+- 可重试（瞬时错误）：报文命中 `timeout/timed out/超时`、`offline/离线/unreachable/network/connection/reset/断连` 才放行。
+- 动作白名单：默认仅 `power_info/app_list/fs_list/fs_tree/album_list/screenshot/fs_mkdir`；`install/reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 禁止自动重派，写入动作白名单即 400。
+
+**范围限定（新增 settings 键）**
+- `automation.retry_devices`：设备 ID 白名单，空 = 全部。
+- `automation.retry_actions`：动作白名单，空 = 默认安全动作。
+- `automation.retry_window_sec`：>0 只重派最近 N 秒内失败任务；0 = 仅重试策略快照之后新失败的任务（不回放历史）。
+- `automation.retry_max_concurrent`：在途重试并发上限（默认 2，1–20）。
+- 兼容旧配置：API 确认开启时落内部快照 `automation.retry_snapshot_at`；批量回放时快照缺失（旧版升级场景）不放行历史 failed，避免一开开关全量重放。
+
+**确认门禁与审计**
+- `PUT /api/settings` 顶层 `confirmed` 字段：retry_failed false→true、开启期间调整范围键、`on_install_done_action`→shutdown 均为危险操作，未带 confirmed 返 400 `TSB_CONFIRM_REQUIRED`。
+- 审计动作：`settings.retry_failed_enabled`（带范围摘要）、`settings.retry_failed_disabled`、`settings.auto_shutdown_enabled`、`device.task_retry`（自动化/手动重试各一条，记动作、原因、第几次）。
+- 手动重试：`POST /api/devices/{device_id}/tasks/{task_id}/retry`，须 `confirmed=true`，拒绝确定性失败与次数上限；不强制动作白名单（管理员显式决策）。
+
+**回归锁定**：`tests/test_retry_policy.py` 覆盖分类器/白名单参数化；`tests/test_devices.py` 覆盖门禁与审计、旧配置不回放历史、动作/设备/时间窗/错误码/次数过滤、并发预算、手动重试门禁与拒绝分支、范围键校验、开启期间调范围需确认。前端自动化面板增加风险提示文案、范围配置控件与保存前二次确认弹窗。

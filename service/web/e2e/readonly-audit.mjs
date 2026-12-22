@@ -134,6 +134,9 @@ async function main() {
   assert.ok(!distJs.includes('立即截屏'), '前端 bundle 仍包含必失败的截屏按钮入口（方案 C 下应移除）')
   assert.ok(!/runTask\(['"]screenshot['"]/.test(distJs), '前端仍在下发 screenshot 任务（方案 C 下应移除该触发路径）')
   assert.ok(distJs.includes('素材采集（方案 C）'), '前端缺少方案 C 素材采集引导文案')
+  // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
+  assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
+  assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
   const python = process.env.TSB_E2E_PYTHON || path.join(SERVICE_DIR, '.venv', 'bin', 'python')
   assert.ok(fs.existsSync(python), `缺少 Python 环境：${python}`)
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import threading
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -10,7 +12,10 @@ from .config import Settings
 from .db import connect, read_setting, write_settings
 from .engine import EngineError, TorrentEngine
 from .errors import ApiError
+from .retry_policy import validate_retry_actions
 from .trackers import DEFAULT_PUBLIC_TRACKERS, TrackerListError, normalize_tracker_list
+
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # key -> (kind, min, max)
 EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
@@ -45,7 +50,22 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "automation.max_retries": ("int", 0, 5),
     "automation.timeout_cleanup_sec": ("int", 0, 86400),
     "automation.on_install_done_action": ("str", None, None),
+    # D4 收口：重试范围限定（设备 / 动作 / 时间窗 / 并发）
+    "automation.retry_devices": ("plain_list", None, None),
+    "automation.retry_actions": ("plain_list", None, None),
+    "automation.retry_window_sec": ("int", 0, 86400),
+    "automation.retry_max_concurrent": ("int", 1, 20),
 }
+
+# 重试范围限定键：开关开启期间调整这些键同样视为扩大/变更重试范围，须二次确认。
+_RETRY_SCOPE_KEYS = frozenset(
+    {
+        "automation.retry_devices",
+        "automation.retry_actions",
+        "automation.retry_window_sec",
+        "automation.retry_max_concurrent",
+    }
+)
 
 SETTING_DEFAULTS: dict[str, Any] = {
     "bt.global_download_limit": 0,
@@ -77,6 +97,10 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "automation.max_retries": 1,
     "automation.timeout_cleanup_sec": 1800,
     "automation.on_install_done_action": "none",
+    "automation.retry_devices": [],
+    "automation.retry_actions": [],
+    "automation.retry_window_sec": 0,
+    "automation.retry_max_concurrent": 2,
 }
 
 
@@ -101,7 +125,7 @@ class SettingsService:
             kind = EDITABLE_SETTINGS[key][0]
             if kind == "bool":
                 values[key] = bool(raw)
-            elif kind == "str_list":
+            elif kind in ("str_list", "plain_list"):
                 if isinstance(raw, (list, tuple)):
                     values[key] = [str(item).strip() for item in raw if str(item).strip()]
                 else:
@@ -127,7 +151,7 @@ class SettingsService:
         finally:
             conn.close()
 
-    def update_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def update_settings(self, payload: Mapping[str, Any], confirmed: Any = False) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise ApiError(400, "TSB_INVALID_REQUEST", "请求体须为 JSON 对象")
         raw = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else payload
@@ -150,6 +174,20 @@ class SettingsService:
                     updates[key] = normalize_tracker_list(value)
                 except TrackerListError as cause:
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
+            elif kind == "plain_list":
+                if not isinstance(value, (list, tuple)) or not all(isinstance(i, str) for i in value):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为字符串数组")
+                if key == "automation.retry_actions":
+                    try:
+                        updates[key] = validate_retry_actions(list(value))
+                    except ValueError as cause:
+                        raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
+                else:
+                    cleaned = [str(i).strip() for i in value if str(i).strip()]
+                    bad = [item for item in cleaned if not _DEVICE_ID_RE.fullmatch(item)]
+                    if bad:
+                        raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 含非法设备 ID：{', '.join(bad)}")
+                    updates[key] = list(dict.fromkeys(cleaned))
             elif kind == "str":
                 if not isinstance(value, str) or not value.strip():
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为非空字符串")
@@ -181,7 +219,27 @@ class SettingsService:
             conn = self._connect()
             try:
                 old = self._read(conn)
+                retry_turned_on = (
+                    not bool(old["automation.retry_failed"])
+                    and updates.get("automation.retry_failed") is True
+                )
+                shutdown_turned_on = (
+                    old["automation.on_install_done_action"] != "shutdown"
+                    and updates.get("automation.on_install_done_action") == "shutdown"
+                )
+                scope_adjusted = bool(_RETRY_SCOPE_KEYS & updates.keys()) and (
+                    bool(old["automation.retry_failed"]) or retry_turned_on
+                )
+                if (retry_turned_on or shutdown_turned_on or scope_adjusted) and not bool(confirmed):
+                    raise ApiError(
+                        400,
+                        "TSB_CONFIRM_REQUIRED",
+                        "开启失败任务自动重试 / 调整重试范围 / 开启自动关机为危险操作，须二次确认（confirmed=true）",
+                    )
                 write_settings(conn, updates)
+                if retry_turned_on:
+                    # 记录策略生效快照时间：早于该时间的历史 failed 任务不自动回放
+                    write_settings(conn, {"automation.retry_snapshot_at": int(time.time())})
                 new_values = self._read(conn)
             finally:
                 conn.close()
@@ -242,4 +300,4 @@ class SettingsService:
                         maintainer()
                     except Exception:
                         pass
-        return {"settings": new_values}
+        return {"settings": new_values, "changes": {"old": old, "new": new_values}}

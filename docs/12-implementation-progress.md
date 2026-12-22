@@ -731,6 +731,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - D3 截图：`shot_probe.txt` 仍不存在（`ERR open 0x00000202`），五条 rc 待 hbmenu 手动运行回填；前端必失败触发入口已收口并上线，保持 in_progress。
   - D4 自动关机：后端链路与单测就绪；本轮未下发关机/重启类系统控制指令。生产只读配置基线：`automation.on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`，本轮未改动；另注：历史 2048 安装多次 `install rc=-5 nomem` 失败，D4 真机触发前需先排除该安装侧约束。
 
+### r60 发布（2026-12-22，D4 失败任务自动重试收口；未改设备端）
+
+- **问题**：旧 `automation.retry_failed=true` 把所有历史 failed 任务（`retries<max_retries`、非 note）批量重置为 dispatched 全局重放；安装任务因旧票据失效必然再失败。
+- **策略收口（`service/app/retry_policy.py`）**：fail-closed 错误分类——不可重试：`nomem/out of memory/内存不足/rc=-5`、`ticket/票据/expired/过期`、`permission/denied/forbidden/权限`、`invalid/参数错误/bad request`、`not found/不存在`、`already/已安装`；可重试：`timeout/timed out/超时`、`offline/离线/unreachable/network/connection/reset/断连`；未知失败默认不可重试。动作白名单默认 `power_info/app_list/fs_list/fs_tree/album_list/screenshot/fs_mkdir`；`install/reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 禁自动重派。
+- **范围限定（新增 settings 键）**：`automation.retry_devices`（设备白名单，空=全部）、`automation.retry_actions`（动作白名单，空=默认安全动作）、`automation.retry_window_sec`（>0 最近 N 秒；0=仅策略快照后新失败，不回放历史）、`automation.retry_max_concurrent`（在途重试并发上限，默认 2，1–20）。兼容旧配置：API 确认开启时落内部快照 `automation.retry_snapshot_at`；批量回放快照缺失（旧版升级）不放行历史 failed。
+- **门禁与审计**：`PUT /api/settings` 顶层 `confirmed`；retry_failed false→true、开启期间调范围键、`on_install_done_action`→shutdown 均为危险操作，未确认 400 `TSB_CONFIRM_REQUIRED`。审计 `settings.retry_failed_enabled`（带范围摘要）/`settings.retry_failed_disabled`/`settings.auto_shutdown_enabled`/`device.task_retry`。新增单任务手动重试 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（须 `confirmed=true`，拒绝确定性失败与次数上限，不强制动作白名单）。
+- **前端**：自动化面板风险提示（仅限定范围瞬时错误、不回放历史、并发/次数上限、危险动作与确定性失败不自动重派）+ 并发/时间窗/动作/设备范围控件 + 保存前二次确认弹窗（开启重试、开启关机、调整范围三类情形）。
+- **本地门禁**：`cd service && .venv/bin/python -m pytest` → 253 passed；`.venv/bin/ruff check app` 通过；`cd service/web && bun run build` 成功；`bun run e2e:readonly` 全过。
+- **生产验证**：生产保持 `retry_failed=false`，本轮未触发任何真实任务重派；`/healthz` 与镜像信息回填于本条目下方（见 06 §r60 记录）。
+
 
 ### v0.2.1 发布（2026-12-22，SD 卡一键安装包「解压即拖」+ 平台部署包改为卡上最终目录结构）
 

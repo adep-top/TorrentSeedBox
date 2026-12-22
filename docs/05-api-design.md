@@ -243,6 +243,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/devices` | admin/只读 | 已注册设备列表（hostname/firmware/capabilities/status/心跳） |
 | GET | `/api/devices/{device_id}/tasks` | admin/只读 | 设备任务历史（倒序） |
 | POST | `/api/devices/{device_id}/dispatch` | admin | 分发 `{action, title_id?, title?, nsp_url?, params?, confirmed?}`；`install` 须 http/https 直链；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 须 `confirmed=true`；命中受保护路径（密钥、`remote.conf`、boot、sysmodule 自身）缺确认 400 `TSB_CONFIRM_REQUIRED`；未注册设备 404 `TSB_DEVICE_NOT_FOUND` |
+| POST | `/api/devices/{device_id}/tasks/{task_id}/retry` | admin | 管理员手动重试单个失败任务；请求体 `{confirmed: true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非失败状态 400 `TSB_INVALID_REQUEST`；达 `max_retries` 上限 400 `TSB_RETRY_LIMIT_REACHED`；确定性失败（票据失效 / nomem / 权限 / 参数等）400 `TSB_TASK_NOT_RETRYABLE`；成功后任务重置为 `dispatched`、`retries+1`，写审计 `device.task_retry` |
 
 任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
 
@@ -294,7 +295,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/settings/notify` | admin/只读 | 通知与自动化配置只读回显：`enabled/on_install/on_device_state/on_transfer/on_screenshot_fail/rate_limit_per_minute/dedup_window_sec/retry_failed/max_retries/timeout_cleanup_sec/on_install_done_action/webhook_configured`；不含 Webhook 地址 |
+| GET | `/api/settings/notify` | admin/只读 | 通知与自动化配置只读回显：`enabled/on_install/on_device_state/on_transfer/on_screenshot_fail/rate_limit_per_minute/dedup_window_sec/retry_failed/max_retries/timeout_cleanup_sec/on_install_done_action/retry_devices/retry_actions/retry_window_sec/retry_max_concurrent/webhook_configured`；不含 Webhook 地址 |
 | POST | `/api/settings/notify/test` | admin | 用已配置 Webhook 发一条测试通知；返回 `{ok, delivery, message}`（`delivery ∈ sent/unconfigured/failed`）；写审计 `notify.test`；只读账号 403 |
 | GET | `/api/devices/{device_id}/activity?limit=20` | admin/只读 | 设备最近活动事件时间线（重要事件，非原始任务流水账）；未注册设备 404；返回 `{items:[{id,event_type,level,message,detail,delivery,created_at}],total,limit}` |
 
@@ -313,10 +314,16 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `notify.on_screenshot_fail` | bool | true | 截图失败订阅 |
 | `notify.rate_limit_per_minute` | int 1–600 | 20 | 每分钟外发上限 |
 | `notify.dedup_window_sec` | int 10–3600 | 600 | 同去重键重复事件抑制窗口 |
-| `automation.retry_failed` | bool | false | 失败任务自动重试开关（`note` 纯备注不重试） |
-| `automation.max_retries` | int 0–5 | 1 | 最大自动重试次数；`device_tasks.retries` 计数 |
+| `automation.retry_failed` | bool | false | 失败任务自动重试开关；**默认不回放历史 failed**。开启（或开启期间调整范围）须请求体带 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED`；开启时落库策略快照 `automation.retry_snapshot_at`，早于快照的失败任务不自动重派；开/关均写审计 `settings.retry_failed_enabled` / `settings.retry_failed_disabled` |
+| `automation.max_retries` | int 0–5 | 1 | 单任务最大自动重试次数；`device_tasks.retries` 计数，达到上限不再重派 |
+| `automation.retry_devices` | str[] | `[]` | 重试设备白名单；空 = 全部设备；元素须为合法设备 ID 形状 |
+| `automation.retry_actions` | str[] | `[]` | 重试动作白名单；空 = 默认仅安全动作 `power_info/app_list/fs_list/fs_tree/album_list/screenshot/fs_mkdir`。`install/reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 禁止自动重派，写入即 400 |
+| `automation.retry_window_sec` | int 0–86400 | 0 | 重试时间窗：>0 只重派最近 N 秒内失败的任务；0 = 仅重试策略快照之后新失败的任务（不回放历史） |
+| `automation.retry_max_concurrent` | int 1–20 | 2 | 在途重试任务并发上限；巡检时按 `dispatched/downloading/installing 且 retries>0` 计数，超出预算本轮不再重派 |
 | `automation.timeout_cleanup_sec` | int 0–86400 | 1800 | 非终态任务超时阈值；0 = 关闭；超时置 `failed` 并记事件 |
-| `automation.on_install_done_action` | enum `none`/`shutdown` | `none` | 安装成功后自动动作；默认关闭；自动下发的关机任务走既有二次确认门禁并写审计 `device.auto_shutdown` |
+| `automation.on_install_done_action` | enum `none`/`shutdown` | `none` | 安装成功后自动动作；默认关闭；切到 `shutdown` 须 `confirmed=true` 并写审计 `settings.auto_shutdown_enabled`；自动下发的关机任务走既有二次确认门禁并写审计 `device.auto_shutdown` |
+
+**自动重试错误分类（fail-closed，`app/retry_policy.py`）**：先命中不可重试黑名单（`nomem/out of memory/内存不足/rc=-5`、`ticket/票据/expired/过期`、`permission/denied/forbidden/权限`、`invalid/参数错误/bad request`、`not found/不存在`、`already/已安装`）即不重试；再命中瞬时白名单（`timeout/timed out/超时`、`offline/离线/unreachable/network/connection/reset/断连`）才放行；其余未知失败默认不重试。`note` 纯备注不重试。
 
 ### 系统与事件
 

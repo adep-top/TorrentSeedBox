@@ -210,6 +210,13 @@
 | share.global_download_limit | `0` | 分享总限速（字节/秒） |
 | share.max_concurrent_downloads | `0` | 全局分享下载并发上限（0 不限）；单分享 `max_concurrent` 非 0 时覆盖全局 |
 | auth.gateway_max_skew_sec | `60` | Hub 网关签名时间窗校验 |
+| automation.retry_failed | `false` | 失败任务自动重试开关；不回放开启前历史 failed；开启/调范围须 `confirmed=true` 并写审计 |
+| automation.max_retries | `1` | 单任务最大重试次数（0–5），`device_tasks.retries` 计数 |
+| automation.retry_devices | `[]` | 重试设备白名单（空 = 全部） |
+| automation.retry_actions | `[]` | 重试动作白名单（空 = 默认安全动作；安装/开关机/卸载/删除/移动禁止自动重派） |
+| automation.retry_window_sec | `0` | 重试时间窗（秒）；0 = 仅策略快照后新失败任务 |
+| automation.retry_max_concurrent | `2` | 在途重试并发上限（1–20） |
+| automation.retry_snapshot_at | 时间戳 | 策略生效快照（服务端写入，非 API 可编辑键）；早于该时间的失败任务不自动重派 |
 
 - Service 的网关共享密钥（`ADEP_GATEWAY_SECRET`）与 `TSB_*` 敏感项通过 Agent 注入的环境变量/secret 文件提供，不写进 SQLite 明文，不入仓库。管理端不能再直接登录 Service，所有 `/api/*` 请求必须带有效 Hub 网关签名头。Phase 1a 的签名密钥即共享密钥，无按 Service 轮换（清债 D1 验收项之一）。
 

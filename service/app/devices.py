@@ -27,6 +27,10 @@ from .audit import record_event
 from .config import Settings
 from .db import connect
 from .errors import ApiError
+from .retry_policy import (
+    DEFAULT_RETRYABLE_ACTIONS,
+    classify_failure,
+)
 
 _logger = logging.getLogger("tsb.devices")
 # 设备超过该秒数无心跳视为离线（与通知服务同口径）。
@@ -943,18 +947,15 @@ class DeviceService:
         else:
             cfg = {}
 
-        # 失败任务自动重试（note 为纯备注，不重试）
-        if state == "failed" and cfg.get("retry_failed") and action != "note":
-            retries = int(row["retries"] or 0)
-            max_retries = int(cfg.get("max_retries", 1))
-            if retries < max_retries:
+        # 失败任务自动重试：仅在动作/设备/时间窗/错误码范围均放行后重派（note 不重试）
+        if state == "failed" and cfg.get("retry_failed"):
+            eligible, reason = self._retry_eligible(
+                row, cfg, _now(), result_code=result_code, result_msg=result_msg
+            )
+            if eligible:
                 conn = self._connect()
                 try:
-                    conn.execute(
-                        "UPDATE device_tasks SET state = 'dispatched', result_code = 0, result_msg = '',"
-                        " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
-                        (retries + 1, _now(), task_id),
-                    )
+                    self._requeue_task(conn, row, _now(), reason=reason, manual=False)
                     conn.commit()
                 finally:
                     conn.close()
@@ -1003,6 +1004,129 @@ class DeviceService:
                 )
         except Exception:  # 自动化失败不影响主流程
             _logger.warning("自动关机任务下发失败（任务 #%s）", task_id)
+
+    # —— 失败任务重试（D4 收口：范围 / 并发 / 次数 / 错误码分类） ——
+
+    def _retry_eligible(
+        self,
+        row: Mapping[str, Any],
+        cfg: Mapping[str, Any],
+        now: int,
+        *,
+        result_code: int | None = None,
+        result_msg: str | None = None,
+        batch: bool = False,
+    ) -> tuple[bool, str]:
+        """判定失败任务是否符合自动重试范围；返回 `(是否放行, 原因)`。fail-closed。
+
+        `batch=True` 用于后台巡检批量回放：未记录策略生效快照（旧版配置）时
+        不放行历史 failed，避免升级后一开开关就全量重放。
+        """
+        action = str(row["action"])
+        device_id = str(row["device_id"])
+        if action == "note":
+            return False, "note"
+        allowed_actions = list(cfg.get("retry_actions") or DEFAULT_RETRYABLE_ACTIONS)
+        if action not in allowed_actions:
+            return False, "action_out_of_scope"
+        devices_scope = list(cfg.get("retry_devices") or [])
+        if devices_scope and device_id not in devices_scope:
+            return False, "device_out_of_scope"
+        retries = int(row["retries"] or 0)
+        max_retries = int(cfg.get("max_retries", 1))
+        if retries >= max_retries:
+            return False, "max_retries"
+        failed_at = int(row["reported_at"] or row["updated_at"] or 0)
+        window_sec = int(cfg.get("retry_window_sec") or 0)
+        if window_sec > 0:
+            if now - failed_at > window_sec:
+                return False, "outside_window"
+        else:
+            # 未配置滚动窗口时，只重试策略生效快照之后新失败的任务，不回放历史
+            snapshot = int(cfg.get("retry_snapshot_at") or 0)
+            if batch and snapshot == 0:
+                return False, "before_snapshot"
+            if snapshot and failed_at < snapshot:
+                return False, "before_snapshot"
+        effective_code = int(row["result_code"] if result_code is None else result_code or 0)
+        effective_msg = str(row["result_msg"] if result_msg is None else result_msg or "")
+        ok, reason = classify_failure(effective_code, effective_msg)
+        if not ok:
+            return False, reason
+        return True, ""
+
+    def _requeue_task(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        now: int,
+        *,
+        reason: str,
+        manual: bool,
+        actor: str = "",
+    ) -> None:
+        """重置失败任务为 `dispatched` 并重试计数 +1；写审计事件。调用方负责提交事务。"""
+        task_id = int(row["id"])
+        device_id = str(row["device_id"])
+        retries = int(row["retries"] or 0)
+        conn.execute(
+            "UPDATE device_tasks SET state = 'dispatched', result_code = 0, result_msg = '',"
+            " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
+            (retries + 1, now, task_id),
+        )
+        record_event(
+            self.settings.db_path,
+            action="device.task_retry",
+            method="POST",
+            path=f"/api/devices/{device_id}/tasks/{task_id}/retry",
+            target=str(task_id),
+            actor_email=actor,
+            actor_role="admin" if manual else "guest",
+            detail=(
+                f"{'手动' if manual else '自动化'}重试任务 #{task_id}（动作 {row['action']}，"
+                f"原因 {reason}，第 {retries + 1} 次）"
+            ),
+        )
+
+    def retry_task(
+        self,
+        device_id: str,
+        task_pk: int,
+        confirmed: Any = False,
+        actor: str = "",
+    ) -> dict[str, Any]:
+        """管理员手动重试单个失败任务：须二次确认；拒绝确定性失败与次数上限。
+
+        与自动重试不同，手动重试不强制动作白名单（管理员显式决策），但仍拒绝
+        票据失效 / nomem / 权限 / 参数等确定性失败，并遵守 `max_retries` 上限。
+        """
+        if not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", "手动重试为显式操作，须二次确认（confirmed=true）")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
+            if str(row["state"]) != "failed":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "仅失败状态的任务可手动重试")
+            cfg = self.notifier.config() if self.notifier is not None else {}
+            retries = int(row["retries"] or 0)
+            max_retries = int(cfg.get("max_retries", 1))
+            if retries >= max_retries:
+                raise ApiError(400, "TSB_RETRY_LIMIT_REACHED", f"已达最大重试次数 {max_retries}")
+            ok, reason = classify_failure(int(row["result_code"] or 0), str(row["result_msg"] or ""))
+            if not ok:
+                raise ApiError(400, "TSB_TASK_NOT_RETRYABLE", f"该任务失败原因不可重试：{reason}")
+            now = _now()
+            self._requeue_task(conn, row, now, reason="manual", manual=True, actor=str(actor or ""))
+            conn.commit()
+            return self._task_view(
+                conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone()
+            )
+        finally:
+            conn.close()
 
     def automation_maintenance(self) -> dict[str, int]:
         """后台巡检：离线对账、超时任务清理、失败重试。由设备任务循环周期调用。"""
@@ -1069,20 +1193,27 @@ class DeviceService:
                 for job_row in linked:
                     if job_row["device_task_id"]:
                         self._redact_task_download_tokens(conn, int(job_row["device_task_id"]))
-            # 失败重试：在最大重试次数内重新入队
+            # 失败重试：仅重派动作/设备/时间窗/错误码放行的任务，受并发与次数上限约束
             if cfg.get("retry_failed"):
-                max_retries = int(cfg.get("max_retries", 1))
                 failed = conn.execute(
-                    "SELECT * FROM device_tasks WHERE state = 'failed' AND action != 'note' AND retries < ?",
-                    (max_retries,),
+                    "SELECT * FROM device_tasks WHERE state = 'failed' AND action != 'note'"
                 ).fetchall()
-                for task in failed:
+                in_flight = int(
                     conn.execute(
-                        "UPDATE device_tasks SET state = 'dispatched', result_code = 0, result_msg = '',"
-                        " reported_at = NULL, retries = ?, updated_at = ? WHERE id = ?",
-                        (int(task["retries"] or 0) + 1, now, int(task["id"])),
-                    )
+                        "SELECT COUNT(*) AS c FROM device_tasks"
+                        " WHERE state IN ('dispatched', 'downloading', 'installing') AND retries > 0"
+                    ).fetchone()["c"]
+                )
+                budget = max(0, int(cfg.get("retry_max_concurrent", 2)) - in_flight)
+                for task in failed:
+                    if budget <= 0:
+                        break
+                    eligible, reason = self._retry_eligible(task, cfg, now, batch=True)
+                    if not eligible:
+                        continue
+                    self._requeue_task(conn, task, now, reason=reason, manual=False)
                     stats["retried"] += 1
+                    budget -= 1
             conn.commit()
         finally:
             conn.close()

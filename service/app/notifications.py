@@ -115,6 +115,12 @@ class NotificationService:
             value = default
         return max(lo, min(hi, value))
 
+    def _read_list(self, conn: sqlite3.Connection, key: str) -> list[str]:
+        raw = read_setting(conn, key)
+        if isinstance(raw, (list, tuple)):
+            return [str(item).strip() for item in raw if str(item).strip()]
+        return []
+
     def config(self) -> dict[str, Any]:
         conn = self._connect()
         try:
@@ -130,6 +136,11 @@ class NotificationService:
                 "max_retries": self._read_int(conn, "automation.max_retries", 1, 0, 5),
                 "timeout_cleanup_sec": self._read_int(conn, "automation.timeout_cleanup_sec", 1800, 0, 86400),
                 "on_install_done_action": self._read_action(conn),
+                "retry_devices": self._read_list(conn, "automation.retry_devices"),
+                "retry_actions": self._read_list(conn, "automation.retry_actions"),
+                "retry_window_sec": self._read_int(conn, "automation.retry_window_sec", 0, 0, 86400),
+                "retry_max_concurrent": self._read_int(conn, "automation.retry_max_concurrent", 2, 1, 20),
+                "retry_snapshot_at": self._read_int(conn, "automation.retry_snapshot_at", 0, 0, 10**12),
                 "webhook_configured": bool((self.settings.feishu_webhook or "").strip()),
             }
         finally:

@@ -1192,7 +1192,58 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def api_put_settings(request: Request) -> dict[str, Any]:
         service: SettingsService = request.app.state.settings_service
         payload = await _json_body(request)
-        return service.update_settings(payload)
+        result = service.update_settings(payload, confirmed=payload.get("confirmed", False))
+        old = result["changes"]["old"]
+        new = result["changes"]["new"]
+        identity = getattr(request.state, "identity", None)
+        actor_email = str(getattr(identity, "email", "") or "")
+        actor_user_id = str(getattr(identity, "user_id", "") or "")
+        actor_role = "admin" if getattr(request.state, "is_admin", False) else "readonly"
+        if not bool(old["automation.retry_failed"]) and bool(new["automation.retry_failed"]):
+            from .retry_policy import retry_scope_summary
+
+            record_event(
+                resolved.db_path,
+                action="settings.retry_failed_enabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="开启失败任务自动重试；" + retry_scope_summary(new),
+            )
+        elif bool(old["automation.retry_failed"]) and not bool(new["automation.retry_failed"]):
+            record_event(
+                resolved.db_path,
+                action="settings.retry_failed_disabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="关闭失败任务自动重试；不再自动重派失败任务",
+            )
+        if (
+            old["automation.on_install_done_action"] != "shutdown"
+            and new["automation.on_install_done_action"] == "shutdown"
+        ):
+            record_event(
+                resolved.db_path,
+                action="settings.auto_shutdown_enabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="开启安装完成后自动关机；自动下发的关机任务走既有二次确认门禁",
+            )
+        return {"settings": result["settings"]}
 
     @app.get("/api/settings/notify")
     def api_get_notify_settings(request: Request) -> dict[str, Any]:
@@ -1442,6 +1493,21 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             nsp_url=payload.get("nsp_url", ""),
             params=payload.get("params"),
             confirmed=payload.get("confirmed", False),
+        )
+        return {"task": task}
+
+    @app.post("/api/devices/{device_id}/tasks/{task_id}/retry")
+    async def api_device_retry_task(device_id: str, task_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        identity = getattr(request.state, "identity", None)
+        actor = str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
+        task = svc.retry_task(
+            device_id=device_id,
+            task_pk=task_id,
+            confirmed=payload.get("confirmed", False),
+            actor=actor,
         )
         return {"task": task}
 

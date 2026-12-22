@@ -66,7 +66,7 @@ GitHub Actions 暂不可复现该构建链。
 | D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | done（r58 + sysmodule v40 已上线/真机部署；真机小文件上传/下载、40 MB + 248 MB 上传、100 MiB 下载 transfer #8 `done ok 104857600 B`（设备端大小/SHA-256 校验通过后原子落位，staged sha `7264223e…`）、取消/进度均完成。**D23 第三轮复核**：根因定位为五条 8099 命令 FS 会话泄漏，v40 已修并真机部署闭环——`PONG v40 sd=1`、100 MiB `bigdown.bin` sha256 与 staged 一致、小文件回归 MATCH，见 13 D23 done） |
 | D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已真机验证（312 条 / 246 命中）；`app_exit` 桌面态 `no_foreground` 真机回传（任务 #25 + 本轮 raw `APP EXIT` 复核一致）；**剩余**：平台 `app_exit` 任务在前台游戏时的 `exited` 回传、`failed` 态真机回传。注：`exited` 在 v28 原始探针层已有证据（D17，PICO PARK 前台 `pgl_term=0x0` 后 `fg=0`），平台任务级前台复核未做；`failed`（取到 pid 但 terminate 非 0）为异常分支，实操难以自然构造） |
 | D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；sysmodule `SHOT` 真机复测仍 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；`sshots.nro` 已推送真机 `sdmc:/switch/sshots.nro`（155,648 B），本轮复核 `shot_probe.txt` 仍未生成（`ERR open 0x00000202`）；**前端必失败截屏触发入口已收口**：设备工作台系统控制弹窗移除「立即截屏」按钮，改为方案 C 引导卡（手柄截图/录制键落盘 + 相册管理搬运），e2e bundle 回归断言锁定；**剩余**：hbmenu 手动运行探针回填五条 rc，见 §D3） |
-| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；后端自动关机链路单测覆盖（`test_auto_shutdown_dispatch_when_enabled`：install done→自动下发 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`）；**剩余**：安装完成自动关机真机触发——本轮无管理员写会话且受控环境禁止下发关机/重启类系统控制指令，设备在线窗口抖动，未执行；解锁后按 §D4 清单补测） |
+| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；**r60 已收口失败重试全局重放风险**：错误码白/黑名单 + 设备/动作/时间窗范围限定 + 并发/次数上限 + 二次确认与审计 + 单任务手动重试接口，后端单测/前端提示/文档闭环；后端自动关机链路单测覆盖（`test_auto_shutdown_dispatch_when_enabled`：install done→自动下发 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`）；**剩余**：安装完成自动关机真机触发——本轮无管理员写会话且受控环境禁止下发关机/重启类系统控制指令，设备在线窗口抖动，未执行；解锁后按 §D4 清单补测） |
 | D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；保活 R&D 结论与阻塞证据已回填 15 §13.16，见证据记录） |
 
 ### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
@@ -117,7 +117,7 @@ GitHub Actions 暂不可复现该构建链。
 
 - [x] **通知配置**：平台设置增加 Webhook/飞书机器人配置（敏感 URL 仅走环境变量或配置文件引用，界面掩码回显；配置弹窗带说明/帮助）；提供「测试发送」与结果提示；不得把完整 URL/token 写入日志、仓库或文档。
 - [x] **事件推送**：安装完成/失败、设备上线/离线、文件传输完成、截图失败等关键事件推送，带去重与限流；推送失败不影响主流程（异常吞掉、投递结果留痕，日志/事件不含敏感值）。
-- [x] **自动化规则**：安装成功后可选自动关机/休眠（默认关闭；自动下发的关机任务走既有二次确认门禁并写审计日志）、失败任务自动重试 N 次、超时任务清理；规则可配置启停。
+- [x] **自动化规则**：安装成功后可选自动关机/休眠（默认关闭；自动下发的关机任务走既有二次确认门禁并写审计日志）、失败任务自动重试 N 次（**r60 收口**：仅可重试瞬时错误 + 限定设备/动作/时间窗，危险动作与确定性失败不自动重派，并发与次数上限，开启/调范围二次确认 + 审计）、超时任务清理；规则可配置启停。
 - [x] **活动摘要**：设备工作台增加「最近活动」摘要（重要事件时间线，非原始任务流水账），支持展开详情。
 - [x] **验证**：单测覆盖事件触发/去重/限流/失败兜底/重试/超时清理/危险动作门禁；本机 mock Webhook 冒烟；前端构建 + 只读回归；文档同步配置与事件字段。
 - **验收标准**：标 done 必须附单测、构建、真机回填或阻塞证据；危险动作默认关闭且二次确认 + 审计；Webhook/飞书 URL 或 token 严禁写进日志、仓库、文档或明文数据库（走环境变量/配置文件引用 + 界面掩码回显），测试用本机 mock Webhook 冒烟。
@@ -126,9 +126,15 @@ GitHub Actions 暂不可复现该构建链。
 - **2026-12-22 第二轮解锁窗口（v39）真机证据**：
   - **超时清理**：临时 `PUT /api/settings {"automation.timeout_cleanup_sec": 1}` 后下发 `album_list` 任务 #26，平台在后台巡检窗口内将未完成的任务标记 `failed`，`result_msg=超时未完成，平台自动清理`；随后恢复 `1800`。
   - **失败自动重试**：临时 `retry_failed=true`、`max_retries=1` 观察到历史 `failed` 任务（#3/#7/#8/#9/#11/#18 及 #26）被重派 1 次（`retries=1`）：#26 `album_list` 重试后 `done`（`OK
-D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`（旧票据过期/失效）。随后已关闭 `retry_failed`。**注意**：`retry_failed` 会全局重派所有 `state=failed AND retries<max` 的任务，开启前须评估历史 failed 任务（尤其 install/危险动作）。
+D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`（旧票据过期/失效）。随后已关闭 `retry_failed`。**注意**：旧版 `retry_failed` 会全局重派所有 `state=failed AND retries<max` 的任务；**r60 已收口**（见下条），历史重放风险消除。
   - **自动关机（未完成）**：设备在完成上述测试后息屏离线，`on_install_done_action=shutdown` 真机触发未执行。解锁后补测步骤：`PUT /api/settings {"automation.on_install_done_action":"shutdown"}` → `POST /api/devices/sw-qodznsrvkt/magnet {"magnet":"magnet:?xt=urn:btih:9e5df33e859d4b76bce9a341693042d27133ef52","title":"2048 …","title_id":"010081a00ee62000"}`（torrent_task#39 已 seeding，可秒出新票据 + install 任务）→ 等 install `done` → 核对自动生成 `shutdown` 任务与审计 `device.auto_shutdown`、活动 `auto_action` → 设备关机后恢复 `on_install_done_action=none`。
 - **2026-12-22 第三轮窗口（v40）状态**：本轮未执行真机自动关机触发。阻塞原因：① 环境无管理员写会话（Hub CLI 凭据为只读账号，TSB 写接口 403 `TSB_FORBIDDEN_READONLY`）；② 受控环境禁止下发关机/重启类系统控制指令；③ 设备在线窗口抖动（PING 间隙 `ENETUNREACH`/`TimeoutError`）。后端链路已就绪并由单测覆盖：`report_task` 在 install `done` 且 `automation.on_install_done_action=shutdown` 时 `_dispatch_auto_shutdown` 自动下发 `shutdown` 任务、写审计 `device.auto_shutdown`、活动 `auto_action`（`test_auto_shutdown_dispatch_when_enabled`：默认 `none` 不下发；开启后 1 条 shutdown 任务 + 1 条审计 + 1 条活动事件）。**生产只读配置基线**（管理员会话 GET `/api/settings`，本轮未改）：`on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`。另注：历史 2048 安装多次回 `install rc=-5 nomem`（#7/#8/#9/#11 及 09:10/09:11 两次），install 侧内存约束排除前难以自然走到 `done`。**授权/解锁窗口补测清单**：① 读取并备份 `automation.on_install_done_action` 现值（代码默认 `none`）；② 设为 `shutdown`；③ 经既有 2048 NSP（btih `9e5df33e859d4b76bce9a341693042d27133ef52`，title_id `010081a00ee62000`）触发真实 install done；④ 核对自动 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`、设备实际关机/离线；⑤ 恢复配置为 `none`/原值；⑥ 确认 `timeout_cleanup`/`retry_failed` 未在本次误触发（不开全局 `retry_failed` 重派历史 failed 任务）。
+
+- **2026-12-22 r60 失败重试收口（平台侧，未改设备端）**：
+  - **范围限定**：新增 `automation.retry_devices`（设备白名单）、`automation.retry_actions`（动作白名单，默认安全动作；install/reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move 禁自动重派）、`automation.retry_window_sec`（滚动时间窗；0=仅策略快照后新失败）、`automation.retry_max_concurrent`（在途重试并发上限，默认 2）；旧配置安全默认——快照缺失不放行历史 failed，不回放开启前任务。
+  - **错误分类**：fail-closed 分类器——nomem/票据过期/权限/参数/不存在/已安装等确定性失败不可重试；超时/离线/断连等瞬时错误才可重试；未知失败默认不可重试。
+  - **门禁与审计**：开启重试 / 开启期间调范围 / 开启自动关机须 `confirmed=true`（否则 400 `TSB_CONFIRM_REQUIRED`）；审计 `settings.retry_failed_enabled` / `settings.retry_failed_disabled` / `settings.auto_shutdown_enabled` / `device.task_retry`；新增单任务手动重试 `POST /api/devices/{id}/tasks/{tid}/retry`（同样 confirmed + 审计，拒绝确定性失败与次数上限）。
+  - **测试/前端**：`tests/test_retry_policy.py` 分类器参数化 + `test_devices.py` 门禁/范围/并发/次数/手动重试用例；前端自动化面板风险提示 + 范围控件 + 保存前二次确认弹窗。生产保持 `retry_failed=false`，本轮未触发任何真实任务重派。
 
 ### D5 在线稳定性与安全（P2，done）
 

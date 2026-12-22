@@ -14,8 +14,6 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.db import connect, initialize_database, write_settings
 from app.devices import DeviceService
-from app.engine import FakeTorrentEngine
-from app.main import create_app
 from app.notifications import NotificationService
 from tests.conftest import sign_headers
 
@@ -152,28 +150,44 @@ def test_automation_retry_and_timeout_cleanup(tmp_path: Path) -> None:
     devices.register(device_id="switch-d4", hostname="emu", firmware="v37")
     task = devices.dispatch(
         device_id="switch-d4",
-        action="install",
-        title_id="010081a00ee62000",
-        title="2048",
-        nsp_url="https://example.invalid/game.nsp",
+        action="screenshot",
+        title_id="",
+        title="截图",
+        nsp_url="",
         confirmed=True,
     )
     task_id = task["id"]
 
-    # 失败：开启重试、上限 1 次 → 重新入队
+    # 失败：开启重试、上限 1 次 → 瞬时错误（超时）重新入队
     _write(settings, {"automation.retry_failed": True, "automation.max_retries": 1})
-    devices.report_task("switch-d4", task_id, "failed", result_code=1, result_msg="安装失败")
+    devices.report_task("switch-d4", task_id, "failed", result_code=1, result_msg="download timeout")
     row = devices.device_tasks("switch-d4")
     first = next(t for t in row if t["id"] == task_id)
     assert first["state"] == "dispatched"
     assert first["retries"] == 1
 
     # 再次失败：已达上限，保持 failed
-    devices.report_task("switch-d4", task_id, "failed", result_code=1, result_msg="再次失败")
+    devices.report_task("switch-d4", task_id, "failed", result_code=1, result_msg="connection reset")
     row = devices.device_tasks("switch-d4")
     second = next(t for t in row if t["id"] == task_id)
     assert second["state"] == "failed"
     assert second["retries"] == 1
+
+    # install 属禁止自动重派动作：即便瞬时错误也不自动重试
+    install_task = devices.dispatch(
+        device_id="switch-d4",
+        action="install",
+        title_id="010081a00ee62000",
+        title="2048",
+        nsp_url="https://example.invalid/game.nsp",
+        confirmed=True,
+    )
+    devices.report_task(
+        "switch-d4", install_task["id"], "failed", result_code=1, result_msg="download timeout"
+    )
+    install_row = next(t for t in devices.device_tasks("switch-d4") if t["id"] == install_task["id"])
+    assert install_row["state"] == "failed"
+    assert install_row["retries"] == 0
 
     # 超时清理：阈值 1 秒，新下发一条未回写任务并把更新时间拨到过去
     _write(settings, {"automation.timeout_cleanup_sec": 1, "automation.retry_failed": False})
@@ -279,19 +293,26 @@ def test_activity_endpoint_and_settings_api(client: TestClient) -> None:
         "enabled", "on_install", "on_device_state", "on_transfer", "on_screenshot_fail",
         "rate_limit_per_minute", "dedup_window_sec", "retry_failed", "max_retries",
         "timeout_cleanup_sec", "on_install_done_action",
+        "retry_devices", "retry_actions", "retry_window_sec", "retry_max_concurrent",
     }
 
-    # 非法动作值被拒绝；合法值可写入
+    # 非法动作值被拒绝；合法值须二次确认后写入
     bad = client.put(
         "/api/settings",
         headers=_signed("PUT", "/api/settings"),
         json={"settings": {"automation.on_install_done_action": "reboot"}},
     )
     assert bad.status_code == 400
-    ok = client.put(
+    no_confirm = client.put(
         "/api/settings",
         headers=_signed("PUT", "/api/settings"),
         json={"settings": {"automation.on_install_done_action": "shutdown"}},
+    )
+    assert no_confirm.status_code == 400
+    ok = client.put(
+        "/api/settings",
+        headers=_signed("PUT", "/api/settings"),
+        json={"settings": {"automation.on_install_done_action": "shutdown"}, "confirmed": True},
     )
     assert ok.status_code == 200
     assert ok.json()["settings"]["automation.on_install_done_action"] == "shutdown"

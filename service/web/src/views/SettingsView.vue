@@ -176,12 +176,47 @@
           <n-input-number v-model:value="form.notifyDedupWindow" :min="10" :max="3600" :show-button="false" :disabled="!canWrite" />
         </div>
         <div class="form-row">
-          <span class="form-label">失败任务自动重试</span>
+          <span class="form-label">失败任务自动重试（危险开关，默认关闭）</span>
           <n-switch v-model:value="form.autoRetryFailed" :disabled="!canWrite" />
+        </div>
+        <div class="form-row full">
+          <n-alert type="warning" :show-icon="true" style="margin-top: 4px">
+            自动重试仅在限定范围内生效：仅设备 / 动作白名单内、瞬时错误（超时、离线、连接中断类）的任务；
+            不会回放开启本开关之前已经失败的历史任务；在途并发重试与总重试次数均有上限。
+            install 安装、reboot / shutdown 开关机、应用卸载、文件删除 / 移动等动作，以及票据失效、
+            内存不足（nomem）、权限 / 参数错误等确定性失败，不会自动重派。
+          </n-alert>
         </div>
         <div class="form-row">
           <span class="form-label">最大自动重试次数（0–5）</span>
           <n-input-number v-model:value="form.autoMaxRetries" :min="0" :max="5" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">在途重试并发上限（1–20）</span>
+          <n-input-number v-model:value="form.autoRetryMaxConcurrent" :min="1" :max="20" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">重试时间窗（秒，0 = 仅开启策略后新失败的任务）</span>
+          <n-input-number v-model:value="form.autoRetryWindowSec" :min="0" :max="86400" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">重试动作白名单（留空 = 默认仅只读 / 截图类安全动作；开关机、卸载、删除、安装不在内）</span>
+          <n-select
+            v-model:value="form.autoRetryActions"
+            multiple
+            :disabled="!canWrite"
+            :options="retryActionOptions"
+            placeholder="默认安全动作"
+          />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">重试设备白名单（逗号分隔设备 ID，留空 = 全部设备）</span>
+          <n-input
+            v-model:value="form.autoRetryDevicesText"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="switch-a, switch-b"
+            :disabled="!canWrite" />
         </div>
         <div class="form-row">
           <span class="form-label">超时任务清理阈值（秒，0 = 关闭）</span>
@@ -220,7 +255,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut, fmtTime } from '../api'
-import { message } from '../ui'
+import { message, dialog } from '../ui'
 import { canWrite } from '../auth'
 import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
@@ -230,6 +265,16 @@ const checkingAlerts = ref(false)
 const testingNotify = ref(false)
 const alertsStatus = ref({})
 const notifyConfig = ref({})
+const loadedSettings = ref({})
+const retryActionOptions = [
+  { label: '电量查询 power_info', value: 'power_info' },
+  { label: '应用列表 app_list', value: 'app_list' },
+  { label: '目录列表 fs_list', value: 'fs_list' },
+  { label: '目录树 fs_tree', value: 'fs_tree' },
+  { label: '相册列表 album_list', value: 'album_list' },
+  { label: '截图 screenshot', value: 'screenshot' },
+  { label: '新建目录 fs_mkdir', value: 'fs_mkdir' },
+]
 const concurrencyPresets = [
   { label: '省资源 1', value: 1 },
   { label: '均衡 2', value: 2 },
@@ -267,6 +312,10 @@ const form = reactive({
   autoMaxRetries: 1,
   autoTimeoutCleanupSec: 1800,
   autoInstallDoneAction: 'none',
+  autoRetryMaxConcurrent: 2,
+  autoRetryWindowSec: 0,
+  autoRetryActions: [],
+  autoRetryDevicesText: '',
 })
 
 function apply(settings) {
@@ -301,6 +350,15 @@ function apply(settings) {
   form.autoMaxRetries = Number(settings['automation.max_retries'] ?? 1)
   form.autoTimeoutCleanupSec = Number(settings['automation.timeout_cleanup_sec'] ?? 1800)
   form.autoInstallDoneAction = settings['automation.on_install_done_action'] || 'none'
+  form.autoRetryMaxConcurrent = Number(settings['automation.retry_max_concurrent'] ?? 2)
+  form.autoRetryWindowSec = Number(settings['automation.retry_window_sec'] ?? 0)
+  form.autoRetryActions = Array.isArray(settings['automation.retry_actions'])
+    ? settings['automation.retry_actions']
+    : []
+  form.autoRetryDevicesText = Array.isArray(settings['automation.retry_devices'])
+    ? settings['automation.retry_devices'].join(', ')
+    : ''
+  loadedSettings.value = settings
 }
 
 async function loadAlerts() {
@@ -334,9 +392,40 @@ async function load() {
 
 async function save() {
   if (!canWrite.value) return
+  const wasRetryOn = Boolean(loadedSettings.value['automation.retry_failed'])
+  const wasShutdown = loadedSettings.value['automation.on_install_done_action'] === 'shutdown'
+  const retryTurningOn = !wasRetryOn && form.autoRetryFailed
+  const shutdownTurningOn = !wasShutdown && form.autoInstallDoneAction === 'shutdown'
+  const scopeChanged =
+    wasRetryOn &&
+    (Number(form.autoRetryMaxConcurrent) !== Number(loadedSettings.value['automation.retry_max_concurrent'] ?? 2) ||
+      Number(form.autoRetryWindowSec) !== Number(loadedSettings.value['automation.retry_window_sec'] ?? 0) ||
+      (form.autoRetryActions || []).join(',') !== (loadedSettings.value['automation.retry_actions'] || []).join(',') ||
+      form.autoRetryDevicesText.trim() !== (loadedSettings.value['automation.retry_devices'] || []).join(', '))
+  let confirmed = false
+  if (retryTurningOn || shutdownTurningOn || scopeChanged) {
+    const approved = await new Promise((resolve) => {
+      dialog.warning({
+        title: '确认修改危险自动化开关',
+        content: retryTurningOn
+          ? '即将开启失败任务自动重试：仅限定设备 / 动作白名单内的瞬时错误任务会被重派，且不回放开启前的历史失败任务。确定开启？'
+          : shutdownTurningOn
+            ? '即将开启安装完成后自动关机：设备安装成功后会自动下发关机指令。确定开启？'
+            : '即将调整失败任务自动重试的范围（设备 / 动作 / 时间窗 / 并发）。确定保存？',
+        positiveText: '确认保存',
+        negativeText: '取消',
+        onPositiveClick: () => resolve(true),
+        onNegativeClick: () => resolve(false),
+        onClose: () => resolve(false),
+      })
+    })
+    if (!approved) return
+    confirmed = true
+  }
   saving.value = true
   try {
     const payload = {
+      confirmed,
       settings: {
         'bt.global_download_limit': Math.max(0, Math.round(Number(form.downloadKiB || 0) * 1024)),
         'bt.global_upload_limit': Math.max(0, Math.round(Number(form.uploadKiB || 0) * 1024)),
@@ -370,6 +459,13 @@ async function save() {
         'automation.max_retries': Math.min(5, Math.max(0, Math.round(Number(form.autoMaxRetries || 0)))),
         'automation.timeout_cleanup_sec': Math.min(86400, Math.max(0, Math.round(Number(form.autoTimeoutCleanupSec || 0)))),
         'automation.on_install_done_action': form.autoInstallDoneAction,
+        'automation.retry_devices': String(form.autoRetryDevicesText || '')
+          .split(/[,，\s]+/)
+          .map((item) => item.trim())
+          .filter(Boolean),
+        'automation.retry_actions': form.autoRetryActions || [],
+        'automation.retry_window_sec': Math.min(86400, Math.max(0, Math.round(Number(form.autoRetryWindowSec || 0)))),
+        'automation.retry_max_concurrent': Math.min(20, Math.max(1, Math.round(Number(form.autoRetryMaxConcurrent || 2)))),
       },
     }
     const data = await apiPut('/api/settings', payload)

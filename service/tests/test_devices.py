@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.db import connect
+from app.db import connect, write_settings
 from app.engine import FakeTorrentEngine
 from app.main import create_app
 from tests.conftest import sign_headers
@@ -1158,3 +1159,271 @@ def test_transfer_blocked_when_sd_unmounted(client: TestClient) -> None:
         headers=_signed("POST", "/api/devices/switch-sd0/transfers"),
     )
     assert ok.status_code == 201, ok.text
+
+
+# —— D4 收口：失败任务重试范围 / 并发 / 确认门禁 / 审计 ——
+
+
+def _dispatch(client: TestClient, device_id: str, action: str = "screenshot", title: str = "") -> dict[str, Any]:
+    path = f"/api/devices/{device_id}/dispatch"
+    resp = client.post(
+        path,
+        json={"action": action, "title": title},
+        headers=_signed("POST", path),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["task"]
+
+
+def _report_failed(client: TestClient, token: str, task_id: int, msg: str, code: int = 1) -> dict[str, Any]:
+    resp = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={"state": "failed", "result_code": code, "result_msg": msg},
+        headers={"X-Device-Token": token},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _write_settings(settings: Settings, values: dict[str, Any]) -> None:
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, values)
+    finally:
+        conn.close()
+
+
+def _task_states(settings: Settings, task_ids: list[int]) -> dict[int, dict[str, Any]]:
+    conn = connect(settings.db_path)
+    try:
+        rows = conn.execute(f"SELECT * FROM device_tasks WHERE id IN ({','.join('?' for _ in task_ids)})", task_ids).fetchall()
+        return {int(row["id"]): {"state": row["state"], "retries": int(row["retries"] or 0)} for row in rows}
+    finally:
+        conn.close()
+
+
+def test_retry_gate_requires_confirmation_and_audits(client: TestClient, settings: Settings) -> None:
+    path = "/api/settings"
+    no_confirm = client.put(
+        path,
+        json={"settings": {"automation.retry_failed": True}},
+        headers=_signed("PUT", path),
+    )
+    assert no_confirm.status_code == 400
+    assert no_confirm.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    ok = client.put(
+        path,
+        json={"settings": {"automation.retry_failed": True}, "confirmed": True},
+        headers=_signed("PUT", path),
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["settings"]["automation.retry_failed"] is True
+
+    # 策略生效快照时间已落库（早于该时间的历史 failed 不回放）
+    conn = connect(settings.db_path)
+    try:
+        snap = conn.execute("SELECT value FROM settings WHERE key = 'automation.retry_snapshot_at'").fetchone()
+        assert snap is not None
+    finally:
+        conn.close()
+
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(entry["action"] == "settings.retry_failed_enabled" for entry in logs)
+
+    # 关闭不需要确认，但同样写审计
+    off = client.put(
+        path,
+        json={"settings": {"automation.retry_failed": False}},
+        headers=_signed("PUT", path),
+    )
+    assert off.status_code == 200
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(entry["action"] == "settings.retry_failed_disabled" for entry in logs)
+
+
+def test_retry_scope_adjustment_while_enabled_requires_confirmation(client: TestClient) -> None:
+    path = "/api/settings"
+    client.put(
+        path,
+        json={"settings": {"automation.retry_failed": True}, "confirmed": True},
+        headers=_signed("PUT", path),
+    )
+    # 开关开启期间调整重试范围，未确认 → 400
+    no_confirm = client.put(
+        path,
+        json={"settings": {"automation.retry_max_concurrent": 3}},
+        headers=_signed("PUT", path),
+    )
+    assert no_confirm.status_code == 400
+    assert no_confirm.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+    # 确认后写入
+    ok = client.put(
+        path,
+        json={"settings": {"automation.retry_max_concurrent": 3}, "confirmed": True},
+        headers=_signed("PUT", path),
+    )
+    assert ok.status_code == 200
+    assert ok.json()["settings"]["automation.retry_max_concurrent"] == 3
+
+
+def test_maintenance_legacy_history_not_replayed(client: TestClient, settings: Settings) -> None:
+    reg = _register(client, "switch-leg")
+    task = _dispatch(client, "switch-leg")
+    _report_failed(client, reg["token"], task["id"], "download timeout")
+
+    # 模拟旧版配置：开关开启但没有策略生效快照 → 不回放历史 failed
+    _write_settings(settings, {"automation.retry_failed": True, "automation.max_retries": 1})
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["retried"] == 0
+    states = _task_states(settings, [task["id"]])
+    assert states[task["id"]] == {"state": "failed", "retries": 0}
+
+
+def test_maintenance_retries_only_in_scope_eligible(client: TestClient, settings: Settings) -> None:
+    reg_a = _register(client, "switch-a")
+    reg_b = _register(client, "switch-b")
+
+    # ① 范围内可重试：a / screenshot / 超时 / 近期
+    t1 = _dispatch(client, "switch-a", "screenshot", "截图 A")
+    _report_failed(client, reg_a["token"], t1["id"], "download timeout")
+    # ② 设备范围外：b
+    t2 = _dispatch(client, "switch-b", "screenshot", "截图 B")
+    _report_failed(client, reg_b["token"], t2["id"], "download timeout")
+    # ③ 动作范围外：a / power_info
+    t3 = _dispatch(client, "switch-a", "power_info", "电量")
+    _report_failed(client, reg_a["token"], t3["id"], "download timeout")
+    # ④ 确定性失败：nomem
+    t4 = _dispatch(client, "switch-a", "screenshot", "截图 N")
+    _report_failed(client, reg_a["token"], t4["id"], "install rc=-5 nomem")
+    # ⑤ 时间窗外：失败时间过早
+    t5 = _dispatch(client, "switch-a", "screenshot", "截图 旧")
+    _report_failed(client, reg_a["token"], t5["id"], "download timeout")
+    # ⑥ 已达最大重试次数
+    t6 = _dispatch(client, "switch-a", "screenshot", "截图 满")
+    _report_failed(client, reg_a["token"], t6["id"], "download timeout")
+
+    now = int(time.time())
+    _write_settings(
+        settings,
+        {
+            "automation.retry_failed": True,
+            "automation.max_retries": 1,
+            "automation.retry_devices": ["switch-a"],
+            "automation.retry_actions": ["screenshot"],
+            "automation.retry_window_sec": 3600,
+            "automation.retry_snapshot_at": now - 7200,
+        },
+    )
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE device_tasks SET updated_at = ?, reported_at = ? WHERE id = ?",
+            (now - 7200, now - 7200, t5["id"]),
+        )
+        conn.execute("UPDATE device_tasks SET retries = 1 WHERE id = ?", (t6["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["retried"] == 1
+    states = _task_states(settings, [t1["id"], t2["id"], t3["id"], t4["id"], t5["id"], t6["id"]])
+    assert states[t1["id"]] == {"state": "dispatched", "retries": 1}
+    for tid in (t2["id"], t3["id"], t4["id"], t5["id"], t6["id"]):
+        assert states[tid]["state"] == "failed", tid
+        assert states[tid]["retries"] == (1 if tid == t6["id"] else 0)
+
+
+def test_maintenance_respects_concurrent_budget(client: TestClient, settings: Settings) -> None:
+    reg = _register(client, "switch-conc")
+    t1 = _dispatch(client, "switch-conc", "screenshot", "截图 1")
+    _report_failed(client, reg["token"], t1["id"], "download timeout")
+    t2 = _dispatch(client, "switch-conc", "screenshot", "截图 2")
+    _report_failed(client, reg["token"], t2["id"], "download timeout")
+
+    _write_settings(
+        settings,
+        {
+            "automation.retry_failed": True,
+            "automation.max_retries": 2,
+            "automation.retry_max_concurrent": 1,
+            "automation.retry_snapshot_at": int(time.time()),
+        },
+    )
+    # t2 已作为在途重试任务（retries=1、dispatched）占满唯一并发槽位
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE device_tasks SET state = 'dispatched', retries = 1 WHERE id = ?", (t2["id"],)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["retried"] == 0
+    states = _task_states(settings, [t1["id"], t2["id"]])
+    assert states[t1["id"]] == {"state": "failed", "retries": 0}
+    assert states[t2["id"]] == {"state": "dispatched", "retries": 1}
+
+
+def test_manual_retry_requires_confirmed_and_audits(client: TestClient, settings: Settings) -> None:
+    reg = _register(client, "switch-man")
+    task = _dispatch(client, "switch-man", "screenshot", "截图")
+    _report_failed(client, reg["token"], task["id"], "download timeout")
+    path = f"/api/devices/switch-man/tasks/{task['id']}/retry"
+
+    no_confirm = client.post(path, json={}, headers=_signed("POST", path))
+    assert no_confirm.status_code == 400
+    assert no_confirm.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    ok = client.post(path, json={"confirmed": True}, headers=_signed("POST", path))
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["task"]["state"] == "dispatched"
+    assert ok.json()["task"]["retries"] == 1
+
+    logs = client.get("/api/audit-logs", headers=_signed("GET", "/api/audit-logs")).json()["items"]
+    assert any(entry["action"] == "device.task_retry" and entry["target"] == str(task["id"]) for entry in logs)
+
+
+def test_manual_retry_rejects_deterministic_and_non_failed(client: TestClient, settings: Settings) -> None:
+    reg = _register(client, "switch-man2")
+    bad = _dispatch(client, "switch-man2", "screenshot", "截图 N")
+    _report_failed(client, reg["token"], bad["id"], "install rc=-5 nomem")
+    path = f"/api/devices/switch-man2/tasks/{bad['id']}/retry"
+    rejected = client.post(path, json={"confirmed": True}, headers=_signed("POST", path))
+    assert rejected.status_code == 400
+    assert rejected.json()["error"]["code"] == "TSB_TASK_NOT_RETRYABLE"
+
+    pending = _dispatch(client, "switch-man2", "power_info", "电量")
+    path2 = f"/api/devices/switch-man2/tasks/{pending['id']}/retry"
+    not_failed = client.post(path2, json={"confirmed": True}, headers=_signed("POST", path2))
+    assert not_failed.status_code == 400
+    assert not_failed.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_retry_scope_settings_validation(client: TestClient) -> None:
+    path = "/api/settings"
+    bad_action = client.put(
+        path,
+        json={"settings": {"automation.retry_actions": ["install"]}},
+        headers=_signed("PUT", path),
+    )
+    assert bad_action.status_code == 400
+
+    bad_device = client.put(
+        path,
+        json={"settings": {"automation.retry_devices": ["bad device!"]}},
+        headers=_signed("PUT", path),
+    )
+    assert bad_device.status_code == 400
+
+    ok = client.put(
+        path,
+        json={"settings": {"automation.retry_actions": ["screenshot"], "automation.retry_devices": ["switch-x"]}},
+        headers=_signed("PUT", path),
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["settings"]["automation.retry_actions"] == ["screenshot"]
+    assert ok.json()["settings"]["automation.retry_devices"] == ["switch-x"]
