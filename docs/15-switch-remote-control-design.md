@@ -1179,6 +1179,19 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **结论 / 遗留**：设备端 v41 续传与长任务健壮性真机闭环；生产节点 fevm1 仍离线（503 `BOX_GATEWAY_NO_NODE`），任务 #39 生产链路续传待节点恢复。遗留显示口径：续传期间 PING `dl=done/total` 分母取 206 分段长度（可 >100%），纯展示、不影响完整性判断，后续窗口修正。
 
+### 13.28 第九轮窗口：APP DEL 清理重装 + r66 + v42 任务回包捕获修复（2026-12-22，安装闭环；v42 未部署，视觉待用户确认）
+
+**现象与现场核实**：r65 任务 #40 安装 `rc=0` 后桌面 Boomerang Fu 仍显示「空云/未下载」且启动报错。设备 v41 在线：`APP NAME 010081a00ee62000` → `rc=0 v=1.4.0 name=Boomerang Fu`；`APP LIST` 有 base/patch/DLC 三条；`sys25.log` 见 7 文件、4 NCA（cnmt 3,584 / 主 426,754,048 / 176,128 / 783,360 B）、`esImportTicket rc=0`、`meta committed`、`nsPushApplicationRecord rc=0`，4 个 NCA 位于 `/emuMMC/SD00/Nintendo/Contents/registered/`。内容已落盘，占位更像旧 NS application record/HOME 状态未覆盖。
+
+**清理与干净重装**：
+- 管理员确认下发任务 #41 `APP DEL 010081a00ee62000`；设备 `appdel: tid=010081a00ee62000 metas=1 contents=4 left=-1 ns=0x00000000`，`APP LIST` 三条消失，`sd_free` 回升；Vivitter 记录未动。平台因 v41 响应捕获缺陷把 #41 记为 `failed`/空 `result_msg`（历史保留）。
+- 同磁力新建 **job #11 / 任务 #42**（产物 `data/convert/0000000011/…nsp`，427,721,476 B，`product_sha256=a703104f…d25f76f2`，`convert_mode=after_download`）。首次下载遇网关 502/`BOX_GATEWAY_NO_NODE` 在 59,770,544 B 截断，`install rc=-6 nsp read @58728196 got=1042348/1048576` 并回滚 1 NCA；断点保留。
+- r66 部署（rev 151，`BUILD_COMMIT=e4abfe3`）后，`retry_policy` 新增 `nsp read`（仅管理员手动可重试，install 不自动重试）；管理员 retry 任务 #42，设备从 59,770,544 B Range 续传至 427,721,476 B：`cdl: done 427721476/427721476 code=206 attempt=0` → `install: nsp size=427721476 files=7` → 4 NCA `registered nca` → `esImportTicket rc=0` → `meta committed id=0x010081A00EE62000 ver=0` → `nsPushApplicationRecord rc=0x00000000 ok` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3` → `task: #42 ok=1 resp=…`、`report #42 ok state=done http=200`。任务 #42/job #11 done，`APP LIST` 仅主包 `010081a00ee62000 v=0 st=sd type=80`，Vivitter `01007ee01d93a000` type80/type81 仍在，`sdfree=35,612,983,296`；安装后 `DEL /switch/agent/push.nsp` 成功。
+
+**设备端缺陷与 v42（源码/容器构建完成，未部署）**：v41 `g_disp_capture` 仅 `dispSend()` 收集，`tseed_manage.cpp::say()` 直接 `tseed_send()` 绕过捕获，导致 `APP DEL` 实际成功但平台记 failed；且 `g_disp_capture` 未按连接来源隔离，任务运行期间普通 8099 查询回包会混入任务响应（任务 #42 首次失败时 `result_msg` 以 `PONG v41 …` 开头）。v42（commit `e4abfe3`）：`tseed_send(c,...)` 仅在 `c < 0 && g_disp_capture` 进捕获缓冲、`g_disp_sink` 扩至 8192 B、`dispSend()` 统一委托 `tseed_send`、版本串/PONG/User-Agent/heartbeat firmware 升 v42；本地 devkitPro 容器构建 `tseed-sys.nsp` 527,540 B，sha256 `b75bcf51cad367879fe82f91b332879945045fc48b3eae9e7ce4f079980b4c40`。**部署 v42 需重启设备，未获用户授权前不执行；dist/manifest 与生产 `/api/device-assets` 仍为 v41。**
+
+**未验证 / 待用户确认**：桌面「空云/未下载」占位是否消失、点击启动是否不再报「发生错误」需用户目视/点击；若仍占位，需用户同意后重启 HOME/设备再验。v42 捕获修复未真机复验（D31 open）。阶段 B 真实 BT 顺序下载重叠仍未观测（job #11 `after_download`，D29 维持 partial）。固定 `push.nsp` 跨产物前缀风险代码未修（D30 open，本轮靠安装后删文件规避）。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
@@ -1441,3 +1454,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **部署进展（2026-12-22 19:55 CST）**：平台已部署 r64（rev 147，`BUILD_COMMIT=41c4458`，含阶段 B 代码与迁移 021，生产 `GET /api/device-download-jobs` 已透出 `convert_mode/convert_progress/convert_bytes/convert_total`）；节点 `fevm1` 自恢复并经 `placement.node=nas-agent-d3` 固定承载旧 49 GB 数据卷，`/healthz` commit MATCH。**仍未真机验证**：尚无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测（D29 维持 partial）；设备休眠离线，任务 #39 待唤醒后 retry 续传，阶段 B 真机端到端不得标 done。
 
 **真机进展（2026-12-22 20:58 CST，r65 / rev 149）**：r65 修复终态脱敏后重试 install 任务重签票据并重建 `PUSH` 命令后，设备完成 Boomerang Fu 主包真机安装（job #10/任务 #40：92,897,225 B 处 `http 0 rc=7` 失败，retry 后 Range 续传至 427,721,476 B，`install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`，`APP LIST`/`APP NAME` 命中，任务/Job done）。但 job #10 源 torrent #38 在排队前已 seeding，转换实际走 `convert_mode=after_download`（11 s），**仍无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测**；阶段 B/D29 维持 partial，性能与 `NCZBLOCK` 回退样本待验。另发现固定 `/switch/agent/push.nsp` 仅按文件大小 Range 续传的跨产物前缀风险（D30），本轮通过删除旧断点规避，平台/设备侧未改代码。详见 `docs/12`、`docs/13` D29/D30。
+
+**后续（2026-12-22 21:55 CST，r66 / rev 151 + job #11）**：因桌面占位问题，经 `APP DEL` 后以 job #11/任务 #42 重新干净安装成功（`install rc=0`、4 NCA 注册、`nsPushApplicationRecord rc=0`、任务/job done）；job #11 源 torrent 已 seeding，仍走 `convert_mode=after_download`，**阶段 B 真实 BT 顺序下载 + 边下边转在线重叠仍无真机观测**，D29 维持 partial。详见 §13.28。
