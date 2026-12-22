@@ -88,6 +88,9 @@ _RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # 设备侧本地命令通道未回包 / 下载流截断（瞬时传输故障，重试可从 Range 续传）。
         r"no response",
         r"short \d",
+        # 设备侧拒绝命令行（含平台侧终态脱敏后误下发 `<redacted>` 的情况）；
+        # 安装动作不在自动重试白名单内，仅允许管理员二次确认后手动重试。
+        r"^err cmd\b",
         # libcurl 瞬时错误码：7 连不上 / 18 文件截断 / 28 超时 / 35 TLS 握手 /
         # 52 空响应 / 56 接收错误（D27 实测 `http 206 rc=56`）。
         r"rc=7\b",
