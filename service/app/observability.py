@@ -446,7 +446,7 @@ class ObservabilityService:
                 issues[f"offline:{device_id}"] = {
                     "type": "device_offline",
                     "level": "warning",
-                    "message": f"设备离线（心跳超时 {age_sec if age_sec is not None else '未知'}s）",
+                    "message": "设备离线（心跳超时）",
                     "detail": {
                         "device_id": device_id,
                         "machine_state": str(dev["machine_state"] or "unknown"),
@@ -592,7 +592,11 @@ class ObservabilityService:
                 transition: str | None = None
                 if not isinstance(prior, dict):
                     transition = "triggered"
-                elif str(prior.get("message") or "") != issue["message"]:
+                elif (
+                    str(prior.get("type") or "") != str(issue.get("type") or "")
+                    or str(prior.get("level") or "") != str(issue.get("level") or "")
+                ):
+                    # 仅按规则类型/级别判变更；告警文案里的年龄/容量等动态数字不触发重复外发
                     transition = "changed"
                 else:
                     last_sent = int(sent.get(key) or 0)
@@ -612,6 +616,7 @@ class ObservabilityService:
                 level = str(issue.get("level") or "warning")
                 message = str(issue.get("message") or key)
                 device_id = str(issue.get("device_id") or "")
+                persisted = False
                 if not cfg["alert.device_enabled"]:
                     delivery = "disabled"
                 elif key in silenced:
@@ -628,6 +633,8 @@ class ObservabilityService:
                         dedup_key=key,
                     )
                     delivery = str(event.get("delivery") or "pending")
+                    # NotificationService.notify 自己会落一条 device_events；这里避免重复再插一行
+                    persisted = bool(event.get("id"))
 
                 events.append(
                     {
@@ -638,16 +645,16 @@ class ObservabilityService:
                         "message": message,
                         "detail": issue.get("detail") or {},
                         "delivery": delivery,
+                        # notifier 已落库时不重复写；仅 disabled/skipped/unconfigured 走本模块补录
+                        "persisted": persisted,
                         "created_at": now,
                     }
                 )
-                if delivery == "sent":
-                    if mode == "resolved":
-                        new_sent.pop(key, None)
-                    else:
-                        new_sent[key] = now
-                elif delivery in ("disabled", "skipped", "unconfigured"):
+                if mode == "resolved":
                     new_sent.pop(key, None)
+                else:
+                    # 记录本次告警/冷却尝试时间：即使未发出（静默/未配置/被限流）也等冷却后再说，避免每轮刷屏
+                    new_sent[key] = now
 
             active_out: dict[str, Any] = {}
             for key, issue in issues.items():
@@ -665,7 +672,10 @@ class ObservabilityService:
             try:
                 write_settings(conn, {"device_alert.state": state})
                 # 告警触发/变更/提醒/恢复落 device_events，供时间线与审计追溯；无通知配置也留记录。
+                # 已通过 NotificationService.notify 落库的事件不重复插入（events 里以 persisted 标记）。
                 for event in events:
+                    if event.get("persisted"):
+                        continue
                     detail = {
                         "alert_key": event["key"],
                         "alert_type": event["type"],

@@ -456,3 +456,50 @@ def test_non_failed_task_retry_rejected(client: TestClient) -> None:
     )
     assert retry.status_code == 400
     assert retry.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_alert_notifier_not_duplicated_and_offline_not_respammed(tmp_path: Path, monkeypatch) -> None:
+    """回归：走 NotificationService 时只落一条 device_alert，离线倒计时变化不重复触发/外发。"""
+    from app import observability as obs_mod
+    from app.notifications import NotificationService
+
+    settings = Settings(
+        data_root=tmp_path / "data",
+        gateway_secret="test-gateway-secret-0123456789",
+        feishu_webhook="https://example.invalid/hook",
+    )
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01", status="offline", last_seen=NOW - 300)
+        conn.commit()
+    finally:
+        conn.close()
+
+    sent: list[dict[str, Any]] = []
+    notifier = NotificationService(settings, sender=lambda url, payload: sent.append(payload))
+    svc = ObservabilityService(settings, notifier=notifier)
+
+    clock = {"v": NOW}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    first = svc.evaluate_alerts()
+    assert first["events"][0]["transition"] == "triggered"
+    assert first["events"][0]["delivery"] == "sent"
+
+    # 之后每 5 秒一轮、心跳超时秒数持续变化，也不应产生新事件或再次外发
+    for step in range(1, 4):
+        clock["v"] = NOW + step * 5
+        nxt = svc.evaluate_alerts()
+        assert nxt["events"] == []
+    assert len(sent) == 1
+
+    conn = connect(settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT message, delivery FROM device_events WHERE event_type = 'device_alert'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0]["message"] == "设备离线（心跳超时）"
+    assert rows[0]["delivery"] == "sent"
