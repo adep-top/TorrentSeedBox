@@ -40,6 +40,8 @@ GitHub Actions 暂不可复现该构建链。
 > 说明：文档里提到的「v28 一键成片」属**平台侧** ffmpeg 合成（`service/app/media.py`，已落地并真机验证），不在设备端回填范围；
 > 设备端 v28 仅剩 bridge 伴生启动链路，归入 B2。
 
+**2026-12-22 17:12 第 4 步收口复核（B5/B6/B7）**：fevm1 仍离线（SSH 超时、`/healthz` 503 `BOX_GATEWAY_NO_NODE`）；设备 `sw-qodznsrvkt` 本地在线、`push.nsp` 断点 154.6 MB 保留、心跳 503，平台不可达。本地门禁已跑齐：pytest 278 passed、ruff check app 过、前端 `bun run build` + `e2e:readonly` 全过。生产运行镜像仍为 `eea94be` r63 / rev 142；`af76c22`（选片 PATCH 复位 + 瞬时失败可重试）未构建部署，任务 #39 仍 failed 可 retry。主包安装 `rc=0` / `APP LIST` 命中 `010081a00ee62000` / 落盘证据均未达成，B5/B6/B7 维持 **partial**，不得标 done。解锁后复现步骤（重打包 r64 → 构建 → 部署 → healthz/commit 核对 → retry 任务 #39 续传 → APP LIST 核对 → 清理夹具）见 `docs/12` r63 第 4 步收口节与 `docs/06` 部署记录。
+
 ## C. 归属 adep 平台仓 / 多节点真机（不在本仓 service 范围）
 
 下列 Phase 2 项作用于 Hub / Agent 平台层，代码在 adep 仓，需多节点真机环境；本仓只在 [07-roadmap.md](07-roadmap.md) 跟踪，不在 `service/` 实现。

@@ -62,6 +62,6 @@ storage=sd                        ; sd | nand
 
 ## 已知限制
 
-- 只支持文件源；HTTP 边下边装（`RemoteDataSource` + switch-curl）是下一步。
+- 只支持文件源；HTTP 下载后安装（`RemoteDataSource` + switch-curl）已落地；边下边流式解压安装未实现（口径见 15 §14.10，阶段 B/C）。
 - 退出用 `_exit(0)` + 系统默认 exit-to-home，不经 hbmenu 回收链。
 - `result.txt` 只有结论，过程在 `log.txt`。

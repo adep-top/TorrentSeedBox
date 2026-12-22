@@ -42,7 +42,7 @@
 
 | 能力 | 状态 | 怎么实现 |
 | --- | --- | --- |
-| HTTP 边下边装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
+| HTTP 推送下载后安装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
 | 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`） |
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |

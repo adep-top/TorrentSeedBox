@@ -928,3 +928,30 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **复现 / 取数指针**
 - 容器内脚本经 `ssh wyq@100.64.0.2 "docker exec adep-torrentseedbox python3 /var/lib/torrentseedbox/config/tsb_admin.py GET <path>"` 调 admin API（响应可经 `TSB_OUT` 落盘再 scp 回 Mac 解析）；DB 直连容器内 `sqlite3 /var/lib/torrentseedbox/config/app.db`；设备直连 `tools/switch_ctl.py`（`ping`/`raw`/`ls`/`get`）。
+
+### r63 第 4 步收口（2026-12-22 17:12；fevm1 离线外部阻塞，本地门禁已跑齐）
+
+> 本节为发布收口复核记录。节点未恢复前，未拿到 `rc=0` / `APP LIST` 命中 / 落盘证据的项一律不标 done；阻塞口径与解锁复现命令同步到 `docs/13` D26/D27、`docs/17` B5/B6/B7、`docs/06`。
+
+**节点 / 生产复核（本轮实测证据）**
+- `tailscale status`：`100.64.0.2 fevm1 admin linux active; relay "headscale"; offline, last seen 35m ago, tx 7956 rx 0`。
+- SSH `root@100.64.0.2`（ConnectTimeout 8s）：`Operation timed out`，不可达。
+- `curl https://box.adep.top/healthz`：HTTP **503**，`{"error":{"code":"BOX_GATEWAY_NO_NODE","message":"没有在线节点可转发请求（节点离线）"}}`。
+- 设备 `sw-qodznsrvkt`（示例内网 `10.0.99.229:8099`）本地仍可达：`PONG v40 sd=1 sdfree≈35.65 GiB sdtotal≈996.5 GiB wok=1 tls=on`，断点 `dl=154,613,840/427,721,476` 保留；心跳 `hb=433/805 hbcode=503`，平台不可达，任务回写与 retry 本轮无法进行。
+
+**本地门禁（本轮实跑结果）**
+- 后端：`.venv/bin/pytest` → **278 passed, 1 warning**（约 23.3 s）；`.venv/bin/ruff check app` → All checks passed。
+- 前端：`cd service/web && bun run build` → built in 2.71s（2695 modules；chunk >500 kB 为既有告警，非本轮引入）；`bun run e2e:readonly` → 只读审计 10 组全部通过，无写请求、无 pageerror。
+- 三方 HEAD：本地 `ff011a6`；`origin/main` = `ff011a6`；github 远程本轮 HTTPS 超时（`Recv failure: Operation timed out`）未能探活，本地 `github/main` 缓存 ref = `ff011a6`，待网络恢复复核 push 一致性。
+
+**当前阻塞事实（未验证项不标 done）**
+- 生产运行镜像仍为 `eea94be` r63 / Release **rev 142**；`af76c22`（选片 `selected_file` PATCH 复位 + 瞬时传输失败 `no response`/`short N` 纳入可重试）未构建成功、未部署。
+- 任务 #39 仍 `failed`（`ERR no response`，rc=1），可 retry；主包安装 `rc=0`、`APP LIST/APP NAME` 命中 `010081a00ee62000`、落盘/存储变化证据均未达成。
+- 受控夹具（job #9 / 任务 #41 / 卷内 `data/aaaaaaaa…/broken.nsz`）与 job #6 产物 `data/convert/0000000006/`、旧备份 `data/_backup/1dd5…/` 本轮未清理，待节点恢复后按 D26 / 17 B5 口径处置。
+
+**解锁后完整复现（节点恢复 + 管理员写会话）**
+1. 重打包：`python3 tools/package_service_tar.py -o /tmp/tsb-r64.tar`。
+2. 构建：按 `/tmp/tsb_build.js` 口径，`imageRef=adep/torrentseedbox:r64`、`BUILD_REF=r64`、`BUILD_COMMIT=af76c22`、`BUILD_TIME` 取当前上海时区；用新 tag r64，避免覆盖在跑的 r63 镜像影响回滚；轮询到 `success` 并记录 imageId。
+3. 部署：`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r64 --wait`；`curl https://box.adep.top/healthz` 核对 commit MATCH；`GET /api/settings` 复核 `automation.timeout_cleanup_sec=3600` 读回值。
+4. 续传闭环：管理员会话 `POST /api/devices/sw-qodznsrvkt/tasks/39/retry`，body `{"confirmed":true}`；设备从 `/switch/agent/push.nsp` 154.6 MB 起 Range 续传；等 `install rc=0`、`APP LIST/APP NAME` 命中 `010081a00ee62000`、落盘/存储变化、job #6 终态。
+5. 清理夹具并回填：删除 job #9 / 任务 #41 / `data/aaaaaaaa…/`；按口径处置 job #6 产物与 `data/_backup/1dd5…/`；结果回填 `docs/13` D26/D27、`docs/17` B5/B6/B7、`docs/06`，B5/B6/D26 按真机事实更新状态。
