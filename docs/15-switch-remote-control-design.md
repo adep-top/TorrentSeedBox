@@ -1034,3 +1034,9 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **回归锁定**：`tests/test_retry_policy.py` 覆盖分类器/白名单参数化；`tests/test_devices.py` 覆盖门禁与审计、旧配置不回放历史、动作/设备/时间窗/错误码/次数过滤、并发预算、手动重试门禁与拒绝分支、范围键校验、开启期间调范围需确认。前端自动化面板增加风险提示文案、范围配置控件与保存前二次确认弹窗。
 
 **第五轮窗口补充（2026-12-22，D2 → done）**：用户配合在 Switch 启动游戏进入前台后，从平台「应用管理 → 退出当前游戏」二次确认下发。生产任务 #32 回传 `state=done`、`result_code=0`：`APP EXIT status=exited rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000086 pgl_term=0x00000000` / `APP EXIT psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601` / `APP EXIT END`；主机弹「由于发生错误，软件已关闭。」，用户按 OK 回桌面。随后 `PING` 显示 `fg=0000000000000000`、`last=APP EXIT`；审计 #64 记录管理员 `device.dispatch` 201。`failed` 为异常分支未自然触发，由 sysmodule 分支语义/单测覆盖。D2 验收闭环。
+
+### 13.22 D3 终局：hbmenu 探针两次「无法拍摄」与方案 C 固化（2026-12-22）
+
+- 用户在 Switch 相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 退回 hbmenu；无新图落盘。
+- 与既有证据合并：sysmodule 上下文 `SHOT` → `applet_rc=0x00001159 / capssu_init=0x00066cce / capssu_rc=0x00000001`（无 applet 会话、caps:su 拒非 applet）；applet 上下文 `appletSaveCurrentScreenshot` 曾回 0x0 但系统「无法截屏」无落盘（假成功）；本次 hbmenu applet 系统级「无法拍摄」。结论：程序主动截屏在本架构不可达，**D3 固化为方案 C**（§10：手柄截图/录制键落盘 emuMMC 相册，平台相册浏览/下载 + ffmpeg 合成/搬运），前端不保留「立即截屏」必失败入口（r59 已移除，方案 C 引导卡 + e2e bundle 断言）。
+- `shot_probe.txt` 五条 rc 文本因设备运行后休眠未能即时 `GET` 读回，留待下次在线补读存档（不改变结论）。

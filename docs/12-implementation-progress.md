@@ -758,3 +758,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   `APP EXIT status=exited rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000086 pgl_term=0x00000000` / `APP EXIT psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601` / `APP EXIT END`。
 - 用户确认 Switch 弹出「由于发生错误，软件已关闭。」并按 OK 关闭；随后 `PING` 显示 `fg=0000000000000000`、`last=APP EXIT`；审计 #64 记录操作者 `adep@foxmail.com`（admin）`device.dispatch`（`POST /api/devices/sw-qodznsrvkt/dispatch`，201），与任务 #32 创建时间一致（2026-12-22 14:29:36 +08:00）。
 - 至此 D2 验收项「应用列表名称匹配 / 退出运行中游戏明确状态 / 危险操作审计」全部闭环；`failed` 态（取到 pid 但两条 terminate 均非 0）属异常分支，实操未自然触发，按 sysmodule 分支语义与后端失败语义单测覆盖记录。D2 状态：**done**（回填 `docs/13` D17、`docs/15` §13.20、`docs/17` §D2、`docs/07`）。
+
+### 2026-12-22 第五轮窗口：D3 终局（hbmenu 探针两次实测「无法拍摄」，固化方案 C）
+
+- 用户配合在 Switch hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 返回 hbmenu；无新截图落盘。
+- 与既有证据一致：sysmodule 上下文 `SHOT` 返回 `applet_rc=0x00001159 / capssu_init=0x00066cce / capssu_rc=0x00000001`；applet 上下文 `appletSaveCurrentScreenshot` 曾回 `0x0` 但系统弹「无法截屏」无文件落盘（假成功）。据此判定程序主动截屏（sysmodule/applet 两上下文）均不可达，**D3 固化为方案 C**：手柄截图/录制键落盘 emuMMC 相册 → 平台相册浏览/下载/ffmpeg 合成。
+- `GET /switch/agent/shot_probe.txt` 因运行后设备休眠（8099 `No route to host`/超时）暂未读回，五条 rc 留待下次在线补读存档，不阻塞 D3 结论。前端已无必失败截屏入口（r59 方案 C 引导卡 + e2e bundle 断言）。D3 状态：**done（方案 C 固化，带证据）**；13 D19 标 `blocked-with-evidence`。
