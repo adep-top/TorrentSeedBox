@@ -26,7 +26,7 @@ from app.nsz_convert import (
     detect_format,
     parse_pfs0,
 )
-from tests.nsz_fixture import NCA_HEADER_SIZE, build_ncz, write_nsz
+from tests.nsz_fixture import NCA_HEADER_SIZE, build_ncz, build_nsz_block, write_nsz
 
 
 def _read_pfs0_entries(data: bytes) -> list[tuple[str, int, int, bytes]]:
@@ -200,6 +200,79 @@ def test_convert_handles_megabyte_section_in_chunks(tmp_path: Path) -> None:
     assert nca_body[NCA_HEADER_SIZE:] == plaintext
     assert hashlib.sha256(nca_body).hexdigest()[:32] == expected_hash
     assert result.elapsed_sec > 0
+
+
+# —— D28：NCZBLOCK 块表夹具（合成样本，不是真实 NSZ 样本） ——
+
+
+def _block_plaintext() -> tuple[bytes, int]:
+    import random
+
+    rng = random.Random(20261223)
+    block = 1 << 14
+    chunks: list[bytes] = []
+    for index in range(5):
+        if index in (1, 3):
+            chunks.append(rng.randbytes(block))  # 不可压缩 -> compressed_size == decompressed_size 原样分支
+        else:
+            chunks.append(bytes([65 + index]) * block)  # 高可压缩 -> zstd 块
+    # 截短最后一块，覆盖「末块 decompressed_size % block_size != 0」分支。
+    return b"".join(chunks)[:-1379], block
+
+
+def test_convert_nczblock_plaintext_round_trips(tmp_path: Path) -> None:
+    plaintext, _block = _block_plaintext()
+    data, expected_hash, stats = build_nsz_block(plaintext)
+    assert stats["blocks"] == 5
+    assert stats["compressed"] >= 1 and stats["raw"] >= 1
+    src = tmp_path / "block.nsz"
+    src.write_bytes(data)
+
+    root = tmp_path / "root"
+    result = convert_nsz_to_nsp(src, root / "data" / "convert" / "0000000028", root, job_id=28)
+    assert result.product_path.is_file()
+    entries = _read_pfs0_entries(result.product_path.read_bytes())
+    nca_name = next(name for name, _o, _s, _b in entries if name.endswith(".nca"))
+    nca_body = next(b for name, _o, _s, b in entries if name == nca_name)
+    assert nca_body == bytes(NCA_HEADER_SIZE) + plaintext
+    assert hashlib.sha256(nca_body).hexdigest()[:32] == expected_hash
+    assert result.nca_hashes[nca_name] == hashlib.sha256(nca_body).hexdigest()
+
+
+def test_convert_nczblock_ctr_reencrypts_and_verifies(tmp_path: Path) -> None:
+    plaintext, _block = _block_plaintext()
+    key = bytes(range(16))
+    counter = b"\x00" * 8 + (9).to_bytes(8, "little")
+    data, expected_hash, stats = build_nsz_block(
+        plaintext, crypto_type=3, key=key, counter=counter
+    )
+    assert stats["blocks"] == 5 and stats["compressed"] >= 1 and stats["raw"] >= 1
+    src = tmp_path / "block-ctr.nsz"
+    src.write_bytes(data)
+
+    root = tmp_path / "root"
+    result = convert_nsz_to_nsp(src, root / "data" / "convert" / "0000000029", root, job_id=29)
+    entries = _read_pfs0_entries(result.product_path.read_bytes())
+    nca_body = next(b for name, _o, _s, b in entries if name.endswith(".nca"))
+    ctr = Counter.new(64, prefix=counter[0:8], initial_value=NCA_HEADER_SIZE >> 4)
+    cipher = AES.new(key, AES.MODE_CTR, counter=ctr)
+    assert cipher.decrypt(nca_body[NCA_HEADER_SIZE:]) == plaintext
+    assert hashlib.sha256(nca_body).hexdigest()[:32] == expected_hash
+
+
+def test_streaming_block_table_fixture_falls_back_without_partials(tmp_path: Path) -> None:
+    plaintext, _block = _block_plaintext()
+    data, _expected_hash, stats = build_nsz_block(plaintext)
+    assert stats["blocks"] == 5
+    prov = MemorySourceProvider(data)
+    with pytest.raises(ConvertError) as exc:
+        convert_nsz_to_nsp_streaming(
+            prov, tmp_path / "out", tmp_path, job_id=30, product_stem="block"
+        )
+    assert exc.value.code == TSB_CONVERT_STREAM_FALLBACK
+    out_dir = tmp_path / "out"
+    assert not list(out_dir.glob("*.nsp")) if out_dir.exists() else True
+    assert not list(out_dir.glob("*.part")) if out_dir.exists() else True
 
 
 # —— 阶段 B：流式（边下边转）转换 ——

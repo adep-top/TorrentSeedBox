@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -86,7 +87,7 @@ def test_dispatch_and_poll_and_report_flow(client: TestClient) -> None:
 
     rep_done = client.post(
         f"/api/devices/me/tasks/{task_id}/report",
-        json={"state": "done", "result_code": 0, "result_msg": "install ok"},
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
         headers={"X-Device-Token": token},
     )
     assert rep_done.status_code == 200
@@ -1628,7 +1629,7 @@ def test_manual_retry_install_reissues_ticket_and_command(
 
     done = client.post(
         f"/api/devices/me/tasks/{install['id']}/report",
-        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
         headers={"X-Device-Token": token},
     )
     assert done.status_code == 200, done.text
@@ -2123,7 +2124,7 @@ def test_install_job_uses_unique_push_path_and_auto_cleans_on_done(
 
     done = client.post(
         f"/api/devices/me/tasks/{install['id']}/report",
-        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
         headers={"X-Device-Token": token},
     )
     assert done.status_code == 200, done.text
@@ -2168,7 +2169,7 @@ def test_manual_install_unique_default_path_and_non_platform_path_not_cleaned(cl
     assert auto_path.endswith(".nsp")
     done = client.post(
         f"/api/devices/me/tasks/{task['id']}/report",
-        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
         headers={"X-Device-Token": token},
     )
     assert done.status_code == 200, done.text
@@ -2195,7 +2196,7 @@ def test_manual_install_unique_default_path_and_non_platform_path_not_cleaned(cl
     assert second_task["command"].endswith(" /switch/agent/custom.nsp")
     done2 = client.post(
         f"/api/devices/me/tasks/{second_task['id']}/report",
-        json={"state": "done", "result_code": 0, "result_msg": "install rc=0 ok"},
+        json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
         headers={"X-Device-Token": token},
     )
     assert done2.status_code == 200, done2.text
@@ -2222,3 +2223,256 @@ def test_failed_install_keeps_unique_path_for_manual_retry(
     fresh = retried.json()["task"]
     assert fresh["params"]["path"] == path
     assert fresh["command"].endswith(" " + path)
+
+
+def test_polluted_install_report_is_failed_not_done(client: TestClient) -> None:
+    """D31 平台防御：v41 任务期间混入 PONG 的 done 回包必须按 failed 收口。"""
+    reg = _register(client, "switch-d31a")
+    token = reg["token"]
+    path = "/api/devices/switch-d31a/dispatch"
+    resp = client.post(
+        path,
+        json={"action": "install", "nsp_url": "https://box.adep.top/s/x/a.nsp", "title_id": "010081a00ee62000"},
+        headers=_signed("POST", path),
+    )
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    polluted = (
+        "PONG v41 sd=1 sdfree=35665674240 sdtotal=996512038912 wok=1 lines=222 sent=267 ql=0\n"
+        "PONG v41 sd=1 sdfree=35598565376 sdtotal=996512038912 wok=1 lines=222 sent=267 ql=0"
+    )
+    rep = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": polluted},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    body = rep.json()
+    assert body["state"] == "failed"
+    assert body["result_code"] == 1
+    assert body["result_msg"].startswith("[platform] invalid install report (polluted_pong): ")
+    assert "PONG v41" in body["result_msg"]
+    # 污染回包不能触发 D30 自动清理，也不能把 job 记 done
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    assert pending == []
+    jobs = client.get("/api/device-download-jobs", headers=_signed("GET", "/api/device-download-jobs")).json()["items"]
+    assert jobs == []
+
+
+@pytest.mark.parametrize(
+    ("result_msg", "reason"),
+    [
+        ("PUSH dl=303362830 303362830 install rc=-1 register content rc=0x00000805", "install_rc_-1"),
+        ("PUSH dl=331480 331480 install rc=-5 nomem", "install_rc_-5"),
+        ("ERR cmd", "err_response"),
+        ("install rc=0 ok", "missing_push_prefix"),
+        ("PUSH dl=303362830 303362830 install rc=0 id=0x01\nPONG v41 sd=1", "polluted_pong"),
+        ("OK 0 627811\n==== tseed-sys v25 boot ====", "multiline_response"),
+        ("PUSH dl=303362830 303362830 install rc=0 id=0x01 install rc=0 id=0x01", "multiple_install_rc"),
+        ("", "empty_result"),
+    ],
+)
+def test_invalid_install_done_reports_become_failed(
+    client: TestClient, result_msg: str, reason: str
+) -> None:
+    device_id = "switch-d31-" + hashlib.sha1(f"{result_msg}|{reason}".encode()).hexdigest()[:8]
+    reg = _register(client, device_id)
+    token = reg["token"]
+    path = f"/api/devices/{device_id}/dispatch"
+    resp = client.post(
+        path,
+        json={"action": "install", "nsp_url": "https://box.adep.top/s/x/a.nsp", "title_id": "010081a00ee62000"},
+        headers=_signed("POST", path),
+    )
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    rep = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": result_msg},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    body = rep.json()
+    assert body["state"] == "failed"
+    assert body["result_code"] == 1
+    assert f"invalid install report ({reason})" in body["result_msg"]
+
+
+def test_clean_push_install_report_done_and_auto_cleanup(client: TestClient) -> None:
+    reg = _register(client, "switch-d31g")
+    token = reg["token"]
+    path = "/api/devices/switch-d31g/dispatch"
+    resp = client.post(
+        path,
+        json={"action": "install", "nsp_url": "https://box.adep.top/s/x/a.nsp", "title_id": "010081a00ee62000"},
+        headers=_signed("POST", path),
+    )
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    rep = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={
+            "state": "done",
+            "result_code": 0,
+            "result_msg": "PUSH dl=331480 331480 install rc=0 id=0x01179e9b38a60000 v0 type=0x80 contents=2",
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    assert rep.json()["state"] == "done"
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    assert len(pending) == 1
+    assert pending[0]["action"] == "fs_delete"
+    assert pending[0]["params"]["path"] == task["params"]["path"]
+
+
+def test_err_response_done_report_failed_for_non_install(client: TestClient) -> None:
+    reg = _register(client, "switch-d31e")
+    token = reg["token"]
+    path = "/api/devices/switch-d31e/dispatch"
+    resp = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    rep = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "ERR cmd\nPONG v41 sd=1"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    assert rep.json()["state"] == "failed"
+    assert rep.json()["result_code"] == 1
+    assert "invalid power_info report (err_response)" in rep.json()["result_msg"]
+
+
+def test_streaming_pipeline_progress_and_hash_during_incomplete_download(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    """D29 夹具：下载未完成时阶段 B 流式转换已有 streaming 进度，产物哈希与阶段 A 一致。"""
+    reg = _register(client, "switch-d29")
+    token = reg["token"]
+    btih = "a" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-d29/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "D29 Stream", "title_id": "010081a00ee62800"},
+    )
+    assert resp.status_code == 201, resp.text
+    job_id = resp.json()["job"]["id"]
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    plaintext = b"".join(hashlib.sha256(i.to_bytes(4, "little")).digest() for i in range(16384))
+    src = save_dir / "update.nsz"
+    write_nsz(src, plaintext)
+    nsz_bytes = src.read_bytes()
+
+    # 阶段 A 对照产物（整包转换哈希/字节应与阶段 B 流式产物一致）
+    from app.nsz_convert import convert_nsz_to_nsp
+
+    phase_a = convert_nsz_to_nsp(
+        src, settings.data_root / "phase-a-reference", settings.data_root, job_id=job_id
+    )
+    reference_bytes = phase_a.product_path.read_bytes()
+
+    engine.supports_streaming = True
+    engine.set_snapshot(
+        btih,
+        has_metadata=True,
+        name="D29 Stream",
+        state="downloading",
+        progress=0.35,
+        total_size=len(nsz_bytes),
+        downloaded_bytes=int(len(nsz_bytes) * 0.35),
+    )
+    engine.prefix_infos[btih] = {
+        "complete": False,
+        "piece_size": 16384,
+        "contiguous_bytes": int(len(nsz_bytes) * 0.6),
+        "files": [{"path": "update.nsz", "offset": 0, "size": len(nsz_bytes)}],
+    }
+    devices = client.app.state.devices
+    try:
+        devices.sync_download_jobs()
+
+        mid = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            current = _get_job(client, job_id)
+            if (
+                current["convert_mode"] == "streaming"
+                and current["convert_state"] == "converting"
+                and 0.0 < current["convert_progress"] < 1.0
+            ):
+                mid = current
+                break
+            time.sleep(0.03)
+        assert mid is not None, "download incomplete 时应能观测到 convert_mode=streaming 的中间进度"
+        assert mid["state"] == "downloading"
+        assert 0 < mid["convert_bytes"] < mid["convert_total"]
+        assert engine.sequential.get(btih) is True
+        assert _get_job(client, job_id)["convert_mode"] == "streaming"
+        pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+        assert pending == []
+
+        # 放开剩余前缀（仍保持 torrent 下载未完成）→ 流式产物提前就绪，但不派发安装
+        engine.prefix_infos[btih] = {
+            "complete": False,
+            "piece_size": 16384,
+            "contiguous_bytes": len(nsz_bytes),
+            "files": [{"path": "update.nsz", "offset": 0, "size": len(nsz_bytes)}],
+        }
+        done = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            current = _get_job(client, job_id)
+            if current["convert_mode"] == "streaming" and current["convert_state"] == "done":
+                done = current
+                break
+            time.sleep(0.03)
+        assert done is not None, "放开完整前缀后流式转换应收尾为 done"
+        assert done["state"] == "downloading"
+        assert done["convert_progress"] == 1.0
+        assert done["convert_bytes"] == done["convert_total"] == phase_a.product_size
+        assert done["product_sha256"] == phase_a.product_sha256
+        assert engine.sequential.get(btih) is False
+
+        # 下载仍未完成时反复轮询不能重启流式线程/丢失已就绪产物
+        devices.sync_download_jobs()
+        devices.sync_download_jobs()
+        staged = _get_job(client, job_id)
+        assert staged["state"] == "downloading"
+        assert staged["convert_mode"] == "streaming" and staged["convert_state"] == "done"
+        assert staged["product_sha256"] == phase_a.product_sha256
+        pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+        assert pending == []
+
+        # 下载完成 → 直接使用流式产物派发安装，不用再做阶段 A 转换
+        engine.complete(btih, files=[])
+        engine.prefix_infos[btih]["complete"] = True
+        devices.sync_download_jobs()
+        job = _get_job(client, job_id)
+        assert job["state"] == "dispatched"
+        assert job["convert_mode"] == "streaming"
+        assert job["convert_state"] == "done"
+        assert job["convert_progress"] == 1.0
+        assert job["product_sha256"] == phase_a.product_sha256
+
+        pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+        install = next(item for item in pending if item["action"] == "install")
+        ticket = install["nsp_url"].rsplit("/", 1)[-1]
+        full = client.get(f"/api/device-downloads/{ticket}")
+        assert full.status_code == 200
+        assert full.content == reference_bytes
+        assert hashlib.sha256(full.content).hexdigest() == phase_a.product_sha256
+    finally:
+        engine.prefix_infos[btih] = {
+            "complete": True,
+            "piece_size": 16384,
+            "contiguous_bytes": len(nsz_bytes),
+            "files": [{"path": "update.nsz", "offset": 0, "size": len(nsz_bytes)}],
+        }
+        with devices._stream_lock:
+            thread = devices._stream_threads.get(job_id)
+        if thread is not None:
+            thread.join(timeout=5.0)
+        engine.supports_streaming = False

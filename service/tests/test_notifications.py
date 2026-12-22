@@ -235,7 +235,7 @@ def test_auto_shutdown_dispatch_when_enabled(tmp_path: Path) -> None:
     task_id = task["id"]
 
     # 默认关闭：安装完成不下发关机（仅 D30 自动清理唯一临时文件任务）
-    devices.report_task("switch-d4", task_id, "done")
+    devices.report_task("switch-d4", task_id, "done", result_msg="PUSH dl=1200 1200 install rc=0 ok")
     rows = devices.device_tasks("switch-d4")
     assert [t["action"] for t in rows if t["state"] == "dispatched"] == ["fs_delete"]
 
@@ -249,7 +249,7 @@ def test_auto_shutdown_dispatch_when_enabled(tmp_path: Path) -> None:
         nsp_url="https://example.invalid/game2.nsp",
         confirmed=True,
     )
-    devices.report_task("switch-d4", second["id"], "done")
+    devices.report_task("switch-d4", second["id"], "done", result_msg="PUSH dl=1200 1200 install rc=0 ok")
     rows = devices.device_tasks("switch-d4")
     shutdown_tasks = [t for t in rows if t["action"] == "shutdown" and t["state"] == "dispatched"]
     assert len(shutdown_tasks) == 1

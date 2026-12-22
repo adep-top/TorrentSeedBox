@@ -65,6 +65,13 @@ _TERMINAL_STATES = ("done", "failed")
 _MACHINE_STATES = ("idle", "in_game", "installing", "sleeping", "unknown")
 _MAX_TEXT = 256
 _SHOT_RC_PATTERN = re.compile(r"(?:applet_rc|capssu_rc)=0x([0-9a-fA-F]+)")
+# D31 平台侧防御：v41 sysmodule 在任务执行期间会把并发 8099 查询（如 PING）的回包
+# 混入任务响应缓冲，导致「实际失败但上报 done」。平台对 done 回包做结构校验：
+# 安装必须是一行完整的 `PUSH dl=... install rc=0 ...`；任何 ERR 行 / PONG 污染 /
+# 多行日志 / 非 0 install rc 都按 failed 收口，禁止误记 done 或触发自动清理/关机。
+_ERR_RESPONSE_RE = re.compile(r"(?m)^ERR(?:\s|$)")
+_PONG_RESPONSE_RE = re.compile(r"(?m)^PONG(?:\s|$)")
+_INSTALL_RC_RE = re.compile(r"(?:^|\s)install rc=(-?\d+)(?=\s|$)")
 # D30：每次安装使用独立的设备侧临时路径，避免固定 /switch/agent/push.nsp 的跨产物前缀污染；
 # 任务完成后平台自动下发 fs_delete 清理（仅清理由平台生成的 tsb_push_* 路径）。
 _PUSH_PATH_PREFIX = "/switch/agent/tsb_push_"
@@ -87,6 +94,36 @@ def _screenshot_saved(result_msg: str) -> bool:
     if not codes:
         return True
     return any(code == 0 for code in codes)
+
+
+def _validate_done_report(action: str, result_msg: str) -> tuple[bool, str]:
+    """校验设备上报 `done` 的回包结构；返回 `(是否有效, 原因)`。
+
+    - 所有动作：`ERR ...` 开头行、`PONG ...` 污染行都判无效；
+    - `install`：必须单行、`PUSH dl=` 开头、且恰好一个 `install rc=0`
+      （`rc=-1`、`install rc=5`、空回包、日志/boot 输出、多段 PONG 均无效）。
+    """
+    msg = str(result_msg or "").strip()
+    if _ERR_RESPONSE_RE.search(msg):
+        return False, "err_response"
+    if _PONG_RESPONSE_RE.search(msg):
+        return False, "polluted_pong"
+    if action != "install":
+        return True, ""
+    if not msg:
+        return False, "empty_result"
+    if "\n" in msg or "\r" in msg:
+        return False, "multiline_response"
+    if not msg.startswith("PUSH dl="):
+        return False, "missing_push_prefix"
+    rcs = _INSTALL_RC_RE.findall(msg)
+    if not rcs:
+        return False, "missing_install_rc"
+    if len(rcs) != 1:
+        return False, "multiple_install_rc"
+    if int(rcs[0]) != 0:
+        return False, f"install_rc_{rcs[0]}"
+    return True, ""
 
 
 _APP_LIST_RE = re.compile(r"^A ([0-9a-fA-F]{16})\s+v=(\d+)\s+st=(sd|nand)\s+type=([0-9a-fA-F]+)")
@@ -919,10 +956,18 @@ class DeviceService:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
-            if state == "done" and row["action"] == "screenshot" and not _screenshot_saved(result_msg):
-                state = "failed"
-                if result_code == 0:
-                    result_code = 1
+            if state == "done":
+                report_ok, invalid_reason = _validate_done_report(str(row["action"]), result_msg)
+                if not report_ok:
+                    state = "failed"
+                    if result_code == 0:
+                        result_code = 1
+                    prefix = f"[platform] invalid {str(row['action'])} report ({invalid_reason})"
+                    result_msg = (prefix + (": " + result_msg if result_msg else ""))[:_MAX_RESULT_MSG]
+                elif row["action"] == "screenshot" and not _screenshot_saved(result_msg):
+                    state = "failed"
+                    if result_code == 0:
+                        result_code = 1
             now = _now()
             reported = now if state in _TERMINAL_STATES else None
             conn.execute(
@@ -1602,6 +1647,24 @@ class DeviceService:
         self, job_id: int, btih: str, src_abs: Path, src_rel: str
     ) -> None:
         engine = self._streaming_engine()
+        # 下载尚未完成但流式产物已经就绪（或已有线程在跑）时不要重复启动线程/覆盖暂存结果。
+        conn = self._connect()
+        try:
+            existing_row = conn.execute(
+                "SELECT convert_mode, convert_state, product_path FROM device_download_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if (
+            existing_row is not None
+            and existing_row["convert_mode"] == "streaming"
+            and existing_row["convert_state"] == "done"
+            and str(existing_row["product_path"] or "")
+        ):
+            staged_product = (self.settings.data_root / str(existing_row["product_path"])).resolve()
+            if self.settings.data_root.resolve() in staged_product.parents and staged_product.is_file():
+                return
         with self._stream_lock:
             existing = self._stream_threads.get(job_id)
             if existing is not None and existing.is_alive():
@@ -1647,6 +1710,19 @@ class DeviceService:
             if now - progress_state["last"] >= 0.25:
                 progress_state["last"] = now
                 self._update_stream_progress(job_id, written, total)
+
+        # 线程启动即标明当前处于阶段 B 流式转换，前端/水位查询在下载未完成时也能看到
+        # convert_mode=streaming 与实时 convert_progress；回退/失败由 _streaming_fallback 改回 after_download。
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET convert_mode = 'streaming', convert_state = 'converting',"
+                " convert_error = '', updated_at = ? WHERE id = ?",
+                (_now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         provider = self._EnginePrefixProvider(engine, btih, src_abs, src_abs.name)
         try:

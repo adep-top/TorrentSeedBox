@@ -13,7 +13,7 @@
 #     bash tools/package_device_assets.sh
 #
 # 输出（device-agent/dist/）：
-#   tseed-sdcard-v41.zip  SD 卡一键安装包（包内已是卡上最终目录结构，解压后整目录拖到卡根目录即可）
+#   tseed-sdcard-v42.zip  SD 卡一键安装包（包内已是卡上最终目录结构，解压后整目录拖到卡根目录即可）
 #   tseed-sysmodule.nsp   常驻后台服务（部署到 atmosphere/contents/010000000000bda2/exefs.nsp）
 #   tseed-bridge.nro      applet 伴生程序（部署到 /switch/tseed-bridge.nro）
 #   install_sdcard.py     一键 SD 卡部署脚本（脚本化兜底路径，自动探测卡并摆目录）
@@ -30,7 +30,7 @@ BRIDGE_SRC="${BRIDGE_SRC:-device-agent/bridge/tseed-bridge.nro}"
 DIST="device-agent/dist"
 
 # 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）
-SYS_VERSION="v41"
+SYS_VERSION="v42"
 BRIDGE_VERSION="v2"
 
 fail() { echo "package_device_assets: $*" >&2; exit 1; }
