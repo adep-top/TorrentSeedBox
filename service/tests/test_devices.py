@@ -682,6 +682,73 @@ def test_magnet_job_converts_nsz_then_dispatch(client: TestClient, settings: Set
     assert nca[NCA_HEADER_SIZE:] == plaintext
 
 
+def test_staged_streaming_product_dispatches_without_phase_a(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    reg = _register(client, "switch-stream")
+    token = reg["token"]
+    btih = "e" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-stream/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Streamed Fu", "title_id": "010081a00ee62800"},
+    )
+    assert resp.status_code == 201, resp.text
+    job_id = resp.json()["job"]["id"]
+
+    save_dir = settings.data_root / "data" / btih
+    save_dir.mkdir(parents=True, exist_ok=True)
+    plaintext = b"STREAM-PIPELINE-" * 200
+    write_nsz(save_dir / "update.nsz", plaintext)
+
+    # 用阶段 A 产出一份真实 NSP，模拟流式转换在下载完成前已提前就绪。
+    from app.nsz_convert import convert_nsz_to_nsp
+
+    product = convert_nsz_to_nsp(
+        save_dir / "update.nsz",
+        settings.data_root / "data" / "convert" / f"{job_id:010d}",
+        settings.data_root,
+        job_id=job_id,
+    )
+    conn = connect(settings.db_path)
+    conn.execute(
+        "UPDATE device_download_jobs SET source_format = 'nsz', convert_mode = 'streaming',"
+        " convert_state = 'done', converted_format = 'nsp', product_path = ?, product_sha256 = ?,"
+        " source_sha256 = ?, file_name = ?, convert_progress = 1.0, convert_bytes = ?, convert_total = ?"
+        " WHERE id = ?",
+        (
+            product.product_rel,
+            product.product_sha256,
+            product.source_sha256,
+            product.product_path.name,
+            product.product_size,
+            product.product_size,
+            job_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    engine.set_snapshot(btih, has_metadata=True, name="Streamed Fu")
+    engine.complete(btih, files=[])
+
+    client.app.state.devices.sync_download_jobs()
+    job = _get_job(client, job_id)
+    assert job["state"] == "dispatched"
+    assert job["convert_mode"] == "streaming"
+    assert job["convert_state"] == "done"
+    assert job["convert_progress"] == 1.0
+    assert job["convert_bytes"] == product.product_size
+    assert job["convert_total"] == product.product_size
+
+    pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    install = next(item for item in pending if item["action"] == "install")
+    ticket = install["nsp_url"].rsplit("/", 1)[-1]
+    full = client.get(f"/api/device-downloads/{ticket}")
+    assert full.status_code == 200
+    assert full.content == product.product_path.read_bytes()
+
+
 def test_magnet_job_nsz_failure_marks_convert_failed_and_retry(
     client: TestClient, settings: Settings, engine: Any
 ) -> None:

@@ -1409,3 +1409,31 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 3. `NCZBLOCK` 块表路径无样本验证；阶段 B 边下边转未实现；阶段 C 设备端流式解压未立项；大文件带宽与通道稳定性待解。
 
 **受控夹具与数据来源说明**：job #9 / 任务 #41 / 卷内 `data/aaaaaaaa…/broken.nsz` 为本轮受控测试夹具（DB 直写置 `converting/pending`，非自然 BT 任务），真机闭环后清理；合集样本为本地只读素材，二进制/密钥未入库、未上传平台；旧 FEVM1 解压产物备份在卷内 `data/_backup/1dd5…/`，未删除。
+
+### 14.11 阶段 B 落地记录（2026-12-22，平台侧边下边转；本地/单测级，真机端到端待生产恢复）
+
+**口径先讲清**：阶段 B 做到「**边下边转**」——BT 顺序下载期间按连续可读前缀增量重建标准 NSP，下载完成时产物基本就绪；**不是**「边下边装」——真正安装仍须完整 NSP 经 `PUSH` 下载完整后由内置安装器执行（那是阶段 C，未立项）。
+
+**方案**：
+- 引擎：NSZ 设备 job 开启 libtorrent `set_sequential_download(True)`（只对该 job；成功/失败/重试后复位 False）；`prefix_info` 从 piece 0 起连续命中折算出源文件可读前缀字节；引擎 `supports_streaming` 能力闸区分真实引擎与测试/Fake（测试不启流式线程）。
+- 转换器：`convert_nsz_to_nsp_streaming(provider, ...)`，复用阶段 A 的 PFS0/NCZ 段表解析、AES-CTR 重加密与 NCA SHA-256 校验（同一 `stream_reader` 解压路径，保证两条路径产物逐字节一致）；`SourceProvider` 抽象连续前缀，后台线程执行，不阻塞 `_device_jobs_loop`。
+- 产物口径：先写 body 临时文件（`.body.part`），全部条目重建且哈希通过后组装最终 `.part` 并原子改名；任意失败删除临时件、保留源 NSZ；乱序/缺口/格式异常/等待超时/`NCZBLOCK` 块表 → 回退阶段 A 整包转换，不丢闭环。
+- 进度/字段：迁移 021 新增 `convert_mode`（`after_download|streaming`）、`convert_progress`、`convert_bytes`、`convert_total`；`GET /api/device-download-jobs` 透出转换模式与进度。
+
+**本机真实样本实测（只读素材；流式 vs 阶段 A 产物 SHA-256 逐字节一致）**：
+
+| 样本 | 源 NSZ | 产物 NSP | 阶段 A 耗时 / RSS | 流式耗时 / RSS（内存回放） | 流式耗时 / RSS（文件回灌） | 产物 SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Boomerang Fu 补丁 v1.3.6 | 175.5 MB | 249.2 MB | 0.911 s / 35.7 MB | 1.247 s / 615.1 MB* | 1.109 s / 210.9 MB | `5f31faf9…b95b7bb70` 一致 |
+| Biped 2 更新 v1.8.6 | 918.2 MB | 1.329 GB | 4.874 s / 161.7 MB | 8.313 s / 1.65 GB* | 19.508 s / 932.5 MB | `f67b49bb…f718ffc` 一致 |
+
+\* 内存回放 RSS 含完整源文件缓冲，不代表生产；生产 `_EnginePrefixProvider` 按 `read_at` 从磁盘前缀读取，不整包驻留。
+
+**已知性能/内存债**：文件回灌下大样本（1.33 GB）流式 RSS 与耗时高于阶段 A（Python 级前缀读取器使 zstd 解压窗口缓冲偏大）；正确性已由 NCA/整包 SHA-256 对齐保证，内存/耗时优化留待真机节点复测后再调（见 13 D29、17 B7）。
+
+**边界与未验证**：
+- 真实 BT 顺序下载 + 边下边转的在线重叠（下载与转换并行的时间/收益）尚未真机观测——生产节点离线，本轮仅本地回放/单测级验证。
+- `NCZBLOCK` 块表 NCZ 在流式路径显式回退阶段 A（块随机读不适用前缀顺序流）；块表整包转换路径仍无样本验证（D28）。
+- 阶段 C（设备端流式解压 / 下载中安装）未立项，不在本轮范围；设备端代码未改。
+
+**回退口径**：流式 worker 任何异常（取消、超时、哈希不符、格式不支持、块表）→ job 置 `after_download/pending`，下载完成后走阶段 A 整包转换；阶段 A 失败再按既有 `convert_failed`/重试口径处理。

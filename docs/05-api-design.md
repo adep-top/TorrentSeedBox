@@ -270,7 +270,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 >
 > **落地状态（2026-12-22，迁移 020）**：阶段 A 已在平台侧落地——格式识别、NSZ→NSP 转换（整包 zstd 流 + `NCZBLOCK` 块表）、AES-CTR 段重加密、NCA SHA-256 校验、失败清理、重试与现有票据/PUSH 链路集成；直通 NSP 行为不变。设备端流式安装（阶段 C）未在本轮改动。以下为落地契约口径。
 
-- **下载 job 字段**（`device_download_jobs`，迁移 020 落地）：
+- **下载 job 字段**（`device_download_jobs`，迁移 020 + 021 落地）：
 
 | 字段 | 含义 | 取值 |
 | --- | --- | --- |
@@ -278,13 +278,16 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `converted_format` | 转换产物格式 | `nsp` / 空（直通） |
 | `convert_state` | 转换子状态 | `none` / `pending` / `converting` / `done` / `convert_failed` |
 | `convert_error` | 转换失败错误码 + 摘要（不含密钥/URL/票据明文） | 见下表 |
+| `convert_mode` | 转换路径（迁移 021） | `after_download`（下载完成后整包转换）/ `streaming`（边下边转） |
+| `convert_progress` | 流式转换进度（0.0–1.0，迁移 021） | 实数 |
+| `convert_bytes` / `convert_total` | 已重建 / 总产物字节（迁移 021） | 整数 |
 | `source_sha256` / `product_sha256` | 源 NSZ 与产物 NSP 摘要 | hex，空值允许 |
 | `product_path` | 产物 NSP 相对数据根路径（直通时为空） | 路径，供票据签发与重试清理 |
 
-- **状态机**：`downloading → converting → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过 `converting`。转换失败进入 `convert_failed`，可重试回 `pending`；终态/过期按现有票据撤销与脱敏口径（D22/D24）。`install` 分发接口契约不变：`nsp_url` 仍指向标准 NSP 直链（转换产物），设备侧无格式感知。
+- **状态机**：`downloading → converting → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过 `converting`。阶段 B（边下边转）在 `downloading` 期间于后台线程按连续前缀增量转换，产物就绪后直接签票据；流式失败/超时/块表回退 `after_download`，下载完成后走阶段 A 整包转换。转换失败进入 `convert_failed`，可重试回 `pending`；终态/过期按现有票据撤销与脱敏口径（D22/D24）。`install` 分发接口契约不变：`nsp_url` 仍指向标准 NSP 直链（转换产物），设备侧无格式感知。
 - **接口**：
   - `GET /api/device-download-jobs?device_id=`（admin）：返回上述全部字段（见 §接口清单）。
-  - `POST /api/device-download-jobs/{job_id}/retry`（admin）：仅 `state=failed` 且 `convert_state=convert_failed` 的任务可重试；清空陈旧产物，回到 `converting/pending`，由下一轮转换重跑；其他状态返回 `409 TSB_CONVERT_RETRY_NOT_ALLOWED`。
+  - `POST /api/device-download-jobs/{job_id}/retry`（admin）：仅 `state=failed` 且 `convert_state=convert_failed` 的任务可重试；清空陈旧产物并取消在途流式线程，回到 `converting/pending`，由下一轮转换重跑；其他状态返回 `409 TSB_CONVERT_RETRY_NOT_ALLOWED`。
 
 - **错误码（已落地）**：
 
@@ -295,6 +298,9 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `TSB_CONVERT_KEY_MISSING` | 500 | 预留：转换器需要的密钥未注入（当前默认路径不依赖平台持有 prod.keys） |
 | `TSB_CONVERT_INSUFFICIENT_SPACE` | 507 | 暂存/产物空间不足，转换前水位检查失败 |
 | `TSB_CONVERT_DECOMPRESS_ERROR` | 500 | zstd 解压/段结构解析失败（NCZ 损坏或结构不支持） |
+| `TSB_CONVERT_STREAM_TIMEOUT` | 504 | 流式等待下载前缀超时；流水线回退阶段 A 整包转换 |
+| `TSB_CONVERT_CANCELLED` | 499 | 流式转换被取消（任务撤销/重试）；流水线回退阶段 A |
+| `TSB_CONVERT_STREAM_FALLBACK` | 400 | 流式路径不支持的变体（如 `NCZBLOCK` 块表）；流水线回退阶段 A |
 
 - **失败回退**：转换失败/哈希不符/空间不足时**保留源 NSZ**，不产生半成品 NSP；允许重试重跑转换；连续失败转报错/人工。转换成功但设备安装失败按现有安装失败口径回写，源 NSZ 与产物 NSP 暂存保留到超时清理。
 - **凭据边界**：设备本地 `/switch/prod.keys`、`/switch/title.keys` 不上传平台；平台转换器若需密钥，只从环境变量或只读 secret 文件注入（解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys）；密钥不入库/日志/文档示例/提交历史。
