@@ -264,6 +264,38 @@ def test_streaming_chunked_feed_matches_phase_a(tmp_path: Path, chunk: int) -> N
     assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
 
 
+class _TrickleSourceProvider(MemorySourceProvider):
+    """每次查询只多放开 1 字节前缀，确定性制造前缀流短读。"""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self._total = len(data)
+        self._released = 0
+
+    def available_bytes(self) -> int:
+        self._released = min(self._total, self._released + 1)
+        return self._released
+
+    def is_complete(self) -> bool:
+        # 模拟下载进行中：前缀持续放开，最终覆盖全文件。
+        return self._released >= self._total
+
+
+def test_streaming_tolerates_short_prefix_reads(tmp_path: Path) -> None:
+    # 回归：CI（Linux 低算力）下 chunk=1 时解析头部拿到短读，被误判为「NCZ 头部截断」。
+    plaintext = b"STREAM-SHORT-" * 120
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=1)
+    prov = _TrickleSourceProvider(src.read_bytes())
+    streaming = convert_nsz_to_nsp_streaming(
+        prov, root / "b", root, job_id=1, product_stem="demo",
+        wait_timeout_sec=5, poll_interval_sec=0.001,
+    )
+    assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
+
+
 def test_streaming_multi_entry_matches_phase_a(tmp_path: Path) -> None:
     ncz1, h1 = build_ncz(b"FIRST-SECTION-" * 200)
     ncz2, h2 = build_ncz(

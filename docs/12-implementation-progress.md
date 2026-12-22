@@ -1044,3 +1044,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **设备与存储核对**：`APP LIST` 有 `010081a00ee62000` 三条（`v=0 type=80`、`v=1507328 type=81`、`v=720896 type=82`）；`APP NAME 010081a00ee62000` → `rc=0x0 v=1.4.0 name=Boomerang Fu`；安装后 `sd_free` 随 427,721,476 B 文件写入下降，随后删 `/switch/agent/push.nsp` 回收；设备 `PONG v41 wok=1 sdfree=35,736,911,872 up=1`。
 - **清理与终态**：已删除 job #6 产物 `data/convert/0000000006/`（408 MB）；`data/_backup` 为空；设备 `/switch/agent/push.nsp` 已清理；job #10 产物 `data/convert/0000000010/`（408 MB）暂留；DB 审计保留：job #6/task #39 为 done（安装了 2048 nx.js，属陈旧前缀混合产物，未计入闭环）、job #10/task #40 为 done（Boomerang Fu 主包）。
 - **未验证/遗留（不标 done）**：① 平台无拉起应用命令、sysmodule 截屏不可用，**桌面图标是否已消除「未下载」占位与点击启动是否不再报「发生错误」需用户目视/点击确认**；② 阶段 B 流式转换本轮 job #10 因 torrent 已完成而以 `after_download` 运行，真实顺序下载与转换重叠仍无真机观测（D29 维持 partial）；③ 固定 `/switch/agent/push.nsp` + 仅按大小 Range 续传的跨产物前缀风险已实锤，列 `docs/17` 后续加固；④ D27 生产链路 Range 续传 + 大文件安装已补证（见 `docs/13`）。
+
+### GitHub CI 修复：依赖补齐 + 流式解析短读兼容（2026-12-22 21:20 CST）
+
+- **现象**：GitHub Actions `CI / Backend · pytest` 连续失败（v41/阶段 B 之后每次 push 均红），日志报 `tests/test_devices.py` / `tests/test_nsz_convert.py` 收集阶段 `ModuleNotFoundError: zstandard`、`Crypto`。
+- **修复 1（依赖）**：NSZ 转换引入的 `zstandard==0.26.0`、`pycryptodome==4.8.0` 未加入 `.github/workflows/ci.yml` 与 `release.yml` 的 pip 安装清单；按 `service/pyproject.toml`、`requirements.txt` 同版本补齐，并同步 `docs/16` 依赖清单口径。
+- **修复 2（真实竞态 Bug）**：补齐依赖后 CI 暴露 `test_streaming_chunked_feed_matches_phase_a[1]` 失败 `TSB_CONVERT_DECOMPRESS_ERROR: NCZ 头部截断`。根因：`_PrefixReader.read` 按可增长前缀会短读（返回 ≥1 字节但不保证读满），而 `parse_pfs0` / `_parse_ncz` 按普通文件语义一次 `read(n)` 当读满处理；本机因喂数据线程通常抢先跑完未复现，CI Linux 低算力下暴露。修复：`app/nsz_convert.py` 新增 `_read_exact` 循环补齐固定长度读取（PFS0 头/条目表、NCZ 头/段表/NCZBLOCK 表头与块表），zstd `stream_reader` 仍保留短读语义；新增确定性回归 `test_streaming_tolerates_short_prefix_reads`（每次查询只放开 1 字节前缀）。
+- **门禁**：本地 `ruff check app` 通过、`pytest` **298 passed**；CI 重跑通过见 GitHub Actions。
