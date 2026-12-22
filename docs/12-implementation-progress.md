@@ -780,3 +780,14 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **前端**：`SwitchRemotePanel.vue` 文件任务区重设计为 `.transfer-panel` 卡片：头部标题「文件任务」+「进行中 N」「已结束 N」计数胶囊 + 「清空已结束」按钮（无已结束任务时禁用，只读账号隐藏）；列表 `.transfer-scroll` 限高 `216px`、`overflow-y:auto` 独立滚动（细滚动条，滚动不撑高相册弹窗）；任务按「进行中优先、已结束随后」排序，状态改胶囊徽标并显示传输方向；清空前弹二次确认，成功后刷新列表并提示清空条数。
 - **验证**：`test_transfer_clear_finished_removes_only_terminal`（已完成/失败/已取消被清、上传中保留、跨设备隔离、未确认 400、只读 403、未知设备 404、暂存目录删除、审计 `ok`）；`pytest service/tests/test_devices.py service/tests/test_audit.py service/tests/test_db.py` 全通过；`bun run build` 成功；本地夹具 + Playwright 实测（6 条任务：容器 `clientHeight=216` / `scrollHeight=499` 可滚动、进行中置顶、点清空确认后 `cleared=5`、仅剩 1 条进行中且按钮禁用）。
 
+### 2026-12-22 D24 票据安全收紧 + 运维统计（r61，平台侧；真机回归待解锁窗口）
+
+- **票据 TTL**：下载票据 `_DOWNLOAD_TICKET_TTL_SEC=3600`（1 h）、传输票据 `_TRANSFER_TTL_SEC=2*3600`（2 h）；过期由巡检惰性清理，过期下载票据 410 `TSB_DOWNLOAD_TICKET_EXPIRED`。
+- **设备/任务绑定**：下载票据记录 `device_id` + `device_task_id`（迁移 `018_device_ticket_binding.sql`）；`ticket_file` 校验任务归属设备一致、任务未终态，跨设备/跨任务 403 `TSB_DOWNLOAD_TICKET_FORBIDDEN`；传输记录按 `device_id` 隔离，设备 token 不匹配拒绝。
+- **全终态撤销脱敏**：任务进入 `done`/`failed`（含超时清理、取消）即删票据哈希、清空 job 哈希引用，并脱敏 `device_tasks.nsp_url`/`command` 为 `<redacted>`；传输终态（done/failed/canceled）清空 `ticket_hash`。失败/超时重试回到 dispatched 时用平台上仍在的 NSP 重新签发新票据并回填任务 URL，旧票据不可复用。
+- **运维统计**：`GET /api/devices/stats`（admin/只读）返回在线率、离线原因分布、传输按状态次数/字节数/平均耗时/最近 20 条；设备页「运维统计」面板展示在线率、离线原因、传输成功/失败/取消与字节数、平均耗时，加载态/空态齐全。
+- **解锁后真机验证脚本**：`tools/verify_after_unlock.py` 串起 PING 版本/SD 状态、读回 `shot_probe.txt`、复拉 `bigdown.bin` 校验 sha256、小文件上传/下载回归，并打印 D4 自动关机人工步骤清单；脚本不自动触发关机/重启/PWR OFF，设备离线输出指引、退出码 2、不抛栈。
+- **安全评估**：`docs/19-security-assessment.md` 固化威胁模型 T1–T7、信任边界、现有控制与残余风险 R1–R6。
+- **门禁与上线**：`pytest` 258 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；r61 构建 `8a467e4b-dab2-4ebb-9e67-5fdcd9e88023`、imageId `sha256:2c65abb9…`，Release rev 138 `running`；`/healthz` `build.ref=r61`、`commit=b010798` MATCH；只读冒烟统计 API 返回 `total=1/online=1/online_rate=1.0`、`heartbeat_timeout=28`、传输 `done=5/failed=1/canceled=2`、共 395,083,866 B、平均 307.2s。
+- **遗留/待真机**：设备离线窗口过后再按脚本清单补 PING/探针读回/大文件 sha256/小文件上传下载；自动关机为人工步骤，脚本不代触发；残余风险见 19 §5（TTL 窗口内重放、分享 token 未哈希化、内网 8099 通道鉴权）。
+
