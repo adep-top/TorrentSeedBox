@@ -295,7 +295,9 @@ def test_alert_rules_offline_storage_consecutive_failures(settings: Settings) ->
     assert active["offline:switch-offline"]["level"] in ("warning", "critical")
 
 
-def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings) -> None:
+def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings, monkeypatch) -> None:
+    from app import observability as obs_mod
+
     initialize_database(settings)
     conn = connect(settings.db_path)
     try:
@@ -325,6 +327,31 @@ def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings) -> N
     conn = connect(settings.db_path)
     try:
         conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (NOW, "switch-01"))
+        conn.commit()
+    finally:
+        conn.close()
+    # 冷却窗口内的恢复事件静默（避免设备心跳抖动反复 offline/online 刷屏）
+    in_cooldown = svc.evaluate_alerts()
+    assert in_cooldown["active_count"] == 0
+    assert in_cooldown["events"] == []
+
+    # 设备重新离线再恢复：冷却内不重复告警；冷却到期后恢复正常发出 resolved
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("UPDATE devices SET status = 'offline', last_seen_at = ? WHERE device_id = ?", (NOW - 300, "switch-01"))
+        conn.commit()
+    finally:
+        conn.close()
+    clock = {"v": NOW + 31 * 60}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    again = svc.evaluate_alerts()
+    assert again["active_count"] == 1
+    assert again["events"] and again["events"][0]["transition"] == "triggered"
+
+    clock["v"] += 31 * 60
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (clock["v"], "switch-01"))
         conn.commit()
     finally:
         conn.close()
@@ -503,3 +530,34 @@ def test_alert_notifier_not_duplicated_and_offline_not_respammed(tmp_path: Path,
     assert len(rows) == 1
     assert rows[0]["message"] == "设备离线（心跳超时）"
     assert rows[0]["delivery"] == "sent"
+
+
+def test_alert_flapping_suppressed_within_cooldown(settings: Settings, monkeypatch) -> None:
+    """设备心跳抖动在冷却窗口内反复 offline/online，不应重复产生告警/恢复事件。"""
+    from app import observability as obs_mod
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01", status="offline", last_seen=NOW - 300)
+        conn.commit()
+    finally:
+        conn.close()
+
+    clock = {"v": NOW}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    svc = ObservabilityService(settings)
+    first = svc.evaluate_alerts()
+    assert [e["transition"] for e in first["events"]] == ["triggered"]
+
+    for i in range(1, 5):
+        clock["v"] = NOW + i * 60
+        conn = connect(settings.db_path)
+        try:
+            status = "online" if i % 2 else "offline"
+            last_seen = clock["v"] if status == "online" else NOW - 300
+            conn.execute("UPDATE devices SET status = ?, last_seen_at = ? WHERE device_id = ?", (status, last_seen, "switch-01"))
+            conn.commit()
+        finally:
+            conn.close()
+        assert svc.evaluate_alerts()["events"] == []

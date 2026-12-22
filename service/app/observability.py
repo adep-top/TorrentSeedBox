@@ -604,9 +604,16 @@ class ObservabilityService:
                         transition = "reminder"
                 if transition is None:
                     continue
+                # 冷却窗口内同一告警键不重复外发/落事件（含设备心跳抖动导致 offline→online→offline 反复）
+                last_sent = int(sent.get(key) or 0)
+                if last_sent > 0 and now - last_sent < cooldown_min * 60:
+                    continue
                 notifications.append((transition, key, issue, "active"))
             for key, prior in prev_active.items():
                 if key in issues or not isinstance(prior, dict):
+                    continue
+                last_sent = int(sent.get(key) or 0)
+                if last_sent > 0 and now - last_sent < cooldown_min * 60:
                     continue
                 notifications.append(
                     ("resolved", key, {**prior, "type": prior.get("type", "resolved")}, "resolved")
