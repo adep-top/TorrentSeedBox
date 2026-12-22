@@ -64,9 +64,9 @@ GitHub Actions 暂不可复现该构建链。
 | ID | 方向 | 优先级 | 核心交付 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | D1 | **SD 卡 / 相册文件上传下载与缩略图** | P0 | 传输票据模型 + sysmodule 出站上传/下载 + 文件浏览器上传下载 + 相册缩略图/大图预览/批量导出 | 真机上传下载小文件与大文件（≥100 MB）SHA-256 一致；支持取消/进度/失败重试；前后端测试通过 | done（r58 + sysmodule v40 已上线/真机部署；真机小文件上传/下载、40 MB + 248 MB 上传、100 MiB 下载 transfer #8 `done ok 104857600 B`（设备端大小/SHA-256 校验通过后原子落位，staged sha `7264223e…`）、取消/进度均完成。**D23 第三轮复核**：根因定位为五条 8099 命令 FS 会话泄漏，v40 已修并真机部署闭环——`PONG v40 sd=1`、100 MiB `bigdown.bin` sha256 与 staged 一致、小文件回归 MATCH，见 13 D23 done） |
-| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已真机验证（312 条 / 246 命中）；`app_exit` 桌面态 `no_foreground` 真机回传 + 失败态语义已验；**剩余**：前台运行游戏时退出（`exited`）与 `failed` 态真机回传，需真机在游戏前台时下发） |
-| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；sysmodule `SHOT` 真机复测仍 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；`sshots.nro` 已推送真机 `sdmc:/switch/sshots.nro`，**剩余**：hbmenu 手动运行回填五条 rc，见 §D3） |
-| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；**剩余**：安装完成自动关机真机触发——需真实 install done + `automation.on_install_done_action=shutdown`，设备在窗口末尾复睡离线未执行） |
+| D2 | **应用管理增强** | P1 | TitleID 反查游戏名/封面、退出当前游戏、卸载/删除二次确认与结果回显 | 真机应用列表名称匹配、退出正在运行游戏可回传明确状态、卸载后列表刷新；危险操作审计 | in_progress（生产 `/apps` 目录匹配已真机验证（312 条 / 246 命中）；`app_exit` 桌面态 `no_foreground` 真机回传（任务 #25 + 本轮 raw `APP EXIT` 复核一致）；**剩余**：平台 `app_exit` 任务在前台游戏时的 `exited` 回传、`failed` 态真机回传。注：`exited` 在 v28 原始探针层已有证据（D17，PICO PARK 前台 `pgl_term=0x0` 后 `fg=0`），平台任务级前台复核未做；`failed`（取到 pid 但 terminate 非 0）为异常分支，实操难以自然构造） |
+| D3 | **截图与录屏能力** | P2 | 伴生 applet/overlay 截图探针与实现；失败语义保持 failed；相册接入截图预览/下载 | 真机截图保存并在相册可见可下载；若权限仍不通，记录证据与替代方案且不保留假成功 | in_progress（源码/证据级根因排查完成；sysmodule `SHOT` 真机复测仍 `applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`；`sshots.nro` 已推送真机 `sdmc:/switch/sshots.nro`（155,648 B），本轮复核 `shot_probe.txt` 仍未生成（`ERR open 0x00000202`）；**前端必失败截屏触发入口已收口**：设备工作台系统控制弹窗移除「立即截屏」按钮，改为方案 C 引导卡（手柄截图/录制键落盘 + 相册管理搬运），e2e bundle 回归断言锁定；**剩余**：hbmenu 手动运行探针回填五条 rc，见 §D3） |
+| D4 | **通知与自动化** | P1 | Webhook/飞书通知配置与事件推送、安装后自动关机/休眠、失败重试与超时清理、活动摘要 | 测试发送与事件去重/限流；危险动作默认关闭且二次确认 + 审计；容器/前端单测通过 | in_progress（生产真实飞书测试发送 `delivery=sent`、真机离线/安装完成事件 `delivery=sent`；真机超时清理（任务 #26 `超时未完成，平台自动清理`）与失败自动重试（#26 retries=1 重试后 done，历史 failed 任务重派 1 次）已触发验证；后端自动关机链路单测覆盖（`test_auto_shutdown_dispatch_when_enabled`：install done→自动下发 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`）；**剩余**：安装完成自动关机真机触发——本轮无管理员写会话且受控环境禁止下发关机/重启类系统控制指令，设备在线窗口抖动，未执行；解锁后按 §D4 清单补测） |
 | D5 | **在线稳定性与安全** | P2 | sysmodule TLS 证书校验、任务轮询退避、保活 R&D（可选「远程保持唤醒」）、安全审计 | HTTPS 校验真机通过且错误证书被拒；轮询空闲降频指标；保活结论如实回填文档 | done（安全加固 done；v38 已真机部署：`tls=on` 下正常心跳/下载 200、自签/错域名证书 `rc=60` 被拒；空闲退避实测 `ti` 4→8→16→32、`tri` 5→20；保活 R&D 结论与阻塞证据已回填 15 §13.16，见证据记录） |
 
 ### D1 SD 卡 / 相册文件上传下载与缩略图（P0，in_progress）
@@ -96,6 +96,7 @@ GitHub Actions 暂不可复现该构建链。
 - **2026-12-22 第二轮解锁窗口（v39）真机证据**：
   - `app_exit` 生产任务 #25 与 raw `APP EXIT` 均回传桌面态 `status=no_foreground rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000000 pgl_term=0x0000f601 | psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601`（平台任务 `done`、活动流 `install_done`）；后台 900 s 轮询 PING `fg=` 未捕获到前台游戏。
   - **剩余**：真机启动任意游戏后下发 `app_exit` 观察 `status=exited` 与「软件已关闭」弹框；`failed` 态（取到 pid 但 terminate 非 0）为异常分支，实操难以构造，留待失败场景出现时回填。
+- **2026-12-22 第三轮窗口（v40）复核**：`PING` `fg=0000000000000000`（无前台应用）；raw `APP EXIT` 回传桌面态 `status=no_foreground rc=0x00000000 pgl_init=0x00000000 pgl_pid=0x0000000000000000 pgl_term=0x0000f601 | psh_init=0x00000000 psh_pid=0x0000000000000000 psh_term=0x0000f601`。无合法远程拉起路径：`pmshellLaunchProgram` 18 组服务全拒，bridge 仅能在 hbmenu 手动驻留前台后消费队列。**人工步骤（解锁后）**：用户在主机启动任意已装游戏进入画面 → 平台下发 `app_exit` → 观察 `status=exited` 与「软件已关闭」弹窗、按 OK 回桌面。`failed` 态代码语义：sysmodule `APP EXIT` 三态分支——两条路径都取不到 pid 为 `no_foreground`；任一路径 terminate 成功为 `exited`；取到 pid 但 terminate 均非 0 为 `failed`（`rc=` 带错误码，优先 pgl），属异常分支，代码/单测覆盖，真机自然构造待失败场景出现。
 
 ### D3 截图与录屏能力（P2，in_progress：源码/证据排查完成；真机探针阻塞离线）
 
@@ -106,6 +107,11 @@ GitHub Actions 暂不可复现该构建链。
 - **2026-12-22 真机窗口进度**：探针 `sshots.nro`（155,648 B，sha256 `f50d6b19…`）已推送至真机 `sdmc:/switch/sshots.nro`；探针需从 hbmenu 手动进入运行，平台无法远程拉起，窗口内未运行，五条 rc 仍待回填。
 
 - **2026-12-22 第二轮解锁窗口（v39）真机证据**：sysmodule 上下文 `SHOT` raw 与 screenshot 任务 #20/#27 均回传 `SHOT applet_rc=0x00001159 capssu_init=0x00066cce capssu_rc=0x00000001`（失败语义保持 `failed`，无假成功）；`shot_probe.txt` 未生成——仍需在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 后读回五条 rc。
+- **2026-12-22 第三轮窗口（v40）复核与前端收口**：
+  - 探针文件仍未生成：`GET /switch/agent/shot_probe.txt` → `ERR open 0x00000202`（文件不存在）；`/switch/sshots.nro` 在位 155,648 B（sha256 `f50d6b19…`）。
+  - **前端必失败截屏入口已移除**：设备工作台「系统控制」弹窗删除「截屏到相册 / 立即截屏」卡片与 `runScreenshot` 下发路径，替换为方案 C 引导卡——程序主动截屏在当前架构不可达（sysmodule 无 applet 会话，探针 `applet_rc=0x1159`、`capssu_init=0x66cce`），素材由手柄截图/录制键落盘相册，再到「相册管理」浏览、下载与批量搬运；相册浏览/下载/删除入口保留。
+  - **回归锁定**：`e2e/readonly-audit.mjs` 新增 bundle 静态断言——产物不含「立即截屏」、不调用 `runTask('screenshot'`、含方案 C 引导文案；后端 `screenshot` 动作白名单与失败语义回归用例 `test_screenshot_failure_report_is_marked_failed` 保留。
+  - **剩余**：用户在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 一次，读回 `shot_probe.txt` 五条 rc（`perm`/`applet_save`/`capssu_init`/`capssu_save`/`capsu_init`）；任一路径返回 0 且相册可见新图再评估接入 bridge 伴生闭环，全拒则固化「程序主动截屏不可达」、素材采集维持方案 C。
 
 ### D4 通知与自动化（P1，in_progress：本地门禁通过；真机验收阻塞）
 
@@ -122,6 +128,7 @@ GitHub Actions 暂不可复现该构建链。
   - **失败自动重试**：临时 `retry_failed=true`、`max_retries=1` 观察到历史 `failed` 任务（#3/#7/#8/#9/#11/#18 及 #26）被重派 1 次（`retries=1`）：#26 `album_list` 重试后 `done`（`OK
 D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`（旧票据过期/失效）。随后已关闭 `retry_failed`。**注意**：`retry_failed` 会全局重派所有 `state=failed AND retries<max` 的任务，开启前须评估历史 failed 任务（尤其 install/危险动作）。
   - **自动关机（未完成）**：设备在完成上述测试后息屏离线，`on_install_done_action=shutdown` 真机触发未执行。解锁后补测步骤：`PUT /api/settings {"automation.on_install_done_action":"shutdown"}` → `POST /api/devices/sw-qodznsrvkt/magnet {"magnet":"magnet:?xt=urn:btih:9e5df33e859d4b76bce9a341693042d27133ef52","title":"2048 …","title_id":"010081a00ee62000"}`（torrent_task#39 已 seeding，可秒出新票据 + install 任务）→ 等 install `done` → 核对自动生成 `shutdown` 任务与审计 `device.auto_shutdown`、活动 `auto_action` → 设备关机后恢复 `on_install_done_action=none`。
+- **2026-12-22 第三轮窗口（v40）状态**：本轮未执行真机自动关机触发。阻塞原因：① 环境无管理员写会话（Hub CLI 凭据为只读账号，TSB 写接口 403 `TSB_FORBIDDEN_READONLY`）；② 受控环境禁止下发关机/重启类系统控制指令；③ 设备在线窗口抖动（PING 间隙 `ENETUNREACH`/`TimeoutError`）。后端链路已就绪并由单测覆盖：`report_task` 在 install `done` 且 `on_install_done_action=shutdown` 时 `_dispatch_auto_shutdown` 自动下发 `shutdown` 任务、写审计 `device.auto_shutdown`、活动 `auto_action`（`test_auto_shutdown_dispatch_when_enabled`：默认 `none` 不下发；开启后 1 条 shutdown 任务 + 1 条审计 + 1 条活动事件）。**授权/解锁窗口补测清单**：① 读取并备份 `automation.on_install_done_action` 现值（代码默认 `none`）；② 设为 `shutdown`；③ 经既有 2048 NSP（btih `9e5df33e859d4b76bce9a341693042d27133ef52`，title_id `010081a00ee62000`）触发真实 install done；④ 核对自动 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`、设备实际关机/离线；⑤ 恢复配置为 `none`/原值；⑥ 确认 `timeout_cleanup`/`retry_failed` 未在本次误触发（不开全局 `retry_failed` 重派历史 failed 任务）。
 
 ### D5 在线稳定性与安全（P2，done）
 

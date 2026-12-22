@@ -126,6 +126,14 @@ async function waitForHealth(baseUrl, child, logs) {
 
 async function main() {
   assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), '请先构建前端：cd service/web && bun run build')
+  // D3 方案 C 回归：前端不得保留必失败的程序主动截屏触发入口
+  const distJs = fs.readdirSync(path.join(DIST_DIR, 'assets'))
+    .filter((name) => name.endsWith('.js'))
+    .map((name) => fs.readFileSync(path.join(DIST_DIR, 'assets', name), 'utf8'))
+    .join('\n')
+  assert.ok(!distJs.includes('立即截屏'), '前端 bundle 仍包含必失败的截屏按钮入口（方案 C 下应移除）')
+  assert.ok(!/runTask\(['"]screenshot['"]/.test(distJs), '前端仍在下发 screenshot 任务（方案 C 下应移除该触发路径）')
+  assert.ok(distJs.includes('素材采集（方案 C）'), '前端缺少方案 C 素材采集引导文案')
   const python = process.env.TSB_E2E_PYTHON || path.join(SERVICE_DIR, '.venv', 'bin', 'python')
   assert.ok(fs.existsSync(python), `缺少 Python 环境：${python}`)
 

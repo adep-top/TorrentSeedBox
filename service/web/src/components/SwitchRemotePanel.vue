@@ -649,9 +649,8 @@
       <div class="sys-action-grid">
         <div class="sys-action-card blue">
           <div class="sys-action-icon">▣</div>
-          <strong>截屏到相册</strong>
-          <p>调用系统截屏接口保存当前画面；受 Switch 系统权限限制，部分环境可能无法写入相册。</p>
-          <n-button size="small" secondary :loading="sysBusy === 'screenshot'" @click="runScreenshot">立即截屏</n-button>
+          <strong>素材采集（方案 C）</strong>
+          <p>程序主动截屏在当前架构不可达：sysmodule 上下文无 applet 会话，探针返回 <code>applet_rc=0x1159</code>、<code>capssu_init=0x66cce</code>，无法写入相册。请用手柄截图 / 录制键把画面落到相册，再到「相册管理」浏览、下载与批量搬运。</p>
         </div>
         <div class="sys-action-card amber">
           <div class="sys-action-icon">↻</div>
@@ -808,7 +807,7 @@ const tiles = [
   { id: 'album', label: '相册管理', desc: '浏览相册文件', color: '#f0bf6a', soft: 'rgba(240,179,90,.15)', icon: 'M4 5h16v14H4V5Zm3 10 3.5-4 3 3 2-2 2.5 3M8.5 9h.01' },
   { id: 'files', label: 'SD 卡文件', desc: '目录、新建与整理', color: '#b79bff', soft: 'rgba(155,124,255,.16)', icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z' },
   { id: 'install', label: '安装 NSP', desc: '直链下载并安装', color: '#ff9f7a', soft: 'rgba(255,147,105,.15)', icon: 'M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' },
-  { id: 'system', label: '系统控制', desc: '截屏、重启与关机', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
+  { id: 'system', label: '系统控制', desc: '重启、关机与素材采集说明', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
 ]
 
 function tileMeta(tile) {
@@ -823,7 +822,7 @@ function tileMeta(tile) {
   if (tile.id === 'album') return '相册目录浏览与整理'
   if (tile.id === 'files') return '浏览 SD 卡、新建与删除'
   if (tile.id === 'install') return '通过 NSP 直链远程安装'
-  return '截屏、重启或关闭设备'
+  return '重启、关闭设备，查看素材采集方案说明'
 }
 
 // ---------- 设备状态 ----------
@@ -1638,30 +1637,6 @@ const systemShow = ref(false)
 const sysBusy = ref('')
 const sysConfirm = ref('')
 const sysResult = ref(null)
-
-async function runScreenshot() {
-  if (sysBusy.value) return
-  sysBusy.value = 'screenshot'
-  sysConfirm.value = ''
-  try {
-    const task = await runTask('screenshot', {}, { timeout: 12000 })
-    const msg = task?.result_msg || ''
-    const ok = task?.state === 'done' && /applet_rc=0x0+\b/.test(msg)
-    sysResult.value = {
-      type: ok ? 'ok' : 'warn',
-      title: ok ? '截屏指令执行成功' : '截屏接口返回权限受限',
-      msg: msg || '设备未返回内容',
-      updated_at: task?.updated_at,
-    }
-    if (ok) message.success('已保存当前画面到相册')
-    else message.warning('截屏未确认成功，详情见回传信息')
-    emit('updated')
-  } catch (cause) {
-    sysResult.value = { type: 'warn', title: '截屏下发失败', msg: cause.message || '未知错误', updated_at: Math.floor(Date.now() / 1000) }
-  } finally {
-    sysBusy.value = ''
-  }
-}
 
 async function executePowerAction(action) {
   if (sysBusy.value) return
