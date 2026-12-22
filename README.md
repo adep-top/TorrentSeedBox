@@ -44,6 +44,7 @@
 | --- | --- | --- |
 | HTTP 推送下载后安装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
 | 平台选片 → BT 下载 → NSZ→NSP 转换 → 下发安装 | ✅ | 平台下载 job + 票据/HTTP 分享 + sysmodule 出站 `PUSH`；Boomerang Fu 主包与更新补丁已真机验证（2026-12-22，含用户启动确认） |
+| 合集一键安装 base+patch+DLC（E2） | 🚧 工作区落地，待部署验收 | 解析 NSP/NSZ ContentMeta，按本体 → 最高版本补丁 → DLC 排序逐项走既有转换→票据→`PUSH`→安装→重试→自动清理；单项失败隔离可重试，已装同版本跳过；未改 `on_install_done_action=none`、不自动关机。真机/生产复核见 `docs/13` §15 |
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
 | 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`，TREE 深度上限 4） |
 
@@ -251,6 +252,7 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | `GET/HEAD` | `/s/{token}`、`/s/{token}/{path}` | 公开分享页与文件下载（Range/206） |
 | `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开目录整包与 `catalog_diff.json` |
 | `WS` | `/api/ws` | 每秒推送任务/系统/目录快照 |
+| `GET/POST` | `/api/devices/{device_id}/bundles…` | 合集一键安装（base→patch→DLC）：预览/创建/明细时间线/取消/整体与单项重试；详见 `docs/05-api-design.md` |
 
 鉴权规则：`/api/*` 中除公开只读目录接口（`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`）与登录接口外均需登录；公开路由 `/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz` 免登录。完整接口说明见 [service/README.md](service/README.md)。
 

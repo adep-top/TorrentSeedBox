@@ -50,6 +50,7 @@ from .auth import (
     verify_gateway_request,
     verify_session_token,
 )
+from .bundles import BundleService
 from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
@@ -148,11 +149,12 @@ async def _catalog_scheduler_loop(
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
-async def _device_jobs_loop(devices: DeviceService) -> None:
+async def _device_jobs_loop(devices: DeviceService, bundles: BundleService) -> None:
     """设备远程任务循环：推进磁力下载 -> 生成安装任务，并同步设备任务终态。"""
     while True:
         try:
             await asyncio.to_thread(devices.sync_download_jobs)
+            await asyncio.to_thread(bundles.sync_bundles)
             await asyncio.to_thread(devices.automation_maintenance)
         except asyncio.CancelledError:
             raise
@@ -366,6 +368,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         notify_service = NotificationService(resolved)
         app.state.notify = notify_service
         app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
+        app.state.bundles = BundleService(
+            resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
+        )
         # 一次性回刷：r61 之前已终态任务行遗留的明文票据 URL / 命令脱敏（幂等）
         app.state.devices.redact_legacy_terminal_tasks()
         task_service.restore_on_startup()
@@ -377,7 +382,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 _catalog_scheduler_loop(catalog_service, publish_service)
             )
             ops_task = asyncio.create_task(_ops_scheduler_loop(task_service, alert_service))
-            device_jobs_task = asyncio.create_task(_device_jobs_loop(app.state.devices))
+            device_jobs_task = asyncio.create_task(
+                _device_jobs_loop(app.state.devices, app.state.bundles)
+            )
         try:
             yield
         finally:
@@ -1716,6 +1723,72 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         payload = await _json_body(request)
         svc: DeviceService = request.app.state.devices
         return svc.queue_magnet_job(device_id, payload)
+
+    # —— E2：合集一键安装（base + patch + DLC），编排复用既有下载/转换/票据/安装链路 ——
+
+    def _bundle_actor(request: Request) -> str:
+        identity = getattr(request.state, "identity", None)
+        return str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
+
+    @app.get("/api/devices/{device_id}/bundles")
+    def api_device_bundles(device_id: str, request: Request) -> dict[str, Any]:
+        svc: BundleService = request.app.state.bundles
+        return {"items": svc.list_bundles(device_id)}
+
+    @app.post("/api/devices/{device_id}/bundles/preview")
+    async def api_device_bundle_preview(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        return svc.preview(device_id, payload)
+
+    @app.post("/api/devices/{device_id}/bundles", status_code=201)
+    async def api_device_bundle_create(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        bundle = svc.create_bundle(device_id, payload, actor=_bundle_actor(request))
+        return JSONResponse(status_code=201, content={"bundle": bundle})
+
+    @app.get("/api/devices/{device_id}/bundles/{bundle_id}")
+    def api_device_bundle_detail(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
+        svc: BundleService = request.app.state.bundles
+        bundle = svc.get_bundle(bundle_id)
+        if bundle["device_id"] != device_id:
+            raise ApiError(404, "TSB_BUNDLE_NOT_FOUND", "合集任务不存在")
+        return {"bundle": bundle}
+
+    @app.post("/api/devices/{device_id}/bundles/{bundle_id}/cancel")
+    async def api_device_bundle_cancel(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        bundle = svc.cancel_bundle(
+            bundle_id, device_id, payload.get("confirmed", False), actor=_bundle_actor(request)
+        )
+        return {"bundle": bundle}
+
+    @app.post("/api/devices/{device_id}/bundles/{bundle_id}/retry")
+    async def api_device_bundle_retry(device_id: str, bundle_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        bundle = svc.retry_bundle(
+            bundle_id, device_id, item_id=None, confirmed=payload.get("confirmed", False), actor=_bundle_actor(request)
+        )
+        return {"bundle": bundle}
+
+    @app.post("/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/retry")
+    async def api_device_bundle_item_retry(
+        device_id: str, bundle_id: int, item_id: int, request: Request
+    ) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        bundle = svc.retry_bundle(
+            bundle_id, device_id, item_id=item_id, confirmed=payload.get("confirmed", False), actor=_bundle_actor(request)
+        )
+        return {"bundle": bundle}
 
     @app.get("/api/device-downloads/{ticket}")
     def api_device_download_file(ticket: str, request: Request) -> Response:

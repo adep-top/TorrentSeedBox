@@ -247,6 +247,20 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 任务状态机：`dispatched → downloading → installing → done / failed`。设备端点不计入用户操作审计；设备 token 存 SD 配置文件，不硬编码进设备端。
 
+**合集一键安装（E2，base+patch+DLC；2026-12-23 工作区落地，待部署验收）**：合集复用既有 NSZ 转换 → 票据 → `PUSH`（唯一 `tsb_push_job_<id>.nsp`）→ install → 续传/重试 → 自动清理链路，不改 `on_install_done_action=none`、不自动关机。请求体来源口径同任务创建：`{magnet} | {game_id, variant_id?}`，可选 `title`、`title_id`（16 位十六进制）。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/devices/{device_id}/bundles` | admin/只读 | `{items:[bundle]}`，倒序上限 100；bundle 含 `id/device_id/name/torrent_task_id/state/summary/error/source_payload/created_at/updated_at/finished_at/items/timeline` |
+| POST | `/api/devices/{device_id}/bundles/preview` | admin | **严格只读**：不创建 torrent 任务/合集/计划项，只复用既有任务磁盘文件；无既有任务返回空计划 + 明确 issue；返回 `{name, title_id, plan:{items, issues, summary}, source_file_count}`；解析失败/来源非法 400 `TSB_INVALID_REQUEST` |
+| POST | `/api/devices/{device_id}/bundles` | admin | 创建合集；源文件未落盘先 queued，后台下载完成后补解析计划再逐项推进；201 `{bundle}`；写审计 `device.bundle.create` |
+| GET | `/api/devices/{device_id}/bundles/{bundle_id}` | admin/只读 | 合集明细 + 本合集过滤后的 `device_events` 时间线（`detail.bundle_id` 或文案 `#<id>` 命中，最多 30 条）；路径 device_id 与合集归属不一致 404 `TSB_BUNDLE_NOT_FOUND` |
+| POST | `/api/devices/{device_id}/bundles/{bundle_id}/cancel` | admin | 取消未启动项；在途项保留到回传终态；请求体 `{confirmed: true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；已取消合集不可重试 409 `TSB_BUNDLE_CANCELED`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.cancel` |
+| POST | `/api/devices/{device_id}/bundles/{bundle_id}/retry` | admin | 整体重试仅回 failed 项为 planned，已完成项保持 done；`{confirmed: true}`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.retry` |
+| POST | `/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/retry` | admin | 仅重试该 failed 项；`{confirmed: true}`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.retry` |
+
+计划项（item）字段：`id/bundle_id/position/title_id/file_name/source_file_rel/content_type/version/contents/state/skip_reason/result_code/result_msg/source_sha256/product_sha256/device_download_job_id/device_task_id/created_at/updated_at`。合集状态：`queued → installing → done / failed / canceled`；项状态：`planned / needs_review / skipped / installing / done / failed / canceled / conflict`。排序全局按 `base → patch(版本降序) → DLC → unknown`；重复版本补丁标 `conflict`；缺本体记 issue；设备应用列表从未同步（`needs_review`）不静默跳过，**且不自动建 job 安装**——无其他可执行项时合集 failed 并写明 N 项待人工复核；有快照且已装同版本/更高版本标 `skipped`。单项终态/result_code/result_msg/产物哈希/失败原因独立隔离，失败项之后的项不被污染。ContentMeta 解析顺序：明文 `*.cnmt.xml` → 二进制 CNMT NCA（NCA3/2 魔数 0x100、段记录 0x4000）→ 文件名/后缀兜底；按条目 offset/size 局部 seek，不整文件入内存。迁移 023 新增 `device_install_bundles` / `device_bundle_items` 两张表，并给 `device_download_jobs` 增 `source_file_rel TEXT NOT NULL DEFAULT ''`（合集项绑定具体源文件；空串沿用既有最大文件回退）；历史 job/task 表兼容不变。
+
 **预配设备与状态心跳（B6 阶段 1.5 S1 已实现，设计见 `docs/15` §13）**：
 
 | 方法 | 路径 | 角色 | 说明 |

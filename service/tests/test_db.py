@@ -47,6 +47,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "020_device_nsz_convert",
         "021_device_nsz_stream_progress",
         "022_device_convert_eta",
+        "023_device_install_bundles",
     ]
     for directory in (
         settings.config_dir,
@@ -86,6 +87,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "020_device_nsz_convert",
             "021_device_nsz_stream_progress",
             "022_device_convert_eta",
+            "023_device_install_bundles",
         ]
         names = table_names(settings.db_path)
         assert {
@@ -103,6 +105,8 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "game_collections",
             "collection_sync_meta",
             "device_events",
+            "device_install_bundles",
+            "device_bundle_items",
         } <= names
         game_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()

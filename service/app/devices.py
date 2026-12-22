@@ -1491,6 +1491,7 @@ class DeviceService:
             "dl_rate": 0,
             "device_task_id": row["device_task_id"],
             "file_name": row["file_name"],
+            "source_file_rel": str(row["source_file_rel"] or ""),
             "source_format": str(row["source_format"] or "unknown"),
             "converted_format": str(row["converted_format"] or ""),
             "convert_state": str(row["convert_state"] or "none"),
@@ -1522,11 +1523,14 @@ class DeviceService:
             conn.close()
         return [self._download_job_view(int(r["id"])) for r in rows]
 
-    def _find_source_file(self, torrent_task_id: int) -> tuple[Path, str, str]:
+    def _find_source_file(
+        self, torrent_task_id: int, source_file_rel: str = ""
+    ) -> tuple[Path, str, str]:
         """在 torrent 任务保存目录定位可安装源文件（`.nsp`/`.nsz`）。
 
         返回 `(绝对路径, 相对数据根路径, 格式)`。XCI/XCZ/未知扩展名显式报
         `TSB_CONVERT_FORMAT_UNSUPPORTED`，不静默当作 NSP。
+        `source_file_rel` 为合集计划项绑定的具体源文件（相对数据根），优先于最大文件回退。
         """
         conn = self._connect()
         try:
@@ -1545,6 +1549,12 @@ class DeviceService:
             fmt = detect_format(path.name)
             return fmt if fmt in ("nsp", "nsz") else None
 
+        if source_file_rel:
+            candidate = (root / source_file_rel).resolve()
+            if root in candidate.parents and candidate.is_file():
+                fmt = _accept(candidate)
+                if fmt:
+                    return candidate, candidate.relative_to(root).as_posix(), fmt
         selected = str(row["selected_file"] or "").strip()
         if selected:
             candidate = (save_dir / selected).resolve()
@@ -1855,7 +1865,9 @@ class DeviceService:
     def _run_conversion(self, job: Mapping[str, Any], now: int) -> str:
         """执行 NSZ→NSP 转换并签票据；返回票据明文。失败抛 `ConvertError`/`ApiError`。"""
         job_id = int(job["id"])
-        src_abs, src_rel, fmt = self._find_source_file(int(job["torrent_task_id"]))
+        src_abs, src_rel, fmt = self._find_source_file(
+            int(job["torrent_task_id"]), str(job["source_file_rel"] or "")
+        )
         if fmt != "nsz":
             # 直通 NSP：不应进入 converting，按直签票据处理（保持原链路行为）。
             size = (self.settings.data_root / src_rel).stat().st_size
@@ -2011,7 +2023,9 @@ class DeviceService:
                 src_rel: str | None = None
                 fmt: str | None = None
                 try:
-                    src_abs, src_rel, fmt = self._find_source_file(int(job["torrent_task_id"]))
+                    src_abs, src_rel, fmt = self._find_source_file(
+                        int(job["torrent_task_id"]), str(job["source_file_rel"] or "")
+                    )
                 except ApiError:
                     src_abs = src_rel = fmt = None
                 if not ready:
@@ -2023,7 +2037,9 @@ class DeviceService:
                     continue
                 if fmt is None:
                     try:
-                        _abs_path, rel_path, fmt = self._find_source_file(int(job["torrent_task_id"]))
+                        _abs_path, rel_path, fmt = self._find_source_file(
+                            int(job["torrent_task_id"]), str(job["source_file_rel"] or "")
+                        )
                     except ApiError as exc:
                         self._set_job_failed(job_id, exc.message)
                         stats["failed"] += 1

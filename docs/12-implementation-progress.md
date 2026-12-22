@@ -1165,3 +1165,37 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：`service` pytest **326 passed**；`ruff check app tests` 全过；前端 `npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过。
 - **生产部署（2026-12-23）**：commit `578e657`；`tools/package_service_tar.py -o /tmp/tsb-r72.tar` 打包 2,600,960 B（82 文件，assets=6：sysmodule v43 527,990 B / `00fda357…4208`、bridge v2 等）。Hub build `adep/torrentseedbox:r72`（build `4dddef89-4ae2-4969-81d5-646352560bf5`，`BUILD_REF=r72`、`BUILD_COMMIT=578e657`）成功，imageId `sha256:d4c0c5abd01f127d0b303e22de58bbe7a980c3e6f25dd56e51e6ab697fa94b9e`；`services deploy` → **rev 163 running**（desiredRevision 164，placement `nas-agent-d3`）；`https://box.adep.top/healthz` 200 `r72/578e657`（commit MATCH）。线上复核：迁移 `022_device_convert_eta` 已应用、`device_download_jobs.convert_started_at` 列存在（历史 job 保持仅 #1–#14，`id>14` 为 0）；`/api/device-assets` 仍 v43（sysmodule 527,990 B / `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`、bridge v2）；settings `on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 未变；未改设备、未重启/关机/安装 Switch。
 - **状态**：E1 **done**（压测/内存优化/ETA/阶段 A 一致性/门禁/r72 部署闭环）；后续观察项（大样本在线 BT 复测、更大 zstd 窗口帧、NCZBLOCK 大样本）见 docs/13 §14。
+
+## 十五、2026-12-23 E2 合集一键安装 base+patch+DLC（工作区落地，待主代理部署验收；HEAD `6ea2cb8`，未 commit/push、未部署生产、未操作 Switch）
+
+> 状态口径：代码与单测/前端门禁已落地；真机与生产线上复核未做，E2 在 `docs/17` §E2 保持 **open**，不得标 done。未改 `on_install_done_action=none`、未加自动关机、未删用户正式游戏。
+
+### 后端实现
+
+- **`app/contentmeta.py`（新增）**：解析顺序为明文 `*.cnmt.xml`（口径对齐设备端 `cnmt_xml.cpp`：`<Type>Application|Patch|AddOnContent</Type><Id>0x…</Id><Version>…</Version>`，读取上限 1 MiB）→ 二进制 `*.cnmt.nca`（真实 NCA 头：NCA3/NCA2 魔数位于 0x100，段 0 记录位于 0x4000，CNMT 头 u64 LE `title_id`@0、u32 LE `version`@8、u8 `type`@12、u16 `entries_count`@0x18；无 NCA 头的合成夹具按条目正文直读）→ 文件名正则 + TitleID 后缀兜底（`0000`=base，`8000/0800`=patch，其余=dlc）。全程按条目 offset/size 局部 seek 读取（头部上限 0x4020），**不整文件入内存**，避免 1.9 GB NSZ 再次造成 ~2 GB RSS。`build_plan(metas, installed)`：全局按类型 rank 排序（base→patch 版本降序→DLC→unknown，不在组内排，避免目录字典序把补丁排到 DLC 后）；重复版本补丁标 `conflict`；缺本体记 issue；`installed=None`（应用列表从未同步）→ `needs_review`，不静默跳过；有快照且已装同版本/更高版本 → `skipped`。
+- **`app/bundles.py`（新增）**：`BundleService(settings, tasks, devices, notifier)`。
+  - `create_bundle(device_id, payload, actor)`：建 torrent 任务 → 列目录源文件；**源文件未落盘时合集先入队（queued），不提前建空 item、不误标 done**；`preview(...)` 严格只读，不创建任何 DB 行（只复用既有任务磁盘文件；无既有任务返回空计划 + 明确 issue）；`list_bundles(device_id?)`；`get_bundle(id)`（含 items + 本合集过滤后的 `device_events` 时间线：`detail.bundle_id` 或文案 `#<id>` 命中，最多 30 条）；`cancel_bundle`；`retry_bundle(id, device_id, item_id?, confirmed, actor)`；`sync_bundles()` 后台编排：无计划项时按下载任务状态补解析（任务不存在/`error` → 合集 failed 写明原因；文件未出现 → 保持 queued；文件出现 → 落库计划项），为未启动项建 job，按 job 终态回写项，聚合合集终态；单项异常隔离，不拖垮其他合集。
+  - 状态机：合集 `queued/installing/done/failed/canceled`；项 `planned/needs_review/skipped/installing/done/failed/canceled/conflict`。**仅 `planned` 自动建 job；`needs_review` 不自动安装**。聚合规则：任一 failed → 合集 failed（最高优先级）；存在 `needs_review` 且无其他可执行项 → 合集 failed，error 写明 N 项待人工复核；无 failed/复核且有在途 → installing；否则 done。取消：未启动项 canceled，在途项保留到设备回写终态，合集 canceled；已取消合集不可重试（409 `TSB_BUNDLE_CANCELED`）。
+  - **跨设备 IDOR**：`cancel_bundle`/`retry_bundle` 按路径 `device_id` 校验合集归属，不一致抛 404 `TSB_BUNDLE_NOT_FOUND`（GET 明细沿用既有校验）。
+  - 失败隔离：项级终态/result_code/result_msg/产物哈希/失败原因独立；失败项之后的项保持 planned 不被污染；整体重试仅回 failed 项为 planned，已完成项保持 done；单项重试仅该 failed 项。
+  - 直通 NSP job 不记录产物哈希；项完成时若 job 无哈希，对源文件算 SHA-256 留痕（source/product 同值，越界/缺失返回空串）。
+- **迁移 `app/migrations/023_device_install_bundles.sql`（新增）**：`device_install_bundles`（id/device_id/name/torrent_task_id/source_payload/state/summary/error/时间戳/finished_at）；`device_bundle_items`（id/bundle_id/position/title_id/file_name/source_file_rel/content_type/version/contents/state/skip_reason/result_code/result_msg/source_sha256/product_sha256/device_download_job_id/device_task_id/时间戳）；`ALTER TABLE device_download_jobs ADD COLUMN source_file_rel TEXT NOT NULL DEFAULT ''`（合集项绑定具体源文件，空串沿用既有最大文件回退）。历史 job/task 表兼容不变。
+- **`app/devices.py`（小改）**：`_find_source_file(torrent_task_id, source_file_rel="")` 优先 job 绑定的源文件；三处调用点（`_run_conversion`、`sync_download_jobs` 两处）传入 `job.source_file_rel`；`_download_job_view` 增加 `source_file_rel` 字段。既有票据/转换/安装/自动清理 `tsb_push_job_<id>.nsp` 链路未重写。
+- **`app/main.py`（接入）**：`app.state.bundles` 实例化；`_device_jobs_loop` 内在 `devices.sync_download_jobs` 之后调用 `bundles.sync_bundles`；7 条路由挂既有设备路由段（`/api/devices/{device_id}/bundles…`，与既有单数 `/bundle` 部署包 ZIP 不冲突）：GET 列表、POST preview、POST 创建（201）、GET 明细、POST cancel、POST 整体 retry、POST 单项 retry。审计动作键 `device.bundle.create` / `device.bundle.cancel` / `device.bundle.retry`（record_event 显式记录；`app/audit.py` 同步补路由规则与 `ACTION_LABELS` 中文标签，避免中间件落通用 `api.write`）。
+
+### 前端实现（`service/web/src/components/SwitchRemotePanel.vue`）
+
+- 新增「合集安装」磁贴与弹窗：来源口径 `magnet`（可选 `title`/`title_id`）；「解析合集」调 preview 展示计划（本体/补丁/DLC 类型徽标、TitleID、版本、`planned/needs_review/skipped/conflict` 状态与原因、issues 告警）；「创建并开始安装」走二次确认弹窗后 POST 创建。
+- 历史合集列表：合集状态徽标、任务号、完成/跳过/失败计数；逐项类型/TitleID/版本/状态/`result_msg`/跳过原因；失败项「重试该项」、合集「重试失败项」/「取消」。写操作按钮均 `v-if="canWrite"`，只读身份面板不渲染（沿用 `DevicesView` 内 `SwitchRemotePanel v-if="canWrite"` 门禁）。
+- 二次确认复用既有 `dialog.warning` 样式；取消/重试请求体 `{confirmed: true}`，与后端 `TSB_CONFIRM_REQUIRED` 口径一致。
+
+### 测试与门禁（本机夹具/mock，未触真机）
+
+- 新增 `tests/test_bundles.py` 20 例：CNMT/XML 解析（u64 LE TitleID 格式化、Application/Patch/AddOnContent 口径）、base/patch/DLC 全局排序、已装同版本跳过、缺本体 + 重复版本冲突、无 TitleID 进 `needs_review`、端到端逐项安装闭环、失败隔离 + 整体重试、单项重试、取消（未确认拒绝 + 已取消不可重试）、重试须 confirmed、preview 不落库且 tasks 数量不变、无既有任务空计划 + issue、**异步下载完成后落计划再逐项安装**、下载失败合集 failed、**needs_review 拦截自动安装**、**跨设备 404**、**大文件不整读（读取量 ≤ 0x4020+128）**、坏 magnet 400、NSZ 条目走既有转换链路。夹具辅助：`_write_pfs0`/`_cnmt_body`/`_write_game_file`/`_make_collection`/`_seed_app_list_snapshot`；NSZ 复用 `tests/nsz_fixture.write_nsz`。
+- `tests/test_db.py`：迁移清单与新表名子集断言同步 023。
+- 门禁结果：全量 `service/.venv/bin/python -m pytest -q` **346 passed**；`.venv/bin/ruff check app tests` 全过；前端 `cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读身份无写请求、写按钮隐藏；管理员身份控件可用）。
+- 调试踩坑（已修复，勿重复）：PFS0 夹具头须有 `PFS0` 魔数；条目记录 24 字节 `<QQII>`（offset/size/name_off/reserved），偏移相对数据区起始；CNMT TitleID 按 u64 LE 解包后格式化大端 hex，不能直接 `.hex()`；计划排序必须全局按类型 rank；`sync_bundles` 关闭连接后不能再用，须在同一 conn 内循环；聚合以 failed_count 优先、review_count 次之；直通 NSP 产物哈希回退对源文件算 SHA-256；`_installed_snapshot` 有行但空列表返回 `{}`（不返回 None）；错误信封为 `{"error":{"code","message"}}`；真实 NCA 魔数在 0x100、段记录在 0x4000，不能把条目首字节当 CNMT 头；preview 不得调 `create_task`。
+
+### 未闭环项（见 docs/13 §15）
+
+真机未验；加密 NCA 段不可读时回退文件名口径待在线样本复核；只读身份的合集计划/进度浏览视图尚未暴露；生产部署与线上复核由主代理完成。本轮未 commit/push、未部署生产、未操作 Switch，线上状态未改变。

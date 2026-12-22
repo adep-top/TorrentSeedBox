@@ -642,6 +642,157 @@
     </div>
   </n-modal>
 
+  <!-- 合集安装 -->
+  <n-modal
+    v-model:show="bundlesShow"
+    preset="card"
+    :bordered="false"
+    :title="`合集安装 · ${dev.display_name}`"
+    :mask-closable="!bundleBusy"
+    style="width: 880px; max-width: 95vw"
+  >
+    <div class="rc-modal">
+      <div class="install-intro">
+        <span class="install-icon">⇩</span>
+        <div>
+          <strong>本体 + 补丁 + DLC 一键编排</strong>
+          <p>解析合集内 NSP/NSZ 的 ContentMeta，按本体 → 最高版本补丁 → DLC 顺序逐项安装；单项失败隔离，不影响其他项。</p>
+        </div>
+      </div>
+
+      <div class="rc-form">
+        <label>
+          <span>磁力链（magnet:?）<em>*</em></span>
+          <n-input
+            v-model:value="bundleForm.magnet"
+            placeholder="magnet:?xt=urn:btih:…"
+            :disabled="bundleBusy"
+          />
+        </label>
+        <div class="rc-form-row">
+          <label>
+            <span>合集名称（可选）</span>
+            <n-input v-model:value="bundleForm.title" placeholder="游戏名，便于辨识" :disabled="bundleBusy" />
+          </label>
+          <label>
+            <span>TitleID（可选）</span>
+            <n-input
+              v-model:value="bundleForm.title_id"
+              placeholder="16 位十六进制，如 010081a00ee62000"
+              :disabled="bundleBusy"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div v-if="bundleError" class="rc-alert warn">{{ bundleError }}</div>
+
+      <div v-if="bundlePlan" class="bundle-plan">
+        <div class="rc-toolbar">
+          <div class="rc-toolbar-info">
+            <span class="rc-snapshot">解析计划 · {{ bundlePlan.source_file_count }} 个源文件 / {{ bundlePlan.items.length }} 项</span>
+          </div>
+        </div>
+        <div v-if="bundlePlan.issues.length" class="rc-alert warn">
+          <div v-for="(issue, i) in bundlePlan.issues" :key="i">· {{ issue }}</div>
+        </div>
+        <div v-for="item in bundlePlan.items" :key="`preview-${item.position}-${item.file_name}`" class="bundle-item">
+          <n-tag size="tiny" :bordered="false" :type="itemTypeTagType(item.content_type)">{{ itemTypeLabel(item.content_type) }}</n-tag>
+          <span class="mono">{{ item.title_id || '未识别' }}</span>
+          <span v-if="item.version" class="muted">v{{ item.version }}</span>
+          <span class="bundle-item-name">{{ item.file_name }}</span>
+          <n-tag size="tiny" :bordered="false" :type="bundleItemTagType(item.status)">{{ bundleItemLabel(item.status) }}</n-tag>
+          <span v-if="item.reason" class="muted">{{ item.reason }}</span>
+        </div>
+      </div>
+
+      <div class="rc-modal-foot">
+        <n-button secondary :loading="bundlePreviewing" :disabled="bundleBusy || !online" @click="previewBundle">解析合集</n-button>
+        <n-button
+          type="primary"
+          :loading="bundleCreating"
+          :disabled="bundleBusy || !online || !bundlePlan"
+          @click="submitBundleCreate"
+        >
+          创建并开始安装
+        </n-button>
+        <n-button secondary :disabled="bundleBusy" @click="bundlesShow = false">关闭</n-button>
+        <span v-if="!online" class="muted">设备当前离线，无法执行安装。</span>
+      </div>
+
+      <NDivider />
+
+      <div class="rc-toolbar">
+        <div class="rc-toolbar-info">
+          <span class="rc-snapshot">历史合集（{{ bundleList.length }}）</span>
+        </div>
+        <div class="rc-toolbar-actions">
+          <n-button size="small" secondary :loading="bundleLoading" @click="loadBundles">刷新</n-button>
+        </div>
+      </div>
+
+      <div v-if="!bundleList.length" class="muted" style="padding: 8px 0">暂无合集安装记录。</div>
+
+      <div v-for="bundle in bundleList" :key="bundle.id" class="bundle-record">
+        <div class="install-status-head">
+          <n-tag size="small" :bordered="false" :type="bundleTagType(bundle.state)">{{ bundleStateLabel(bundle.state) }}</n-tag>
+          <strong>{{ bundle.name || `合集 #${bundle.id}` }}</strong>
+          <span class="muted">任务 #{{ bundle.torrent_task_id }} · {{ relTime(bundle.updated_at) }}</span>
+          <span v-if="bundle.summary && bundle.summary.total !== undefined" class="muted">
+            共 {{ bundle.summary.total }} 项 · 完成 {{ bundleDoneCount(bundle) }} · 跳过 {{ bundle.summary.skipped || 0 }}
+            <template v-if="bundleFailedCount(bundle)"> · 失败 {{ bundleFailedCount(bundle) }}</template>
+          </span>
+          <span class="bundle-record-actions">
+            <n-button
+              v-if="canWrite && bundle.state === 'failed'"
+              size="tiny"
+              secondary
+              @click="retryBundle(bundle)"
+            >
+              重试失败项
+            </n-button>
+            <n-button
+              v-if="canWrite && ['queued', 'installing'].includes(bundle.state)"
+              size="tiny"
+              type="error"
+              secondary
+              @click="cancelBundle(bundle)"
+            >
+              取消
+            </n-button>
+          </span>
+        </div>
+        <div v-if="bundle.error" class="rc-alert warn">{{ bundle.error }}</div>
+        <div v-for="item in bundle.items" :key="item.id" class="bundle-item">
+          <n-tag size="tiny" :bordered="false" :type="itemTypeTagType(item.content_type)">{{ itemTypeLabel(item.content_type) }}</n-tag>
+          <span class="mono">{{ item.title_id || '未识别' }}</span>
+          <span v-if="item.version" class="muted">v{{ item.version }}</span>
+          <span class="bundle-item-name">{{ item.file_name }}</span>
+          <n-tag size="tiny" :bordered="false" :type="bundleItemTagType(item.state)">{{ bundleItemLabel(item.state) }}</n-tag>
+          <span v-if="item.result_msg" class="muted">{{ item.result_msg }}</span>
+          <span v-if="item.skip_reason" class="muted">{{ item.skip_reason }}</span>
+          <n-button
+            v-if="canWrite && item.state === 'failed'"
+            size="tiny"
+            tertiary
+            @click="retryBundle(bundle, item)"
+          >
+            重试该项
+          </n-button>
+        </div>
+        <div v-if="bundle.timeline && bundle.timeline.length" class="bundle-timeline">
+          <div v-for="event in bundle.timeline" :key="event.id" class="bundle-timeline-item">
+            <span class="muted">{{ relTime(event.created_at) }}</span>
+            <n-tag size="tiny" :bordered="false" :type="event.level === 'warning' ? 'warning' : 'info'">
+              {{ event.event_type }}
+            </n-tag>
+            <span>{{ event.message }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </n-modal>
+
   <!-- 系统控制 -->
   <n-modal
     v-model:show="systemShow"
@@ -832,6 +983,7 @@ const tiles = [
   { id: 'album', label: '相册管理', desc: '浏览相册文件', color: '#f0bf6a', soft: 'rgba(240,179,90,.15)', icon: 'M4 5h16v14H4V5Zm3 10 3.5-4 3 3 2-2 2.5 3M8.5 9h.01' },
   { id: 'files', label: 'SD 卡文件', desc: '目录、新建与整理', color: '#b79bff', soft: 'rgba(155,124,255,.16)', icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z' },
   { id: 'install', label: '安装 NSP', desc: '直链下载并安装', color: '#ff9f7a', soft: 'rgba(255,147,105,.15)', icon: 'M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' },
+  { id: 'bundles', label: '合集安装', desc: '本体 + 补丁 + DLC 一键编排', color: '#7ac7ff', soft: 'rgba(102,180,255,.15)', icon: 'M4 5h16v4H4V5Zm0 5h10v4H4v-4Zm0 5h16v4H4v-4Z' },
   { id: 'system', label: '系统控制', desc: '重启、关机与素材采集说明', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
 ]
 
@@ -847,6 +999,7 @@ function tileMeta(tile) {
   if (tile.id === 'album') return '相册目录浏览与整理'
   if (tile.id === 'files') return '浏览 SD 卡、新建与删除'
   if (tile.id === 'install') return '通过 NSP 直链远程安装'
+  if (tile.id === 'bundles') return '按本体 → 补丁 → DLC 顺序逐项安装'
   return '重启、关闭设备，查看素材采集方案说明'
 }
 
@@ -1700,6 +1853,202 @@ async function submitInstall() {
   }
 }
 
+// ---------- 合集安装 ----------
+const bundlesShow = ref(false)
+const bundleList = ref([])
+const bundleLoading = ref(false)
+const bundlePreviewing = ref(false)
+const bundleCreating = ref(false)
+const bundleError = ref('')
+const bundlePlan = ref(null)
+const bundleForm = reactive({ magnet: '', title: '', title_id: '' })
+
+const bundleBusy = computed(() => bundlePreviewing.value || bundleCreating.value)
+
+function itemTypeLabel(type) {
+  if (type === 'base') return '本体'
+  if (type === 'patch') return '补丁'
+  if (type === 'dlc') return 'DLC'
+  return '未知'
+}
+function itemTypeTagType(type) {
+  if (type === 'base') return 'success'
+  if (type === 'patch') return 'info'
+  if (type === 'dlc') return 'warning'
+  return 'default'
+}
+function bundleStateLabel(state) {
+  if (state === 'queued') return '排队中'
+  if (state === 'installing') return '安装中'
+  if (state === 'done') return '全部完成'
+  if (state === 'failed') return '存在失败项'
+  if (state === 'canceled') return '已取消'
+  return state
+}
+function bundleTagType(state) {
+  if (state === 'done') return 'success'
+  if (state === 'failed') return 'error'
+  if (state === 'canceled') return 'default'
+  if (state === 'installing') return 'info'
+  return 'warning'
+}
+function bundleItemLabel(state) {
+  if (state === 'planned') return '计划安装'
+  if (state === 'needs_review') return '待复核'
+  if (state === 'skipped') return '已装跳过'
+  if (state === 'conflict') return '元数据冲突'
+  if (state === 'installing') return '安装中'
+  if (state === 'done') return '完成'
+  if (state === 'failed') return '失败'
+  if (state === 'canceled') return '已取消'
+  return state
+}
+function bundleItemTagType(state) {
+  if (state === 'done') return 'success'
+  if (state === 'failed') return 'error'
+  if (state === 'skipped' || state === 'conflict') return 'default'
+  if (state === 'installing') return 'info'
+  if (state === 'needs_review') return 'warning'
+  return 'warning'
+}
+function bundleDoneCount(bundle) {
+  return (bundle.items || []).filter((item) => item.state === 'done').length
+}
+function bundleFailedCount(bundle) {
+  return (bundle.items || []).filter((item) => item.state === 'failed').length
+}
+
+async function loadBundles() {
+  bundleLoading.value = true
+  bundleError.value = ''
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/bundles`)
+    bundleList.value = data.items || []
+  } catch (cause) {
+    bundleError.value = cause.message || '加载合集记录失败'
+  } finally {
+    bundleLoading.value = false
+  }
+}
+
+async function previewBundle() {
+  if (bundlePreviewing.value) return
+  bundleError.value = ''
+  const magnet = bundleForm.magnet.trim()
+  if (!magnet.toLowerCase().startsWith('magnet:?')) {
+    bundleError.value = '请填写合法的 magnet 磁力链接。'
+    return
+  }
+  const titleId = bundleForm.title_id.trim().toLowerCase()
+  if (titleId && !/^[0-9a-f]{16}$/.test(titleId)) {
+    bundleError.value = 'TitleID 须为 16 位十六进制字符。'
+    return
+  }
+  bundlePreviewing.value = true
+  try {
+    const data = await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/bundles/preview`, {
+      magnet,
+      title: bundleForm.title.trim(),
+      title_id: titleId,
+    })
+    bundlePlan.value = data.plan || null
+  } catch (cause) {
+    bundleError.value = cause.message || '解析合集失败'
+    bundlePlan.value = null
+  } finally {
+    bundlePreviewing.value = false
+  }
+}
+
+async function submitBundleCreate() {
+  if (bundleCreating.value || !bundlePlan.value) return
+  bundleError.value = ''
+  const magnet = bundleForm.magnet.trim()
+  const titleId = bundleForm.title_id.trim().toLowerCase()
+  const plan = bundlePlan.value
+  dialog.warning({
+    title: '确认创建合集安装？',
+    content: `将按计划安装 ${plan.items.length} 项（本体 → 补丁 → DLC）；已装项自动跳过，单项失败不影响其他项。设备不会重启或关机。`,
+    positiveText: '确认创建',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      bundleCreating.value = true
+      try {
+        const data = await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/bundles`, {
+          magnet,
+          title: bundleForm.title.trim(),
+          title_id: titleId,
+        })
+        message.success('合集任务已创建，开始逐项安装')
+        bundlePlan.value = null
+        await loadBundles()
+        emit('updated')
+        return data.bundle
+      } catch (cause) {
+        bundleError.value = cause.message || '创建合集失败'
+      } finally {
+        bundleCreating.value = false
+      }
+    },
+  })
+}
+
+async function retryBundle(bundle, item = null) {
+  if (bundleBusy.value) return
+  bundleError.value = ''
+  const label = item ? `单项「${item.file_name}」` : '合集内全部失败项'
+  dialog.warning({
+    title: '重试合集安装？',
+    content: `将重试${label}；已完成的项不会重复安装。`,
+    positiveText: '确认重试',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        if (item) {
+          await apiPost(
+            `/api/devices/${encodeURIComponent(deviceId.value)}/bundles/${bundle.id}/items/${item.id}/retry`,
+            { confirmed: true }
+          )
+        } else {
+          await apiPost(
+            `/api/devices/${encodeURIComponent(deviceId.value)}/bundles/${bundle.id}/retry`,
+            { confirmed: true }
+          )
+        }
+        message.success('已重新提交失败项')
+        await loadBundles()
+        emit('updated')
+      } catch (cause) {
+        bundleError.value = cause.message || '重试失败'
+      }
+    },
+  })
+}
+
+async function cancelBundle(bundle) {
+  if (bundleBusy.value) return
+  bundleError.value = ''
+  dialog.warning({
+    title: '取消合集安装？',
+    content: `将取消合集 #${bundle.id} 中尚未开始的项；已在设备上执行的项会保留到回传终态。此操作不可恢复。`,
+    positiveText: '确认取消',
+    negativeText: '关闭',
+    onPositiveClick: async () => {
+      try {
+        await apiPost(
+          `/api/devices/${encodeURIComponent(deviceId.value)}/bundles/${bundle.id}/cancel`,
+          { confirmed: true }
+        )
+        message.success('合集已取消')
+        await loadBundles()
+        emit('updated')
+      } catch (cause) {
+        bundleError.value = cause.message || '取消失败'
+      }
+    },
+  })
+}
+
 // ---------- 系统控制 ----------
 const systemShow = ref(false)
 const sysBusy = ref('')
@@ -1749,6 +2098,10 @@ function openTile(id) {
     installError.value = ''
     installTask.value = null
     installShow.value = true
+  } else if (id === 'bundles') {
+    bundleError.value = ''
+    bundlesShow.value = true
+    loadBundles()
   } else if (id === 'system') {
     sysConfirm.value = ''
     sysResult.value = null
@@ -2952,6 +3305,47 @@ function openTile(id) {
   font-size: 12px;
 }
 .install-status-head .muted {
+  font-size: 11px;
+}
+.bundle-plan,
+.bundle-record {
+  margin-top: 10px;
+}
+.bundle-record {
+  padding: 10px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.bundle-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+  font-size: 12px;
+}
+.bundle-item-name {
+  flex: 1 1 220px;
+  min-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bundle-record-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+}
+.bundle-timeline {
+  margin-top: 6px;
+  padding-left: 12px;
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+}
+.bundle-timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 3px 0;
   font-size: 11px;
 }
 .install-spinner {
