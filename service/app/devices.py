@@ -18,6 +18,7 @@ import logging
 import re
 import secrets
 import shutil
+import threading
 import time
 import zipfile
 from collections.abc import Mapping
@@ -28,7 +29,13 @@ from .audit import record_event
 from .config import Settings
 from .db import connect
 from .errors import ApiError
-from .nsz_convert import ConvertError, convert_nsz_to_nsp, detect_format
+from .nsz_convert import (
+    ConvertError,
+    SourceProvider,
+    convert_nsz_to_nsp,
+    convert_nsz_to_nsp_streaming,
+    detect_format,
+)
 from .retry_policy import (
     DEFAULT_RETRYABLE_ACTIONS,
     classify_failure,
@@ -148,6 +155,17 @@ def _now() -> int:
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _sha256_file_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1 << 16)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 _DOWNLOAD_TICKET_URL_RE = re.compile(r"(/api/device-downloads/)[A-Za-z0-9_-]+")
@@ -374,6 +392,11 @@ class DeviceService:
         self.settings = settings
         self.tasks = tasks
         self.notifier = notifier
+        # 阶段 B 流式转换后台线程注册表（job_id -> thread/取消事件/结果）。
+        self._stream_lock = threading.RLock()
+        self._stream_threads: dict[int, threading.Thread] = {}
+        self._stream_cancel: dict[int, threading.Event] = {}
+        self._stream_result: dict[int, dict[str, Any]] = {}
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -1339,6 +1362,10 @@ class DeviceService:
             "converted_format": str(row["converted_format"] or ""),
             "convert_state": str(row["convert_state"] or "none"),
             "convert_error": str(row["convert_error"] or ""),
+            "convert_mode": str(row["convert_mode"] or "after_download"),
+            "convert_progress": float(row["convert_progress"] or 0.0),
+            "convert_bytes": int(row["convert_bytes"] or 0),
+            "convert_total": int(row["convert_total"] or 0),
             "source_sha256": str(row["source_sha256"] or ""),
             "product_sha256": str(row["product_sha256"] or ""),
             "error": row["error"] or row["torrent_error"] or "",
@@ -1444,6 +1471,218 @@ class DeviceService:
             conn.close()
         return ticket_plain
 
+    # —— 阶段 B：流式（边下边转）后台集成 ——
+
+    class _EnginePrefixProvider(SourceProvider):  # type: ignore[misc]
+        """绑定真实引擎句柄的源前缀提供器：按种子连续前缀折算源文件可读字节。"""
+
+        def __init__(self, engine: Any, btih: str, src_abs: Path, src_name: str) -> None:
+            self._engine = engine
+            self._btih = btih
+            self._src_abs = src_abs
+            self._src_name = src_name
+
+        def _info(self) -> dict[str, object] | None:
+            method = getattr(self._engine, "prefix_info", None)
+            if not callable(method):
+                return None
+            try:
+                return method(self._btih)
+            except Exception:
+                return None
+
+        def _match_file(self, info: dict[str, object]) -> dict[str, object] | None:
+            for entry in info.get("files") or []:
+                path = str(entry.get("path") or "")
+                if Path(path).name == self._src_name or path.endswith("/" + self._src_name):
+                    return entry
+            return None
+
+        def available_bytes(self) -> int:
+            info = self._info()
+            if info is None:
+                return 0
+            contiguous = int(info.get("contiguous_bytes") or 0)
+            entry = self._match_file(info)
+            if entry is None:
+                local_size = self._src_abs.stat().st_size if self._src_abs.exists() else 0
+                return max(0, min(contiguous, local_size))
+            start = int(entry.get("offset") or 0)
+            size = int(entry.get("size") or 0)
+            return max(0, min(contiguous - start, size))
+
+        def read_at(self, offset: int, size: int) -> bytes:
+            with self._src_abs.open("rb") as handle:
+                handle.seek(offset)
+                return handle.read(size)
+
+        def is_complete(self) -> bool:
+            info = self._info()
+            return bool(info and info.get("complete"))
+
+    def _streaming_engine(self) -> Any | None:
+        """返回支持顺序下载/前缀口径的真实引擎；测试/Fake/不可用引擎返回 None（不启用流式）。"""
+        engine = getattr(self.tasks, "engine", None) if self.tasks is not None else None
+        if engine is not None and getattr(engine, "supports_streaming", False):
+            return engine
+        return None
+
+    def _ensure_streaming_thread(
+        self, job_id: int, btih: str, src_abs: Path, src_rel: str
+    ) -> None:
+        engine = self._streaming_engine()
+        with self._stream_lock:
+            existing = self._stream_threads.get(job_id)
+            if existing is not None and existing.is_alive():
+                return
+            cancel = threading.Event()
+            self._stream_cancel[job_id] = cancel
+            self._stream_result.pop(job_id, None)
+            thread = threading.Thread(
+                target=self._streaming_worker,
+                args=(job_id, btih, src_abs, src_rel, cancel),
+                name=f"tsb-nsz-stream-{job_id}",
+                daemon=True,
+            )
+            self._stream_threads[job_id] = thread
+        if engine is not None:
+            engine.set_sequential_download(btih, True)
+        thread.start()
+
+    def _update_stream_progress(self, job_id: int, written: int, total: int) -> None:
+        progress = (written / total) if total > 0 else 0.0
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET convert_state = 'converting', convert_bytes = ?,"
+                " convert_total = ?, convert_progress = ?, updated_at = ? WHERE id = ?",
+                (written, total, min(1.0, progress), _now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _streaming_worker(
+        self, job_id: int, btih: str, src_abs: Path, src_rel: str, cancel: threading.Event
+    ) -> None:
+        engine = self._streaming_engine()
+        product_dir = self._product_dir(job_id)
+        progress_state = {"bytes": 0, "total": 0, "last": 0.0}
+
+        def progress_cb(written: int, total: int) -> None:
+            progress_state["bytes"] = written
+            progress_state["total"] = total
+            now = time.monotonic()
+            if now - progress_state["last"] >= 0.25:
+                progress_state["last"] = now
+                self._update_stream_progress(job_id, written, total)
+
+        provider = self._EnginePrefixProvider(engine, btih, src_abs, src_abs.name)
+        try:
+            try:
+                result = convert_nsz_to_nsp_streaming(
+                    provider,
+                    product_dir,
+                    self.settings.data_root,
+                    job_id=job_id,
+                    product_stem=src_abs.stem,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel,
+                )
+            except ConvertError as exc:
+                self._streaming_fallback(job_id, exc)
+                return
+            except Exception as exc:  # 防御性：流式路径任何异常都回退整包转换
+                self._streaming_fallback(
+                    job_id, ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", f"流式转换异常：{exc}")
+                )
+                return
+
+            source_sha256 = result.source_sha256
+            if not source_sha256 and src_abs.exists():
+                source_sha256 = _sha256_file_path(src_abs)
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE device_download_jobs SET source_format = 'nsz', convert_mode = 'streaming',"
+                    " convert_state = 'done', converted_format = 'nsp', product_path = ?, product_sha256 = ?,"
+                    " source_sha256 = ?, file_name = ?, convert_progress = 1.0, convert_bytes = ?,"
+                    " convert_total = ?, convert_error = '', error = '', updated_at = ? WHERE id = ?",
+                    (
+                        result.product_rel,
+                        result.product_sha256,
+                        source_sha256,
+                        result.product_path.name,
+                        result.product_size,
+                        result.product_size,
+                        _now(),
+                        job_id,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            with self._stream_lock:
+                self._stream_result[job_id] = {
+                    "rel": result.product_rel,
+                    "name": result.product_path.name,
+                    "size": result.product_size,
+                    "product_sha256": result.product_sha256,
+                    "source_sha256": source_sha256,
+                }
+        finally:
+            if engine is not None:
+                engine.set_sequential_download(btih, False)
+            with self._stream_lock:
+                self._stream_threads.pop(job_id, None)
+                self._stream_cancel.pop(job_id, None)
+
+    def _streaming_fallback(self, job_id: int, exc: ConvertError) -> None:
+        """流式不可用/失败：回退下载完成后的阶段 A 整包转换，job 置 pending 待转换。"""
+        summary = f"{exc.code}: {exc.message}"[:_MAX_TEXT]
+        with self._stream_lock:
+            self._stream_result[job_id] = {"fallback": True, "error": summary}
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET convert_mode = 'after_download', convert_state = 'pending',"
+                " convert_error = ?, convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
+                " updated_at = ? WHERE id = ?",
+                (summary, _now(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _staged_stream_product(self, job_id: int) -> dict[str, Any] | None:
+        """流式产物已就绪时返回票据口径；否则 None（走阶段 A 转换）。"""
+        with self._stream_lock:
+            cached = self._stream_result.get(job_id)
+            if cached and not cached.get("fallback") and cached.get("rel"):
+                return cached
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT product_path, product_sha256, source_sha256, file_name FROM device_download_jobs"
+                " WHERE id = ? AND convert_mode = 'streaming' AND convert_state = 'done' AND product_path != ''",
+                (job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        product_abs = (self.settings.data_root / str(row["product_path"])).resolve()
+        root = self.settings.data_root.resolve()
+        if root not in product_abs.parents or not product_abs.is_file():
+            return None
+        return {
+            "rel": str(row["product_path"]),
+            "name": str(row["file_name"] or product_abs.name),
+            "size": product_abs.stat().st_size,
+            "product_sha256": str(row["product_sha256"] or ""),
+            "source_sha256": str(row["source_sha256"] or ""),
+        }
+
     def _run_conversion(self, job: Mapping[str, Any], now: int) -> str:
         """执行 NSZ→NSP 转换并签票据；返回票据明文。失败抛 `ConvertError`/`ApiError`。"""
         job_id = int(job["id"])
@@ -1458,13 +1697,16 @@ class DeviceService:
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'dispatching', convert_state = 'done',"
-                " converted_format = 'nsp', product_path = ?, product_sha256 = ?, source_sha256 = ?,"
-                " file_name = ?, error = '', updated_at = ? WHERE id = ?",
+                " convert_mode = 'after_download', converted_format = 'nsp', product_path = ?,"
+                " product_sha256 = ?, source_sha256 = ?, file_name = ?, convert_progress = 1.0,"
+                " convert_bytes = ?, convert_total = ?, error = '', updated_at = ? WHERE id = ?",
                 (
                     result.product_rel,
                     result.product_sha256,
                     result.source_sha256,
                     result.product_path.name,
+                    result.product_size,
+                    result.product_size,
                     now,
                     job_id,
                 ),
@@ -1505,10 +1747,17 @@ class DeviceService:
                 root = self.settings.data_root.resolve()
                 if root in stale.parents and stale.is_file():
                     stale.unlink()
+            with self._stream_lock:
+                cancel = self._stream_cancel.pop(job_id, None)
+                self._stream_result.pop(job_id, None)
+                self._stream_threads.pop(job_id, None)
+            if cancel is not None:
+                cancel.set()
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'converting', convert_state = 'pending',"
-                " convert_error = '', error = '', product_path = '', product_sha256 = '', updated_at = ?"
-                " WHERE id = ?",
+                " convert_mode = 'after_download', convert_error = '', error = '', product_path = '',"
+                " product_sha256 = '', convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
+                " updated_at = ? WHERE id = ?",
                 (_now(), job_id),
             )
             conn.commit()
@@ -1585,30 +1834,55 @@ class DeviceService:
                     or float(torrent.get("progress") or 0.0) >= 1.0
                     or torrent.get("completed_at") is not None
                 )
-                if not ready:
-                    continue
+                src_abs: Path | None = None
+                src_rel: str | None = None
+                fmt: str | None = None
                 try:
-                    _abs_path, rel_path, fmt = self._find_source_file(int(job["torrent_task_id"]))
-                except ApiError as exc:
-                    self._set_job_failed(job_id, exc.message)
-                    stats["failed"] += 1
-                    continue
-                if fmt == "nsz":
-                    # 进入转换子状态；转换在下一轮 converting 分支执行（避免长转换阻塞本批轮询）。
-                    conn = self._connect()
-                    try:
-                        conn.execute(
-                            "UPDATE device_download_jobs SET state = 'converting', source_format = 'nsz',"
-                            " convert_state = 'pending', updated_at = ? WHERE id = ?",
-                            (now, job_id),
+                    src_abs, src_rel, fmt = self._find_source_file(int(job["torrent_task_id"]))
+                except ApiError:
+                    src_abs = src_rel = fmt = None
+                if not ready:
+                    # 阶段 B：NSZ 且引擎支持前缀口径时，后台线程边下边转；不阻塞本批轮询。
+                    if fmt == "nsz" and src_abs is not None and self._streaming_engine() is not None:
+                        self._ensure_streaming_thread(
+                            job_id, str(torrent.get("btih") or ""), src_abs, str(src_rel or "")
                         )
-                        conn.commit()
-                    finally:
-                        conn.close()
                     continue
-                size = (self.settings.data_root / rel_path).stat().st_size
-                ticket_plain = self._stage_ticket_for_product(job, rel_path, Path(rel_path).name, size, now)
-                state = "dispatching"
+                if fmt is None:
+                    try:
+                        _abs_path, rel_path, fmt = self._find_source_file(int(job["torrent_task_id"]))
+                    except ApiError as exc:
+                        self._set_job_failed(job_id, exc.message)
+                        stats["failed"] += 1
+                        continue
+                else:
+                    rel_path = str(src_rel or "")
+                if fmt == "nsz":
+                    staged = self._staged_stream_product(job_id)
+                    if staged is not None:
+                        # 流式产物已就绪：直接为产物签票据，跳过阶段 A 整包转换。
+                        ticket_plain = self._stage_ticket_for_product(
+                            job, staged["rel"], staged["name"], staged["size"], now
+                        )
+                        state = "dispatching"
+                    else:
+                        # 进入转换子状态；转换在下一轮 converting 分支执行（避免长转换阻塞本批轮询）。
+                        conn = self._connect()
+                        try:
+                            conn.execute(
+                                "UPDATE device_download_jobs SET state = 'converting', source_format = 'nsz',"
+                                " convert_state = 'pending', convert_mode = 'after_download',"
+                                " updated_at = ? WHERE id = ?",
+                                (now, job_id),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        continue
+                else:
+                    size = (self.settings.data_root / rel_path).stat().st_size
+                    ticket_plain = self._stage_ticket_for_product(job, rel_path, Path(rel_path).name, size, now)
+                    state = "dispatching"
             if state == "converting":
                 try:
                     ticket_plain = self._run_conversion(job, now)

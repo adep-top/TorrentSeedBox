@@ -20,10 +20,10 @@ import hashlib
 import shutil
 import struct
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 from .errors import ApiError
 
@@ -49,6 +49,14 @@ _FORMAT_BY_SUFFIX = {
 
 class ConvertError(ApiError):
     """转换器失败；携带稳定的 `TSB_CONVERT_*` 错误码与脱敏摘要。"""
+
+
+#: 流式转换等待下载前缀超时（回退整包转换或由流水线置失败）。
+TSB_CONVERT_STREAM_TIMEOUT = "TSB_CONVERT_STREAM_TIMEOUT"
+#: 流式转换被取消（取消事件触发/任务撤销）。
+TSB_CONVERT_CANCELLED = "TSB_CONVERT_CANCELLED"
+#: 流式路径暂不支持的变体（如 NCZBLOCK 块表），流水线应回退 Phase A 整包转换。
+TSB_CONVERT_STREAM_FALLBACK = "TSB_CONVERT_STREAM_FALLBACK"
 
 
 def detect_format(name: str) -> str:
@@ -149,10 +157,10 @@ def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHea
         sections.append(_Section(offset, size, crypto_type, key, counter))
     pos = stream.tell()
     block_magic = stream.read(8)
-    stream.seek(pos)
     use_block = block_magic == b"NCZBLOCK"
     block_header: _BlockHeader | None = None
     if use_block:
+        stream.seek(pos + 8)
         version = stream.read(1)
         if len(version) != 1:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZBLOCK 表头截断")
@@ -170,6 +178,8 @@ def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHea
             struct.unpack("<I", stream.read(4))[0] for _ in range(block_count)
         )
         block_header = _BlockHeader(exponent, block_count, decompressed_size, sizes)
+    else:
+        stream.seek(pos)
     return header, sections, use_block, block_header
 
 
@@ -321,6 +331,57 @@ def _decompressed_size(header: bytes, sections: Sequence[_Section]) -> int:
     return NCA_HEADER_SIZE + sum(section.size for section in sections)
 
 
+def _build_plans(stream: BinaryIO, entries: list[PfsEntry], data_off: int) -> list[dict[str, object]]:
+    """第一遍扫描：解析每条 NCZ 段表/可选块表，确定解压后体积与校验口径。
+
+    流式与整包转换共用同一套 plan，保证两条路径产物口径一致。
+    """
+    plans: list[dict[str, object]] = []
+    for entry in entries:
+        suffix = Path(entry.name).suffix.lower()
+        if suffix == ".ncz":
+            stream.seek(data_off + entry.offset)
+            header, sections, use_block, block_header = _parse_ncz(stream)
+            expected_hash = _expected_nca_hash(entry.name)
+            plans.append(
+                {
+                    "entry": entry,
+                    "kind": "ncz",
+                    "header": header,
+                    "sections": sections,
+                    "use_block": use_block,
+                    "block_header": block_header,
+                    "expected_hash": expected_hash,
+                    "size": _decompressed_size(header, sections),
+                    # zstd 数据流在源文件中的起始偏移（段表/块表之后）。
+                    "stream_off": stream.tell(),
+                }
+            )
+        else:
+            plans.append({"entry": entry, "kind": "plain", "size": entry.size})
+    return plans
+
+
+def _container_prefix(plans: Sequence[dict[str, object]]) -> bytes:
+    """重建 PFS0 容器头部：magic + 条目表 + 字符串表（产物 body 接在其后）。"""
+    strtab = bytearray()
+    name_offsets: list[int] = []
+    for plan in plans:
+        entry: PfsEntry = plan["entry"]
+        product_name = (
+            Path(entry.name).stem + ".nca" if plan["kind"] == "ncz" else entry.name
+        )
+        name_offsets.append(len(strtab))
+        strtab += product_name.encode("utf-8") + b"\x00"
+
+    entry_table = bytearray()
+    data_cursor = 0
+    for index, plan in enumerate(plans):
+        entry_table += struct.pack("<QQII", data_cursor, int(plan["size"]), name_offsets[index], 0)
+        data_cursor += int(plan["size"])
+    return struct.pack("<4sIII", b"PFS0", len(plans), len(strtab), 0) + entry_table + strtab
+
+
 def convert_nsz_to_nsp(
     src: Path,
     product_dir: Path,
@@ -344,31 +405,8 @@ def convert_nsz_to_nsp(
         entries, data_off = parse_pfs0(stream)
         if not entries:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NSZ 容器内没有条目")
-
-        # 第一遍：解析每条 NCZ 的段表，确定解压后体积与校验口径。
-        plans: list[dict[str, object]] = []
-        product_size = 0
-        for entry in entries:
-            suffix = Path(entry.name).suffix.lower()
-            if suffix == ".ncz":
-                stream.seek(data_off + entry.offset)
-                header, sections, use_block, block_header = _parse_ncz(stream)
-                expected_hash = _expected_nca_hash(entry.name)
-                plans.append(
-                    {
-                        "entry": entry,
-                        "kind": "ncz",
-                        "header": header,
-                        "sections": sections,
-                        "use_block": use_block,
-                        "block_header": block_header,
-                        "expected_hash": expected_hash,
-                        "size": _decompressed_size(header, sections),
-                    }
-                )
-            else:
-                plans.append({"entry": entry, "kind": "plain", "size": entry.size})
-            product_size += int(plans[-1]["size"])
+        plans = _build_plans(stream, entries, data_off)
+        product_size = sum(int(plan["size"]) for plan in plans)
 
     # 磁盘水位检查：产物体积 + 10% 余量；不足直接失败，不留半成品。
     check_dir = product_dir
@@ -389,27 +427,9 @@ def convert_nsz_to_nsp(
 
     nca_hashes: dict[str, str] = {}
     try:
-        # 字符串表：NCZ 条目在产物 NSP 中改回 `.nca`；名称 + NUL 分隔。
-        strtab = bytearray()
-        name_offsets: list[int] = []
-        for plan in plans:
-            entry: PfsEntry = plan["entry"]
-            product_name = (
-                Path(entry.name).stem + ".nca" if plan["kind"] == "ncz" else entry.name
-            )
-            name_offsets.append(len(strtab))
-            strtab += product_name.encode("utf-8") + b"\x00"
-
-        entry_table = bytearray()
-        data_cursor = 0
-        for index, plan in enumerate(plans):
-            entry_table += struct.pack("<QQII", data_cursor, int(plan["size"]), name_offsets[index], 0)
-            data_cursor += int(plan["size"])
-
+        prefix = _container_prefix(plans)
         with part_path.open("wb") as out:
-            out.write(struct.pack("<4sIII", b"PFS0", len(plans), len(strtab), 0))
-            out.write(entry_table)
-            out.write(strtab)
+            out.write(prefix)
 
             with src.open("rb") as stream:
                 for plan in plans:
@@ -453,6 +473,302 @@ def convert_nsz_to_nsp(
         if part_path.exists():
             part_path.unlink()
         raise
+
+    rel_base_resolved = rel_base.resolve()
+    product_resolved = product_path.resolve()
+    if rel_base_resolved not in product_resolved.parents:
+        raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "产物路径越出数据根")
+    product_rel = product_resolved.relative_to(rel_base_resolved).as_posix()
+    return ConvertResult(
+        product_path=product_path,
+        product_rel=product_rel,
+        product_sha256=product_sha256,
+        source_sha256=source_sha256,
+        product_size=product_size,
+        elapsed_sec=round(time.monotonic() - started, 3),
+        nca_hashes=nca_hashes,
+    )
+
+
+# —— 阶段 B：流式（边下边转）转换 ——
+#
+# 口径：源字节按连续前缀顺序到达（引擎开启顺序下载 + 优先选中文件），转换器边喂 zstd
+# 增量解压器、边重建 NCA body；条目解析与校验逻辑与阶段 A 共用 `_build_plans`，保证两条
+# 路径产物逐字节一致。下载中出现缺口/乱序/格式异常/等待超时，抛 ConvertError，由流水线
+# 回退到下载完成后的阶段 A 整包转换；任何失败都不留半成品 NSP。
+
+
+class SourceProvider(Protocol):
+    """源文件可读前缀提供器：真实引擎句柄 / 内存回放分别实现。"""
+
+    def available_bytes(self) -> int:
+        """连续可读前缀长度（从源文件 0 字节起算）。"""
+        ...
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        """从已落盘前缀读取；调用方须保证 `offset + size <= available_bytes()`。"""
+        ...
+
+    def is_complete(self) -> bool:
+        """源是否已完整下载（后续不再增长）。"""
+        ...
+
+
+class MemorySourceProvider:
+    """内存提供器：单测与本地真实样本回放用，可分批放开前缀模拟顺序到达。"""
+
+    def __init__(self, data: bytes = b"") -> None:
+        self._data = bytearray(data)
+        self._available = len(data)
+        self._complete = bool(data)
+
+    def feed(self, chunk: bytes, *, complete: bool = False) -> None:
+        self._data += chunk
+        self._available = len(self._data)
+        self._complete = complete
+
+    def set_available(self, available: int, *, complete: bool = False) -> None:
+        self._available = max(0, min(available, len(self._data)))
+        self._complete = complete
+
+    def available_bytes(self) -> int:
+        return self._available
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        return bytes(self._data[offset : offset + size])
+
+    def is_complete(self) -> bool:
+        return self._complete
+
+    @property
+    def data(self) -> bytes:
+        return bytes(self._data)
+
+
+class _PrefixReader:
+    """按连续前缀顺序读源；前缀未到则等待（带超时与取消）。"""
+
+    def __init__(
+        self,
+        provider: SourceProvider,
+        *,
+        wait_timeout_sec: float,
+        poll_sec: float,
+        cancel_event: object | None = None,
+    ) -> None:
+        self._p = provider
+        self._pos = 0
+        self._timeout = wait_timeout_sec
+        self._poll = poll_sec
+        self._cancel = cancel_event
+
+    def seek(self, pos: int) -> None:
+        self._pos = pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def _wait(self, need: int) -> None:
+        deadline = time.monotonic() + self._timeout
+        while True:
+            if self._cancel is not None and getattr(self._cancel, "is_set", lambda: False)():
+                raise ConvertError(499, TSB_CONVERT_CANCELLED, "转换被取消（任务撤销或重试）")
+            if self._p.available_bytes() >= need:
+                return
+            if self._p.is_complete():
+                raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "源文件前缀不足（下载中断或损坏）")
+            if time.monotonic() >= deadline:
+                raise ConvertError(504, TSB_CONVERT_STREAM_TIMEOUT, "等待下载前缀超时，未能继续流式转换")
+            time.sleep(self._poll)
+
+    def read(self, size: int) -> bytes:
+        # 至少可读 1 字节即可返回；接近源尾时按可用前缀短读（对齐 stream_reader 语义）。
+        self._wait(self._pos + 1)
+        avail = self._p.available_bytes()
+        size = min(size, max(0, avail - self._pos))
+        data = self._p.read_at(self._pos, size)
+        self._pos += size
+        return data
+
+
+def _stream_ncz_body(
+    reader: _PrefixReader,
+    body_handle: BinaryIO,
+    plan: dict[str, object],
+    *,
+    convert_total: int,
+    progress_cb: Callable[[int, int], None] | None,
+) -> str:
+    """把单个 NCZ 按连续前缀重建为标准 NCA body；返回整条 NCA 的 SHA-256。
+
+    解压/重加密/校验口径与阶段 A `_decompress_ncz` 完全一致（同一 stream_reader 路径），
+    只是源换成可增长前缀读取器；进度回调上报已重建 body 字节。
+    """
+    from zstandard import ZstdDecompressor, ZstdError
+
+    sections: Sequence[_Section] = plan["sections"]  # type: ignore[assignment]
+    for section in sections:
+        if section.crypto_type not in (_CRYPTO_NONE, _CRYPTO_CTR, _CRYPTO_CTR_EX):
+            raise ConvertError(
+                400,
+                "TSB_CONVERT_FORMAT_UNSUPPORTED",
+                f"NCZ 段加密类型 {section.crypto_type} 暂不支持（XTS/未识别变体需显式拒绝）",
+            )
+    header: bytes = plan["header"]  # type: ignore[assignment]
+    digest = hashlib.sha256()
+    digest.update(header)
+    body_handle.write(header)
+    written = len(header)
+
+    reader.seek(int(plan["stream_off"]))
+    zreader = ZstdDecompressor().stream_reader(reader)
+    for section in sections:
+        cipher: _CtrCipher | None = None
+        if section.crypto_type in (_CRYPTO_CTR, _CRYPTO_CTR_EX):
+            cipher = _CtrCipher(section.key, section.counter)
+        pos = section.offset
+        end = section.offset + section.size
+        while pos < end:
+            if cipher is not None:
+                cipher.seek(pos)
+            try:
+                chunk = zreader.read(min(CHUNK_SIZE, end - pos))
+            except ZstdError as exc:
+                raise ConvertError(
+                    500,
+                    "TSB_CONVERT_DECOMPRESS_ERROR",
+                    "NCZ zstd 解压失败（文件损坏或结构不受支持）",
+                ) from exc
+            if not chunk:
+                raise ConvertError(
+                    500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZ zstd 流提前结束（文件损坏或结构不受支持）"
+                )
+            if cipher is not None:
+                chunk = cipher.transform(chunk)
+            body_handle.write(chunk)
+            digest.update(chunk)
+            pos += len(chunk)
+            written += len(chunk)
+            if progress_cb is not None:
+                progress_cb(written, convert_total)
+    return digest.hexdigest()
+
+
+def convert_nsz_to_nsp_streaming(
+    provider: SourceProvider,
+    product_dir: Path,
+    rel_base: Path,
+    *,
+    job_id: int,
+    product_stem: str,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: object | None = None,
+    wait_timeout_sec: float = 600.0,
+    poll_interval_sec: float = 0.05,
+) -> ConvertResult:
+    """阶段 B 流式转换：按连续前缀增量重建标准 NSP；产物口径与 `convert_nsz_to_nsp` 一致。
+
+    - 先写 body 临时文件，全部条目重建且 NCA 哈希校验通过后再组装最终 `.part` 并原子改名；
+    - 任意失败删除 `.body.part`/`.part`，保留源 NSZ，不产生半成品 NSP；
+    - `product_stem` 为产物文件名主干（通常为源 NSZ 文件名去掉扩展名）；
+    - 源未完整到达时 `source_sha256` 留空，由流水线在下载收尾后回填。
+    """
+    started = time.monotonic()
+    reader = _PrefixReader(
+        provider,
+        wait_timeout_sec=wait_timeout_sec,
+        poll_sec=poll_interval_sec,
+        cancel_event=cancel_event,
+    )
+
+    entries, data_off = parse_pfs0(reader)
+    if not entries:
+        raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "NSZ 容器内没有条目")
+    plans = _build_plans(reader, entries, data_off)
+
+    # NCZBLOCK 块表需按块偏移随机读，前缀顺序流不支持：显式回退整包转换（阶段 A 覆盖）。
+    for plan in plans:
+        if plan["kind"] == "ncz" and plan["use_block"]:
+            raise ConvertError(
+                400,
+                TSB_CONVERT_STREAM_FALLBACK,
+                "NCZBLOCK 块表 NCZ 不支持流式转换，回退整包转换",
+            )
+
+    convert_total = sum(int(plan["size"]) for plan in plans)
+
+    check_dir = product_dir
+    while not check_dir.exists() and check_dir.parent != check_dir:
+        check_dir = check_dir.parent
+    free_bytes = shutil.disk_usage(check_dir).free
+    if free_bytes < convert_total * 1.1:
+        raise ConvertError(
+            507, "TSB_CONVERT_INSUFFICIENT_SPACE", "暂存目录空间不足，无法写入转换产物"
+        )
+
+    product_dir.mkdir(parents=True, exist_ok=True)
+    product_path = product_dir / f"{product_stem}.nsp"
+    body_path = product_path.with_name(product_path.name + ".body.part")
+    part_path = product_path.with_suffix(product_path.suffix + ".part")
+
+    nca_hashes: dict[str, str] = {}
+    try:
+        with body_path.open("wb") as body:
+            for plan in plans:
+                entry: PfsEntry = plan["entry"]
+                if plan["kind"] == "ncz":
+                    digest = _stream_ncz_body(
+                        reader,
+                        body,
+                        plan,
+                        convert_total=convert_total,
+                        progress_cb=progress_cb,
+                    )
+                    expected_hash = plan["expected_hash"]
+                    if expected_hash is not None and digest[:32] != expected_hash:
+                        raise ConvertError(
+                            409,
+                            "TSB_CONVERT_NCZ_HASH_MISMATCH",
+                            "重建 NCA SHA-256 与文件名前缀不符，产物不予采用",
+                        )
+                    nca_hashes[Path(entry.name).stem + ".nca"] = digest
+                else:
+                    reader.seek(data_off + entry.offset)
+                    remaining = entry.size
+                    plain_written = 0
+                    while remaining > 0:
+                        chunk = reader.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise ConvertError(
+                                500, "TSB_CONVERT_DECOMPRESS_ERROR", "直通条目读取截断"
+                            )
+                        body.write(chunk)
+                        remaining -= len(chunk)
+                        plain_written += len(chunk)
+                        if progress_cb is not None:
+                            progress_cb(plain_written, convert_total)
+
+        prefix = _container_prefix(plans)
+        with part_path.open("wb") as out:
+            out.write(prefix)
+            with body_path.open("rb") as body:
+                while True:
+                    chunk = body.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        product_sha256 = _sha256_file(part_path)
+        part_path.replace(product_path)
+        product_size = product_path.stat().st_size
+    except Exception:
+        for stale in (body_path, part_path):
+            if stale.exists():
+                stale.unlink()
+        raise
+
+    source_sha256 = ""
+    if provider.is_complete():
+        source_sha256 = hashlib.sha256(provider.read_at(0, provider.available_bytes())).hexdigest()
 
     rel_base_resolved = rel_base.resolve()
     product_resolved = product_path.resolve()

@@ -888,6 +888,28 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **遗留**：① 候选镜像 r63 构建/生产部署与真机闭环（产物推送 `rc=0`、`APP LIST` 可见）留第 3 步；② `NCZBLOCK` 块表路径已实现但本批样本无块压缩 NCZ，块表正确性待更多样本/真机补测；③ 设备端未改动，阶段 C 流式解压仍为远期 R&D。
 
+### 阶段 B 边下边转（2026-12-22，本地/单测级；真机端到端待生产恢复）
+
+> ADR 与实测口径见 `15` §14.11；本阶段只改平台侧，设备端代码未动。
+
+1. **转换器（`app/nsz_convert.py`）**：新增 `SourceProvider` 前缀抽象、`MemorySourceProvider` 回放器、`_PrefixReader`（等待连续前缀/短读/超时/取消）与 `convert_nsz_to_nsp_streaming`；复用阶段 A 的 PFS0/NCZ 段表解析、AES-CTR 重加密、NCA SHA-256 校验与 `stream_reader` 解压路径，保证两条路径产物逐字节一致。产物先写 `.body.part`，重建+哈希通过后组装 `.part` 原子改名；失败清理临时件、保留源 NSZ；`NCZBLOCK` 块表/超时/取消/格式异常显式回退阶段 A。
+2. **引擎（`app/engine.py`）**：`set_sequential_download(btih, enabled)`、`prefix_info(btih)`（piece 0 起连续命中 + 文件偏移/体积）；`supports_streaming` 能力闸（真实引擎 True，Unavailable/Fake False）；协议/兜底/测试三件套对齐。
+3. **流水线（`app/devices.py`）**：NSZ job 在 `downloading` 期间由后台线程跑流式转换，进度回调落库；产物就绪后下载完成直接签票据；流式失败回退 `after_download/pending` 走阶段 A；重试取消在途线程并复位进度字段；`GET /api/device-download-jobs` 透出 `convert_mode/convert_progress/convert_bytes/convert_total`。
+4. **迁移 021**：`device_download_jobs` 新增 `convert_mode`（`after_download|streaming`）、`convert_progress`、`convert_bytes`、`convert_total`，历史行按 `after_download/0` 回填；`test_db.py` 迁移清单同步。
+
+**本机真实样本实测（只读素材；流式 vs 阶段 A 产物 SHA-256 逐字节一致）**：
+
+| 样本 | 源 NSZ | 产物 NSP | 阶段 A 耗时 / RSS | 流式（内存回放） | 流式（文件回灌） | 产物 SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Boomerang Fu 补丁 v1.3.6 | 175.5 MB | 249.2 MB | 0.911 s / 35.7 MB | 1.247 s / 615.1 MB* | 1.109 s / 210.9 MB | `5f31faf9…b95b7bb70` 一致 |
+| Biped 2 更新 v1.8.6 | 918.2 MB | 1.329 GB | 4.874 s / 161.7 MB | 8.313 s / 1.65 GB* | 19.508 s / 932.5 MB | `f67b49bb…f718ffc` 一致 |
+
+\* 内存回放 RSS 含完整源文件缓冲，不代表生产；生产按 `read_at` 从磁盘前缀读取，不整包驻留。
+
+**门禁**：`pytest` 296 passed、`ruff check app` 通过；本轮未改前端，未触发 `bun run build` / `e2e:readonly`。新增/扩充单测：`test_nsz_convert.py`（1 字节/定长/随机分块喂入与阶段 A 一致、多条目 NCZ+直通、取消清理、哈希不符拒绝、块表回退、等待超时）、`test_devices.py`（流式产物就绪后直接派发、新字段透出）、`test_engine.py`（顺序下载标记与前缀口径）。
+
+**遗留**：① 真实 BT 顺序下载与下载/转换在线重叠未真机观测（生产节点离线）；② 大样本流式内存/耗时偏高（Python 级前缀读取器使 zstd 缓冲偏大），待节点恢复复测优化；③ `NCZBLOCK` 块表路径无样本验证（D28）；④ 阶段 C 设备端流式解压/下载中安装未立项。
+
 ### r63 第 3 步真机窗口（2026-12-22；转换→票据→PUSH 部分闭环，主包安装未达成）
 
 > 本节为本轮真机实测记录；未拿到 `rc=0` / `APP LIST` 命中 / 落盘证据的项一律不标 done，阻塞与复现命令见 `docs/13` D26–D29 与 `docs/17` B5/B6/B7。

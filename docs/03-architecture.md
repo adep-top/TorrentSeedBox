@@ -76,7 +76,7 @@
 | `app/db.py` + `app/migrations/001_init.sql`、`002_catalog.sql` | SQLite（WAL）初始化/迁移/默认设置；业务表含 catalog_sources/games/games_fts/tasks/share_links/published/settings 及 002 的 games.lang/raw_json、catalog_meta.content_hash、published_topics |
 | `app/tasks.py` | 任务编排：magnet/`game_id` 创建与去重、状态同步、暂停/恢复/重校验/限速、删除（可删数据）、重启恢复、系统统计 |
 | `app/shares.py` | 分享链接（创建/撤销/过期/限次）、文件列表与路径安全、Range/206/416/HEAD/If-Range、下载次数/流量统计、动态 `direct_url` |
-| `app/engine.py` | libtorrent 2.x 会话适配（magnet、状态/文件、fastresume、限速）与测试 `FakeTorrentEngine` / 未安装 `UnavailableEngine` 兜底 |
+| `app/engine.py` | libtorrent 2.x 会话适配（magnet、状态/文件、fastresume、限速、顺序下载与连续前缀口径）与测试 `FakeTorrentEngine` / 未安装 `UnavailableEngine` 兜底 |
 | `app/web/share.py` | `/` 最小管理页（内联 JS/CSS，无 SPA 依赖）与 `/s/{token}` 独立分享页 |
 | `app/settings.py` | 可热生效设置校验读写与全局限速热应用（`/api/settings`）；磁盘阈值/并发上限由任务创建应用 |
 | `service/web/` | Vue 3 + Vite + Naive UI SPA（`/games`/`/tasks`/`/shares`/`/sources`/`/publish`/`/settings`、WebSocket 实时状态、移动端适配）；Dockerfile 两阶段 `oven/bun:1.3.14-alpine` 构建到 `/app/static` |
@@ -156,7 +156,7 @@
 
 - 目录中大量本体/补丁以 NSZ（外层 PFS0，内含压缩 NCA 即 NCZ）分发；设备内置安装器 `tseed_install_nsp` 只解析标准 PFS0/NSP，**不感知 NCZ**（无 zstd 解压/段表解析分支）。
 - 第一版闭环：**平台侧预转换保底**——BT 完成后在平台容器内把 NSZ 离线转成标准 NSP 入暂存，再沿用现有设备 `PUSH` 下载 + 内置安装器链路；设备端不做解压。
-- 平台侧转换器为纯 Python 最小实现（`app/nsz_convert.py`，依赖 `zstandard`/`pycryptodome`），口径对照 nsz 参考解压；解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys；确需密钥时只从环境变量/只读 secret 文件注入，不入库/日志/文档示例。**2026-12-22 阶段 A 已落地**：格式识别、NSZ→NSP 转换（整包 zstd + NCZBLOCK、AES-CTR 重加密、NCA SHA-256 校验、分块流式、失败清理/重试）、下载流水线集成；直通 NSP 不变；真机闭环待第 3 步。
+- 平台侧转换器为纯 Python 最小实现（`app/nsz_convert.py`，依赖 `zstandard`/`pycryptodome`），口径对照 nsz 参考解压；解压重建所需段密钥已内嵌 NCZ，默认路径不依赖平台持有 prod.keys；确需密钥时只从环境变量/只读 secret 文件注入，不入库/日志/文档示例。**2026-12-22 阶段 A 已落地**：格式识别、NSZ→NSP 转换（整包 zstd + NCZBLOCK、AES-CTR 重加密、NCA SHA-256 校验、分块流式、失败清理/重试）、下载流水线集成；直通 NSP 不变；真机闭环待第 3 步。**2026-12-22 阶段 B 本地/单测级落地**：下载期间按连续可读前缀增量重建（顺序下载 + 前缀口径，后台线程不阻塞轮询），产物就绪后直接签票据；失败/超时/块表回退阶段 A；真机在线重叠与性能待节点恢复复测（15 §14.11、13 D29）。
 - 路线对比（平台侧流式转换 / 设备端流式解压 / 预转换保底）、状态机与错误码、失败回退见 15 §14.4–§14.6；设备端 sysmodule 自做 zstd+流式安装列为远期 R&D，不进 v1。
 - 信任边界：设备本地 `/switch/prod.keys`、`/switch/title.keys` 不上传平台；平台转换产物须过 NCA SHA-256 校验（`VERIFIED` 口径），失败保留源 NSZ 并置 `convert_failed`，不产生半成品 NSP。
 

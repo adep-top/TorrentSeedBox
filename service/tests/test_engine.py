@@ -406,3 +406,24 @@ def test_status_reads_error_string_when_libtorrent_213_lacks_errmsg_attr() -> No
     assert snapshot.state == "error"
     assert snapshot.error == "disk I/O error"
     assert snapshot.ratio == 0.5
+
+
+def test_fake_engine_records_sequential_and_prefix_info() -> None:
+    from app.engine import FakeTorrentEngine
+
+    fake = FakeTorrentEngine()
+    fake.set_sequential_download("abc" * 10, True)
+    assert fake.sequential["abc" * 10] is True
+    assert fake.prefix_info("abc" * 10) is None
+
+    fake.prefix_infos["abc" * 10] = {
+        "complete": False,
+        "piece_size": 16384,
+        "contiguous_pieces": 3,
+        "contiguous_bytes": 3 * 16384,
+        "files": [{"path": "game/update.nsz", "offset": 0, "size": 100_000}],
+    }
+    info = fake.prefix_info("abc" * 10)
+    assert info is not None
+    assert info["contiguous_bytes"] == 3 * 16384
+    assert info["files"][0]["path"] == "game/update.nsz"

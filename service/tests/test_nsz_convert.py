@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,13 @@ from Crypto.Cipher import AES
 from Crypto.Util import Counter
 
 from app.nsz_convert import (
+    TSB_CONVERT_CANCELLED,
+    TSB_CONVERT_STREAM_FALLBACK,
+    TSB_CONVERT_STREAM_TIMEOUT,
     ConvertError,
+    MemorySourceProvider,
     convert_nsz_to_nsp,
+    convert_nsz_to_nsp_streaming,
     detect_format,
     parse_pfs0,
 )
@@ -194,3 +200,150 @@ def test_convert_handles_megabyte_section_in_chunks(tmp_path: Path) -> None:
     assert nca_body[NCA_HEADER_SIZE:] == plaintext
     assert hashlib.sha256(nca_body).hexdigest()[:32] == expected_hash
     assert result.elapsed_sec > 0
+
+
+# —— 阶段 B：流式（边下边转）转换 ——
+
+
+def _pfs0_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+    strtab = bytearray()
+    offsets: list[int] = []
+    for name, _ in entries:
+        offsets.append(len(strtab))
+        strtab += name.encode("utf-8") + b"\x00"
+    header = struct.pack("<4sIII", b"PFS0", len(entries), len(strtab), 0)
+    table = bytearray()
+    cursor = 0
+    for index, (_name, data) in enumerate(entries):
+        table += struct.pack("<QQII", cursor, len(data), offsets[index], 0)
+        cursor += len(data)
+    return header + table + strtab + b"".join(data for _name, data in entries)
+
+
+def _stream_convert(
+    data: bytes, root: Path, label: str, *, chunk: int = 0, job_id: int = 9
+):
+    prov = MemorySourceProvider(data)
+    if chunk > 0:
+        prov.set_available(0, complete=False)
+
+        def feed() -> None:
+            i = 0
+            while i < len(data):
+                i = min(i + chunk, len(data))
+                prov.set_available(i)
+            prov.set_available(len(data), complete=True)
+
+        threading.Thread(target=feed, daemon=True).start()
+    return convert_nsz_to_nsp_streaming(
+        prov, root / label, root, job_id=job_id, product_stem="demo",
+        wait_timeout_sec=5, poll_interval_sec=0.001,
+    )
+
+
+def test_streaming_identical_to_phase_a_full_prefix(tmp_path: Path) -> None:
+    plaintext = b"STREAM-FULL-" * 400
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=1)
+    streaming = _stream_convert(src.read_bytes(), root, "b")
+    assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
+    assert streaming.product_sha256 == phase_a.product_sha256
+    assert streaming.source_sha256 == phase_a.source_sha256
+
+
+@pytest.mark.parametrize("chunk", [1, 17, 4096, 65536])
+def test_streaming_chunked_feed_matches_phase_a(tmp_path: Path, chunk: int) -> None:
+    plaintext = b"STREAM-CHUNK-" * 300
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=1)
+    streaming = _stream_convert(src.read_bytes(), root, f"b{chunk}", chunk=chunk)
+    assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
+
+
+def test_streaming_multi_entry_matches_phase_a(tmp_path: Path) -> None:
+    ncz1, h1 = build_ncz(b"FIRST-SECTION-" * 200)
+    ncz2, h2 = build_ncz(
+        b"SECOND-SECTION-" * 150,
+        crypto_type=3,
+        key=bytes(range(16)),
+        counter=b"\x00" * 8 + (7).to_bytes(8, "little"),
+    )
+    data = _pfs0_bytes([(f"{h1}.ncz", ncz1), ("demo.tik", b"tik-body"), (f"{h2}.ncz", ncz2)])
+    src = tmp_path / "multi.nsz"
+    src.write_bytes(data)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=1)
+    streaming = _stream_convert(data, root, "b")
+    assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
+
+
+def test_streaming_cancel_cleans_partials(tmp_path: Path) -> None:
+    plaintext = b"CANCEL-ME-" * 300
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    data = src.read_bytes()
+    prov = MemorySourceProvider(data)
+    prov.set_available(0, complete=False)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(ConvertError) as exc:
+        convert_nsz_to_nsp_streaming(
+            prov, tmp_path / "out", tmp_path, job_id=2, product_stem="demo",
+            cancel_event=cancel,
+        )
+    assert exc.value.code == TSB_CONVERT_CANCELLED
+    out_dir = tmp_path / "out"
+    assert not list(out_dir.glob("*.nsp")) if out_dir.exists() else True
+    assert not list(out_dir.glob("*.part")) if out_dir.exists() else True
+
+
+def test_streaming_hash_mismatch_rejects_product(tmp_path: Path) -> None:
+    plaintext = b"HASH-MISMATCH-" * 200
+    ncz, _real = build_ncz(plaintext)
+    wrong = "0" * 32
+    data = _pfs0_bytes([(f"{wrong}.ncz", ncz)])
+    prov = MemorySourceProvider(data)
+    with pytest.raises(ConvertError) as exc:
+        convert_nsz_to_nsp_streaming(
+            prov, tmp_path / "out", tmp_path, job_id=3, product_stem="demo"
+        )
+    assert exc.value.code == "TSB_CONVERT_NCZ_HASH_MISMATCH"
+
+
+def test_streaming_block_table_falls_back(tmp_path: Path) -> None:
+    from zstandard import ZstdCompressor
+
+    plaintext = b"BLOCK-TABLE-" * 128
+    compressed = ZstdCompressor().compress(plaintext)
+    ncz = bytearray(bytes(NCA_HEADER_SIZE))
+    ncz += b"NCZSECTN" + struct.pack("<Q", 1)
+    ncz += struct.pack("<QQQQ", NCA_HEADER_SIZE, len(plaintext), 1, 0) + bytes(16) + bytes(16)
+    ncz += b"NCZBLOCK" + bytes([1, 0, 0, 17])
+    ncz += struct.pack("<I", 1) + struct.pack("<Q", len(plaintext))
+    ncz += struct.pack("<I", len(compressed)) + compressed
+    data = _pfs0_bytes([("0" * 32 + ".ncz", bytes(ncz))])
+    prov = MemorySourceProvider(data)
+    with pytest.raises(ConvertError) as exc:
+        convert_nsz_to_nsp_streaming(
+            prov, tmp_path / "out", tmp_path, job_id=4, product_stem="demo"
+        )
+    assert exc.value.code == TSB_CONVERT_STREAM_FALLBACK
+
+
+def test_streaming_wait_timeout_raises(tmp_path: Path) -> None:
+    plaintext = b"TIMEOUT-" * 200
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    prov = MemorySourceProvider(src.read_bytes())
+    prov.set_available(0, complete=False)
+    with pytest.raises(ConvertError) as exc:
+        convert_nsz_to_nsp_streaming(
+            prov, tmp_path / "out", tmp_path, job_id=5, product_stem="demo",
+            wait_timeout_sec=0.2, poll_interval_sec=0.01,
+        )
+    assert exc.value.code == TSB_CONVERT_STREAM_TIMEOUT
+

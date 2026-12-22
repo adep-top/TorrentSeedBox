@@ -83,6 +83,8 @@ class TorrentEngine(Protocol):
     def status(self, btih: str) -> TorrentSnapshot | None: ...
     def files(self, btih: str) -> list[TorrentFile]: ...
     def select_files(self, btih: str, selector: str) -> int: ...
+    def set_sequential_download(self, btih: str, enabled: bool) -> None: ...
+    def prefix_info(self, btih: str) -> dict[str, object] | None: ...
     def pause(self, btih: str) -> None: ...
     def resume(self, btih: str) -> None: ...
     def recheck(self, btih: str) -> None: ...
@@ -122,6 +124,7 @@ class LibtorrentEngine:
     """libtorrent 2.x 真实引擎（延迟导入；容器内由 requirements 安装 libtorrent==2.1.3）。"""
 
     ready = True
+    supports_streaming = True
 
     def __init__(self, settings: Settings) -> None:
         try:
@@ -580,6 +583,83 @@ class LibtorrentEngine:
             except Exception:
                 return 0
 
+    def set_sequential_download(self, btih: str, enabled: bool) -> None:
+        """开启/关闭顺序下载（边下边转前置条件；普通做种/下载不受影响）。"""
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return
+            method = getattr(handle, "set_sequential_download", None)
+            if callable(method):
+                try:
+                    method(bool(enabled))
+                except Exception:
+                    pass
+
+    def prefix_info(self, btih: str) -> dict[str, object] | None:
+        """返回种子连续已下载前缀口径（供流式转换计算源文件可读字节）。
+
+        `files` 为 `{path, offset, size}`；`contiguous_bytes` 为种子级别连续前缀，
+        调用方按源文件起始偏移折算该文件内可读字节。无句柄/无元数据返回 `None`。
+        """
+        with self._lock:
+            handle = self._handles.get(btih)
+            if handle is None:
+                return None
+            try:
+                info = handle.torrent_file()
+                status = handle.status()
+            except Exception:
+                return None
+            if info is None:
+                return None
+            try:
+                storage = info.files()
+                num_pieces_fn = getattr(info, "num_pieces", None)
+                piece_len_fn = getattr(info, "piece_length", None)
+                num_pieces = int(num_pieces_fn()) if callable(num_pieces_fn) else 0
+                piece_size = int(piece_len_fn()) if callable(piece_len_fn) else 0
+                contiguous = 0
+                for piece in range(num_pieces):
+                    try:
+                        if handle.have_piece(piece):
+                            contiguous += 1
+                        else:
+                            break
+                    except Exception:
+                        break
+                files: list[dict[str, object]] = []
+                num_files_fn = getattr(storage, "num_files", None)
+                count = int(num_files_fn()) if callable(num_files_fn) else len(storage)
+                offset_fn = getattr(storage, "file_offset", None)
+                for index in range(count):
+                    try:
+                        if callable(getattr(storage, "file_path", None)):
+                            raw_path = storage.file_path(index)
+                            size = int(storage.file_size(index))
+                        else:
+                            entry = storage.file_at(index)
+                            raw_path = getattr(entry, "path", None)
+                            size = int(getattr(entry, "size", 0))
+                        offset = int(offset_fn(index)) if callable(offset_fn) else 0
+                        if isinstance(raw_path, (bytes, bytearray)):
+                            raw_path = bytes(raw_path).decode("utf-8", "replace")
+                        files.append({"path": str(raw_path), "offset": offset, "size": size})
+                    except Exception:
+                        continue
+                complete = bool(getattr(status, "is_seeding", False)) or float(
+                    getattr(status, "progress", 0.0) or 0.0
+                ) >= 1.0
+                return {
+                    "complete": complete,
+                    "piece_size": piece_size,
+                    "contiguous_pieces": contiguous,
+                    "contiguous_bytes": contiguous * piece_size,
+                    "files": files,
+                }
+            except Exception:
+                return None
+
     def status(self, btih: str) -> TorrentSnapshot | None:
         with self._lock:
             handle = self._handles.get(btih)
@@ -865,6 +945,7 @@ class UnavailableEngine:
     """未安装 libtorrent 时的兜底：应用可启动，添加任务 fail loud。"""
 
     ready = False
+    supports_streaming = False
 
     def __init__(self, reason: str = "libtorrent 未安装") -> None:
         # reason 仅用于内部排障 / 日志，不拼进对外错误文案。
@@ -881,6 +962,15 @@ class UnavailableEngine:
 
     def files(self, btih: str) -> list[TorrentFile]:
         return []
+
+    def select_files(self, btih: str, selector: str) -> int:
+        return 0
+
+    def set_sequential_download(self, btih: str, enabled: bool) -> None:
+        return None
+
+    def prefix_info(self, btih: str) -> dict[str, object] | None:
+        return None
 
     def pause(self, btih: str) -> None:
         self._raise()
@@ -911,6 +1001,7 @@ class FakeTorrentEngine:
     """测试/本地开发用内存引擎：状态可编程推进，不访问网络。"""
 
     ready = True
+    supports_streaming = False
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings
@@ -921,6 +1012,8 @@ class FakeTorrentEngine:
         self.seed_modes: dict[str, bool] = {}
         self.torrent_files: dict[str, str] = {}
         self.selections: dict[str, str] = {}
+        self.sequential: dict[str, bool] = {}
+        self.prefix_infos: dict[str, dict[str, object]] = {}
         self.global_download_limit = 0
         self.global_upload_limit = 0
         self.extra_trackers = list(DEFAULT_PUBLIC_TRACKERS)
@@ -1006,6 +1099,14 @@ class FakeTorrentEngine:
                 return 0
             self.selections[btih] = normalized
             return len(matched)
+
+    def set_sequential_download(self, btih: str, enabled: bool) -> None:
+        with self._lock:
+            self.sequential[btih] = bool(enabled)
+
+    def prefix_info(self, btih: str) -> dict[str, object] | None:
+        with self._lock:
+            return copy.deepcopy(self.prefix_infos.get(btih)) if btih in self.prefix_infos else None
 
     def pause(self, btih: str) -> None:
         with self._lock:
