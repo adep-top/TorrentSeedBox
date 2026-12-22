@@ -1382,6 +1382,11 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_list_devices(request: Request) -> dict[str, Any]:
         return {"items": request.app.state.devices.list_devices()}
 
+    @app.get("/api/devices/stats")
+    def api_device_stats(request: Request) -> dict[str, Any]:
+        # 只读统计：在线率 / 离线原因分布 / 传输统计；与设备列表同口径，已登录只读账号可读
+        return {"stats": request.app.state.devices.device_stats()}
+
     @app.post("/api/devices", status_code=201)
     async def api_device_create(request: Request) -> JSONResponse:
         _require_admin(request)
@@ -1651,6 +1656,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         _require_admin(request)
         svc: DeviceService = request.app.state.devices
         return svc.complete_download_stage(transfer_id, device_id)
+
+    @app.post("/api/devices/{device_id}/transfers/clear-finished")
+    async def api_device_transfer_clear_finished(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.clear_finished_transfers(device_id, payload.get("confirmed", False))
 
     @app.post("/api/devices/{device_id}/transfers/{transfer_id}/cancel")
     async def api_device_transfer_cancel(device_id: str, transfer_id: int, request: Request) -> dict[str, Any]:

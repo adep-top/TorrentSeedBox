@@ -773,3 +773,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 用户配合在 Switch hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 返回 hbmenu；无新截图落盘。
 - 与既有证据一致：sysmodule 上下文 `SHOT` 返回 `applet_rc=0x00001159 / capssu_init=0x00066cce / capssu_rc=0x00000001`；applet 上下文 `appletSaveCurrentScreenshot` 曾回 `0x0` 但系统弹「无法截屏」无文件落盘（假成功）。据此判定程序主动截屏（sysmodule/applet 两上下文）均不可达，**D3 固化为方案 C**：手柄截图/录制键落盘 emuMMC 相册 → 平台相册浏览/下载/ffmpeg 合成。
 - `GET /switch/agent/shot_probe.txt` 因运行后设备休眠（8099 `No route to host`/超时）暂未读回，五条 rc 留待下次在线补读存档，不阻塞 D3 结论。前端已无必失败截屏入口（r59 方案 C 引导卡 + e2e bundle 断言）。D3 状态：**done（方案 C 固化，带证据）**；13 D19 标 `blocked-with-evidence`。
+
+### 2026-12-22 文件任务面板优化（限高滚动 + 一键清空已结束）
+
+- **后端**：`DeviceService.clear_finished_transfers` + `POST /api/devices/{device_id}/transfers/clear-finished`（admin，请求体 `{"confirmed": true}` 否则 400 `TSB_CONFIRM_REQUIRED`；未注册设备 404；仅删除该设备 `done/failed/canceled` 记录并 `rmtree` 对应 `state_dir/transfers/<id>` 暂存目录，进行中任务与其它设备记录不受影响）；审计新增动作 `device.transfer.clear_finished`（`audit.py` 规则+标签，中间件自动入账）。
+- **前端**：`SwitchRemotePanel.vue` 文件任务区重设计为 `.transfer-panel` 卡片：头部标题「文件任务」+「进行中 N」「已结束 N」计数胶囊 + 「清空已结束」按钮（无已结束任务时禁用，只读账号隐藏）；列表 `.transfer-scroll` 限高 `216px`、`overflow-y:auto` 独立滚动（细滚动条，滚动不撑高相册弹窗）；任务按「进行中优先、已结束随后」排序，状态改胶囊徽标并显示传输方向；清空前弹二次确认，成功后刷新列表并提示清空条数。
+- **验证**：`test_transfer_clear_finished_removes_only_terminal`（已完成/失败/已取消被清、上传中保留、跨设备隔离、未确认 400、只读 403、未知设备 404、暂存目录删除、审计 `ok`）；`pytest service/tests/test_devices.py service/tests/test_audit.py service/tests/test_db.py` 全通过；`bun run build` 成功；本地夹具 + Playwright 实测（6 条任务：容器 `clientHeight=216` / `scrollHeight=499` 可滚动、进行中置顶、点清空确认后 `cleared=5`、仅剩 1 条进行中且按钮禁用）。
+

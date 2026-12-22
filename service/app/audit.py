@@ -67,6 +67,7 @@ ACTION_LABELS: dict[str, str] = {
     "device.bundle.download": "下载设备部署包",
     "device.transfer.create": "创建设备文件传输",
     "device.transfer.cancel": "取消设备文件传输",
+    "device.transfer.clear_finished": "清空已结束设备文件传输",
     "device.transfer.download": "下载设备已上传文件",
     "device.auto_shutdown": "设备自动关机（自动化规则）",
     "device.task_retry": "重试设备任务",
@@ -134,6 +135,7 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("GET", re.compile(r"^/api/devices/([^/]+)/config$"), "device.config.download", 1),
     ("GET", re.compile(r"^/api/devices/([^/]+)/bundle$"), "device.bundle.download", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers$"), "device.transfer.create", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/clear-finished$"), "device.transfer.clear_finished", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/cancel$"), "device.transfer.cancel", 2),
     ("GET", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/download$"), "device.transfer.download", 2),
 ]

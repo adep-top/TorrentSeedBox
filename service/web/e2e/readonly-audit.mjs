@@ -134,6 +134,8 @@ async function main() {
   assert.ok(!distJs.includes('立即截屏'), '前端 bundle 仍包含必失败的截屏按钮入口（方案 C 下应移除）')
   assert.ok(!/runTask\(['"]screenshot['"]/.test(distJs), '前端仍在下发 screenshot 任务（方案 C 下应移除该触发路径）')
   assert.ok(distJs.includes('素材采集（方案 C）'), '前端缺少方案 C 素材采集引导文案')
+  assert.ok(distJs.includes('运维统计'), '前端缺少运维统计面板')
+  assert.ok(distJs.includes('/api/devices/stats'), '前端缺少设备统计接口调用')
   // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
   assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
@@ -419,6 +421,8 @@ async function main() {
     assert.ok((await page.locator('.share-card').count()) >= 1, '/devices 未加载到夹具设备')
     assert.ok((await page.locator('text=待接入').count()) >= 1, '/devices 未显示预配设备状态')
     assert.ok((await page.locator('text=接入教程').count()) >= 1, '/devices 缺少接入教程')
+    assert.ok((await page.locator('.stats-panel').count()) === 1, '/devices 缺少运维统计面板')
+    assert.ok((await page.locator('text=在线率').count()) >= 1, '/devices 统计面板缺少在线率')
     assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
     log('只读 /devices：添加入口/配置下载/重置/删除/下发全部隐藏，无写请求')
 

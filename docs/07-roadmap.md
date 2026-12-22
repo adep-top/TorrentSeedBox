@@ -127,6 +127,7 @@
 | D3 截图与录屏能力 | P2 | 伴生 applet/overlay 截图探针与实现、失败语义保持 failed、相册接入预览/下载 | done（方案 C 固化，带真机证据：用户在 hbmenu 手动运行 `sshots.nro` 两次均黑屏→「无法拍摄」→回 hbmenu，程序主动截屏在 sysmodule/applet 上下文均不可达；sysmodule `SHOT` 仍 `applet_rc=0x1159 capssu_init=0x66cce capssu_rc=0x1`；素材采集维持手柄截图/录制键落盘 + 相册搬运；前端必失败截屏入口已移除并改方案 C 引导 + e2e 断言，见 13 D19） |
 | D4 通知与自动化 | P1 | Webhook/飞书通知、安装后自动关机/休眠、失败重试、超时清理、活动摘要 | in_progress（飞书测试发送/真机事件/超时清理（#26）/失败重试（#26 retries=1→done）已真机验证；**r60 失败重试已收口为限定范围/可重试错误码/并发次数上限/二次确认+审计**；自动关机后端链路与单测就绪，真机 install done→关机触发待授权/解锁窗口补测，清单见 17 §D4） |
 | D5 在线稳定性与安全 | P2 | TLS 证书校验、轮询退避、保活 R&D、危险操作审计与凭据防护 | done（v38 已真机部署：`tls=on` 正常心跳/下载 200、自签/错域名证书 rc=60 被拒；空闲退避实测 ti 4→8→16→32、tri 5→20；安全加固 done；保活 R&D 结论与证据见 15 §13.16/§13.17） |
+| D24 票据安全收紧 + 运维统计 | P1 | 下载/传输票据 TTL 缩短、绑定设备与任务、终态立即撤销脱敏；设备在线率/离线原因/传输统计只读 API + 前端展示；解锁后真机验证脚本清单；安全评估文档 | done（平台侧，r61）：TTL 下载 1 h / 传输 2 h；票据绑定 `device_id`+`device_task_id`；done/failed/超时/取消全终态撤销脱敏；`GET /api/devices/stats` + 设备页统计面板；`tools/verify_after_unlock.py`；`docs/19-security-assessment.md`。**真机回归待设备解锁**：按脚本清单跑 PING/探针读回/大文件 sha256/小文件上传下载；自动关机为人工步骤，脚本不代触发 |
 
 推进顺序：D1 → D2 → D4 → D3 → D5（D5 的 TLS/轮询退避可与 D1 并行）。验收口径：后端单测 + `ruff`、前端 `bun run build`、需要设备端的改动必须容器构建并真机验证；每项完成后同步 `docs/12`、`docs/15`、`docs/17` 与 `device-agent` 文档。
 

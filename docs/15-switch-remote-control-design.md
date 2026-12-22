@@ -101,7 +101,7 @@
 
 - **v36 文件传输协议补充（D1，2026-12-22，待真机验收）**：设备不再经 8099 `PULL` 命令回传大文件，改为平台建 `device_transfers` 记录、设备周期轮询 `/api/devices/me/transfers` 领取任务：
   - 待办负载 `{id, direction:"upload"|"download", device_path, file_name, size?, ticket?}`；`upload` 设备读本地文件按 256 KiB 分片 `POST /me/transfers/{id}/upload?offset=`（原始字节），完成后上报 `sha256/size`；`download` 平台暂存就绪后设备 `GET /me/transfers/{id}/file`（支持 Range）续传到 `<target>.tsbtmp`，校验大小与 SHA-256 后删旧目标并 `fsFsRenameFile` 原子替换，失败清理临时文件、不在用户目录留残留。
-  - 上报 `POST /me/transfers/{id}/report`：`{state, progress?, size?, sha256?, result_msg?}`；状态 `queued/downloading/uploading/done/failed/canceled`；平台在 `done` 时复核大小/哈希，不一致置 `failed`；票据 24 h 过期、重放偏移不连续 409。`firmware=v36`，`PING` 返回 `PONG v36 ...`。
+  - 上报 `POST /me/transfers/{id}/report`：`{state, progress?, size?, sha256?, result_msg?}`；状态 `queued/downloading/uploading/done/failed/canceled`；平台在 `done` 时复核大小/哈希，不一致置 `failed`；票据 TTL 2 h 过期、终态清空哈希，重放偏移不连续 409。`firmware=v36`，`PING` 返回 `PONG v36 ...`。
 
 - **v37 `APP EXIT` 协议补充（D2，2026-12-22，待真机验收）**：`APP EXIT` 回传首行 `APP EXIT status=<状态> rc=0x<错误码> pgl_init=… pgl_pid=… pgl_term=…`，第二行 pmshell 明细，末行 `APP EXIT END`。状态枚举：`no_foreground`（两条路径都取不到前台 pid，桌面/无前台应用，未执行终止）、`exited`（至少一条路径 terminate 返回 0，进程已被强杀）、`failed`（取到 pid 但 terminate 非 0，`rc=` 带明确错误码，优先 pgl 错误码）。已知行为：`pglTerminateProcess` 为直接终止进程，系统可能弹「软件已关闭」错误框，需按 OK 后回桌面；`pmshell` 在 sysmodule 上下文通常取不到 application pid，不可用。平台侧 `GET /api/devices/{id}/apps` 把最近一次 `APP LIST` 回传按目录库 TitleID 关联名称/封面/版本/大小，未命中保留 TitleID 并标记未收录。`firmware=v37`，`PING` 返回 `PONG v37 ...`。
 
@@ -806,9 +806,9 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 ## 14. 设备远程控制扩展与磁力链推送（B7 实施记录，2026-12-22）
 
-- **数据模型**：迁移 `012_device_remote_actions.sql` 重建 `device_tasks`，`action` 白名单扩展为 `install/note/reboot/shutdown/power_info/app_list/app_uninstall/fs_list/fs_tree/fs_delete/fs_mkdir/fs_move/album_list/screenshot`；新增 `params`（规范化参数 JSON）与 `command`（翻译后的 sysmodule 8099 文本命令）；新增 `device_download_jobs`（磁力任务流水线）与 `device_download_tickets`（24 h 有效、随机 32 字符票据）。
+- **数据模型**：迁移 `012_device_remote_actions.sql` 重建 `device_tasks`，`action` 白名单扩展为 `install/note/reboot/shutdown/power_info/app_list/app_uninstall/fs_list/fs_tree/fs_delete/fs_mkdir/fs_move/album_list/screenshot`；新增 `params`（规范化参数 JSON）与 `command`（翻译后的 sysmodule 8099 文本命令）；新增 `device_download_jobs`（磁力任务流水线）与 `device_download_tickets`（TTL 1 h、随机 32 字符票据，绑定 `device_id`+`device_task_id`，终态撤销脱敏）。
 - **平台动作翻译**：`app/devices.py::_build_device_command` 把动作翻译成 8099 命令（如 `PUSH <url> <path>`、`REBOOT`、`PWR OFF`、`APP LIST`、`APP DEL <tid>`、`LS/TREE/DEL/MKDIR/MV <path>`、`SHOT`）；危险动作 `reboot/shutdown/app_uninstall/fs_delete` 必须 `confirmed=true`（API 400 `TSB_CONFIRM_REQUIRED`）。路径参数拒绝空白、引号与 `..`，统一补前导 `/`。`note` 直接落 done，不下发设备。
-- **磁力链流水线**：`POST /api/devices/{id}/magnet`（`game_id`/`variant_id` 或 `magnet` + `title`/`title_id`）调用 `TaskService.create_task` 建平台下载任务并写 `device_download_jobs(state=downloading)`；后台 `_device_jobs_loop` 每 5 s 调 `sync_download_jobs()`：torrent 到达 `seeding` / progress>=1 / completed 后递归定位 NSP（优先 `selected_file`，否则最大 `.nsp`），生成 24 h 票据，下发 `install` 任务（`nsp_url` 指向 `GET /api/device-downloads/{ticket}`），设备回写终态后联动 job `done/failed`。`GET /api/device-downloads/{ticket}` 为匿名公开读（Range 206 支持，Hub 网关 `isBoxPublicPath` 仅放行 GET/HEAD + 16–128 位票据形状），`GET /api/device-download-jobs?device_id=` 供管理页展示进度。
+- **磁力链流水线**：`POST /api/devices/{id}/magnet`（`game_id`/`variant_id` 或 `magnet` + `title`/`title_id`）调用 `TaskService.create_task` 建平台下载任务并写 `device_download_jobs(state=downloading)`；后台 `_device_jobs_loop` 每 5 s 调 `sync_download_jobs()`：torrent 到达 `seeding` / progress>=1 / completed 后递归定位 NSP（优先 `selected_file`，否则最大 `.nsp`），生成 1 h TTL 票据，下发 `install` 任务（`nsp_url` 指向 `GET /api/device-downloads/{ticket}`），设备回写终态后联动 job `done/failed`。`GET /api/device-downloads/{ticket}` 为匿名公开读（Range 206 支持，Hub 网关 `isBoxPublicPath` 仅放行 GET/HEAD + 16–128 位票据形状），`GET /api/device-download-jobs?device_id=` 供管理页展示进度。
 - **设备端（sysmodule v30）**：`taskThread` 每 4 s 出站 `GET /api/devices/me/tasks`，解析 `id` 与 `command`，连接本机 `127.0.0.1:8099` 复用全部既有命令执行并收集回传（最长 16 KB），`POST /api/devices/me/tasks/{id}/report` 回写 `done/failed`；回写失败时保留待回写状态重试、不重复执行设备动作；`g_task_busy` 期间心跳上报 `installing`；`REBOOT`/`PWR OFF` 应答后等待 1.2 s 再重启/关机，留给任务线程完成回写。PUSH 支持 HTTPS：`curlDownload` 用 libcurl 走 Range 续传、服务端忽略 Range 时从 0 重试，`cb` 写 SD 文件并更新 `dl=done/total`；`PING` 追加 `tq=polls/ok rep= busy= last=`，版本 `v30`。
 - **页面**：`DevicesView` 新增「远程控制」快捷按钮（状态/电量、应用列表、相册列表、SD 文件、截屏、二次确认重启/关机）与自定义远程操作表单（动态字段、危险动作确认弹窗）、「磁力推送任务」进度面板、任务记录「查看结果」弹窗（完整多行回传 + 复制）；`TasksView` 任务卡片新增「推送至 Switch」；`GamesView` 卡片/相似项/详情变体与详情操作新增「推送 Switch」，统一经 `PushSwitchModal` 选在线设备并调用 `/magnet`。
 - **验证**：`pytest` 全量通过（`test_devices.py` 新增动作命令白名单/二次确认/非法路径与磁力流水线/公开票据 Range/任务回写联动用例，`test_db.py` 迁移断言补 012）；`ruff` 通过；`bun run build` 通过；`readonly-audit.mjs` 通过；adep 网关单测 26 passed。
@@ -822,10 +822,10 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 ### 13.12 D1 文件传输落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
 
-- **数据模型**：迁移 `013_device_transfers.sql` 建 `device_transfers`（id/device_id/direction/upload·download/ticket_hash/device_path/file_name/size/progress/sha256/state/error/created_by/staged_path/created_at/updated_at/expires_at），索引 `device_id+id` 与 `state`；下一迁移编号 013。票据 `tsbt_<32 位 urlsafe>`，库内只存 SHA-256 哈希，明文仅创建响应与设备待办负载下发一次；TTL 24 h；单文件上限 512 MiB、分片上限 16 MiB。
-- **平台接口**：admin 侧创建/列表/取消/暂存分片/暂存完成/下载已上传文件；设备自鉴权侧领取待办/上报/上传分片/拉取暂存文件（详见 `docs/05`「设备文件传输」）。受保护路径前缀（`/switch/prod.keys`、`/switch/title.keys`、`/switch/dev.keys`、`/switch/agent/remote.conf`、sysmodule 自身 `exefs.nsp`、`/bootloader/`、`/Nintendo/Contents/registered/`）触碰须 `confirmed=true` 并写审计；只读账号创建/取消 403；审计动作 `device.transfer.create / device.transfer.cancel / device.transfer.download`，逐分片暂存写入不入审计。
+- **数据模型**：迁移 `013_device_transfers.sql` 建 `device_transfers`（id/device_id/direction/upload·download/ticket_hash/device_path/file_name/size/progress/sha256/state/error/created_by/staged_path/created_at/updated_at/expires_at），索引 `device_id+id` 与 `state`；下一迁移编号 013。票据 `tsbt_<32 位 urlsafe>`，库内只存 SHA-256 哈希，明文仅创建响应与设备待办负载下发一次；TTL 2 h；终态（done/failed/canceled）清空票据哈希；单文件上限 512 MiB、分片上限 16 MiB。
+- **平台接口**：admin 侧创建/列表/取消/清空已结束（`POST /api/devices/{id}/transfers/clear-finished`，须 `confirmed=true`，仅删 `done/failed/canceled` 记录并清理其暂存目录，进行中保留）/暂存分片/暂存完成/下载已上传文件；设备自鉴权侧领取待办/上报/上传分片/拉取暂存文件（详见 `docs/05`「设备文件传输」）。受保护路径前缀（`/switch/prod.keys`、`/switch/title.keys`、`/switch/dev.keys`、`/switch/agent/remote.conf`、sysmodule 自身 `exefs.nsp`、`/bootloader/`、`/Nintendo/Contents/registered/`）触碰须 `confirmed=true` 并写审计；只读账号创建/取消/清空 403；审计动作 `device.transfer.create / device.transfer.cancel / device.transfer.download / device.transfer.clear_finished`，逐分片暂存写入不入审计。
 - **设备端（sysmodule v36，代码 + 容器构建，未真机部署）**：`transferThread` 周期拉取 `/me/transfers`；`upload` 读本地文件 256 KiB 分片 POST，409 按平台回传期望偏移回退重试（上限 4 次），完成时从本地文件重算 SHA-256；`download` 复用 `httpDownload`（HTTPS + Range 续传）写 `<target>.tsbtmp`，校验大小/哈希后删旧目标、`fsFsRenameFile` 原子替换，失败回滚并删临时文件，不在用户目录留 `.tsbtmp`。版本串 v35→v36（心跳 firmware、四处 User-Agent、PONG、boot log）。devkitPro 容器构建通过：`tseed-sys.nsp` 525,505 B，sha256 `0bb70217d15c6168cc9fc34d356f807b69c31e4048ca854e6918bc1af7ea671f`；bridge nro v2 221,184 B，sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 已随 `tools/package_device_assets.sh`（`SYS_VERSION=v36`）同步。
-- **前端**：`SwitchRemotePanel.vue` 传输进度面板（文件名/状态/进度条/取消/失败原因，15 s 轮询、120 s 超时）；相册缩略图网格 + 大图预览弹窗 + 单张/批量下载；文件列表行下载按钮；上传/取消等写操作按 `canWrite` 对只读账号隐藏。
+- **前端**：`SwitchRemotePanel.vue` 文件任务面板（标题 + 进行中/已结束计数 + 清空已结束按钮；列表限高 `216px` 独立滚动，进行中固定置顶、已结束按时间倒序；状态胶囊/进度条/方向/取消/失败原因；清空走二次确认弹窗；15 s 轮询、120 s 超时）；相册缩略图网格 + 大图预览弹窗 + 单张/批量下载；文件列表行下载按钮；上传/取消/清空等写操作按 `canWrite` 对只读账号隐藏。
 - **本地门禁**：`pytest` 197 passed（`test_devices.py` 新增 upload→admin 下载闭环、download 暂存分片→设备拉取 + Range 206、受保护路径缺确认 400、只读 403、偏移不连续 409、哈希不匹配 failed、设备 token 缺失/错误 401 共 7 例；`test_db.py` 迁移断言补 013）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。
 - **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠，`10.0.99.229` 8099 TCP 超时、ICMP 2 包 100% 丢包，远程无法解锁；v36 未部署，上传/下载 I/O、小文件与 ≥100 MB 大文件 SHA-256 对账、取消/断网重试均未真机跑通。待设备解锁在线后：`tools/switch_ctl.py deploy` 推 v36，核对 `PONG v36`/心跳 firmware=v36，再跑小/大文件上传下载闭环并把大小、SHA-256、耗时回填本节与 `docs/12`/`docs/17`。
 
@@ -1077,3 +1077,21 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **遗留可选方向（不立项，仅记录）**：`set:sys` 服务（`ChangeAutoSleepEnabled` / `ChangeAutoSleepTime` / `ChangeScreenDimmingTime`）属系统设置面，理论上不依赖 applet 会话；但它是全局配置变更而非「远程保活」，服务权限未核实，本轮不探。`appletDisableSleepTillShutdown`（11.0.0+）同属前台绑定，不在候选。
 
 **结论**：不新增保活探针代码、不保留假开关；sysmodule 维持现状（`AWAKE`/`awake.flag` 为历史兼容空操作，见 sysmodule README）。真机保活探针复测项关闭，不再排期。
+
+### 13.24 D24 票据安全收紧 + 运维统计（r61，平台侧；设备离线未真机回归）
+
+**背景**：D22（迁移 016）已把下载/传输票据改为只存 SHA-256 哈希；D24 在其上收紧 TTL、绑定设备与任务、补齐全终态撤销脱敏，并新增只读运维统计与解锁后真机验证脚本。
+
+**票据模型（`app/devices.py`）**：
+- TTL：下载票据 `_DOWNLOAD_TICKET_TTL_SEC=3600`（1 h）；传输票据 `_TRANSFER_TTL_SEC=2*3600`（2 h）；过期由巡检惰性清理，过期票据 410。
+- 绑定：下载票据记录 `device_id` + `device_task_id`（迁移 018 `018_device_ticket_binding.sql`）；`ticket_file` 校验归属设备一致、任务未终态，跨设备/跨任务 403 `TSB_DOWNLOAD_TICKET_FORBIDDEN`。传输记录按 `device_id` 隔离，设备 token 不匹配拒绝。
+- 终态撤销脱敏：任务进入 `done`/`failed`（含超时清理、取消）即删票据哈希、清空 job 哈希引用，并脱敏 `device_tasks.nsp_url`/`command` 为 `<redacted>`；传输终态（done/failed/canceled）清空 `ticket_hash`。失败/超时重试回到 dispatched 时用平台上仍在的 NSP 重新签发新票据并回填任务 URL，旧票据不可复用。
+- 迁移兼容：018 回填历史票据 `device_task_id`，撤销已终态任务关联的在途票据；旧库升级后旧票据失效。
+
+**运维统计**：
+- `GET /api/devices/stats`（admin/只读）：`devices.total/online/offline/online_rate`、`offline_reasons`（`heartbeat_timeout`/`unknown` 等计数）、`transfers.by_state`（各状态次数与字节数）、`transfers.total`、`avg_duration_sec`、`recent`（最近 20 条）。
+- 前端设备页「运维统计」面板展示在线率、离线原因、传输成功/失败/取消与字节数、平均耗时；加载态/空态齐全；e2e bundle 断言 + 只读回归覆盖。
+
+**解锁后真机验证脚本**：`tools/verify_after_unlock.py`（环境变量 `TSEED_HOST/PORT/EXPECT_VERSION/...`）串起 PING 版本/SD 状态、读回 `shot_probe.txt`、复拉 `bigdown.bin` 校验 sha256、小文件上传/下载回归，并打印 D4 自动关机人工步骤清单；脚本不自动触发关机/重启/PWR OFF。设备离线时输出清晰指引、退出码 2、不抛栈。
+
+**遗留/待真机**：设备当前离线休眠，上述真机回归项解锁后按脚本清单执行；自动关机为人工步骤，脚本不代触发。安全威胁模型、信任边界与残余风险见 `docs/19-security-assessment.md`。

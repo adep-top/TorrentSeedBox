@@ -73,6 +73,44 @@
       </div>
     </div>
 
+    <div class="panel stats-panel">
+      <div class="device-guide-head">
+        <h2 class="panel-title">运维统计</h2>
+        <span class="muted">在线率 · 离线原因 · 传输成功/失败/取消与字节数</span>
+      </div>
+      <div v-if="statsLoading && !stats" class="muted">统计加载中…</div>
+      <div v-else-if="!stats || stats.devices.total === 0" class="empty-inline">
+        还没有设备与传输记录，接入后这里展示在线率与传输统计。
+      </div>
+      <div v-else class="stats-grid">
+        <div class="stat-item">
+          <span class="stat-label">在线率</span>
+          <span class="stat-value">{{ fmtPct(stats.devices.online_rate) }}</span>
+          <span class="muted">{{ stats.devices.online }}/{{ stats.devices.total }} 在线 · {{ stats.devices.offline }} 离线</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">离线原因</span>
+          <span v-if="reasonEntries.length" class="muted">
+            <span v-for="reason in reasonEntries" :key="reason.key" class="reason-chip">
+              {{ reasonLabel(reason.key) }} {{ reason.count }}
+            </span>
+          </span>
+          <span v-else class="muted">暂无离线记录</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">传输结果</span>
+          <span class="muted">
+            成功 {{ stateCount('done') }} · 失败 {{ stateCount('failed') }} · 取消 {{ stateCount('canceled') }}
+          </span>
+          <span class="muted">共 {{ fmtBytes(stats.transfers.total.bytes) }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">平均耗时</span>
+          <span class="stat-value">{{ fmtDuration(stats.transfers.avg_duration_sec) }}</span>
+        </div>
+      </div>
+    </div>
+
     <div v-if="devices.length === 0 && !loading" class="empty">
       还没有添加 Switch 设备：点击右上角「添加 Switch 设备」创建第一台，然后按上面的教程把配置放进 Switch SD 卡。
     </div>
@@ -317,7 +355,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { apiDelete, apiGet, apiPatch, apiPost, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime } from '../api'
 import { canWrite } from '../auth'
 import { dialog, message } from '../ui'
@@ -334,6 +372,31 @@ const guideOpen = ref(false)
 
 const assets = ref([])
 const assetsHint = ref('')
+
+const stats = ref(null)
+const statsLoading = ref(false)
+
+const OFFLINE_REASON_LABELS = {
+  heartbeat_timeout: '心跳超时',
+  unknown: '未知',
+}
+const TRANSFER_STATE_LABELS = {
+  done: '成功',
+  failed: '失败',
+  canceled: '取消',
+  queued: '排队中',
+  downloading: '下载中',
+  uploading: '上传中',
+}
+function reasonLabel(key) {
+  return OFFLINE_REASON_LABELS[key] || key
+}
+function stateCount(state) {
+  return stats.value?.transfers?.by_state?.[state]?.count || 0
+}
+const reasonEntries = computed(() =>
+  Object.entries(stats.value?.offline_reasons || {}).map(([key, count]) => ({ key, count }))
+)
 
 const createShow = ref(false)
 const createName = ref('')
@@ -482,6 +545,19 @@ async function load({ silent = false } = {}) {
     if (cause.status !== 401) message.error(cause.message || '加载设备失败')
   } finally {
     if (!silent) loading.value = false
+  }
+  loadStats().catch(() => {})
+}
+
+async function loadStats() {
+  statsLoading.value = true
+  try {
+    const data = await apiGet('/api/devices/stats')
+    stats.value = data.stats || null
+  } catch {
+    stats.value = null
+  } finally {
+    statsLoading.value = false
   }
 }
 

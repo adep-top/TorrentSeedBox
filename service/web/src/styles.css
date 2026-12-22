@@ -2156,3 +2156,38 @@ code {
   font-size: 12px;
   cursor: help;
 }
+
+/* 设备运维统计面板（在线率 / 离线原因 / 传输结果） */
+.stats-panel {
+  margin-bottom: 14px;
+}
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border, #2a3644);
+  border-radius: 10px;
+}
+.stat-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.stat-value {
+  font-size: 20px;
+  font-weight: 600;
+}
+.reason-chip {
+  display: inline-block;
+  margin: 0 6px 2px 0;
+}
+.empty-inline {
+  margin-top: 12px;
+  color: var(--muted);
+}

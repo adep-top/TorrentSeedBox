@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import secrets
+import shutil
 import time
 import zipfile
 from collections.abc import Mapping
@@ -46,7 +47,10 @@ _ACTIONS = (
 _CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete", "fs_move")
 _MAX_RESULT_MSG = 12000
 _MAX_DETAIL_TEXT = 60000
-_TICKET_TTL_SEC = 24 * 3600
+# 下载票据（Switch PULL NSP）有效期 1 h；上传/下载传输票据有效期 2 h。
+# 票据只对绑定的 device_id + device_task_id 有效，终态立即撤销（见 018 迁移）。
+_DOWNLOAD_TICKET_TTL_SEC = 3600
+_TRANSFER_TTL_SEC = 2 * 3600
 _TICKET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _STATES = ("dispatched", "downloading", "installing", "done", "failed")
 _TERMINAL_STATES = ("done", "failed")
@@ -107,7 +111,6 @@ DEVICE_POLL_INTERVAL_SEC = 15
 _ENC_INFO = "tsb-device-token-v1"
 
 # —— D1 文件传输票据（docs/17 §D1） ——
-_TRANSFER_TTL_SEC = 24 * 3600
 _TRANSFER_MAX_SIZE = 512 * 1024 * 1024
 _TRANSFER_CHUNK_MAX = 16 * 1024 * 1024
 _TRANSFER_DIRECTIONS = ("upload", "download")
@@ -880,17 +883,9 @@ class DeviceService:
                     " WHERE device_task_id = ?",
                     (job_state, job_state, result_msg[:_MAX_TEXT], now, task_pk),
                 )
-                if state == "done":
-                    # 安装成功后票据不再需要：撤销票据（库内只有哈希）并脱敏任务行里的明文下载 URL
-                    job_row = conn.execute(
-                        "SELECT ticket_hash FROM device_download_jobs WHERE device_task_id = ?", (task_pk,)
-                    ).fetchone()
-                    if job_row is not None and str(job_row["ticket_hash"] or ""):
-                        conn.execute(
-                            "DELETE FROM device_download_tickets WHERE ticket_hash = ?",
-                            (str(job_row["ticket_hash"]),),
-                        )
-                    self._redact_task_download_tokens(conn, task_pk)
+                # 任一终态（done/failed）立即撤销下载票据哈希，并脱敏任务行里的明文 URL/命令。
+                # 失败/超时任务重试时由 sync_download_jobs 重新签发新票据并回填任务 nsp_url。
+                self._revoke_task_ticket(conn, task_pk)
             conn.commit()
             terminal_row = dict(row)
             view = self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_pk,)).fetchone())
@@ -1166,11 +1161,14 @@ class DeviceService:
                     (deadline,),
                 ).fetchall()
                 for stuck_task in stuck:
+                    stuck_id = int(stuck_task["id"])
                     conn.execute(
                         "UPDATE device_tasks SET state = 'failed', result_code = 1,"
                         " result_msg = '超时未完成，平台自动清理', updated_at = ?, reported_at = ? WHERE id = ?",
-                        (now, now, int(stuck_task["id"])),
+                        (now, now, stuck_id),
                     )
+                    # 超时清理同样撤销票据并脱敏关联任务行的明文 URL/命令
+                    self._revoke_task_ticket(conn, stuck_id)
                     stats["timed_out"] += 1
                     if self.notifier is not None:
                         self.notifier.notify(
@@ -1389,7 +1387,7 @@ class DeviceService:
                 conn = self._connect()
                 try:
                     task_row = conn.execute(
-                        "SELECT state, result_msg FROM device_tasks WHERE id = ?", (job["device_task_id"],)
+                        "SELECT state, nsp_url, result_msg FROM device_tasks WHERE id = ?", (job["device_task_id"],)
                     ).fetchone()
                 finally:
                     conn.close()
@@ -1407,6 +1405,15 @@ class DeviceService:
                 elif task_row["state"] == "failed":
                     self._set_job_failed(job_id, str(task_row["result_msg"] or "设备安装失败"))
                     stats["failed"] += 1
+                elif task_row["state"] == "dispatched" and "<redacted>" in str(task_row["nsp_url"] or ""):
+                    # 失败/超时任务重试回到 dispatched：旧票据已撤销、任务 URL 已脱敏，
+                    # 用仍在平台上的 NSP 重新签发新票据并回填任务 nsp_url。
+                    conn = self._connect()
+                    try:
+                        self._reissue_download_ticket(conn, job, task_row, now)
+                        conn.commit()
+                    finally:
+                        conn.close()
                 continue
             if state == "downloading":
                 try:
@@ -1440,9 +1447,10 @@ class DeviceService:
                 conn = self._connect()
                 try:
                     conn.execute(
-                        "INSERT INTO device_download_tickets (ticket_hash, device_id, file_path, file_name, size, expires_at, created_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (ticket_hash, device_id, rel_path, file_name, size, now + _TICKET_TTL_SEC, now),
+                        "INSERT INTO device_download_tickets"
+                        " (ticket_hash, device_id, device_task_id, file_path, file_name, size, expires_at, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (ticket_hash, device_id, None, rel_path, file_name, size, now + _DOWNLOAD_TICKET_TTL_SEC, now),
                     )
                     conn.execute(
                         "UPDATE device_download_jobs SET state = 'dispatching', ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
@@ -1491,6 +1499,11 @@ class DeviceService:
                         "UPDATE device_download_jobs SET state = 'dispatched', device_task_id = ?, updated_at = ? WHERE id = ?",
                         (int(task["id"]), _now(), job_id),
                     )
+                    # 票据绑定到具体设备任务：回填 ticket.device_task_id，供跨任务/跨设备校验
+                    conn.execute(
+                        "UPDATE device_download_tickets SET device_task_id = ? WHERE ticket_hash = ?",
+                        (int(task["id"]), str(fresh["ticket_hash"] or "")),
+                    )
                     conn.commit()
                 finally:
                     conn.close()
@@ -1507,6 +1520,55 @@ class DeviceService:
             conn.execute(
                 "UPDATE device_tasks SET nsp_url = ?, command = ? WHERE id = ?", (nsp_url, command, task_pk)
             )
+
+    def _reissue_download_ticket(self, conn, job: Mapping[str, Any], task_row: Mapping[str, Any], now: int) -> None:
+        """为重试回到 dispatched 的安装任务重新签发下载票据，并回填任务 nsp_url。
+
+        旧票据已在终态撤销、任务行 URL 已脱敏；平台上的 NSP 文件仍在，按原文件重签。
+        调用方负责提交事务。
+        """
+        try:
+            _abs_path, rel_path = self._find_nsp(int(job["torrent_task_id"]))
+        except ApiError as exc:
+            self._set_job_failed(int(job["id"]), exc.message)
+            return
+        ticket_plain = secrets.token_urlsafe(24)
+        ticket_hash = _hash_token(ticket_plain)
+        size = (self.settings.data_root / rel_path).stat().st_size
+        file_name = Path(rel_path).name
+        conn.execute(
+            "INSERT INTO device_download_tickets"
+            " (ticket_hash, device_id, device_task_id, file_path, file_name, size, expires_at, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ticket_hash, str(job["device_id"]), int(job["device_task_id"]), rel_path, file_name, size,
+             now + _DOWNLOAD_TICKET_TTL_SEC, now),
+        )
+        conn.execute(
+            "UPDATE device_download_jobs SET ticket_hash = ?, file_name = ?, updated_at = ? WHERE id = ?",
+            (ticket_hash, file_name, now, int(job["id"])),
+        )
+        nsp_url = f"{self.settings.public_base_url.rstrip('/')}/api/device-downloads/{ticket_plain}"
+        conn.execute(
+            "UPDATE device_tasks SET nsp_url = ? WHERE id = ?", (nsp_url, int(job["device_task_id"])),
+        )
+
+    def _revoke_task_ticket(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
+        """终态撤销：删除关联下载票据哈希、清空 job 内哈希引用，并脱敏任务行明文 URL/命令。
+
+        调用方负责提交事务。幂等：票据已撤销时只做脱敏。
+        """
+        job_row = conn.execute(
+            "SELECT ticket_hash FROM device_download_jobs WHERE device_task_id = ?", (task_pk,)
+        ).fetchone()
+        if job_row is not None and str(job_row["ticket_hash"] or ""):
+            ticket_hash = str(job_row["ticket_hash"])
+            conn.execute(
+                "DELETE FROM device_download_tickets WHERE ticket_hash = ?", (ticket_hash,)
+            )
+            conn.execute(
+                "UPDATE device_download_jobs SET ticket_hash = '' WHERE device_task_id = ?", (task_pk,)
+            )
+        self._redact_task_download_tokens(conn, task_pk)
 
     def _set_job_failed(self, job_id: int, error: str) -> None:
         conn = self._connect()
@@ -1532,6 +1594,18 @@ class DeviceService:
                 conn.execute("DELETE FROM device_download_tickets WHERE ticket_hash = ?", (ticket_hash,))
                 conn.commit()
                 raise ApiError(410, "TSB_DOWNLOAD_TICKET_EXPIRED", "下载链接已过期")
+            # 绑定校验：票据只对对应设备 + 对应任务有效；跨设备/跨任务一律拒绝。
+            bound_task = row["device_task_id"]
+            if bound_task:
+                task_row = conn.execute(
+                    "SELECT device_id, state FROM device_tasks WHERE id = ?", (bound_task,)
+                ).fetchone()
+                if task_row is None or str(task_row["device_id"]) != str(row["device_id"]):
+                    raise ApiError(403, "TSB_DOWNLOAD_TICKET_FORBIDDEN", "下载链接与设备/任务不匹配")
+                if str(task_row["state"]) in ("done", "failed"):
+                    conn.execute("DELETE FROM device_download_tickets WHERE ticket_hash = ?", (ticket_hash,))
+                    conn.commit()
+                    raise ApiError(410, "TSB_DOWNLOAD_TICKET_EXPIRED", "下载链接已过期或已撤销")
             root = self.settings.data_root.resolve()
             path = (root / str(row["file_path"])).resolve()
             if root not in path.parents or not path.is_file():
@@ -1671,7 +1745,7 @@ class DeviceService:
                     pass
             now = _now()
             conn.execute(
-                "UPDATE device_transfers SET state = 'canceled', error = '已取消', updated_at = ? WHERE id = ?",
+                "UPDATE device_transfers SET state = 'canceled', ticket_hash = '', error = '已取消', updated_at = ? WHERE id = ?",
                 (now, transfer_id),
             )
             conn.commit()
@@ -1679,6 +1753,37 @@ class DeviceService:
             return {"transfer": self._transfer_view(row)}
         finally:
             conn.close()
+
+    def clear_finished_transfers(self, device_id: str, confirmed: Any = False) -> dict[str, Any]:
+        """清空该设备已结束（done/failed/canceled）的传输记录及暂存文件；进行中的任务保留。"""
+        if not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", "清空已结束传输须二次确认（confirmed=true）")
+        device_id = _clean_text(device_id, 64, "device_id")
+        conn = self._connect()
+        try:
+            self._get_row(conn, device_id)
+            rows = conn.execute(
+                "SELECT id FROM device_transfers"
+                " WHERE device_id = ? AND state IN ('done', 'failed', 'canceled')",
+                (device_id,),
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"DELETE FROM device_transfers WHERE device_id = ? AND id IN ({placeholders})",
+                    (device_id, *ids),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+        removed_dirs = 0
+        for transfer_id in ids:
+            target = self._transfer_dir(transfer_id)
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                removed_dirs += 1
+        return {"cleared": len(ids), "removed_dirs": removed_dirs}
 
     def device_pending_transfers(self, device_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
@@ -1812,9 +1917,12 @@ class DeviceService:
                     (progress, result_msg, transfer_id),
                 )
             now = _now()
+            terminal = final_state in _TRANSFER_TERMINAL
+            # 终态（done/failed/canceled）立即撤销传输票据哈希；在途票据不再有效
             conn.execute(
-                "UPDATE device_transfers SET state = ?, error = ?, updated_at = ? WHERE id = ?",
-                (final_state, error or result_msg, now, transfer_id),
+                "UPDATE device_transfers SET state = ?, error = ?, ticket_hash = CASE WHEN ? THEN '' ELSE ticket_hash END,"
+                " updated_at = ? WHERE id = ?",
+                (final_state, error or result_msg, terminal, now, transfer_id),
             )
             conn.commit()
             row = self._transfer_row(conn, transfer_id, device_id)
@@ -1958,6 +2066,75 @@ class DeviceService:
             conn.close()
 
     # —— 管理查询 ——
+
+    def device_stats(self) -> dict[str, Any]:
+        """设备在线率 / 离线原因分布 / 传输统计（只读；供管理面板展示）。
+
+        口径：在线率按 `devices.status`（心跳上线 / 巡检置离线）；离线原因从
+        `device_events` 的 `device_offline` 事件聚合（现有事件均为心跳超时，reason 留扩展位）；
+        传输统计按 `device_transfers` 分组，含次数、字节数与平均耗时。
+        """
+        conn = self._connect()
+        try:
+            total = int(conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"])
+            online = int(
+                conn.execute("SELECT COUNT(*) AS c FROM devices WHERE status = 'online'").fetchone()["c"]
+            )
+            reason_rows = conn.execute(
+                "SELECT detail, message FROM device_events WHERE event_type = 'device_offline'"
+            ).fetchall()
+            reasons: dict[str, int] = {}
+            for row in reason_rows:
+                reason = "unknown"
+                try:
+                    detail = json.loads(str(row["detail"] or "{}"))
+                except (ValueError, TypeError):
+                    detail = {}
+                if isinstance(detail, dict) and detail.get("reason"):
+                    reason = str(detail["reason"])
+                elif "心跳超时" in str(row["message"] or ""):
+                    reason = "heartbeat_timeout"
+                reasons[reason] = reasons.get(reason, 0) + 1
+
+            transfer_rows = conn.execute(
+                "SELECT state, COUNT(*) AS c, COALESCE(SUM(size), 0) AS bytes,"
+                " AVG(updated_at - created_at) AS avg_duration_sec"
+                " FROM device_transfers GROUP BY state"
+            ).fetchall()
+            by_state: dict[str, dict[str, int]] = {}
+            totals = {"count": 0, "bytes": 0}
+            avg_weighted = 0.0
+            for row in transfer_rows:
+                state = str(row["state"])
+                count = int(row["c"])
+                size = int(row["bytes"])
+                by_state[state] = {"count": count, "bytes": size}
+                totals["count"] += count
+                totals["bytes"] += size
+                avg_weighted += float(row["avg_duration_sec"] or 0) * count
+            avg_duration_sec = round(avg_weighted / totals["count"], 1) if totals["count"] else 0
+            recent_rows = conn.execute(
+                "SELECT id, device_id, direction, state, device_path, file_name, size, progress, sha256,"
+                " staged_path, error, created_at, updated_at, expires_at"
+                " FROM device_transfers ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+            return {
+                "devices": {
+                    "total": total,
+                    "online": online,
+                    "offline": total - online,
+                    "online_rate": round(online / total, 4) if total else 0.0,
+                },
+                "offline_reasons": reasons,
+                "transfers": {
+                    "by_state": by_state,
+                    "total": totals,
+                    "avg_duration_sec": avg_duration_sec,
+                    "recent": [self._transfer_view(r) for r in recent_rows],
+                },
+            }
+        finally:
+            conn.close()
 
     def list_devices(self) -> list[dict[str, Any]]:
         now = _now()

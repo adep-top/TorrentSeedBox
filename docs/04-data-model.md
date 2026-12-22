@@ -283,4 +283,15 @@
   - 身份与凭据：`device_id`（`sw-` + 10 位小写 base32，预配生成；自注册可为设备自报 ID）、`token_hash`（SHA-256 鉴权）、`token_enc`（HMAC-CTR + encrypt-then-MAC 可逆密文，仅预配设备有，供 admin 再次导出 `remote.conf`）、`token_hint`（掩码展示，如 `tsbd_ab12…k9x2`）、`token_rotated_at`。
   - 展示：`name`（用户命名，可改，不随设备上报覆盖）、`hostname`、`firmware`、`capabilities`（逗号分隔）、`source`（`provisioned`/`self`）、`created_by`、`created_at`。
   - 在线与机器状态：`last_seen_at`（心跳/拉任务刷新；空 = 待接入）、`status`（兼容旧口径 `online`/`offline`，由心跳维护）、`machine_state`（`idle`/`in_game`/`installing`/`sleeping`/`unknown`）、`foreground_title_id`、`foreground_title`、`battery`、`charging`、`storage_free`、`uptime_s`、`state_updated_at`。`link_state`（`pending`/`online`/`offline`，TTL 45 s）不入库，由 `last_seen_at` 派生。
-- `device_tasks`：下发任务队列。`id`、`device_id`、`action`（`install`/`note`）、`title_id`、`title`、`nsp_url`、`state`（`dispatched`→`downloading`→`installing`→`done`/`failed`）、`result_code`、`result_msg`、`detail`（JSON）、`created_at`、`updated_at`、`reported_at`；设备只能读写自己名下的任务。删除设备时级联清理该设备的任务。
+- `device_tasks`：下发任务队列。`id`、`device_id`、`action`（`install`/`note`）、`title_id`、`title`、`nsp_url`、`state`（`dispatched`→`downloading`→`installing`→`done`/`failed`）、`result_code`、`result_msg`、`detail`（JSON）、`created_at`、`updated_at`、`reported_at`；设备只能读写自己名下的任务。删除设备时级联清理该设备的任务。终态（`done`/`failed`，含超时清理、取消）时 `nsp_url`/`command` 中票据脱敏为 `<redacted>`（D24）。
+
+### 设备下载任务与票据（迁移 `012_device_remote_actions.sql`、`016_device_download_ticket_hash.sql`、`018_device_ticket_binding.sql`）
+
+- `device_download_jobs`：磁力任务到设备安装任务的衔接。`id`、`device_id`、`torrent_task_id`、`device_task_id`、`state`（`downloading`/`dispatching`/`dispatched`/`done`/`failed`）、`ticket_hash`（仅 SHA-256，明文不落库）、`file_name`、`error`、`created_at`、`updated_at`。
+- `device_download_tickets`：下载票据记录。`ticket_hash`（仅哈希）、`device_id`、`device_task_id`（绑定对应 install 任务，迁移 018 新增）、`file_path`、`file_name`、`size`、`expires_at`、`created_at`。票据只对绑定的设备 + 任务有效；跨设备 / 跨任务拒绝。TTL：下载票据 1 h（`_DOWNLOAD_TICKET_TTL_SEC`），过期巡检清理；终态立即撤销并脱敏任务行。
+- 升级兼容：迁移 018 回填历史票据的 `device_task_id`，并撤销已终态任务关联的在途票据；旧库升级后旧票据失效。
+
+### 设备传输（迁移 `013_device_transfers.sql`、`018_device_ticket_binding.sql`）
+
+- `device_transfers`：设备 ↔ 平台文件传输。`id`、`device_id`、`direction`（`upload`/`download`）、`device_path`、`file_name`、`size`、`progress`、`sha256`、`staged_path`、`state`（`queued`/`uploading`/`downloading`/`done`/`failed`/`canceled`）、`ticket_hash`（仅哈希）、`device_task_id`（迁移 018 新增，任务发起传输时回填；手工传输为空）、`error`、`created_at`、`updated_at`、`expires_at`。
+- 传输票据 TTL 2 h（`_TRANSFER_TTL_SEC`）；终态（`done`/`failed`/`canceled`）清空 `ticket_hash`。设备端点按 `device_id` 隔离，token 不匹配拒绝。

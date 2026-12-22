@@ -1047,7 +1047,7 @@ def test_download_ticket_expired_and_maintenance_sweep_redacts(
     finally:
         conn.close()
 
-    # 2) 任务失败保留票据供重试；票据过期后由后台巡检清理并脱敏任务行
+    # 2) 任务失败立即撤销票据并脱敏任务行；过期残留由后台巡检清理
     ticket_fail, install_fail, token_fail = _dispatch_magnet_ticket(client, settings, engine, "switch-d22c", "d")
     rep = client.post(
         f"/api/devices/me/tasks/{install_fail['id']}/report",
@@ -1055,26 +1055,22 @@ def test_download_ticket_expired_and_maintenance_sweep_redacts(
         headers={"X-Device-Token": token_fail},
     )
     assert rep.status_code == 200, rep.text
-    assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 200
+    # 失败终态：票据哈希已删除，明文 URL 已脱敏
+    assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 404
     conn = connect(settings.db_path)
     try:
-        conn.execute("UPDATE device_download_tickets SET expires_at = 1")
-        conn.commit()
+        row = conn.execute(
+            "SELECT nsp_url, command, (SELECT ticket_hash FROM device_download_jobs WHERE device_task_id = ?) AS job_ticket"
+            " FROM device_tasks WHERE id = ?",
+            (install_fail["id"], install_fail["id"]),
+        ).fetchone()
+        assert "<redacted>" in row["nsp_url"] and "<redacted>" in row["command"]
+        assert ticket_fail not in row["nsp_url"]
+        assert row["job_ticket"] == ""
     finally:
         conn.close()
     stats = client.app.state.devices.automation_maintenance()
     assert stats["timed_out"] >= 0
-    conn = connect(settings.db_path)
-    try:
-        assert conn.execute("SELECT COUNT(*) AS n FROM device_download_tickets").fetchone()["n"] == 0
-        row = conn.execute(
-            "SELECT nsp_url, command FROM device_tasks WHERE id = ?", (install_fail["id"],)
-        ).fetchone()
-        assert "<redacted>" in row["nsp_url"] and "<redacted>" in row["command"]
-        assert ticket_fail not in row["nsp_url"]
-    finally:
-        conn.close()
-    assert client.get(f"/api/device-downloads/{ticket_fail}").status_code == 404
     assert token_exp
 
 
@@ -1427,3 +1423,236 @@ def test_retry_scope_settings_validation(client: TestClient) -> None:
     assert ok.status_code == 200, ok.text
     assert ok.json()["settings"]["automation.retry_actions"] == ["screenshot"]
     assert ok.json()["settings"]["automation.retry_devices"] == ["switch-x"]
+
+
+# —— D24：票据 TTL / 设备-任务绑定 / 终态撤销脱敏 / 运维统计 ——
+
+
+def test_ticket_ttl_constants_are_short(client: TestClient) -> None:
+    from app import devices as devices_mod
+
+    assert devices_mod._DOWNLOAD_TICKET_TTL_SEC == 3600  # 下载票据 1 h
+    assert devices_mod._TRANSFER_TTL_SEC == 2 * 3600  # 传输票据 2 h
+
+
+def test_download_ticket_binding_rejects_cross_device_task(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-bind-a", "e")
+    # 第二台设备与其任务
+    reg_b = _register(client, "switch-bind-b")
+    task_b = _dispatch(client, "switch-bind-b", "power_info", "电量")
+
+    conn = connect(settings.db_path)
+    try:
+        # 把票据错绑到设备 B 的任务：跨设备/跨任务使用必须拒绝
+        conn.execute(
+            "UPDATE device_download_tickets SET device_task_id = ? WHERE ticket_hash = ?",
+            (task_b["id"], hashlib.sha256(ticket.encode()).hexdigest()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    denied = client.get(f"/api/device-downloads/{ticket}")
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "TSB_DOWNLOAD_TICKET_FORBIDDEN"
+
+
+def test_download_ticket_revoked_on_timeout_cleanup(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    ticket, install, token = _dispatch_magnet_ticket(client, settings, engine, "switch-timeout", "f")
+    _write_settings(settings, {"automation.timeout_cleanup_sec": 1})
+
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE device_tasks SET updated_at = ? WHERE id = ?",
+            (int(time.time()) - 1000, install["id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["timed_out"] >= 1
+
+    # 超时终态：票据哈希已删除、任务行明文 URL 已脱敏
+    assert client.get(f"/api/device-downloads/{ticket}").status_code == 404
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT nsp_url, command FROM device_tasks WHERE id = ?", (install["id"],)
+        ).fetchone()
+        assert "<redacted>" in row["nsp_url"] and "<redacted>" in row["command"]
+        assert ticket not in row["nsp_url"]
+        ticket_count = conn.execute("SELECT COUNT(*) AS n FROM device_download_tickets").fetchone()["n"]
+        assert ticket_count == 0
+    finally:
+        conn.close()
+
+
+def test_transfer_terminal_revokes_ticket_hash(
+    client: TestClient, settings: Settings, engine: FakeTorrentEngine
+) -> None:
+    # 取消：终态票据哈希清空
+    reg = _register(client, "switch-tx-cancel")
+    token = reg["token"]
+    canceled = _device_transfer(client, "switch-tx-cancel", "upload", "/switch/agent/note-cancel.txt")
+    cancel_path = f"/api/devices/switch-tx-cancel/transfers/{canceled['id']}/cancel"
+    ok = client.post(cancel_path, json={"confirmed": True}, headers=_signed("POST", cancel_path))
+    assert ok.status_code == 200, ok.text
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT ticket_hash, state FROM device_transfers WHERE id = ?", (canceled["id"],)
+        ).fetchone()
+        assert row["state"] == "canceled" and row["ticket_hash"] == ""
+    finally:
+        conn.close()
+
+    # 失败：SHA-256 不一致标记 failed，票据哈希同样清空
+    failed = _device_transfer(client, "switch-tx-cancel", "upload", "/switch/agent/note-fail.txt")
+    payload = b"hello-transfer"
+    up = client.post(
+        f"/api/devices/me/transfers/{failed['id']}/upload?offset=0",
+        content=payload,
+        headers={"X-Device-Token": token},
+    )
+    assert up.status_code == 200, up.text
+    rep = client.post(
+        f"/api/devices/me/transfers/{failed['id']}/report",
+        json={"state": "failed", "result_msg": "sha mismatch"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT ticket_hash, state FROM device_transfers WHERE id = ?", (failed["id"],)
+        ).fetchone()
+        assert row["state"] == "failed" and row["ticket_hash"] == ""
+    finally:
+        conn.close()
+
+
+def test_device_stats_endpoint(client: TestClient, settings: Settings, engine: FakeTorrentEngine) -> None:
+    reg1 = _register(client, "switch-stats-1")
+    _register(client, "switch-stats-2")
+    token1 = reg1["token"]
+    t = _device_transfer(client, "switch-stats-1", "upload", "/switch/agent/stats.txt")
+    payload = b"abcdef"
+    up = client.post(
+        f"/api/devices/me/transfers/{t['id']}/upload?offset=0",
+        content=payload,
+        headers={"X-Device-Token": token1},
+    )
+    assert up.status_code == 200, up.text
+    rep = client.post(
+        f"/api/devices/me/transfers/{t['id']}/report",
+        json={"state": "done", "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+        headers={"X-Device-Token": token1},
+    )
+    assert rep.status_code == 200, rep.text
+
+    resp = client.get("/api/devices/stats", headers=_signed("GET", "/api/devices/stats"))
+    assert resp.status_code == 200, resp.text
+    stats = resp.json()["stats"]
+    assert stats["devices"]["total"] == 2
+    assert stats["devices"]["online"] == 2
+    assert 0.0 <= stats["devices"]["online_rate"] <= 1.0
+    assert stats["transfers"]["by_state"]["done"]["count"] == 1
+    assert stats["transfers"]["by_state"]["done"]["bytes"] == len(payload)
+    assert stats["transfers"]["total"]["count"] == 1
+    assert "recent" in stats["transfers"] and len(stats["transfers"]["recent"]) == 1
+    assert isinstance(stats["offline_reasons"], dict)
+
+
+def test_transfer_clear_finished_removes_only_terminal(
+    client: TestClient, settings: Settings
+) -> None:
+    reg = _register(client, "switch-clear")
+    token = reg["token"]
+
+    done = _device_transfer(client, "switch-clear", "upload", "/switch/agent/done.txt")
+    payload = b"done-payload"
+    up = client.post(
+        f"/api/devices/me/transfers/{done['id']}/upload?offset=0",
+        content=payload,
+        headers={"X-Device-Token": token},
+    )
+    assert up.status_code == 200, up.text
+    rep = client.post(
+        f"/api/devices/me/transfers/{done['id']}/report",
+        json={"state": "done", "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+
+    canceled = _device_transfer(client, "switch-clear", "upload", "/switch/agent/cancel.txt")
+    cancel_path = f"/api/devices/switch-clear/transfers/{canceled['id']}/cancel"
+    canceled_resp = client.post(
+        cancel_path, json={"confirmed": True}, headers=_signed("POST", cancel_path)
+    )
+    assert canceled_resp.status_code == 200, canceled_resp.text
+
+    failed = _device_transfer(client, "switch-clear", "upload", "/switch/agent/fail.txt")
+    rep_failed = client.post(
+        f"/api/devices/me/transfers/{failed['id']}/report",
+        json={"state": "failed", "result_msg": "boom"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep_failed.status_code == 200, rep_failed.text
+
+    active = _device_transfer(client, "switch-clear", "upload", "/switch/agent/active.txt")
+
+    # 另一台设备的已结束任务不受影响
+    _register(client, "switch-clear-other")
+    other = _device_transfer(client, "switch-clear-other", "upload", "/switch/agent/other.txt")
+    other_cancel = f"/api/devices/switch-clear-other/transfers/{other['id']}/cancel"
+    other_resp = client.post(
+        other_cancel, json={"confirmed": True}, headers=_signed("POST", other_cancel)
+    )
+    assert other_resp.status_code == 200, other_resp.text
+
+    clear_path = "/api/devices/switch-clear/transfers/clear-finished"
+    unconfirmed = client.post(clear_path, json={}, headers=_signed("POST", clear_path))
+    assert unconfirmed.status_code == 400
+    assert unconfirmed.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    guest = sign_headers(method="POST", path=clear_path, email="guest@example.com")
+    denied = client.post(clear_path, json={"confirmed": True}, headers=guest)
+    assert denied.status_code == 403
+
+    done_dir = settings.state_dir / "transfers" / f"{done['id']:010d}"
+    assert done_dir.is_dir()
+
+    resp = client.post(clear_path, json={"confirmed": True}, headers=_signed("POST", clear_path))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleared"] == 3
+    assert not done_dir.exists()
+
+    clear_list_path = "/api/devices/switch-clear/transfers"
+    remaining = client.get(clear_list_path, headers=_signed("GET", clear_list_path)).json()["items"]
+    assert [item["id"] for item in remaining] == [active["id"]]
+
+    other_list_path = "/api/devices/switch-clear-other/transfers"
+    other_items = client.get(
+        other_list_path, headers=_signed("GET", other_list_path)
+    ).json()["items"]
+    assert [item["id"] for item in other_items] == [other["id"]]
+
+    missing_path = "/api/devices/no-such-device/transfers/clear-finished"
+    missing = client.post(missing_path, json={"confirmed": True}, headers=_signed("POST", missing_path))
+    assert missing.status_code == 404
+
+    conn = connect(settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT target, result FROM audit_logs"
+            " WHERE action = 'device.transfer.clear_finished' AND target = 'switch-clear'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert "ok" in [r["result"] for r in rows]

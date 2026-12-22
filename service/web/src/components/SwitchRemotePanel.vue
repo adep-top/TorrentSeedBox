@@ -381,30 +381,55 @@
       <div v-if="fileNotice" class="rc-alert" :class="fileNotice.type">{{ fileNotice.text }}</div>
       <div v-if="fileError" class="rc-alert warn">{{ fileError }}</div>
 
-      <div v-if="transfers.length" class="transfer-list">
-        <div v-for="t in transfers" :key="t.id" class="transfer-item" :class="t.state">
-          <div class="transfer-main">
-            <strong :title="t.device_path">{{ t.file_name || t.device_path }}</strong>
-            <span class="muted">{{ transferStateLabel(t.state) }}</span>
+      <section v-if="transfers.length" class="transfer-panel">
+        <div class="transfer-head">
+          <div class="transfer-head-title">
+            <strong>文件任务</strong>
+            <span v-if="activeTransferCount" class="transfer-chip active">进行中 {{ activeTransferCount }}</span>
+            <span v-if="finishedTransferCount" class="transfer-chip">已结束 {{ finishedTransferCount }}</span>
           </div>
-          <div class="transfer-progress">
-            <div class="transfer-bar" :style="{ width: transferPct(t) }"></div>
-          </div>
-          <div class="transfer-actions">
-            <span class="transfer-size">{{ fmtBytes(t.progress) }} / {{ fmtBytes(t.size) }}</span>
-            <button
-              v-if="canWrite && !['done', 'failed', 'canceled'].includes(t.state)"
-              type="button"
-              class="danger"
-              title="取消传输"
-              @click="cancelTransfer(t)"
-            >
-              取消
-            </button>
-          </div>
-          <div v-if="t.state === 'failed' && t.error" class="transfer-error">{{ t.error }}</div>
+          <button
+            v-if="canWrite"
+            type="button"
+            class="transfer-clear-btn"
+            :disabled="!finishedTransferCount || transferClearing"
+            :title="finishedTransferCount ? '清空已完成 / 失败 / 已取消的任务' : '暂无已结束任务'"
+            @click="confirmClearFinished"
+          >
+            {{ transferClearing ? '清空中…' : '清空已结束' }}
+          </button>
         </div>
-      </div>
+        <div class="transfer-scroll">
+          <div
+            v-for="t in sortedTransfers"
+            :key="t.id"
+            class="transfer-item"
+            :class="t.state"
+          >
+            <div class="transfer-main">
+              <strong :title="t.device_path">{{ t.file_name || t.device_path }}</strong>
+              <span class="transfer-state" :class="t.state">{{ transferStateLabel(t.state) }}</span>
+              <span class="transfer-dir">{{ t.direction === 'upload' ? '设备 → 平台' : '平台 → 设备' }}</span>
+            </div>
+            <div class="transfer-progress">
+              <div class="transfer-bar" :style="{ width: transferPct(t) }"></div>
+            </div>
+            <div class="transfer-actions">
+              <span class="transfer-size">{{ fmtBytes(t.progress) }} / {{ fmtBytes(t.size) }}</span>
+              <button
+                v-if="canWrite && isTransferActive(t)"
+                type="button"
+                class="danger"
+                title="取消传输"
+                @click="cancelTransfer(t)"
+              >
+                取消
+              </button>
+            </div>
+            <div v-if="t.state === 'failed' && t.error" class="transfer-error">{{ t.error }}</div>
+          </div>
+        </div>
+      </section>
 
       <div v-if="fileAction" class="fm-action-bar">
         <div class="fm-action-label">
@@ -1114,12 +1139,29 @@ const selectedEntry = ref(null)
 // ---------- D1 文件传输（上传到 SD / 下载到本机 / 相册预览与批量下载） ----------
 const transfers = ref([])
 const transferBusy = ref(false)
+const transferClearing = ref(false)
 const checkedNames = ref(new Set())
 const previewShow = ref(false)
 const previewEntry = ref(null)
 const previewUrl = ref('')
 const previewLoading = ref(false)
 const fileInput = ref(null)
+const TRANSFER_TERMINAL = ['done', 'failed', 'canceled']
+
+function isTransferActive(t) {
+  return !TRANSFER_TERMINAL.includes(t.state)
+}
+
+const activeTransferCount = computed(() => transfers.value.filter(isTransferActive).length)
+const finishedTransferCount = computed(
+  () => transfers.value.filter((t) => TRANSFER_TERMINAL.includes(t.state)).length
+)
+// 进行中的任务固定排在前面，已结束的按时间倒序排在后面
+const sortedTransfers = computed(() => {
+  const active = transfers.value.filter(isTransferActive)
+  const finished = transfers.value.filter((t) => TRANSFER_TERMINAL.includes(t.state))
+  return [...active, ...finished]
+})
 
 function transferPath(t) {
   return `/api/devices/${encodeURIComponent(deviceId.value)}/transfers/${t.id}`
@@ -1297,6 +1339,32 @@ async function startUpload(file, devicePath, confirmed) {
   } finally {
     transferBusy.value = false
   }
+}
+
+function confirmClearFinished() {
+  const count = finishedTransferCount.value
+  if (!count || transferClearing.value) return
+  dialog.warning({
+    title: '清空已结束任务',
+    content: `将清空 ${count} 条已完成 / 失败 / 已取消的文件任务及其暂存文件，进行中的任务不受影响。此操作不可恢复。`,
+    positiveText: '确认清空',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      transferClearing.value = true
+      try {
+        const res = await apiPost(
+          `/api/devices/${encodeURIComponent(deviceId.value)}/transfers/clear-finished`,
+          { confirmed: true }
+        )
+        await loadTransfers()
+        message.success(`已清空 ${res.cleared ?? count} 条已结束任务`)
+      } catch (cause) {
+        message.error(cause.message || '清空失败')
+      } finally {
+        transferClearing.value = false
+      }
+    },
+  })
 }
 
 function cancelTransfer(t) {
@@ -2477,21 +2545,100 @@ function openTile(id) {
   cursor: pointer;
 }
 
-/* ---- D1 文件传输进度 ---- */
-.transfer-list {
+/* ---- D1 文件传输任务面板（限高滚动 + 清空已结束） ---- */
+.transfer-panel {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin: 4px 0;
+  margin: 4px 0 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.transfer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.transfer-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.transfer-head-title strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.transfer-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.transfer-chip.active {
+  border-color: rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.12);
+  color: #8fb8ff;
+}
+.transfer-clear-btn {
+  flex: none;
+  border: 1px solid rgba(255, 140, 140, 0.32);
+  border-radius: 7px;
+  background: rgba(255, 140, 140, 0.06);
+  color: #ffb3b3;
+  font-size: 11px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.transfer-clear-btn:hover:not(:disabled) {
+  border-color: rgba(255, 140, 140, 0.7);
+  background: rgba(255, 140, 140, 0.16);
+  color: #fff;
+}
+.transfer-clear-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.transfer-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 216px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+.transfer-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.transfer-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.transfer-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }
 .transfer-item {
-  padding: 10px 12px;
-  border-radius: 10px;
+  flex: none;
+  padding: 8px 10px;
+  border-radius: 9px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   background: rgba(255, 255, 255, 0.03);
   display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 6px 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 10px;
 }
 .transfer-item.done {
   border-color: rgba(111, 214, 164, 0.3);
@@ -2502,8 +2649,8 @@ function openTile(id) {
 }
 .transfer-main {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 .transfer-main strong {
@@ -2512,13 +2659,44 @@ function openTile(id) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.transfer-main .muted {
-  font-size: 11px;
+.transfer-state {
   flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+.transfer-state.queued,
+.transfer-state.downloading,
+.transfer-state.uploading {
+  border-color: rgba(79, 140, 255, 0.4);
+  background: rgba(79, 140, 255, 0.1);
+  color: #8fb8ff;
+}
+.transfer-state.done {
+  border-color: rgba(111, 214, 164, 0.4);
+  background: rgba(111, 214, 164, 0.1);
+  color: #7fdcae;
+}
+.transfer-state.failed,
+.transfer-state.canceled {
+  border-color: rgba(255, 140, 140, 0.35);
+  background: rgba(255, 140, 140, 0.08);
+  color: #ffb3b3;
+}
+.transfer-dir {
+  flex: none;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
 }
 .transfer-progress {
   grid-column: 1 / -1;
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
@@ -2542,6 +2720,7 @@ function openTile(id) {
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .transfer-actions button {
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -2560,6 +2739,7 @@ function openTile(id) {
   grid-column: 1 / -1;
   font-size: 11px;
   color: #ffb3b3;
+  overflow-wrap: anywhere;
 }
 
 /* ---- 相册大图预览 ---- */

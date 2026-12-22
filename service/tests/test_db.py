@@ -42,6 +42,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "015_device_events",
         "016_device_download_ticket_hash",
         "017_device_sd_status",
+        "018_device_ticket_binding",
     ]
     for directory in (
         settings.config_dir,
@@ -76,6 +77,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "015_device_events",
             "016_device_download_ticket_hash",
             "017_device_sd_status",
+            "018_device_ticket_binding",
         ]
         names = table_names(settings.db_path)
         assert {

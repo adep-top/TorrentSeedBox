@@ -258,6 +258,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（**包内即为 SD 卡最终目录结构**：`atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`、`switch/tseed-bridge.nro`、`switch/agent/{awake.flag,remote.conf}`、`安装说明.txt`、`SHA256SUMS.txt`；解压后整目录拖到卡根目录即可；`no-store`，写审计） |
 | DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |
 | GET | `/api/devices` | admin/只读 | 视图新增 `name/display_name/link_state/machine_state/foreground_title_id/foreground_title/battery/charging/storage_free/uptime_s/state_updated_at/token_hint/source/has_config` |
+| GET | `/api/devices/stats` | admin/只读 | 只读运维统计：`devices`（`total/online/offline/online_rate`）、`offline_reasons`（离线原因计数，键如 `heartbeat_timeout`/`unknown`）、`transfers`（`by_state` 各状态次数与字节数、`total`、`avg_duration_sec`、`recent` 最近 20 条）。口径见 `docs/19` §4.3；只读账号可读 |
 | GET | `/api/device-assets`、`/api/device-assets/{file}` | admin | 设备端部署文件清单与白名单下载 |
 | POST | `/api/devices/me/heartbeat` | 设备 | `X-Device-Token` 鉴权，上报 `{machine_state, foreground_title_id?, battery?, charging?, storage_free?, uptime_s?, firmware?, capabilities?}`，刷新在线状态与机器状态 |
 
@@ -265,7 +266,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 ### 设备文件传输（D1，2026-12-22；实现见 `docs/17` §D1）
 
-> 方向：`upload` = 设备 → 平台（从 SD/相册拉到平台，admin 再下载到本机）；`download` = 平台 → 设备（admin 选本机文件暂存后，设备下载到 SD）。传输票据 `tsbt_<32 位>` 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发一次；有效期 24 h，过期/终态拒绝继续写入。设备端点走 `X-Device-Token` 自鉴权；管理端点沿用 admin/只读身份，只读账号创建/取消返回 403。
+> 方向：`upload` = 设备 → 平台（从 SD/相册拉到平台，admin 再下载到本机）；`download` = 平台 → 设备（admin 选本机文件暂存后，设备下载到 SD）。传输票据 `tsbt_<32 位>` 仅 SHA-256 哈希入库，明文只在创建响应与设备待办负载下发一次；**TTL 2 h**（`_TRANSFER_TTL_SEC`），过期/终态拒绝继续写入，终态清空票据哈希。票据绑定 `device_id` + `device_task_id`（迁移 018）；设备端点按设备隔离，token 不匹配拒绝。设备端点走 `X-Device-Token` 自鉴权；管理端点沿用 admin/只读身份，只读账号创建/取消/清空已结束返回 403。
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
@@ -274,6 +275,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | PUT | `/api/devices/{device_id}/transfers/{id}/staging?offset=` | admin | 平台→设备暂存分片追加（原始字节，单分片 ≤16 MiB，总量 ≤512 MiB）；偏移不连续 409 `TSB_TRANSFER_OFFSET`；逐分片不入审计 |
 | POST | `/api/devices/{device_id}/transfers/{id}/stage/complete` | admin | 暂存分片写满后校验大小/SHA-256 并原子落位，设备待办随即可见 |
 | POST | `/api/devices/{device_id}/transfers/{id}/cancel` | admin | 取消传输，请求体 `{"confirmed": true}`；终态不可再写；清理暂存分片 |
+| POST | `/api/devices/{device_id}/transfers/clear-finished` | admin | 清空本设备已结束（`done/failed/canceled`）传输记录及暂存目录，请求体 `{"confirmed": true}`（缺省 400 `TSB_CONFIRM_REQUIRED`）；进行中任务保留；未注册设备 404；写审计 `device.transfer.clear_finished` |
+| POST | `/api/devices/{device_id}/transfers/clear-finished` | admin | 清空该设备已结束（`done`/`failed`/`canceled`）传输记录及暂存目录；进行中任务保留；请求体 `{"confirmed": true}`；返回 `{cleared, removed_dirs}` |
 | GET | `/api/devices/{device_id}/transfers/{id}/download` | admin | 下载已完成的设备→平台文件（`Range` 206，`no-store`，写审计 `device.transfer.download`） |
 | GET | `/api/devices/me/transfers` | 设备 | `X-Device-Token` 鉴权，返回本设备未终态、未过期且（download 方向）暂存就绪的待办 |
 | POST | `/api/devices/me/transfers/{id}/report` | 设备 | 回写 `{state, progress?, size?, sha256?, result_msg?}`；`state ∈ queued/downloading/uploading/done/failed/canceled`；`done` 时平台复核大小/SHA-256，不一致置 `failed`；过期 410 |
@@ -421,5 +424,5 @@ WebSocket 消息示例：
 - `GET /api/devices/{device_id}/apps`（admin/只读）：取最近一次 `app_list` 回传并按目录库 `games.title_id`（大小写不敏感）关联，返回 `{device_id, updated_at, items:[{title_id, version, storage, type, type_label, matched, name, cover, catalog_version, size_bytes}]}`；未命中 `matched=false`、`name/cover` 为空、`size_bytes=null`，保留 TitleID 不伪造信息；设备不存在 404 `TSB_DEVICE_NOT_FOUND`。
 - `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
 - `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`。
-- `GET /api/device-downloads/{ticket}`（公开读）：按 24 h 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。（D22 加固：`device_download_tickets.ticket_hash` 与 `device_download_jobs.ticket_hash` 仅存 SHA-256 哈希，明文票据不再落库；安装完成即删哈希吊销，过期由巡检清理并把任务行 `nsp_url`/`command` 中的票据脱敏为 `<redacted>`；有效期内允许重复 GET/Range 续传。）
+- `GET /api/device-downloads/{ticket}`（公开读）：按 1 h TTL 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。（D22 加固：`device_download_tickets.ticket_hash` 与 `device_download_jobs.ticket_hash` 仅存 SHA-256 哈希，明文票据不再落库。D24 收紧：票据绑定 `device_id` + `device_task_id`，跨设备/跨任务 403 `TSB_DOWNLOAD_TICKET_FORBIDDEN`；任一终态（done/failed/超时清理/取消）立即删哈希吊销并把任务行 `nsp_url`/`command` 脱敏为 `<redacted>`；过期由巡检清理；有效期内允许重复 GET/Range 续传。）
 - 设备端任务：`GET /api/devices/me/tasks` 返回项新增 `params` 与 `command`（sysmodule 8099 文本命令）；`POST /api/devices/me/tasks/{id}/report` 回传多行 `result_msg`（上限 12000 字符）与结构化 `detail`（上限 60000 字符）。
