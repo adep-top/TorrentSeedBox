@@ -1005,3 +1005,15 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 2. 续传期间 PING `dl=done/total` 分母取 206 分段长度（展示可 >100%），纯显示口径、不影响完整性判断，后续窗口修正。
 3. 安装收尾时本机 Wi-Fi 再次间歇掉线（D27 同环境），控制台通道被 RST、回包丢失；安装已提交。设备端进程内调度对平台任务路径已规避该断连误报。
 4. 测试残留已清理：`/switch/agent/push_test.nsp` 已 DEL；本地样本在 `/tmp/test_push.nsp`（不入库）。
+
+### 阶段 B + D27 收口复核（2026-12-22 19:16；fevm1 仍离线，外部阻塞不变）
+
+- **提交与远端**：本地 `901df72`（阶段 B 流式转换，含 `af76c22`、`83d33d6` 的完整历史）已推 `origin/main`（`901df72`）；`github/main` 因 `github.com:443` 不可达（SSL/timeout），改用 `api.github.com` Git Data REST 通道同步：GitHub 侧新 commit `508d3eb` 与本地 `901df72` **tree 完全一致**（`66a13a36`，parent `83d33d6`），仅 commit 时区编码导致 SHA 不同；本地 `github` remote 的 HTTPS 直推仍待网络恢复后补做。
+- **全量门禁（实跑）**：后端 `pytest` **296 passed, 1 warning**（26.76 s）；`ruff check app` All checks passed；前端 `bun run build` 成功；`bun run e2e:readonly` 在 `TMPDIR=/Volumes/data/works/.tmp-e2e` 下 10 组全过（系统盘 `/` 剩余 47 GiB < 默认 `bt.min_free_space_gb=50`，e2e 夹具数据根落 `/tmp` 会触发 `TSB_LOW_DISK_SPACE`，改 `TMPDIR` 到数据盘后通过，非代码回归）。设备资产核对：`device-agent/dist/tseed-sysmodule.nsp` 527,412 B / sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`、manifest v41/commit `83d33d6` 与仓库源码一致。
+- **节点 / 生产 / 设备**：`adep` Hub 节点 `nas-agent-d3` 状态 `offline`、`lastHeartbeatAt=2026-12-22T08:26:16Z`（16:26 CST），节点事件仅 `offline` 无错误明细；同 LAN 的 `fn-evo4-9e75` 上实测 `100.64.0.2` ping 100% 丢包、`240e:386:5e7f:3800::234` 邻居 `INCOMPLETE`，路由器 `10.0.0.1` 无 SSH 通道，无法远程唤醒/重启节点；`https://box.adep.top/healthz` 仍 503 `BOX_GATEWAY_NO_NODE`；`adep services status` 仍显示旧 `running` / rev 142 r63 / desiredRevision 143（控制面陈旧状态，非在线）。设备 `10.0.99.229:8099` 本机间歇可达，19:16 起 `Errno 51 Network is unreachable`（休眠/掉线，非本轮操作导致）；断点 `push.nsp 154,613,840 B` 保持未动。
+- **未闭环（不标 done）**：r64 镜像（含 `af76c22`/`83d33d6`/`901df72`：D27 重试/超时、设备 v41 资产、阶段 B 流式转换、迁移 021）未构建/未部署；任务 #39 未在生产链路续传，`install rc=0`/`APP LIST` 命中/落盘/job #6 终态未取得；受控夹具 job #9 / `data/aaaaaaaa…` / 任务 #41 与 job #6 产物/旧备份未清理；阶段 B 真机顺序下载重叠未观测（D29 partial）。
+- **解锁复现（节点恢复 + 设备在线 + 管理员会话）**：
+  1. `python3 tools/package_service_tar.py -o /tmp/tsb-r64.tar`；按 `/tmp/tsb_build.js` 以 `imageRef=adep/torrentseedbox:r64`、`BUILD_REF=r64`、`BUILD_COMMIT=901df72` 构建（不要复用/覆盖在跑 r63）。
+  2. `adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r64 --wait`；`curl -s https://box.adep.top/healthz` 核对 `commit=901df72` MATCH（镜像内 `BUILD_COMMIT` 与提交一致）；`GET /api/settings` 复核 `automation.timeout_cleanup_sec=3600`、`on_install_done_action=none`；核对 `/api/device-assets` 为 v41（`98d2c259…`）。
+  3. 管理员 `POST /api/devices/sw-qodznsrvkt/tasks/39/retry` `{"confirmed":true}`，等设备从 `/switch/agent/push.nsp` 154.6 MB Range 续传（v41 自动重试已真机验证）；核对 `install rc=0`、`APP LIST`/`APP NAME` 命中 `010081a00ee62000`、落盘/存储变化、job #6 终态；若需重走 NSZ，可在 job 中观察 `convert_mode`/`convert_progress`。
+  4. 清理受控夹具 job #9 / `data/aaaaaaaa…` / 任务 #41、`data/convert/0000000006/` 与 `data/_backup/1dd5…/`；按事实回填 `docs/13` D26/D27/D29、`docs/17` B5/B6/B7、`docs/06`。
