@@ -321,12 +321,12 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **真机验收（2026-12-22 解锁窗口）**：`tools/switch_ctl.py deploy` 推送 527,209 B，安装校验 OK，重启回 `PONG v39`（`tls=on`）；平台→设备下载 transfer #5（4113 B，`/switch/agent/v39_down.bin`）`done` `ok 4113 B`，拉回设备文件 sha256 `6c0d947ac2eb8a8ddbf65706511e772c8a72cfe2b0430f6b0396686e25eb51b0` 与 staging 一致；重试的历史 install 任务经 v39 下载 2048 NSP 331,480 B 成功（`PING dl=331480/331480`）。
 
 
-## v40：SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复（D23，2026-12-22，**待真机部署验收**）
+## v40：SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复（D23，2026-12-22，**真机已部署验收**）
 
 - **背景**：D23 现象——100 MiB 平台→设备下载完成（设备端大小/SHA-256 校验通过并改名）后，8099 `LS`/`GET` 连续回 `ERR open 0x0000d401`；重启后 `PONG ... sd=0` 并离线。`0xd401` 按 libnx 结果码解码为 module=1（Kernel）、description=106（`KernelError_InvalidMemoryState`）。
 - **代码缺陷（本轮审阅定位）**：`cmdCopy`、`PUT`、`DEL`、`MKDIR`、`MV` 五条 8099 命令在 `fsOpenSdCardFileSystem` 成功后**未配对 `fsFsClose`**，FS 会话逐条泄漏（`__nx_fs_num_sessions = 8`）；会话池耗尽后后续 FS 打开落到内核错误。`trDownloadFile` 自身各路径关闭齐全（此前审阅结论成立），但上述兄弟命令存在泄漏。本轮五条路径全部补齐 `fsFsClose`。
 - **SD 状态检测**：新增 `sdRefreshStatus()` 探测挂载状态与总/剩余空间（`fsFsGetTotalSpace`/`fsFsGetFreeSpace`），全局缓存 `g_sd_mounted/g_sd_total/g_sd_free`；`PING` 在 `sd=` 后新增 `sdfree=`、`sdtotal=` 字段；心跳 JSON 新增 `sd`、`sd_free`、`sd_total`（`storage_free` 保留兼容）。
 - **写盘前置失败**：`httpDownload`/`curlDownload`/`trDownloadFile`/`trUploadFile` 进入写盘路径前先过 `sdReadyForWrite(need, msg, msgl)`——未挂载回 `sd not mounted 0x…`，剩余空间不足回 `sd free <need> <need>`，不再把问题落成笼统的 `ERR open 0x…`；所有失败路径句柄照旧释放。
 - **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v39 升至 v40；`PING` 返回 `PONG v40 ...`。
-- **构建产物（devkitPro 容器，待部署真机）**：`tseed-sys.nsp` 527,680 B，sha256 `3bc0eba49b76aa1392c91dc68fb02acc05ea7f81c96b7fec948c989a7b155aab`；bridge nro v2 221,184 B；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v40`）同步。
-- **真机待办**：设备在线后 `python3 tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`，核对 `PONG v40 sd=1 sdfree=… sdtotal=…`；复测 100 MiB `bigdown.bin` 拉回 sha256 与 staged 值一致、小文件上传/下载回归；证据回填 `docs/13` D23、`docs/15` §13.18、`docs/17` §D。
+- **构建产物（devkitPro 容器，真机已部署）**：`tseed-sys.nsp` 527,680 B，sha256 `3bc0eba49b76aa1392c91dc68fb02acc05ea7f81c96b7fec948c989a7b155aab`；bridge nro v2 221,184 B；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v40`）同步。
+- **真机验收（2026-12-22 解锁窗口）**：`tools/switch_ctl.py deploy` 推送 527,680 B，三次校验 OK，重启后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912 tls=on`；100 MiB `bigdown.bin` 拉回 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` 与 staged 一致；64 KiB 小文件 PUT/GET/DEL 回归 MATCH；5/5 `LS` 无 `0xd401`。证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。

@@ -954,7 +954,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **窗口续（设备再次上线）**：设备复连后自动领取 100 MiB 下载 transfer #8，`PING` 观测进度 47,850,238 → 104,792,696 → `dl=104857600/104857600 dst=2`；`GET /transfers` 返回 `state=done`、`err=ok 104857600 B`（设备端大小与 SHA-256 校验通过后原子改名）。随后设备 SD 访问报 `ERR open 0x0000d401`，执行 8099 重启命令后 `PONG v39 sd=0 wok=0`（SD 未挂载）并再次离线，本地复拉 `/switch/agent/bigdown.bin` 未成功；`trDownloadFile` 代码审阅确认各路径均 `fsFsClose`，现象与待复核项记入 `docs/13` D23。
 
-### 13.19 第三轮窗口：D23 复核与 v40（SD 状态透出 + 写盘前置失败 + FS 会话泄漏修复，2026-12-22，**待真机部署验收**）
+### 13.19 第三轮窗口：D23 复核与 v40（SD 状态透出 + 写盘前置失败 + FS 会话泄漏修复，2026-12-22，**真机已闭环**）
 
 **本轮真机实测（设备在线窗口）**
 - `PING`：`PONG v39 sd=1 wok=1 lines=52 sent=36 ql=0 reopen=8 conns=15 jobs=9 peer=192.168.2.1 up=1 ue=114 up_s=487 boot=6716 dl=0/0 dst=0 fg=0… hb=20/27 hbcode=200 tq=27/0 rep=0 busy=0 ti=8 tri=10 tls=on`；复连后 `reopen=9 conns=17 hb=23/31 tri=40`。SD 已挂载（`sd=1`）。
@@ -972,4 +972,8 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 五条泄漏命令补齐 `fsFsClose(&sd)`；版本串（`firmware`/User-Agent/`PONG`/boot log）升 v40。
 - 平台侧：心跳解析并落库 `sd_mounted/sd_free/sd_total`（迁移 `017_device_sd_status.sql`），设备列表/详情透出；`sd_mounted=0` 时创建上传/下载传输前置失败（409 `TSB_DEVICE_SD_UNAVAILABLE`）；前端设备卡片「SD 未挂载」告警标签与剩余空间展示。
 
-**待真机闭环**：设备在线后 `deploy` v40 产物，核对 `PONG v40 sd=1 sdfree=… sdtotal=…`；复测 `bigdown.bin` 拉回 sha256 与 staged 值一致；小文件上传/下载回归；证据回填 `docs/13` D23、`docs/17` §D。
+**真机闭环（2026-12-22 第三轮窗口）**：
+- 部署：`tools/switch_ctl.py deploy device-agent/dist/tseed-sysmodule.nsp`（527,680 B / sha256 `3bc0eba49b76aa1392c91dc68fb02acc05ea7f81c96b7fec948c989a7b155aab`），暂存/安装/切换三次校验 OK，重启后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912 wok=1 reopen=3 conns=30 hbcode=200 tls=on boot=431e`。
+- 100 MiB 对账：分段（8 MiB/片，单片失败重传）拉回 `/switch/agent/bigdown.bin` 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb`，与 staged 一致。
+- 小文件回归：随机 64 KiB `v40_reg.bin` → `PUT OK rc=0x0` → `GET 65536 B`，sha256 `bcd7d52aece4b724421ca77e649c2f51b772ffab525eaceba7280966f8e936a6` MATCH → `DEL rc=0x0` 清理。
+- 稳定性：5/5 次 `LS /switch/agent` 成功，无 `0xd401`；日志末段 v40 启动后 PUT/GET/DEL/LS 任务均落 `job:` 记录，无新 FS 错误；历史 `0xd401` 仅见于 v30 任务 #3 与 v39 泄漏窗口。
