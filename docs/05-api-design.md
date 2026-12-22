@@ -276,7 +276,6 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/{device_id}/transfers/{id}/stage/complete` | admin | 暂存分片写满后校验大小/SHA-256 并原子落位，设备待办随即可见 |
 | POST | `/api/devices/{device_id}/transfers/{id}/cancel` | admin | 取消传输，请求体 `{"confirmed": true}`；终态不可再写；清理暂存分片 |
 | POST | `/api/devices/{device_id}/transfers/clear-finished` | admin | 清空本设备已结束（`done/failed/canceled`）传输记录及暂存目录，请求体 `{"confirmed": true}`（缺省 400 `TSB_CONFIRM_REQUIRED`）；进行中任务保留；未注册设备 404；写审计 `device.transfer.clear_finished` |
-| POST | `/api/devices/{device_id}/transfers/clear-finished` | admin | 清空该设备已结束（`done`/`failed`/`canceled`）传输记录及暂存目录；进行中任务保留；请求体 `{"confirmed": true}`；返回 `{cleared, removed_dirs}` |
 | GET | `/api/devices/{device_id}/transfers/{id}/download` | admin | 下载已完成的设备→平台文件（`Range` 206，`no-store`，写审计 `device.transfer.download`） |
 | GET | `/api/devices/me/transfers` | 设备 | `X-Device-Token` 鉴权，返回本设备未终态、未过期且（download 方向）暂存就绪的待办 |
 | POST | `/api/devices/me/transfers/{id}/report` | 设备 | 回写 `{state, progress?, size?, sha256?, result_msg?}`；`state ∈ queued/downloading/uploading/done/failed/canceled`；`done` 时平台复核大小/SHA-256，不一致置 `failed`；过期 410 |
