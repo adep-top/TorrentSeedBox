@@ -88,6 +88,17 @@ _RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # 设备侧本地命令通道未回包 / 下载流截断（瞬时传输故障，重试可从 Range 续传）。
         r"no response",
         r"short \d",
+        # libcurl 瞬时错误码：7 连不上 / 18 文件截断 / 28 超时 / 35 TLS 握手 /
+        # 52 空响应 / 56 接收错误（D27 实测 `http 206 rc=56`）。
+        r"rc=7\b",
+        r"rc=18\b",
+        r"rc=28\b",
+        r"rc=35\b",
+        r"rc=52\b",
+        r"rc=56\b",
+        # 网关/源站瞬时状态码：429 限流、502/503/504 网关不可达。
+        r"http 429",
+        r"http 50[234]",
     )
 )
 

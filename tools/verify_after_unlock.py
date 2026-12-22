@@ -14,7 +14,7 @@
 环境变量：
   TSEED_HOST              设备内网 IP（默认 10.0.99.229，示例值）
   TSEED_PORT              8099（默认 8099）
-  TSEED_EXPECT_VERSION     期望版本串（默认 v40）
+  TSEED_EXPECT_VERSION     期望版本串（默认 v41）
   TSEED_BIGDOWN_PATH       大文件路径（默认 /switch/agent/bigdown.bin）
   TSEED_BIGDOWN_SHA256     大文件基准 sha256（缺省为 r58 真机闭环值）
   TSEED_PROBE_PATH         历史探针路径（默认 /switch/agent/shot_probe.txt）
@@ -31,7 +31,7 @@ import time
 
 HOST = os.environ.get("TSEED_HOST", "10.0.99.229")
 PORT = int(os.environ.get("TSEED_PORT", "8099"))
-EXPECT_VERSION = os.environ.get("TSEED_EXPECT_VERSION", "v40")
+EXPECT_VERSION = os.environ.get("TSEED_EXPECT_VERSION", "v41")
 BIGDOWN_PATH = os.environ.get("TSEED_BIGDOWN_PATH", "/switch/agent/bigdown.bin")
 BIGDOWN_SHA256 = os.environ.get(
     "TSEED_BIGDOWN_SHA256",

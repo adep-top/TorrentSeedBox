@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v40**（2026-12-22，D23：SD 挂载/空间检测透出 + 写盘前置失败 + 修复 FS 会话泄漏；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v40 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前版本 **v41**（2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -330,3 +330,14 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v39 升至 v40；`PING` 返回 `PONG v40 ...`。
 - **构建产物（devkitPro 容器，真机已部署）**：`tseed-sys.nsp` 527,680 B，sha256 `3bc0eba49b76aa1392c91dc68fb02acc05ea7f81c96b7fec948c989a7b155aab`；bridge nro v2 221,184 B；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh`（`SYS_VERSION=v40`）同步。
 - **真机验收（2026-12-22 解锁窗口）**：`tools/switch_ctl.py deploy` 推送 527,680 B，三次校验 OK，重启后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912 tls=on`；100 MiB `bigdown.bin` 拉回 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` 与 staged 一致；64 KiB 小文件 PUT/GET/DEL 回归 MATCH；5/5 `LS` 无 `0xd401`。证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。
+
+
+## v41：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传（D27，2026-12-22，**真机已部署验收**）
+
+- **背景/根因**：D27 实证——设备网络掉线时 loopback 命令通道（`localExec` → 本机 8099）被协议栈复位，recv 读到 0 字节即回 `ERR no response`，而 worker 线程仍在后台下载，任务被提前置 failed；`curlDownload` 遇 `rc=56`（206 中途断流）直接失败退出，无重试/续传；平台任务行 `updated_at` 不随进度刷新，超时清理存在误杀风险。
+- **长任务进程内调度**：`taskThread` 不再经 loopback 8099 发命令；新增命令回包内存缓冲（`dispSend` 收集），长任务下载/安装期间命令通道抖动不再误报 `ERR no response`，任务线程等真实命令结果再回写。心跳/PING 仍分线程，未回归。
+- **下载重试 + 断点续传**：`curlDownload`/`httpDownload` 对 curl 码 7/18/28/35/52/56、HTTP 429/5xx 自动重试，指数退避 2/4/8/15/30 s、最多 6 次；每轮以实际落盘字节数发 Range（预分配全尺寸文件不用文件大小当断点）；服务端忽略 Range 回 200 则清空从头重下；重试耗尽才回原有 `http code rc=xx`；失败/断流保留部分文件、不覆盖已有完整文件；安装只在下载完整（大小匹配）后执行。
+- **版本串**：心跳 `firmware`、User-Agent、`PONG`、boot log 由 v40 升至 v41；`PING` 返回 `PONG v41 ...`；`tools/package_device_assets.sh` `SYS_VERSION=v41`。
+- **构建产物（devkitPro 容器，真机已部署）**：`tseed-sys.nsp` 527,412 B，sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh` 同步。
+- **真机验收（2026-12-22，本机 Range 服务 `192.168.2.1:8899`）**：427,721,486 B 本地主包 NSP，传到 16%/70.7 MB 人为中断 10 s 后恢复；设备日志 `dl: done 72111376/427721486 state=3 attempt=0` → 重试 attempt 1–3 连接被拒 → `dl: status=206 clen=355610110 total=427721486`（断点续传）→ `dl: done 355610110/355610110 state=2 attempt=4`；`install: nsp size=427721486 files=7` → `esImportTicket rc=0x00000000 ok` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`。另 59.0 MB vivitter 补丁 NSP `install rc=0 id=0x01007EE01D93A800 v65536 type=0x81 contents=4`。断点 `push.nsp` 154,613,840 B 全程保留。证据回填 `docs/13` D27、`docs/15` §13.27、`docs/17` B5/B6。
+- **遗留显示口径**：续传期间 PING `dl=done/total` 分母取 206 分段长度（展示可 >100%），纯显示、不影响完整性判断，后续窗口修正。

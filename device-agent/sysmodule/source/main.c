@@ -84,6 +84,11 @@ static volatile bool g_wake_pending = false;
 /* v40：SD 挂载/空间状态（心跳与 PING 透出；传输写盘前置检测用） */
 static volatile u8 g_sd_mounted = 0;
 static volatile u64 g_sd_total = 0, g_sd_free = 0;
+/* v41：平台任务进程内调度（不经回环 8099 TCP）；命令回包同时收集到内存缓冲，
+ * 长任务下载/安装期间命令通道抖动不再误报 `ERR no response`。 */
+static char g_disp_sink[512];
+static size_t g_disp_sink_len = 0;
+static volatile int g_disp_capture = 0;
 
 /* 重新探测 SD 挂载状态与总/剩余空间；失败时清零并回填错误码。 */
 static Result sdRefreshStatus(void) {
@@ -204,6 +209,23 @@ void tseed_send(int c, const char* p, long n) {
     long off = 0;
     while (off < n) { int r = send(c, p + off, (size_t)(n - off), 0); if (r <= 0) return; off += r; }
 }
+
+/* v41：命令回包写出。进程内任务路径开启收集时把回包追加到内存缓冲，不再写 fd；
+ * 控制台/远程路径行为与旧版一致（透传到 c）。 */
+static void dispSend(int c, const char* p, long n) {
+    if (g_disp_capture) {
+        /* 回包缓冲仅由任务线程串行写入，无需加锁。 */
+        size_t room = sizeof(g_disp_sink) - 1 - g_disp_sink_len;
+        if (n > (long)room) n = (long)room;
+        if (n > 0) {
+            memcpy(g_disp_sink + g_disp_sink_len, p, (size_t)n);
+            g_disp_sink_len += (size_t)n;
+            g_disp_sink[g_disp_sink_len] = 0;
+        }
+        return;
+    }
+    tseed_send(c, p, n);
+}
 static void setRecvTimeout(int c, int sec) {
     struct timeval tv; tv.tv_sec = sec; tv.tv_usec = 0;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -249,19 +271,19 @@ static bool putFile(FsFileSystem* sd, int c, const char* path, long size, char* 
 static void getOn(int c, FsFileSystem* sd, const char* path, s64 off, s64 want) {
     FsFile f;
     Result rc = fsFsOpenFile(sd, path, FsOpenMode_Read, &f);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); dispSend(c, m, n); return; }
     s64 fsz = 0; fsFileGetSize(&f, &fsz);
     if (off < 0) off = 0;
     if (off > fsz) off = fsz;
     if (want <= 0 || off + want > fsz) want = fsz - off;
     char hdr[80]; int hn = snprintf(hdr, sizeof(hdr), "OK %ld %ld\n", (long)off, (long)want);
-    tseed_send(c, hdr, hn);
+    dispSend(c, hdr, hn);
     char* buf = malloc(16384); s64 done = 0;
     while (buf && done < want) {
         long n = (want - done) > 16384 ? 16384 : (long)(want - done);
         u64 rd = 0;
         if (R_FAILED(fsFileRead(&f, off + done, buf, n, 0, &rd)) || rd == 0) break;
-        tseed_send(c, buf, (long)rd); done += (s64)rd;
+        dispSend(c, buf, (long)rd); done += (s64)rd;
     }
     free(buf); fsFileClose(&f);
 }
@@ -269,31 +291,31 @@ static void getOn(int c, FsFileSystem* sd, const char* path, s64 off, s64 want) 
 static void lsOn(int c, FsFileSystem* sd, const char* path) {
     FsDir d;
     Result rc = fsFsOpenDirectory(sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); tseed_send(c, m, n); return; }
-    tseed_send(c, "OK\n", 3);
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR open 0x%08x\n", rc); dispSend(c, m, n); return; }
+    dispSend(c, "OK\n", 3);
     char* line = malloc(512);
     FsDirectoryEntry* ent = malloc(sizeof(FsDirectoryEntry));
     s64 nr = 0;
     while (line && ent && R_SUCCEEDED(fsDirRead(&d, &nr, 1, ent))) {
         if (nr <= 0) break;
         int n = snprintf(line, 512, "%s%s %ld\n", ent->type == FsDirEntryType_Dir ? "D " : "F ", ent->name, (long)ent->file_size);
-        tseed_send(c, line, n);
+        dispSend(c, line, n);
     }
     free(ent); free(line);
     fsDirClose(&d);
-    tseed_send(c, "END\n", 4);
+    dispSend(c, "END\n", 4);
 }
 
 static void cmdGet(int c, const char* path, s64 off, s64 want) {
     FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { tseed_send(c, "ERR sd\n", 7); return; }
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { dispSend(c, "ERR sd\n", 7); return; }
     getOn(c, &sd, path, off, want);
     fsFsClose(&sd);
 }
 
 static void cmdLs(int c, const char* path) {
     FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { tseed_send(c, "ERR sd\n", 7); return; }
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { dispSend(c, "ERR sd\n", 7); return; }
     lsOn(c, &sd, path);
     fsFsClose(&sd);
 }
@@ -302,7 +324,7 @@ static void cmdLs(int c, const char* path) {
 static void cmdGetNand(int c, const char* path, s64 off, s64 want) {
     FsFileSystem fs;
     Result rc = fsOpenBisFileSystem(&fs, FsBisPartitionId_User, "");
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR nand 0x%08x\n", rc); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR nand 0x%08x\n", rc); dispSend(c, m, n); return; }
     getOn(c, &fs, path, off, want);
     fsFsClose(&fs);
 }
@@ -310,7 +332,7 @@ static void cmdGetNand(int c, const char* path, s64 off, s64 want) {
 static void cmdLsNand(int c, const char* path) {
     FsFileSystem fs;
     Result rc = fsOpenBisFileSystem(&fs, FsBisPartitionId_User, "");
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR nand 0x%08x\n", rc); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR nand 0x%08x\n", rc); dispSend(c, m, n); return; }
     lsOn(c, &fs, path);
     fsFsClose(&fs);
 }
@@ -318,14 +340,14 @@ static void cmdLsNand(int c, const char* path) {
 static void cmdCopy(int c, const char* src, const char* dst) {
     FsFileSystem sd; FsFile fs, fd;
     Result rc = fsOpenSdCardFileSystem(&sd);
-    if (R_FAILED(rc)) { tseed_send(c, "ERR sd\n", 7); return; }
+    if (R_FAILED(rc)) { dispSend(c, "ERR sd\n", 7); return; }
     rc = fsFsOpenFile(&sd, src, FsOpenMode_Read, &fs);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); fsFsClose(&sd); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR src 0x%08x\n", rc); fsFsClose(&sd); dispSend(c, m, n); return; }
     s64 total = 0; fsFileGetSize(&fs, &total);
     logf_("cpy: src=%s total=%ld", src, (long)total); flushQ();
     fsFsCreateFile(&sd, dst, 0, 0);
     rc = fsFsOpenFile(&sd, dst, FsOpenMode_Write, &fd);
-    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); fsFsClose(&sd); tseed_send(c, m, n); return; }
+    if (R_FAILED(rc)) { char m[96]; int n = snprintf(m, sizeof(m), "ERR dst 0x%08x\n", rc); fsFileClose(&fs); fsFsClose(&sd); dispSend(c, m, n); return; }
     rc = fsFileSetSize(&fd, total);
     logf_("cpy: setsize %ld rc=0x%08x", (long)total, rc); flushQ();
     char* buf = malloc(32768);
@@ -344,7 +366,7 @@ static void cmdCopy(int c, const char* src, const char* dst) {
     logf_("cpy: flush 0x%08x", rc); flushQ();
     fsFileClose(&fd); fsFileClose(&fs); fsFsClose(&sd); free(buf);
     char m[160]; int n = snprintf(m, sizeof(m), ok ? "OK %ld\n" : "ERR copy @%ld rr=0x%08x wr=0x%08x\n", (long)off, rr, wr);
-    tseed_send(c, m, n);
+    dispSend(c, m, n);
 }
 
 
@@ -383,99 +405,185 @@ static int httpConnect(const char* host, int port) {
 /* 下载 url 到 path；off>0 时用 Range 续传。msg 回填结果概要。 */
 static bool curlDownload(const char* url, const char* path, s64 off, const char* token, char* msg, size_t msgl);
 
+/* v41：瞬时网络错误自动重试并从断点 Range 续传。
+ * 可重试 curl 码：7 连不上 / 18 文件截断 / 28 超时 / 52 空响应 / 56 接收错误 /
+ * 35 TLS 握手错误；HTTP 429/5xx 按瞬时处理。每轮以当前已落盘大小发 Range，
+ * 服务端忽略 Range 返回 200 则清空从头重下；重试耗尽才回原有错误格式。
+ * 失败/中途断流保留部分文件（不覆盖已有完整文件），供后续 Range 续传。 */
+#define CURL_DL_MAX_ATTEMPTS 6
+#define HTTP_DL_MAX_ATTEMPTS 6
+
+static bool curlTransientCrc(CURLcode crc) {
+    switch (crc) {
+        case CURLE_COULDNT_CONNECT:
+        case CURLE_PARTIAL_FILE:
+        case CURLE_OPERATION_TIMEDOUT:
+        case CURLE_GOT_NOTHING:
+        case CURLE_RECV_ERROR:
+        case CURLE_SSL_CONNECT_ERROR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool httpTransientCode(long code) {
+    return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+}
+
+static void dlBackoff(int attempt) {
+    /* 2/4/8/15/30s 指数退避，封顶 30s。 */
+    static const u64 delays[] = {2, 4, 8, 15, 30};
+    u64 sec = delays[attempt < 5 ? attempt : 4];
+    svcSleepThread(sec * 1000000000ULL);
+}
+
 static bool httpDownload(const char* url, const char* path, s64 off, const char* token, char* msg, size_t msgl) {
     if (!strncasecmp(url, "https://", 8)) return curlDownload(url, path, off, token, msg, msgl);
     char host[128], rpath[512]; int port = 80;
     urlSplit(url, host, sizeof(host), &port, rpath, sizeof(rpath));
-    logf_("dl: %s:%d%s off=%ld", host, port, rpath, (long)off); flushQ();
-
-    int s = httpConnect(host, port);
-    if (s < 0) { snprintf(msg, msgl, "connect errno=%d", errno); return false; }
-
-    char req[960];
-    char auth_hdr[230] = "";
-    if (token && *token) snprintf(auth_hdr, sizeof(auth_hdr), "X-Device-Token: %s\r\n", token);
-    int n = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s\r\n%sRange: bytes=%ld-\r\nConnection: close\r\nUser-Agent: tseed/1\r\n\r\n",
-        rpath, host, auth_hdr, (long)off);
-    if (send(s, req, n, 0) != n) { snprintf(msg, msgl, "send errno=%d", errno); close(s); return false; }
-
-    char* hb = malloc(8192);
-    char* buf = malloc(65536);
-    if (!hb || !buf) { snprintf(msg, msgl, "nomem"); close(s); free(hb); free(buf); return false; }
-
-    /* 读响应头 */
-    size_t hl = 0; int hdr_end = -1;
-    while (hl < 8191) {
-        int r = recv(s, hb + hl, (int)(8191 - hl), 0);
-        if (r <= 0) break;
-        hl += (size_t)r;
-        hb[hl] = 0;
-        char* e = strstr(hb, "\r\n\r\n");
-        if (e) { hdr_end = (int)(e - hb) + 4; break; }
-    }
-    if (hdr_end < 0) { snprintf(msg, msgl, "no header (%u B)", (unsigned)hl); close(s); free(hb); free(buf); return false; }
-
-    int status = 0;
-    if (!strncmp(hb, "HTTP/1.", 7)) status = atoi(hb + 9);
-    s64 clen = -1, total = -1;
-    for (char* line = hb; line < hb + hdr_end; ) {
-        char* nl = strstr(line, "\r\n");
-        if (!nl) break;
-        if (!strncasecmp(line, "Content-Length:", 15)) clen = atoll(line + 15);
-        if (!strncasecmp(line, "Content-Range:", 14)) {
-            char* sl = strchr(line, '/');
-            if (sl) total = atoll(sl + 1);
-        }
-        line = nl + 2;
-    }
-    logf_("dl: status=%d clen=%ld total=%ld", status, (long)clen, (long)total); flushQ();
-    if (status == 200 && off > 0) {
-        logf_("dl: server ignored Range (200), restarting at 0"); flushQ();
-        off = 0;
-    }
-    if (status != 200 && status != 206) { snprintf(msg, msgl, "http %d", status); close(s); free(hb); free(buf); return false; }
-    if (status == 206 && total <= 0) total = off + (clen > 0 ? clen : 0);
-    if (clen < 0 && total > 0) clen = total - off;
-    if (clen < 0) { snprintf(msg, msgl, "no length"); close(s); free(hb); free(buf); return false; }
-    if (!sdReadyForWrite(off + clen, msg, msgl)) { close(s); free(hb); free(buf); return false; }
 
     FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); close(s); free(hb); free(buf); return false; }
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
     fsFsCreateFile(&sd, path, 0, 0);
-    FsFile f;
-    Result rc = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
-    if (R_FAILED(rc)) { snprintf(msg, msgl, "open 0x%08x", rc); fsFsClose(&sd); close(s); free(hb); free(buf); return false; }
-    rc = fsFileSetSize(&f, off + clen);
-    if (R_FAILED(rc)) { snprintf(msg, msgl, "setsize 0x%08x", rc); fsFileClose(&f); fsFsClose(&sd); close(s); free(hb); free(buf); return false; }
 
-    g_dl_done = 0; g_dl_total = (u64)clen; g_dl_state = 1;
-
-    s64 got = 0; int mark = -1; bool ok = true;
-    /* 头部之后可能已经带了一部分正文 */
-    int pre = (int)hl - hdr_end;
-    while (true) {
-        int avail = pre > 0 ? pre : recv(s, buf, 65536, 0);
-        char* src = pre > 0 ? hb + hdr_end : buf;
-        if (avail <= 0) break;
-        if (got + avail > clen) avail = (int)(clen - got);
-        if (avail > 0) {
-            rc = fsFileWrite(&f, off + got, src, avail, 0);
-            if (R_FAILED(rc)) { snprintf(msg, msgl, "write 0x%08x @%ld", rc, (long)(off + got)); ok = false; break; }
-            got += avail;
-            g_dl_done = (u64)got;
-            int pct = (int)(got * 100 / clen);
-            if (pct >= mark + 10) { mark = pct; logf_("dl: %d%% %ld/%ld", pct, (long)got, (long)clen); flushQ(); }
+    bool ok = false;
+    s64 resume = off;
+    for (int attempt = 0; attempt < HTTP_DL_MAX_ATTEMPTS; attempt++) {
+        logf_("dl: %s:%d%s off=%ld attempt=%d", host, port, rpath, (long)resume, attempt); flushQ();
+        int s = httpConnect(host, port);
+        if (s < 0) {
+            snprintf(msg, msgl, "connect errno=%d", errno);
+            if (attempt + 1 < HTTP_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
+            break;
         }
-        pre = 0;
-        if (got >= clen) break;
+        FsFile f;
+        Result rc_open = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
+        if (R_FAILED(rc_open)) { snprintf(msg, msgl, "open 0x%08x", rc_open); close(s); break; }
+        /* 续传偏移 = 上一轮实际落盘字节数；文件可能被预分配成全尺寸，不能用文件大小当断点。 */
+        s64 base = resume;
+
+        char req[960];
+        char auth_hdr[230] = "";
+        if (token && *token) snprintf(auth_hdr, sizeof(auth_hdr), "X-Device-Token: %s\r\n", token);
+        int n = snprintf(req, sizeof(req),
+            "GET %s HTTP/1.1\r\nHost: %s\r\n%sRange: bytes=%ld-\r\nConnection: close\r\nUser-Agent: tseed/1\r\n\r\n",
+            rpath, host, auth_hdr, (long)base);
+        if (send(s, req, n, 0) != n) {
+            snprintf(msg, msgl, "send errno=%d", errno);
+            fsFileClose(&f); close(s);
+            if (attempt + 1 < HTTP_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
+            break;
+        }
+
+        char* hb = malloc(8192);
+        char* buf = malloc(65536);
+        if (!hb || !buf) {
+            snprintf(msg, msgl, "nomem");
+            fsFileClose(&f); close(s); free(hb); free(buf); break;
+        }
+
+        /* 读响应头 */
+        size_t hl = 0; int hdr_end = -1;
+        while (hl < 8191) {
+            int r = recv(s, hb + hl, (int)(8191 - hl), 0);
+            if (r <= 0) break;
+            hl += (size_t)r;
+            hb[hl] = 0;
+            char* e = strstr(hb, "\r\n\r\n");
+            if (e) { hdr_end = (int)(e - hb) + 4; break; }
+        }
+        if (hdr_end < 0) {
+            snprintf(msg, msgl, "no header (%u B)", (unsigned)hl);
+            fsFileClose(&f); close(s); free(hb); free(buf);
+            if (attempt + 1 < HTTP_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
+            break;
+        }
+
+        int status = 0;
+        if (!strncmp(hb, "HTTP/1.", 7)) status = atoi(hb + 9);
+        s64 clen = -1, total = -1;
+        for (char* line = hb; line < hb + hdr_end; ) {
+            char* nl = strstr(line, "\r\n");
+            if (!nl) break;
+            if (!strncasecmp(line, "Content-Length:", 15)) clen = atoll(line + 15);
+            if (!strncasecmp(line, "Content-Range:", 14)) {
+                char* sl = strchr(line, '/');
+                if (sl) total = atoll(sl + 1);
+            }
+            line = nl + 2;
+        }
+        logf_("dl: status=%d clen=%ld total=%ld", status, (long)clen, (long)total); flushQ();
+
+        /* 服务端忽略 Range 返回 200：清空文件，下一轮从头重下。 */
+        if (status == 200 && base > 0) {
+            logf_("dl: server ignored Range (200), restarting at 0"); flushQ();
+            resume = 0;
+            fsFileSetSize(&f, 0); fsFileClose(&f); close(s); free(hb); free(buf);
+            if (attempt + 1 < HTTP_DL_MAX_ATTEMPTS) dlBackoff(attempt);
+            continue;
+        }
+        if (status != 200 && status != 206) {
+            snprintf(msg, msgl, "http %d", status);
+            fsFileClose(&f); close(s); free(hb); free(buf);
+            if (httpTransientCode(status) && attempt + 1 < HTTP_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
+            break;
+        }
+        if (status == 206 && total <= 0) total = base + (clen > 0 ? clen : 0);
+        if (clen < 0 && total > 0) clen = total - base;
+        if (clen < 0) {
+            snprintf(msg, msgl, "no length");
+            fsFileClose(&f); close(s); free(hb); free(buf); break;
+        }
+        if (!sdReadyForWrite(base + clen, msg, msgl)) {
+            fsFileClose(&f); close(s); free(hb); free(buf); break;
+        }
+
+        Result rc = fsFileSetSize(&f, base + clen);
+        if (R_FAILED(rc)) {
+            snprintf(msg, msgl, "setsize 0x%08x", rc);
+            fsFileClose(&f); close(s); free(hb); free(buf); break;
+        }
+
+        g_dl_done = 0; g_dl_total = (u64)clen; g_dl_state = 1;
+
+        s64 got = 0; int mark = -1; bool dl_ok = true;
+        /* 头部之后可能已经带了一部分正文 */
+        int pre = (int)hl - hdr_end;
+        while (true) {
+            int avail = pre > 0 ? pre : recv(s, buf, 65536, 0);
+            char* src = pre > 0 ? hb + hdr_end : buf;
+            if (avail <= 0) break;
+            if (got + avail > clen) avail = (int)(clen - got);
+            if (avail > 0) {
+                rc = fsFileWrite(&f, base + got, src, avail, 0);
+                if (R_FAILED(rc)) { snprintf(msg, msgl, "write 0x%08x @%ld", rc, (long)(base + got)); dl_ok = false; break; }
+                got += avail;
+                g_dl_done = (u64)(base + got);
+                int pct = clen > 0 ? (int)(got * 100 / clen) : 0;
+                if (pct >= mark + 10) { mark = pct; logf_("dl: %d%% %ld/%ld", pct, (long)got, (long)clen); flushQ(); }
+            }
+            pre = 0;
+            if (got >= clen) break;
+        }
+        fsFileFlush(&f);
+        /* 截断/断流：把文件裁回实际落盘字节数并保留，下一轮从该断点续传。 */
+        s64 written = base + got;
+        if (!(dl_ok && got == clen)) fsFileSetSize(&f, written);
+        fsFileClose(&f); close(s); free(hb); free(buf);
+        g_dl_state = dl_ok && got == clen ? 2 : 3;
+        logf_("dl: done %ld/%ld state=%d attempt=%d", (long)got, (long)clen, g_dl_state, attempt); flushQ();
+        if (dl_ok && got == clen) {
+            snprintf(msg, msgl, "%ld %ld", (long)got, (long)(base + clen));
+            ok = true; break;
+        }
+        resume = written;
+        snprintf(msg, msgl, "short %ld/%ld", (long)got, (long)clen);
+        if (attempt + 1 < HTTP_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
+        break;
     }
-    fsFileFlush(&f); fsFileClose(&f); fsFsClose(&sd); close(s); free(hb); free(buf);
-    g_dl_state = ok && got == clen ? 2 : 3;
-    logf_("dl: done %ld/%ld state=%d", (long)got, (long)clen, g_dl_state); flushQ();
-    if (ok && got == clen) { snprintf(msg, msgl, "%ld %ld", (long)got, (long)(off + clen)); return true; }
-    if (ok) { snprintf(msg, msgl, "short %ld/%ld", (long)got, (long)clen); return false; }
-    return false;
+    fsFsClose(&sd);
+    return ok;
 }
 
 /* ---------------- v34：libcurl 下载（支持 HTTPS，PUSH 走平台票据链接时用） ---------------- */
@@ -593,11 +701,14 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     }
     bool ok = false;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        s64 base = attempt == 0 ? off : 0;
+    s64 resume = off;
+    for (int attempt = 0; attempt < CURL_DL_MAX_ATTEMPTS; attempt++) {
         FsFile f;
         Result rc_open = fsFsOpenFile(&sd, path, FsOpenMode_Write, &f);
         if (R_FAILED(rc_open)) { snprintf(msg, msgl, "open 0x%08x", (unsigned)rc_open); break; }
+        /* 续传偏移 = 上一轮实际落盘字节数；文件可能被预分配成全尺寸，不能用文件大小当断点。 */
+        s64 base = resume;
+
         CurlDlCtx ctx;
         memset(&ctx, 0, sizeof(ctx));
         ctx.f = f; ctx.base = base; ctx.status = 0; ctx.clen = -1; ctx.total = base > 0 ? base : -1; ctx.written = 0; ctx.alloc = base;
@@ -618,25 +729,34 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         u64 written_now = (u64)(ctx.base + ctx.written);
-        if (base > 0 && attempt == 0 && (crc == CURLE_RANGE_ERROR || code == 416 || (crc == CURLE_OK && code == 200))) {
-            /* Range 不被支持或服务端返回 200：从 0 重来 */
+
+        /* Range 不被支持 / 服务端忽略 Range 回 200：清空文件，下一轮从头重下。 */
+        if (base > 0 && (crc == CURLE_RANGE_ERROR || code == 416 || (crc == CURLE_OK && code == 200))) {
+            fsFileSetSize(&f, 0);
             fsFileClose(&f);
-            logf_("cdl: range retry base=%ld code=%ld crc=%d", (long)base, code, (int)crc); flushQ();
+            logf_("cdl: range reset base=%ld code=%ld crc=%d attempt=%d", (long)base, code, (int)crc, attempt); flushQ();
+            resume = 0;
+            if (attempt + 1 < CURL_DL_MAX_ATTEMPTS) dlBackoff(attempt);
             continue;
         }
+
+        bool transient = curlTransientCrc(crc) || httpTransientCode(code);
         if (crc != CURLE_OK || (code != 200 && code != 206)) {
             snprintf(msg, msgl, "http %ld rc=%d", code, (int)crc);
             g_dl_state = 3;
-            fsFileSetSize(&f, (s64)(ctx.base + ctx.written));
+            s64 written = ctx.base + ctx.written;
+            fsFileSetSize(&f, written);
             fsFileClose(&f);
-            logf_("cdl: fail %s", msg); flushQ();
+            resume = written;
+            logf_("cdl: fail %s attempt=%d transient=%d", msg, attempt, (int)transient); flushQ();
+            if (transient && attempt + 1 < CURL_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
             break;
         }
         long long expect = ctx.clen >= 0 ? ctx.clen : -1;
@@ -644,9 +764,12 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         if (expect >= 0 && got != expect) {
             snprintf(msg, msgl, "short %lld/%lld", got, expect);
             g_dl_state = 3;
-            fsFileSetSize(&f, (s64)(ctx.base + ctx.written));
+            s64 written = ctx.base + ctx.written;
+            fsFileSetSize(&f, written);
             fsFileClose(&f);
-            logf_("cdl: %s", msg); flushQ();
+            resume = written;
+            logf_("cdl: %s attempt=%d", msg, attempt); flushQ();
+            if (attempt + 1 < CURL_DL_MAX_ATTEMPTS) { dlBackoff(attempt); continue; }
             break;
         }
         Result rset = fsFileSetSize(&f, (s64)written_now);
@@ -657,7 +780,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         g_dl_total = (u64)tot;
         g_dl_done = written_now;
         g_dl_state = 2;
-        logf_("cdl: done %llu/%lld code=%ld", (unsigned long long)written_now, tot, code); flushQ();
+        logf_("cdl: done %llu/%lld code=%ld attempt=%d", (unsigned long long)written_now, tot, code, attempt); flushQ();
         (void)rset;
         ok = true;
         break;
@@ -729,7 +852,7 @@ static int treeWalk(int c, FsFileSystem* sd, const char* path, int depth, int ma
     fsDirClose(&d);
     char line[600];
     int n = snprintf(line, sizeof(line), "D %s files=%d dirs=%d\n", path, files, dirs);
-    tseed_send(c, line, n);
+    dispSend(c, line, n);
     (*lines)++;
     for (int i = 0; i < nsub; i++) treeWalk(c, sd, subs[i], depth + 1, maxDepth, lines);
     return 0;
@@ -738,19 +861,19 @@ static int treeWalk(int c, FsFileSystem* sd, const char* path, int depth, int ma
 static void cmdTree(int c, const char* cmd) {
     char* path = malloc(FS_MAX_PATH); int depth = 1;
     int k = path ? sscanf(cmd + 5, "%767s %d", path, &depth) : 0;
-    if (k < 1) { free(path); tseed_send(c, "ERR args\n", 9); return; }
+    if (k < 1) { free(path); dispSend(c, "ERR args\n", 9); return; }
     if (depth < 1) depth = 1;
     FsFileSystem sd;
     Result rc = fsOpenSdCardFileSystem(&sd);
     if (R_FAILED(rc)) {
         free(path);
         char m[96]; int n = snprintf(m, sizeof(m), "TREE rc=0x%08x\n", rc);
-        tseed_send(c, m, n); return;
+        dispSend(c, m, n); return;
     }
     int lines = 0;
     treeWalk(c, &sd, path, 0, depth, &lines);
     char end[96]; int n = snprintf(end, sizeof(end), "TREE END lines=%d\n", lines);
-    tseed_send(c, end, n);
+    dispSend(c, end, n);
     fsFsClose(&sd); free(path);
 }
 
@@ -760,14 +883,14 @@ static void cmdAwake(int c, const char* cmd) {
     if (!*arg) {
         /* 查询：真机无该查询命令（0xf601），disabled 读不到，记 0（假象）。 */
         char r[128]; int n = snprintf(r, sizeof(r), "AWAKE rc=0x%08x disabled=0\n", 0xf601);
-        tseed_send(c, r, n); return;
+        dispSend(c, r, n); return;
     }
     bool on = !strcmp(arg, "ON");
     Result set_rc = setAutoSleep(on);
     Result is_rc = 0xf601;  /* 真机无查询命令 */
     char r[160]; int n = snprintf(r, sizeof(r),
         "AWAKE set_rc=0x%08x is_rc=0x%08x disabled=0\n", set_rc, is_rc);
-    tseed_send(c, r, n);
+    dispSend(c, r, n);
     logf_("awake: on rc=0x%08x is=0x%08x st=%d", set_rc, is_rc, (int)on);
 }
 
@@ -819,7 +942,7 @@ static void cmdAppExit(int c) {
         status, (unsigned)rc,
         pgl_init, (unsigned long long)pgl_pid, pgl_term,
         psh_init, (unsigned long long)psh_pid, psh_term);
-    tseed_send(c, r, n);
+    dispSend(c, r, n);
     logf_("appexit: status=%s rc=0x%08x pgl_init=0x%08x pgl_pid=%llx pgl_term=0x%08x | psh_init=0x%08x psh_pid=%llx psh_term=0x%08x",
         status, (unsigned)rc,
         pgl_init, (unsigned long long)pgl_pid, pgl_term,
@@ -831,7 +954,7 @@ static void dispatch(int c, const char* cmd) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         sdRefreshStatus();
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v40 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v41 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
@@ -839,7 +962,7 @@ static void dispatch(int c, const char* cmd) {
             (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
             (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last,
             (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, g_tls_verify_on ? "on" : "off");
-        tseed_send(c, r, n);
+        dispSend(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
         int k = (url && path) ? sscanf(cmd + 3, "%639s %511s %ld", url, path, &o) : 0;
@@ -847,8 +970,8 @@ static void dispatch(int c, const char* cmd) {
             char m[128] = "?";
             bool ok = httpDownload(url, path, (s64)o, NULL, m, sizeof(m));
             char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK dl %s\n" : "ERR dl %s\n", m);
-            tseed_send(c, r, n);
-        } else tseed_send(c, "ERR args\n", 10);
+            dispSend(c, r, n);
+        } else dispSend(c, "ERR args\n", 10);
         free(url); free(path);
     } else if (!strncmp(cmd, "NSPI ", 5)) {
         char* path = malloc(512);
@@ -856,8 +979,8 @@ static void dispatch(int c, const char* cmd) {
             char m[256] = "?";
             int n = tseed_probe_nsp(path, m, sizeof(m));
             char r[320]; int k = snprintf(r, sizeof(r), "NSPI rc=%d %s\n", n, m);
-            tseed_send(c, r, k);
-        } else tseed_send(c, "ERR args\n", 10);
+            dispSend(c, r, k);
+        } else dispSend(c, "ERR args\n", 10);
         free(path);
     } else if (!strncmp(cmd, "INFO", 4)) {
         u64 total = 0, freeb = 0;
@@ -876,7 +999,7 @@ static void dispatch(int c, const char* cmd) {
             (unsigned long long)total, (unsigned long long)freeb,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state);
-        tseed_send(c, r, n);
+        dispSend(c, r, n);
     } else if (!strncmp(cmd, "PUSH ", 5)) {
         char* url = malloc(640); char* path = malloc(512);
         int k = (url && path) ? sscanf(cmd + 5, "%639s %511s", url, path) : 0;
@@ -899,16 +1022,16 @@ static void dispatch(int c, const char* cmd) {
             bool dlok = httpDownload(url, path, off0, NULL, dm, sizeof(dm));
             if (!dlok) {
                 char r[224]; int n = snprintf(r, sizeof(r), "ERR push dl %s\n", dm);
-                tseed_send(c, r, n);
+                dispSend(c, r, n);
                 logf_("push: dl failed %s", dm); flushQ();
             } else {
                 char im[192] = "?";
                 int ir = tseed_install_nsp(path, im, sizeof(im));
                 char r[352]; int n = snprintf(r, sizeof(r), "PUSH dl=%s install rc=%d %s\n", dm, ir, im);
-                tseed_send(c, r, n);
+                dispSend(c, r, n);
                 logf_("push: install rc=%d %s", ir, im); flushQ();
             }
-        } else tseed_send(c, "ERR args\n", 10);
+        } else dispSend(c, "ERR args\n", 10);
         free(url); free(path);
     } else if (!strncmp(cmd, "INSTALL ", 8)) {
         char* path = malloc(512);
@@ -917,12 +1040,12 @@ static void dispatch(int c, const char* cmd) {
             logf_("install: started %s", path); flushQ();
             int n = tseed_install_nsp(path, m, sizeof(m));
             char r[288]; int k = snprintf(r, sizeof(r), "INSTALL rc=%d %s\n", n, m);
-            tseed_send(c, r, k);
+            dispSend(c, r, k);
             logf_("install: done rc=%d %s", n, m); flushQ();
-        } else tseed_send(c, "ERR args\n", 10);
+        } else dispSend(c, "ERR args\n", 10);
         free(path);
     } else if (!strncmp(cmd, "REBOOT", 6)) {
-        tseed_send(c, "REBOOTING\n", 10); svcSleepThread(1200000000ULL); rebootNow();
+        dispSend(c, "REBOOTING\n", 10); svcSleepThread(1200000000ULL); rebootNow();
     } else if (!strncmp(cmd, "PUT ", 4)) {
         char* path = malloc(512); long size = 0;
         if (path && sscanf(cmd + 4, "%511s %ld", path, &size) == 2 && size > 0) {
@@ -931,51 +1054,51 @@ static void dispatch(int c, const char* cmd) {
             if (R_FAILED(rc)) snprintf(msg, sizeof(msg), "sd 0x%08x", rc);
             else { ok = putFile(&sd, c, path, size, msg, sizeof(msg)); fsFsClose(&sd); }
             char r[192]; int n = snprintf(r, sizeof(r), ok ? "OK %s\n" : "ERR %s\n", msg);
-            tseed_send(c, r, n);
-        } else tseed_send(c, "ERR args\n", 9);
+            dispSend(c, r, n);
+        } else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "GET ", 4) || !strncmp(cmd, "LOG ", 4)) {
         char* path = malloc(512); long o = 0, w = 0;
         int k = sscanf(cmd + 4, "%511s %ld %ld", path, &o, &w);
         if (path && k >= 1) cmdGet(c, path, k >= 2 ? o : 0, k >= 3 ? w : 0);
-        else tseed_send(c, "ERR args\n", 9);
+        else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "CPY ", 4)) {
         char* a = malloc(512); char* b = malloc(512);
         if (a && b && sscanf(cmd + 4, "%511s %511s", a, b) == 2) cmdCopy(c, a, b);
-        else tseed_send(c, "ERR args\n", 9);
+        else dispSend(c, "ERR args\n", 9);
         free(a); free(b);
     } else if (!strncmp(cmd, "GETN ", 4 + 1)) {
         char* path = malloc(512); long o = 0, w = 0;
         int k = sscanf(cmd + 5, "%511s %ld %ld", path, &o, &w);
         if (path && k >= 1) cmdGetNand(c, path, k >= 2 ? o : 0, k >= 3 ? w : 0);
-        else tseed_send(c, "ERR args\n", 9);
+        else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "LSN ", 4)) {
         char* path = malloc(512);
         if (path && sscanf(cmd + 4, "%511s", path) == 1) cmdLsNand(c, path);
-        else tseed_send(c, "ERR args\n", 9);
+        else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "LS ", 3)) {
         char* path = malloc(512);
         if (path && sscanf(cmd + 3, "%511s", path) == 1) cmdLs(c, path);
-        else tseed_send(c, "ERR args\n", 9);
+        else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "DEL ", 4)) {
         char* path = malloc(512); FsFileSystem sd;
         if (path && sscanf(cmd + 4, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
             Result rc = fsFsDeleteFile(&sd, path);
             fsFsClose(&sd);
-            char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); tseed_send(c, r, n);
-        } else tseed_send(c, "ERR args\n", 9);
+            char r[96]; int n = snprintf(r, sizeof(r), "DEL rc=0x%08x\n", rc); dispSend(c, r, n);
+        } else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "PWR", 3)) {
         if (!strncmp(cmd + 3, " OFF", 4)) {
-            tseed_send(c, "SHUTTING DOWN\n", 14);
+            dispSend(c, "SHUTTING DOWN\n", 14);
             svcSleepThread(1200000000ULL);
             if (R_SUCCEEDED(spsmInitialize())) spsmShutdown(false);
         } else {
-            char pw[512]; tseed_power(pw, sizeof(pw)); tseed_send(c, pw, (long)strlen(pw));
+            char pw[512]; tseed_power(pw, sizeof(pw)); dispSend(c, pw, (long)strlen(pw));
         }
     } else if (!strncmp(cmd, "APP LIST", 8)) {
         tseed_app_list(c);
@@ -984,7 +1107,7 @@ static void dispatch(int c, const char* cmd) {
         if (ht && sscanf(cmd + 9, "%31s", ht) == 1) {
             tid = strtoull(ht, NULL, 16);
             tseed_app_name(c, tid);
-        } else tseed_send(c, "ERR args\n", 9);
+        } else dispSend(c, "ERR args\n", 9);
         free(ht);
     } else if (!strncmp(cmd, "APP DEL ", 8)) {
         char* hextid = malloc(32); u64 tid = 0;
@@ -992,7 +1115,7 @@ static void dispatch(int c, const char* cmd) {
             tid = strtoull(hextid, NULL, 16);
             logf_("appdel: tid=%016llx", (unsigned long long)tid); flushQ();
             tseed_app_uninstall(c, tid);
-        } else tseed_send(c, "ERR args\n", 9);
+        } else dispSend(c, "ERR args\n", 9);
         free(hextid);
     } else if (!strcmp(cmd, "APP EXIT")) {
         cmdAppExit(c);
@@ -1007,8 +1130,8 @@ static void dispatch(int c, const char* cmd) {
         if (path && sscanf(cmd + 6, "%511s", path) == 1 && R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
             Result rc = fsFsCreateDirectory(&sd, path);
             fsFsClose(&sd);
-            char r[96]; int n = snprintf(r, sizeof(r), "MKDIR rc=0x%08x\n", rc); tseed_send(c, r, n);
-        } else tseed_send(c, "ERR args\n", 9);
+            char r[96]; int n = snprintf(r, sizeof(r), "MKDIR rc=0x%08x\n", rc); dispSend(c, r, n);
+        } else dispSend(c, "ERR args\n", 9);
         free(path);
     } else if (!strncmp(cmd, "MV ", 3)) {
         char* ma = malloc(512); char* mb = malloc(512); FsFileSystem sd;
@@ -1017,10 +1140,10 @@ static void dispatch(int c, const char* cmd) {
             if (R_SUCCEEDED(fsFsGetEntryType(&sd, ma, &t)) && t == FsDirEntryType_Dir) rc = fsFsRenameDirectory(&sd, ma, mb);
             else rc = fsFsRenameFile(&sd, ma, mb);
             fsFsClose(&sd);
-            char r[96]; int n = snprintf(r, sizeof(r), "MV rc=0x%08x\n", rc); tseed_send(c, r, n);
-        } else tseed_send(c, "ERR args\n", 9);
+            char r[96]; int n = snprintf(r, sizeof(r), "MV rc=0x%08x\n", rc); dispSend(c, r, n);
+        } else dispSend(c, "ERR args\n", 9);
         free(ma); free(mb);
-    } else tseed_send(c, "ERR cmd\n", 8);
+    } else dispSend(c, "ERR cmd\n", 8);
 }
 
 static void workerThread(void* arg) {
@@ -1088,7 +1211,7 @@ static void tcpThread(void* arg) {
                 }
             }
             mutexUnlock(&g_qmtx);
-            if (!queued) { tseed_send(c, "BUSY\n", 5); shutdown(c, SHUT_RDWR); close(c); }
+            if (!queued) { dispSend(c, "BUSY\n", 5); shutdown(c, SHUT_RDWR); close(c); }
         }
         close(l);
     }
@@ -1234,18 +1357,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v40\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v41\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v40\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v41\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v40\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v41\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     char url[256];
@@ -1268,7 +1391,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1380,53 +1503,18 @@ static bool taskRespOk(const char* resp) {
     return true;
 }
 
-static int localExec(const char* cmd, char* resp, size_t respsz) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { snprintf(resp, respsz, "ERR socket errno=%d", errno); return -1; }
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons(TCP_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bool connected = false;
-    for (int i = 0; i < 20 && !connected; i++) {
-        if (connect(fd, (struct sockaddr*)&a, sizeof(a)) == 0) { connected = true; break; }
-        svcSleepThread(500000000ULL);
-    }
-    if (!connected) {
-        snprintf(resp, respsz, "ERR connect local errno=%d", errno);
-        close(fd);
-        return -1;
-    }
-    struct timeval tv;
-    tv.tv_sec = 1800; tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    tv.tv_sec = 10; tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char wire[640];
-    snprintf(wire, sizeof(wire), "%s\n", cmd);
-    size_t wl = strlen(wire), off = 0;
-    while (off < wl) {
-        ssize_t n = send(fd, wire + off, wl - off, 0);
-        if (n <= 0) { snprintf(resp, respsz, "ERR send errno=%d", errno); close(fd); return -1; }
-        off += (size_t)n;
-    }
-    bool power_cmd = !strncmp(cmd, "REBOOT", 6) || !strncmp(cmd, "PWR OFF", 7);
-    size_t total = 0;
-    while (total + 1 < respsz) {
-        ssize_t n = recv(fd, resp + total, respsz - 1 - total, 0);
-        if (n <= 0) break;
-        total += (size_t)n;
-        resp[total] = 0;
-        if (power_cmd && total > 0 && resp[total - 1] == '\n') break;
-    }
-    if (total == 0) snprintf(resp, respsz, "ERR no response");
-    else {
-        while (total > 0 && (resp[total - 1] == '\n' || resp[total - 1] == '\r')) resp[--total] = 0;
-    }
-    shutdown(fd, SHUT_RDWR);
-    close(fd);
-    return total > 0 ? 0 : -1;
+/* v41：平台任务在进程内执行，不再经回环 8099 TCP。
+ * 旧版 taskThread → localExec 回环连本机 8099 → worker 跑命令；网络掉线瞬间
+ * 本机回环连接被协议栈拆掉/复位时，localExec 读到 0 字节即回 `ERR no response`，
+ * 而 worker 仍在后台下载（D27 证据：cdl 29% 之后才出 no response），任务被提前
+ * 置 failed。改为任务 worker 串行跑命令、回包写内存缓冲：任务线程等待真实命令
+ * 结果再回写，命令通道抖动不会误报。 */
+static int runTaskLocal(const char* cmd, char* resp, size_t respsz) {
+    g_disp_sink[0] = 0; g_disp_sink_len = 0; g_disp_capture = 1;
+    dispatch(-1, cmd);
+    g_disp_capture = 0;
+    snprintf(resp, respsz, "%s", g_disp_sink);
+    return resp[0] ? 0 : -1;
 }
 
 static size_t capWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -1487,7 +1575,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1518,7 +1606,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1593,7 +1681,7 @@ static void taskThread(void* arg) {
                 snprintf(g_task_last, sizeof(g_task_last), "%s", cmd);
                 logf_("task: exec #%d %s", id, cmd); flushQ();
                 g_task_resp[0] = 0;
-                localExec(cmd, g_task_resp, sizeof(g_task_resp));
+                runTaskLocal(cmd, g_task_resp, sizeof(g_task_resp));
                 bool ok = taskRespOk(g_task_resp);
                 if (ok) g_task_ok++; else g_task_err++;
                 logf_("task: #%d ok=%d resp=%.160s", id, (int)ok, g_task_resp); flushQ();
@@ -1820,7 +1908,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1881,7 +1969,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1910,7 +1998,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v40");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1997,7 +2085,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v40 boot ====");
+    logf_("==== tseed-sys v41 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

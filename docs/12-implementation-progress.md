@@ -955,3 +955,31 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 3. 部署：`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r64 --wait`；`curl https://box.adep.top/healthz` 核对 commit MATCH；`GET /api/settings` 复核 `automation.timeout_cleanup_sec=3600` 读回值。
 4. 续传闭环：管理员会话 `POST /api/devices/sw-qodznsrvkt/tasks/39/retry`，body `{"confirmed":true}`；设备从 `/switch/agent/push.nsp` 154.6 MB 起 Range 续传；等 `install rc=0`、`APP LIST/APP NAME` 命中 `010081a00ee62000`、落盘/存储变化、job #6 终态。
 5. 清理夹具并回填：删除 job #9 / 任务 #41 / `data/aaaaaaaa…/`；按口径处置 job #6 产物与 `data/_backup/1dd5…/`；结果回填 `docs/13` D26/D27、`docs/17` B5/B6/B7、`docs/06`，B5/B6/D26 按真机事实更新状态。
+
+### v41 设备端加固（2026-12-22 18:15；D27 根因闭环 + 长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；平台侧超时清理/重试分类补单测）
+
+**背景**：D27 实证（`docs/13` D27 因果链）——设备网络掉线时 loopback 命令通道被协议栈复位，`localExec` 读到 0 字节即回 `ERR no response`，worker 仍在后台下载；`curlDownload` 遇 `rc=56`（206 中途断流）直接失败退出，无重试/续传；平台任务行 `updated_at` 不随进度刷新，超时清理存在误杀风险。
+
+**设备端改动（`device-agent/sysmodule/source/main.c`，容器构建 + 真机验证）**：
+- 平台任务改进程内调度：`taskThread` 不再经 loopback 8099 发命令；新增命令回包内存缓冲（`dispSend` 收集），长任务下载/安装期间通道抖动不再误报 `ERR no response`，等真实命令结果再回写。心跳/PING 仍分线程，未回归。
+- `curlDownload`/`httpDownload` 瞬时错误自动重试 + Range 续传：可重试 curl 码 7/18/28/35/52/56，HTTP 429/5xx；指数退避 2/4/8/15/30 s、最多 6 次；每轮以实际落盘字节数续传（预分配全尺寸文件不用文件大小当断点）；服务端忽略 Range 回 200 则清空从头重下；重试耗尽才回原有 `http code rc=xx`；失败/断流保留部分文件、不覆盖已有完整文件；安装只在下载完整（大小匹配）后执行。
+- 版本串 v40→v41（PONG/firmware/User-Agent/boot log）；`tools/package_device_assets.sh` `SYS_VERSION=v41`。
+
+**平台侧改动（`service/app/`）**：
+- 超时清理：在线且心跳 `installing`（设备 `g_task_busy`）的任务不误清理；离线/空闲滞留任务按阈值回收（`devices.py` 巡检 SQL 加 `NOT (d.status='online' AND d.machine_state='installing')`）。
+- 重试分类：`retry_policy.py` 补 `rc=7/18/28/35/52/56`、`http 429/502/503/504`；`no response`/`short N` 既有。
+- 单测：`test_timeout_cleanup_skips_online_installing_device`（在线 installing 不误杀 / 离线滞留回收）；`test_retry_policy` 补 `http 206 rc=56`、`http 503 rc=7`、`http 200 rc=28`、`http 429 rc=56`、`http 502 rc=18`。
+
+**门禁（本轮实跑）**：`cd service && .venv/bin/ruff check app` → All checks passed；`.venv/bin/python -m pytest` → **284 passed, 1 warning**（约 19 s）；未改前端，未触发 `bun run build`/`e2e:readonly`。
+
+**真机证据（设备 sw-qodznsrvkt，本机 Range 服务 `192.168.2.1:8899`）**：
+- 样本 Boomerang Fu 主包本地 NSP 427,721,486 B（sha256 `d9cb9e7a85f2413bac20b5c0aed899abce2ed5dc154ffcd4697e7cb0062bc413`），目标 `/switch/agent/push_test.nsp`；断点 `push.nsp` 154,613,840 B 全程保留未动。
+- 18:09:48 PUSH；18:10:03 传到 16%/70.7 MB 人为中断；18:10:13 恢复。设备日志：`dl: done 72111376/427721486 state=3 attempt=0` → 重试 attempt 1–3 连接被拒 → `dl: status=206 clen=355610110 total=427721486`（从 72,111,376 断点续传）→ `dl: done 355610110/355610110 state=2 attempt=4`；`install: nsp size=427721486 files=7` → `esImportTicket rc=0x00000000 ok` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`。
+- 另：59.0 MB vivitter 补丁 NSP 一次推送 `install rc=0 id=0x01007EE01D93A800 v65536 type=0x81 contents=4`。
+- 部署二进制 527,412 B，sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`；重启后 `PONG v41 sd=1 … boot=5acf`。
+
+**未闭环 / 遗留**：
+1. 生产节点 fevm1 仍离线（`/healthz` 503 `BOX_GATEWAY_NO_NODE`），任务 #39 未在生产链路续传；节点恢复后 retry 从 `push.nsp` 154.6 MB 起 Range 续传并核对 APP LIST（复现步骤见 r63 第 4 步收口节）。
+2. 续传期间 PING `dl=done/total` 分母取 206 分段长度（展示可 >100%），纯显示口径、不影响完整性判断，后续窗口修正。
+3. 安装收尾时本机 Wi-Fi 再次间歇掉线（D27 同环境），控制台通道被 RST、回包丢失；安装已提交。设备端进程内调度对平台任务路径已规避该断连误报。
+4. 测试残留已清理：`/switch/agent/push_test.nsp` 已 DEL；本地样本在 `/tmp/test_push.nsp`（不入库）。

@@ -1624,6 +1624,76 @@ def test_download_ticket_revoked_on_timeout_cleanup(
         conn.close()
 
 
+def test_timeout_cleanup_skips_online_installing_device(client: TestClient, settings: Settings) -> None:
+    """D27：设备在线且心跳 `installing` 时，长任务即使 `updated_at` 陈旧也不被超时清理；
+    离线设备的滞留任务仍按阈值回收。"""
+    _write_settings(settings, {"automation.timeout_cleanup_sec": 1})
+
+    # A：在线 + installing（真机正在跑大文件 PUSH，任务行不随进度刷新）
+    reg_a = _register(client, "switch-timeout-a")
+    token_a = reg_a["token"]
+    path_a = "/api/devices/switch-timeout-a/dispatch"
+    resp_a = client.post(
+        path_a,
+        json={
+            "action": "install",
+            "title_id": "010081a00ee62000",
+            "title": "Boomerang Fu",
+            "nsp_url": "https://box.adep.top/s/token/demo.nsp",
+        },
+        headers=_signed("POST", path_a),
+    )
+    assert resp_a.status_code == 201, resp_a.text
+    task_a = resp_a.json()["task"]["id"]
+    hb_a = client.post(
+        "/api/devices/me/heartbeat",
+        json={"machine_state": "installing"},
+        headers={"X-Device-Token": token_a},
+    )
+    assert hb_a.status_code == 200, hb_a.text
+
+    # B：离线设备的滞留任务应被超时回收
+    _register(client, "switch-timeout-b")
+    path_b = "/api/devices/switch-timeout-b/dispatch"
+    resp_b = client.post(
+        path_b,
+        json={
+            "action": "install",
+            "title_id": "010081a00ee62000",
+            "title": "Boomerang Fu",
+            "nsp_url": "https://box.adep.top/s/token/demo.nsp",
+        },
+        headers=_signed("POST", path_b),
+    )
+    assert resp_b.status_code == 201, resp_b.text
+    task_b = resp_b.json()["task"]["id"]
+
+    old = int(time.time()) - 1000
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE device_tasks SET updated_at = ? WHERE id IN (?, ?)", (old, task_a, task_b)
+        )
+        conn.execute(
+            "UPDATE devices SET status = 'offline' WHERE device_id = ?", ("switch-timeout-b",)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["timed_out"] >= 1
+
+    conn = connect(settings.db_path)
+    try:
+        row_a = conn.execute("SELECT state FROM device_tasks WHERE id = ?", (task_a,)).fetchone()
+        row_b = conn.execute("SELECT state FROM device_tasks WHERE id = ?", (task_b,)).fetchone()
+    finally:
+        conn.close()
+    assert row_a["state"] != "failed"  # 在线 installing 不误杀
+    assert row_b["state"] == "failed"  # 离线滞留任务回收
+
+
 def test_transfer_terminal_revokes_ticket_hash(
     client: TestClient, settings: Settings, engine: FakeTorrentEngine
 ) -> None:

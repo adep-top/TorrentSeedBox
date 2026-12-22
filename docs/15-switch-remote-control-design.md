@@ -1160,6 +1160,25 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **（r62 已收口）** 关闭审计事件缺口：恢复 `none` 时落独立审计 `settings.auto_shutdown_disabled`（含单测），开启审计 `settings.auto_shutdown_enabled` 不变。
 - **主机侧确认已补齐（2026-12-22 用户反馈）**：用户确认设备确实被关机并重新开机；离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达 + 用户确认。
 
+### 13.27 第八轮窗口：D27 根因闭环 + v41 长任务进程内调度 + 下载瞬时错误自动重试/Range 续传（2026-12-22，**真机已闭环**）
+
+**背景**：D27 实证——设备网络掉线时 loopback 命令通道被协议栈复位，`localExec` 读到 0 字节即回 `ERR no response`，worker 仍在后台下载；`curlDownload` 遇 `rc=56`（206 中途断流）直接失败退出；平台任务行 `updated_at` 不随进度刷新，超时清理存在误杀风险（因果链见 `docs/13` D27）。
+
+**设备端协议/代码变更（`device-agent/sysmodule/source/main.c`，容器构建 + 真机验证）**：
+- 平台任务改进程内调度：`taskThread` 不再经 loopback 8099 发命令；新增命令回包内存缓冲（`dispSend` 收集），长任务下载/安装期间命令通道抖动不再误报 `ERR no response`，任务线程等真实命令结果再回写。心跳/PING 仍分线程，未回归。
+- `curlDownload`/`httpDownload` 瞬时错误自动重试 + Range 续传：可重试 curl 码 7/18/28/35/52/56，HTTP 429/5xx；指数退避 2/4/8/15/30 s、最多 6 次；每轮以实际落盘字节数续传（预分配全尺寸文件不用文件大小当断点）；服务端忽略 Range 回 200 则清空从头重下；重试耗尽才回原有 `http code rc=xx`；失败/断流保留部分文件、不覆盖已有完整文件；安装只在下载完整（大小匹配）后执行。
+- 版本串 v40→v41（PONG/firmware/User-Agent/boot log）；`tools/package_device_assets.sh` `SYS_VERSION=v41`。
+
+**平台侧变更（`service/app/`）**：超时清理跳过「在线且心跳 `installing`（设备 `g_task_busy`）」的任务，离线/空闲滞留任务按阈值回收；重试分类补 `rc=7/18/28/35/52/56`、`http 429/502/503/504`；配套单测（在线 installing 不误杀 / 离线滞留回收；新瞬时错误码可重试）。
+
+**真机证据（设备 sw-qodznsrvkt，本机 Range 服务 `192.168.2.1:8899`）**：
+- 样本 Boomerang Fu 主包本地 NSP 427,721,486 B（sha256 `d9cb9e7a…62bc413`），目标 `/switch/agent/push_test.nsp`；断点 `push.nsp` 154,613,840 B 全程保留。
+- 18:09:48 PUSH；18:10:03 传到 16%/70.7 MB 人为中断；18:10:13 恢复。日志：`dl: done 72111376/427721486 state=3 attempt=0` → 重试 attempt 1–3 连接被拒 → `dl: status=206 clen=355610110 total=427721486`（从 72,111,376 断点续传）→ `dl: done 355610110/355610110 state=2 attempt=4`；`install: nsp size=427721486 files=7` → `esImportTicket rc=0x00000000 ok` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`。
+- 另：59.0 MB vivitter 补丁 NSP 一次推送 `install rc=0 id=0x01007EE01D93A800 v65536 type=0x81 contents=4`。
+- 部署二进制 527,412 B，sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`，重启后 `PONG v41 sd=1 … boot=5acf`。
+
+**结论 / 遗留**：设备端 v41 续传与长任务健壮性真机闭环；生产节点 fevm1 仍离线（503 `BOX_GATEWAY_NO_NODE`），任务 #39 生产链路续传待节点恢复。遗留显示口径：续传期间 PING `dl=done/total` 分母取 206 分段长度（可 >100%），纯展示、不影响完整性判断，后续窗口修正。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。

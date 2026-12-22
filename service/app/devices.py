@@ -1169,13 +1169,20 @@ class DeviceService:
                             detail={"machine_state": str(dev["machine_state"] or "unknown")},
                             dedup_key=f"device_offline:{dev['device_id']}",
                         )
-            # 超时任务清理：非终态且超过阈值仍未完成，标记失败
+            # 超时任务清理：非终态且超过阈值仍未完成，标记失败。
+            # D27 口径：设备在线且心跳上报 `installing`（设备侧 g_task_busy）时，
+            # 说明任务仍在真机执行（大文件 PUSH 期间任务行 updated_at 不会随进度刷新），
+            # 不误清理；设备离线/空闲的滞留任务才按超时回收。真卡死的 installing 任务
+            # 待设备掉线后由本巡检回收，避免长传输被阈值误杀。
             timeout_sec = int(cfg.get("timeout_cleanup_sec", 0))
             if timeout_sec > 0:
                 deadline = now - timeout_sec
                 stuck = conn.execute(
-                    "SELECT * FROM device_tasks WHERE state IN ('dispatched', 'downloading', 'installing')"
-                    " AND updated_at < ?",
+                    "SELECT t.* FROM device_tasks t"
+                    " LEFT JOIN devices d ON d.device_id = t.device_id"
+                    " WHERE t.state IN ('dispatched', 'downloading', 'installing')"
+                    " AND t.updated_at < ?"
+                    " AND NOT (d.status = 'online' AND d.machine_state = 'installing')",
                     (deadline,),
                 ).fetchall()
                 for stuck_task in stuck:

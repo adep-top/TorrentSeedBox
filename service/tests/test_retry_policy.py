@@ -28,6 +28,12 @@ from app.retry_policy import (
         "ECONNRESET",
         "ERR no response",
         "short 154613840/427721476",
+        # D27 实测：206 分段续传中途断流 / 网关瞬时状态码
+        "http 206 rc=56",
+        "http 503 rc=7",
+        "http 200 rc=28",
+        "http 429 rc=56",
+        "http 502 rc=18",
     ],
 )
 def test_retryable_transient_failures(msg: str) -> None:
