@@ -1039,7 +1039,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 - 用户在 Switch 相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` **两次**，两次现象一致：先黑屏 → 左上角弹出「无法拍摄」→ 退回 hbmenu；无新图落盘。
 - 与既有证据合并：sysmodule 上下文 `SHOT` → `applet_rc=0x00001159 / capssu_init=0x00066cce / capssu_rc=0x00000001`（无 applet 会话、caps:su 拒非 applet）；applet 上下文 `appletSaveCurrentScreenshot` 曾回 0x0 但系统「无法截屏」无落盘（假成功）；本次 hbmenu applet 系统级「无法拍摄」。结论：程序主动截屏在本架构不可达，**D3 固化为方案 C**（§10：手柄截图/录制键落盘 emuMMC 相册，平台相册浏览/下载 + ffmpeg 合成/搬运），前端不保留「立即截屏」必失败入口（r59 已移除，方案 C 引导卡 + e2e bundle 断言）。
-- `shot_probe.txt` 五条 rc 文本因设备运行后休眠未能即时 `GET` 读回，留待下次在线补读存档（不改变结论）。
+- **探针 rc 补读归档（设备再次在线时 `GET /switch/agent/shot_probe.txt`，84 B）**：`perm=0x00000000`、`applet_save=0x00000000`、`capssu_init=0x00066cce`、`capsu_init=0x00066cce`（`capssu_save` 因 `capssu_init` 失败未执行）。即：applet 确有基础截屏权限声明且 `appletSaveCurrentScreenshot` 返回 0x0，但系统仍弹「无法拍摄」且无文件落盘（**0x0 假成功**）；直接走 `caps:su`（capssu/capsu）初始化在 applet 上下文被拒 `0x00066cce`；sysmodule 上下文则 `0x00001159`/`0x00066cce`。至此五条路径证据齐全，方案 C 固化结论完全闭合。
 
 ### 13.23 伴生 applet 防休眠/保活接口评估：远程保活游戏结构性不可行，前台保活不立项（2026-12-22，代码/头文件级；设备离线未真机复测）
 

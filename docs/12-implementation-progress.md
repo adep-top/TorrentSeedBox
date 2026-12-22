@@ -791,3 +791,4 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁与上线**：`pytest` 258 passed、`ruff check app` 通过、`bun run build` 成功、`bun run e2e:readonly` 全过；r61 构建 `8a467e4b-dab2-4ebb-9e67-5fdcd9e88023`、imageId `sha256:2c65abb9…`，Release rev 138 `running`；`/healthz` `build.ref=r61`、`commit=b010798` MATCH；只读冒烟统计 API 返回 `total=1/online=1/online_rate=1.0`、`heartbeat_timeout=28`、传输 `done=5/failed=1/canceled=2`、共 395,083,866 B、平均 307.2s。
 - **遗留/待真机**：设备离线窗口过后再按脚本清单补 PING/探针读回/大文件 sha256/小文件上传下载；自动关机为人工步骤，脚本不代触发；残余风险见 19 §5（TTL 窗口内重放、分享 token 未哈希化、内网 8099 通道鉴权）。
 
+- **D3 探针 rc 补读归档（设备在线窗口）**：`GET /switch/agent/shot_probe.txt`（84 B）回读：`perm=0x00000000`、`applet_save=0x00000000`、`capssu_init=0x00066cce`、`capsu_init=0x00066cce`（`capssu_save` 因 init 失败未执行）。结论与用户两次运行现象一致：`applet_save=0x0` 属假成功（系统「无法拍摄」无文件落盘），`caps:su` 路径在 applet 上下文亦被拒 `0x66cce`；D3 方案 C 固化证据闭合。
