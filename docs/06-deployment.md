@@ -274,3 +274,5 @@ secrets:
 - Agent 容器对 `/adep` 读写；对宿主机 Docker 通道只经 proxy 访问。
 - TorrentSeedBox 容器对 `/var/lib/torrentseedbox` 读写；分享只读已登记任务目录；`/exports` 只写发布快照。
 - 宿主机 `/vol1/adep` 目录属主与权限按 Agent 容器用户设置，禁止全局可写。
+
+- **2026-12-22 r57 生产部署（D22 下载票据哈希入库 + D1 sysmodule v39 资产）**：提交 `59ff939`；`tools/package_service_tar.py` 打包 1,955,840 B（74 文件，含 5 个 `device-assets`：sysmodule v39 527,209 B / sha256 `5df27b74cb0cb7f336f1e2a97f95602f7c5caead83f8670b6bac891cbe2efaef`、bridge v2 221,184 B）。Hub 构建 `adep/torrentseedbox:r57`（build `6efff438-60fd-4ecf-8c68-ffcfa13cc5aa`，`BUILD_REF=r57`、`BUILD_COMMIT=59ff939`）成功，imageId `sha256:fbc1d86b309109115bd46b135b1c72b6f55264dbb35bcf2b967ad9dcf1493f5b`；`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r57 --wait` → Release rev 130，Service `running`。线上验证：`/healthz` 返回 `build.ref=r57`、`commit=59ff939`；管理员会话 `/api/device-assets` 显示 `tseed-sysmodule.nsp` v39（527,209 B、sha256 `5df27b74…`）、`tseed-bridge.nro` v2；`/api/devices/sw-qodznsrvkt/transfers` 在新迁移 `016_device_download_ticket_hash.sql` 后正常返回 8 条（历史明文票据表已重建、旧票据失效）；设备在线后应自动领取 `queued` 的 100 MiB 下载 transfer #8。

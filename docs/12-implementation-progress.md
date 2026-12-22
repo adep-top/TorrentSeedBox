@@ -701,3 +701,8 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **D4**：超时清理真机触发（`timeout_cleanup_sec=1` → #26 `超时未完成，平台自动清理`）；失败重试真机触发（`retry_failed=true/max_retries=1` → #26 重试后 done、历史 failed 任务重派 1 次，随后关闭）；自动关机待解锁补测（步骤见 `docs/17` §D4）。
 - **D22 安全修复**：迁移 `016_device_download_ticket_hash.sql`——`device_download_tickets` 仅存 `ticket_hash`、`device_download_jobs.ticket` 改名 `ticket_hash` 并清空旧明文（旧票据失效）；票据明文只在内存生成并拼 install URL；安装 `done` 即删哈希行撤销票据并脱敏任务行 `nsp_url/command` 为 `<redacted>`；`automation_maintenance` 清理过期哈希行并脱敏关联任务；TTL 内保留重复 GET/Range 续传（已接受残余：在途任务行临时明文）。回归：`test_download_ticket_hash_at_rest_replay_and_done_revokes`、`test_download_ticket_expired_and_maintenance_sweep_redacts`。
 - **本地门禁**：`cd service && .venv/bin/python -m pytest` → 209 passed；`.venv/bin/ruff check app` 与 `tests/test_devices.py` 通过；`device-agent/tools/build_in_docker.sh sysmodule` 构建通过。
+
+### r57 发布（2026-12-22，D22 票据哈希迁移 + sysmodule v39 资产上线）
+
+- 提交 `59ff939`；源码 tar 1,955,840 B（74 文件 + 5 `device-assets`）。Hub 构建 `adep/torrentseedbox:r57`（build `6efff438-60fd-4ecf-8c68-ffcfa13cc5aa`，`BUILD_REF=r57`、`BUILD_COMMIT=59ff939`）成功，imageId `sha256:fbc1d86b309109115bd46b135b1c72b6f55264dbb35bcf2b967ad9dcf1493f5b`；`adep services deploy torrentseedbox -p torrentseedbox --image adep/torrentseedbox:r57 --wait` → Release **rev 130**，Service `running`，未回滚。
+- 线上验证：`https://box.adep.top/healthz` → `{"status":"ok","build":{"ref":"r57","commit":"59ff939"}}`；管理员会话 `/api/device-assets` 显示 sysmodule v39（527,209 B、sha256 `5df27b74…`）与 bridge v2；迁移 016 应用后 `/api/devices/sw-qodznsrvkt/transfers` 正常返回 8 条，旧明文票据表已重建（在途旧票据失效），transfer #8 仍 `queued` 等待设备解锁领取。
