@@ -1230,3 +1230,37 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **平台部署**：先构建部署 r74/rev 167（commit `b667e66`，崩溃上报/备份回滚工具；assets 暂 v43），再更新 `device-agent/dist` 为 v44（sysmodule 528,843 B / `e8620665…bcfd6f`，`tseed-sdcard-v44.zip` 507,687 B / `f2097743…76fe`）构建 r75/rev 169（image `sha256:6a381f33…ba8c`）；`/healthz` `r75/b667e66`；`/api/device-assets` sysmodule **v44**、bridge v2、`tseed-sdcard-v44.zip`；迁移保持 023；`device_tasks` 测试任务 #53 已清理，job 仅 #1–#14；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 - **回滚保留**：v43 备份 `backups/10-0-99-229-v43-00fda357d2fd.nsp`（527,990 B / `00fda357…4208`）与 `tseed-sys-v43.nsp`；v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`）；回滚命令 `rollback v43 --want v43` / `rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。未触发失败回滚演练；未关机、仅重启一次。
 - **未闭环（D40/D41）**：v44 尚未主动上传 `crash_reports`/`sys25.log`；平台解析/心跳 crash 字段/`/api/devices/me/crash`/通知去重已通过 10 例单测，但设备端缓冲→上报链路与真机崩溃路径未联调；E3 记 partial，详见 docs/13 §十六。
+
+## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77 已部署，D42–D46 open）
+
+> 状态：**done（实现+部署+线上初验）；持续验证债 D42–D46 open**。基线 HEAD `04456df`（E3/r75 已上线，设备 v44）。后端聚合/告警规则、前端面板、单测与只读 e2e 已落地并部署生产；未操作/重启 Switch，未动 `on_install_done_action=none`。
+
+### 后端实现（`service/app/observability.py` + 迁移 024）
+
+- **只读聚合 API**：`GET /api/devices/metrics`（任务/Job 成功率与失败原因分布、传输平均/峰值速率与按方向字节、转换耗时、存储趋势、离线/崩溃事件时间线）；`GET /api/devices/alerts`（告警状态只读）；`POST /api/devices/alerts/check`（手动触发一轮评估）。鉴权与 admin/只读角色兼容；响应不携带票据/命令/URL 敏感参数，失败原因经 `redact` 脱敏截断。
+- **口径落地**：成功率分母 = 终态 `done+failed`，分母 0 返回 `null`；传输速率按终态字节/耗时估算（峰值为单条记录最大值，非实时曲线）；转换耗时取 `convert_started_at → updated_at`；峰值内存无持久化历史，返回 `peak_memory_rss=null`、`memory_sampling="none"`，不伪造。
+- **存储快照**：迁移 `024_device_storage_snapshots.sql` 新增轻量快照表；心跳上报 SD 字段时落快照（同值 10 分钟内去重）；迁移为历史设备回填一条当前快照，旧数据兼容不变。
+- **告警规则**：设备离线/心跳超时、崩溃事件、转换失败率/耗时异常、存储低于阈值、任务连续失败；阈值可配置（默认保守），冷却窗口去重，支持静默名单与恢复语义；外发复用 `NotificationService`（事件类型 `device_alert`，既有限流/去重/脱敏）。无通知配置仅落事件，不阻断指标 API。评估接入既有 5s 设备任务巡检循环，未新增独立队列。
+- **线上巡检修复（r77）**：首次 r76 上线即暴露两处告警刷屏缺陷——① `NotificationService.notify` 自己已写 `device_events`，本模块又补插一条导致每轮双事件；② 离线文案带动态「心跳超时 Ns」导致每 5s 判 changed 重触发。修复：notify 已落库时标记 `persisted` 不再重复写；离线文案固定「设备离线（心跳超时）」，变更判定改按规则类型/级别；冷却时间记录每次尝试，即使静默/未配置/限流也等冷却后再提醒。新增回归单测 `test_alert_notifier_not_duplicated_and_offline_not_respammed`。
+- **重试收口**：一键重试复用既有任务/Job 重试路由，未新增重试入口；确定性失败、非终态、达上限按既有错误码拒绝；危险动作（重启/关机/卸载/退出/删除/移动）不在重试白名单，服务端强制校验。
+
+### 前端实现（`service/web/src/views/DevicesView.vue` + `styles.css`）
+
+- 设备页新增「运行指标与告警」面板：成功率/Job 成功率/传输总量与平均·峰值速率/平均转换耗时卡片；任务与 Job 失败原因分布条；SD 存储趋势 SVG；离线/上线/崩溃时间线筛选；失败任务/Job 明细与重试按钮。
+- 写操作按权限隐藏：只读账号不渲染重试按钮、不发写请求；重试走二次确认弹窗；空数据/加载失败/离线状态有明确文案。沿用现有 Naive UI 设计语言。
+
+### 测试与门禁（本机夹具/mock，未触真机）
+
+- 新增 `service/tests/test_observability.py` 15 例（含 r77 去重回归）：聚合口径/时间窗口/空数据/权限/脱敏、告警阈值/去重/恢复/静默/总开关、转换失败率最小样本、重试资格与危险动作禁止、非终态拒绝。
+- 迁移清单同步 `tests/test_db.py`（024 快照表 + 回填版本）。
+- 门禁证据：`cd service && .venv/bin/python -m pytest -q` **374 passed**；`.venv/bin/ruff check app tests` 通过；`cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读无写请求、写按钮隐藏；管理员面板可见）。
+
+### 生产部署与线上复核（r76 → r77）
+
+- **r76**：代码 commit `318dd96`（`pytest 373 passed`）；`tools/package_service_tar.py -o /tmp/tsb-r76.tar` 2,744,320 B / 88 文件 / assets=6（仍 v44）；Hub build `0ce7dce2-edda-4097-8fb8-bf8ed9f651c1` 成功，image `sha256:1fe6acc36d8e71def2349aa6a5f6a01c7992b2298a2d4c4e48fe4bb99b3e1710`；部署后 `/healthz` `r76/318dd96`（部署 rev 171→desired 172；见 docs/06 记录）。上线即核对：迁移 `024_device_storage_snapshots` 已应用、快照表 1 条回填（`sw-qodznsrvkt`，sd_free=35,719,741,440 / sd_total=996,512,038,912）、`/api/devices/metrics?window_hours=24&limit=20` 200（任务 28 / done 24 / failed 4 / success_rate 0.8571，传输 upload 4 条 290,217,553 B、download 5 条 109,060,617 B，转换耗时样本 0、`peak_memory_rss=null`/`memory_sampling=none`，存储点 1、时间线 3 条）、`/api/devices/alerts` 200。
+- **发现并修复刷屏**：r76 运行窗口内 `device_alert` 事件每 5s 成对写入（`NotificationService.notify` 本已落库 + 本模块再插一条；离线文案动态秒数每轮判 changed），共积累 62 条 deduped 噪音；commit `7a6e431` 修复并补回归测试（`pytest 374 passed`），打包 2,744,320 B / 88 文件部署 **r77**（build `4c0f9c6f-d153-4158-9628-8907429d6b38`，image `sha256:7878b58ac3e61c1324beec3f542ea5a5d7a6edfb23c4849af8e28fe30b677c56`，`/healthz` `r77/7a6e431`）。
+- **r77 线上复核**：清理验证期重复 `device_alert` 噪音，仅保留首条 `sent` 事件（id 96，飞书已发 1 次）；连续 12s 观察无新增告警事件、状态 `last_check` 正常推进；真实设备在部署窗口心跳中断后恢复上报（`last_seen_at=1797970490`、`firmware=v44`、`sd_mounted=1`；本机直连 8099 PING 当时超时，平台以心跳为准，未对设备做任何操作）；告警配置均为保守默认（离线 90s、存储水位 2048MB、失败率 0.5/最小样本 3、耗时 1800s、连续失败 3、冷却 30min、静默空）；`/api/settings` 保持 `automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600`；`/api/device-assets` 仍 v44（528,843 B / `e8620665…bcfd6f`）；`device_install_bundles` 0 行、历史 job 仍 #1–#14。**未重启/关机/安装 Switch、未删用户正式游戏。**
+
+### 未闭环项（见 docs/13 §十七）
+
+- 告警规则未在生产/真机采样验证；转换峰值内存、秒级速率曲线、长周期存储趋势待后续采样；管理员 e2e 仅覆盖面板可见性，未在夹具内制造失败项跑通重试链路。

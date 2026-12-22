@@ -142,7 +142,7 @@
 | E1 大样本流式转换性能/内存优化 | P0 | 1.3 GB Biped2 及更大样本压测；前缀重复读取与 zstd 缓冲/内存上限；进度/ETA；阶段 A 一致性回归 | done（r72/rev 163，commit `578e657`：1.30GB 样本阶段 B RSS 1007MiB→150MiB、1.90GB 样本≈31MiB，A/B 产物逐字节一致；迁移 022 + `convert_eta_sec` + 前端 ETA；pytest 326/ruff/build/e2e 通过；未改设备） |
 | E2 合集一键安装 base+patch+DLC | P0 | ContentMeta 解析 TitleID/版本/类型并排序，跳过已装同版本，逐项转换→票据→PUSH→安装→续传/重试/自动清理，前端合集入口与时间线；测试不动 Boomerang | done（r73/rev 165，commit `536cb4e`：迁移 023 + 7 条 API + 前端合集面板；pytest 346/ruff/build/e2e 通过；夹具/mock 验收、未触 Boomerang；D33 真机等列 docs/13 §15 持续验证债；未改设备） |
 | E3 设备升级与崩溃防护 | P1 | sysmodule v44 新增 RMDIR 清理空目录；升级前备份/失败回滚；上报 crash_reports/sys25.log 到平台事件与飞书告警；唯一可能需一次重启 | partial（r75/rev 169，commit `b667e66`：v44 一次重启升级成功 `PONG v44 sd=1 tls=on`、心跳 firmware=v44；RMDIR 清理 `tsb_v43_probe` rc=0、越界拒绝；TREE 不蓝屏；D31 并发 PING 无污染/任务 rc 一致；r74/r75 上线崩溃解析与去重；D39 失败回滚演练/D40 真机崩溃联调/D41 设备主动上报 open，详见 docs/13 §16；未关机） |
-| E4 可观测性与告警面板 | P1 | 任务成功率/失败原因、传输速度、转换耗时/峰值内存、Switch 存储趋势、离线/崩溃时间线、一键重试 | open（2026-12-23 规划） |
+| E4 可观测性与告警面板 | P1 | 任务成功率/失败原因、传输速度、转换耗时/峰值内存、Switch 存储趋势、离线/崩溃时间线、一键重试 | done（r77/rev 173，commit `7a6e431`：只读 metrics/alerts API + 迁移 024 存储快照 + 可配置告警 + 前端指标面板；pytest 374/ruff/build/e2e 通过；线上巡检修复告警重复落库/离线倒计时刷屏并清理验证期噪音；D42–D46 持续验证债 open，详见 docs/13 §17；未操作 Switch） |
 | E5 权限与安全加固 | P1 | 设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、删除/卸载/关机二次确认+审计 | open（2026-12-23 规划） |
 | E6 阶段 C 设备端流式解压/边下边装 R&D | P2 | 技术可行性与风险/收益评估文档，不直接实施 | open（2026-12-23 规划） |
 

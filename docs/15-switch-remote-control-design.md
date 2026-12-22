@@ -846,7 +846,8 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 ### 13.14 D4 通知与自动化落地记录（2026-12-22，本地门禁通过；真机验收阻塞）
 
-- **设备事件口径（平台侧，不改 sysmodule 协议）**：平台把设备生命周期与任务/传输结果归一为 `device_events` 事件——`device_online/device_offline`（注册/心跳上线；心跳超 90 s 巡检对账置离线）、`install_done/install_failed`（任务终态；截图失败归类 `screenshot_failed`）、`transfer_done/transfer_failed`（传输终态）、`auto_action`（自动化动作已下发）、`notify_test`（测试通知）、`device_crash`（崩溃现场：错误码/Program ID/摘要）、`device_crash_parse_failed`（崩溃报告解析失败，info 隔离）。事件只记录设备 ID、类型、级别、文案与结构化 detail，不携带设备敏感标识；投递结果 `delivery` 随事件留痕。
+- **设备事件口径（平台侧，不改 sysmodule 协议）**：平台把设备生命周期与任务/传输结果归一为 `device_events` 事件——`device_online/device_offline`（注册/心跳上线；心跳超 90 s 巡检对账置离线）、`install_done/install_failed`（任务终态；截图失败归类 `screenshot_failed`）、`transfer_done/transfer_failed`（传输终态）、`auto_action`（自动化动作已下发）、`notify_test`（测试通知）、`device_crash`（崩溃现场：错误码/Program ID/摘要）、`device_crash_parse_failed`（崩溃报告解析失败，info 隔离）、`device_alert`（E4 平台规则告警：离线/崩溃/失败率/耗时/存储水位/连续失败；非设备主动上报，detail 带告警键与类型）。事件只记录设备 ID、类型、级别、文案与结构化 detail，不携带设备敏感标识；投递结果 `delivery` 随事件留痕。
+- **E4 可观测性接口（平台侧，不改 sysmodule 协议）**：`GET /api/devices/metrics`（只读聚合：任务/Job 成功率与失败原因、传输平均/峰值速率、转换耗时、存储快照趋势、离线/崩溃时间线）、`GET /api/devices/alerts`（告警状态只读）、`POST /api/devices/alerts/check`（管理员触发一轮评估，规则同后台巡检）。阈值配置键与口径见 `docs/05` E4 节；告警评估接入既有设备任务巡检循环，未新增设备端命令。
 - **通知与脱敏**：飞书机器人 Webhook 地址/token 只走环境变量 `TSB_FEISHU_WEBHOOK` 或 `config.toml [alert].feishu_webhook`，不入库、API 不回显完整地址、不写日志；外发前经分类开关、去重窗口、每分钟限流门禁；发送异常吞掉不影响设备回写主流程，事件标 `failed`，异常文案去除 URL。
 - **自动化规则**：`retry_failed` 开启时失败任务在 `max_retries`（0–5，`device_tasks.retries` 计数）内重置为 `dispatched` 重试（`note` 纯备注不重试）；非终态任务超 `timeout_cleanup_sec`（0=关闭）置 `failed` 并记事件；`on_install_done_action=shutdown`（默认 `none`）时安装成功后自动下发关机任务，写审计 `device.auto_shutdown`，关机动作仍走既有二次确认门禁。
 - **接口**：`GET /api/settings/notify`（配置只读回显，含 `webhook_configured` 布尔）、`POST /api/settings/notify/test`（管理员测试发送，审计 `notify.test`）、`GET /api/devices/{id}/activity?limit=20`（最近活动时间线）；契约详见 `docs/05`「设备活动事件与通知自动化」。

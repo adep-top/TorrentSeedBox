@@ -384,6 +384,41 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **自动重试错误分类（fail-closed，`app/retry_policy.py`）**：先命中不可重试黑名单（`nomem/out of memory/内存不足/rc=-5`、`ticket/票据/expired/过期`、`permission/denied/forbidden/权限`、`invalid/参数错误/bad request`、`not found/不存在`、`already/已安装`）即不重试；再命中瞬时白名单（`timeout/timed out/超时`、`offline/离线/unreachable/network/connection/reset/断连`）才放行；其余未知失败默认不重试。`note` 纯备注不重试。
 
+### 设备可观测性与告警（E4，2026-12-23；工作区落地，待主代理部署验收）
+
+> 只读指标聚合与告警规则，复用既有通知渠道（飞书/Webhook）、去重/限流/脱敏、审计与权限模型；不重写既有队列/重试逻辑。聚合响应不返回票据、命令、URL 敏感参数或 token；失败原因文本经 `crash_reports.redact` 脱敏截断。无时间序列历史处明确返回空值/口径说明，不伪造数据。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/devices/metrics?device_id=&window_hours=&limit=` | admin/只读 | 窗口聚合：`tasks`/`download_jobs`（`total/done/failed/other/success_rate/success_rate_denominator/failure_reasons`）、`transfers`（`by_direction`/`total`，`avg_rate_bps/peak_rate_bps`，样本口径备注）、`conversion`（`sample_count/avg_duration_sec/median_duration_sec/max_duration_sec/in_flight/convert_failed/peak_memory_rss/memory_sampling`）、`storage`（`points/latest/sample_count`）、`timeline`（`items/total/limit`，离线/上线/崩溃事件）；`device_id` 空=全局；`window_hours` 1–720，`limit` 1–200；设备 ID 形状非法 400 `TSB_INVALID_REQUEST` |
+| GET | `/api/devices/alerts` | admin/只读 | 告警状态只读：`enabled/webhook_configured/active/active_count/silenced/last_check/events`；不触发评估 |
+| POST | `/api/devices/alerts/check` | admin | 立即执行一轮告警评估（规则同后台 5s 巡检）；返回 `enabled/active/active_count/silenced/events/checked_at`；写方法由网关/会话鉴权收口，只读 403 `TSB_FORBIDDEN_READONLY` |
+
+**聚合口径**：
+- **成功率**：分母 = 窗口内 `done + failed` 终态任务/Job；分母为 0 时 `success_rate=null`、`success_rate_denominator=0`，不臆造比率。`failure_reasons` 按「可重试瞬时 / 不可重试确定性 / 未知」分类桶 + 脱敏短原因聚合，附最多 20 个原任务/Job ID 便于下钻。
+- **传输速度**：基于终态记录的字节/耗时估算；`avg_rate_bps=总字节/总耗时`，`peak_rate_bps=单条记录内字节/耗时最大值`。平台未做秒级时间序列采样，无实时速率曲线；进行中记录耗时不完整，不计入均值。
+- **转换耗时**：`convert_state=done` 且 `convert_started_at` 非空的 Job，耗时 = `updated_at - convert_started_at`；返回均值/中位/最大值与样本数。**峰值内存**：转换器当前未持久化 RSS 历史，`peak_memory_rss=null`、`memory_sampling="none"`，接口不填伪造数值。
+- **存储趋势**：`device_storage_snapshots` 表（迁移 024），心跳上报 `sd_free/sd_total/sd_mounted` 时落快照；同值且 10 分钟内不重复灌水。迁移时为历史设备回填一条当前状态快照；回填点之前无历史序列。
+- **事件时间线**：复用 `device_events`，类型含 `device_online/device_offline/device_crash/device_crash_parse_failed`；按时间倒序、`limit` 上限 200，附窗口内总数。
+
+**告警规则与阈值（经 `PUT /api/settings` 写入；默认保守不刷屏）**：
+
+| 键 | 类型 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- | --- |
+| `alert.device_enabled` | bool | true | — | 设备告警总开关；关闭后不推送，激活项保留 |
+| `alert.device_offline_after_sec` | int | 90 | 30–3600 | 心跳超时判离线阈值（与通知离线口径对齐） |
+| `alert.device_storage_free_mb` | int | 2048 | 0–10^6 | SD 剩余空间低于阈值告警；0 = 关闭存储水位规则；剩余 <10% 总量级别升 `critical` |
+| `alert.device_convert_fail_rate` | float | 0.5 | 0–1 | 转换失败率阈值；样本数不足 `alert.device_min_samples` 不评估 |
+| `alert.device_min_samples` | int | 3 | 1–100 | 失败率/耗时异常规则的最小样本数 |
+| `alert.device_convert_duration_sec` | int | 1800 | 0–86400 | 转换平均耗时异常阈值；0 = 关闭耗时规则 |
+| `alert.device_consecutive_failures` | int | 3 | 1–50 | 连续失败任务数阈值（最近 N 条开头连续 failed） |
+| `alert.device_cooldown_minutes` | int | 30 | 1–1440 | 同告警冷却/提醒窗口；窗口内不重复外发 |
+| `alert.device_silenced` | str[] | `[]` | 合法告警键 | 静默名单；命中告警落状态但不推送，前端标「已静默」 |
+
+**状态与恢复语义**：激活/已发送状态持久化在 settings `device_alert.state`（结构对齐既有 `AlertService` 的 `active/sent/last_check`）；条件消除后标记 `resolved` 并记事件；去重键 = 告警键；外发走 `NotificationService.notify`（事件类型 `device_alert`，复用 `on_device_state` 订阅与既有限流/去重/脱敏）。无通知配置时仅落事件记录，不阻断指标 API。
+
+**一键重试（复用既有路由，不新增重试入口）**：任务重试沿用 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（`{confirmed:true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非失败 400 `TSB_INVALID_REQUEST`；达上限 400 `TSB_RETRY_LIMIT_REACHED`；确定性失败 400 `TSB_TASK_NOT_RETRYABLE`）；下载 Job 重试沿用 `POST /api/device-download-jobs/{job_id}/retry`。仅可重试失败项可触发；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 等危险动作不在自动/一键重试白名单内，服务端强制校验，不信任前端。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |
