@@ -1483,3 +1483,10 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **后续（2026-12-22 21:55 CST，r66 / rev 151 + job #11）**：因桌面占位问题，经 `APP DEL` 后以 job #11/任务 #42 重新干净安装成功（`install rc=0`、4 NCA 注册、`nsPushApplicationRecord rc=0`、任务/job done）；job #11 源 torrent 已 seeding，仍走 `convert_mode=after_download`，**阶段 B 真实 BT 顺序下载 + 边下边转在线重叠仍无真机观测**，D29 维持 partial。详见 §13.28。
 
 **后续（2026-12-22 23:55 CST，r67 / `ea4646f`）**：用户确认 Boomerang Fu base+补丁可正常运行（D26/B5/B6 闭环）；D30 平台唯一推送路径与安装完成自动清理已上线并真机验证（job #14/任务 #45/#46），详见 §13.31。
+
+
+### §13.32 2026-12-23 D32 事故与 v42 回滚（sysmodule TREE 栈溢出）
+
+- v42（sha256 `b75bcf51…b4c40`，527,540 B）在 r68 窗口部署后，D31 真机复验派发 `fs_tree /switch 4`（只读）触发 Switch 蓝屏 `2168-0002 (0x4a8)`，Program `010000000000DBA2`；用户手动重启后因任务 #47 仍 pending 被再次取回而再次蓝屏。平台已取消 #47，停止一切设备远程操作。
+- 根因：`treeWalk()` 递归帧内 `char subs[32][FS_MAX_PATH]`（约 24 KiB/帧）+ taskThread 64 KiB 栈，depth 4 超栈；v27 起既有，不是 v42 捕获修复引入；v42 改动（`tseed_send`/`g_disp_capture`/version）本身未见新增越界。D32 详见 `docs/13`。
+- 处置：v41 从 r67 镜像核对提取（527,412 B / `98d2c259…3e5c`），本地 dist/打包脚本/平台资产回滚 v41；v43 修复方案为去除 `treeWalk` 栈上大数组（静态/堆/显式迭代栈）+ 深目录测试，构建与真机验证前不得再部署 v42。恢复步骤见 `docs/12` 第十一节；平台任务不再下发未经真机审核的 depth>2 TREE 测试载荷。

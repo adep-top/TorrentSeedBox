@@ -332,6 +332,12 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **真机验收（2026-12-22 解锁窗口）**：`tools/switch_ctl.py deploy` 推送 527,680 B，三次校验 OK，重启后 `PONG v40 sd=1 sdfree=35,814,309,888 sdtotal=996,512,038,912 tls=on`；100 MiB `bigdown.bin` 拉回 104,857,600 B，sha256 `7264223ed5715d75a4c68cdefcaa9cba076581db6e1099eea16fc568e2d45cdb` 与 staged 一致；64 KiB 小文件 PUT/GET/DEL 回归 MATCH；5/5 `LS` 无 `0xd401`。证据回填 `docs/13` D23、`docs/15` §13.19、`docs/17` §D。
 
 
+## 2026-12-23 事故备注（D32，v42 暂缓部署）
+
+- v42（`e4abfe3`，527,540 B / sha256 `b75bcf51…b4c40`）修复 `tseed_send` 仅在 `c < 0` 捕获任务回包、缓冲 8192 B；该构建在真机部署后因只读任务 `TREE /switch 4` 触发蓝屏 `2168-0002 (0x4a8)`（Program `010000000000bda2`）。
+- 根因是既有 `treeWalk()`（v27 引入）在递归栈帧内分配 `char subs[32][FS_MAX_PATH]`（~24 KiB/帧），叠加 `taskThread` 的 `STACK_POLL=0x10000`（64 KiB），depth 4 递归栈溢出；不是 v42 捕获改动新增。
+- 处置：v42 已回滚，当前稳定版本回到 **v41**（527,412 B / sha256 `98d2c259…3e5c`）；`dist`/manifest/打包脚本已回退 v41，v42 产物仅作事故留存（`tseed-sys-v42-crash.nsp`，gitignore）。后续 v43 需先把 `treeWalk` 大数组移出栈/改为迭代并补深目录测试，重新构建并真机验证后才能部署。
+
 ## v41：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传（D27，2026-12-22，**真机已部署验收**）
 
 - **背景/根因**：D27 实证——设备网络掉线时 loopback 命令通道（`localExec` → 本机 8099）被协议栈复位，recv 读到 0 字节即回 `ERR no response`，而 worker 线程仍在后台下载，任务被提前置 failed；`curlDownload` 遇 `rc=56`（206 中途断流）直接失败退出，无重试/续传；平台任务行 `updated_at` 不随进度刷新，超时清理存在误杀风险。
