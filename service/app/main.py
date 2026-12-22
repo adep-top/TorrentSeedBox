@@ -64,6 +64,7 @@ from .library import (
 )
 from .media import MediaError, MediaProxy
 from .notifications import NotificationService
+from .observability import ObservabilityService
 from .passwords import verify_password
 from .publish import PublishService
 from .settings import SettingsService
@@ -149,13 +150,16 @@ async def _catalog_scheduler_loop(
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
-async def _device_jobs_loop(devices: DeviceService, bundles: BundleService) -> None:
-    """设备远程任务循环：推进磁力下载 -> 生成安装任务，并同步设备任务终态。"""
+async def _device_jobs_loop(
+    devices: DeviceService, bundles: BundleService, observability: ObservabilityService
+) -> None:
+    """设备远程任务循环：推进磁力下载 -> 生成安装任务，同步设备任务终态，并评估设备告警。"""
     while True:
         try:
             await asyncio.to_thread(devices.sync_download_jobs)
             await asyncio.to_thread(bundles.sync_bundles)
             await asyncio.to_thread(devices.automation_maintenance)
+            await asyncio.to_thread(observability.evaluate_alerts)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -369,6 +373,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         notify_service = NotificationService(resolved)
         app.state.notify = notify_service
         app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
+        app.state.observability = ObservabilityService(resolved, notifier=notify_service)
         app.state.bundles = BundleService(
             resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
         )
@@ -384,7 +389,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             )
             ops_task = asyncio.create_task(_ops_scheduler_loop(task_service, alert_service))
             device_jobs_task = asyncio.create_task(
-                _device_jobs_loop(app.state.devices, app.state.bundles)
+                _device_jobs_loop(app.state.devices, app.state.bundles, app.state.observability)
             )
         try:
             yield
@@ -1422,6 +1427,30 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_stats(request: Request) -> dict[str, Any]:
         # 只读统计：在线率 / 离线原因分布 / 传输统计；与设备列表同口径，已登录只读账号可读
         return {"stats": request.app.state.devices.device_stats()}
+
+    @app.get("/api/devices/metrics")
+    def api_device_metrics(request: Request) -> dict[str, Any]:
+        # E4 只读指标聚合：成功率/失败分布/传输速度/转换耗时/存储趋势/事件时间线；只读账号可读
+        svc: ObservabilityService = request.app.state.observability
+        device_id = (request.query_params.get("device_id") or "").strip() or None
+        raw_window = request.query_params.get("window_hours")
+        raw_limit = request.query_params.get("limit")
+        try:
+            window_hours = int(raw_window) if raw_window else 24
+            limit = int(raw_limit) if raw_limit else 50
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "window_hours/limit 须为整数") from cause
+        return svc.metrics(device_id=device_id, window_hours=window_hours, limit=limit)
+
+    @app.get("/api/devices/alerts")
+    def api_device_alerts(request: Request) -> dict[str, Any]:
+        # E4 告警状态只读：激活项/静默名单/最近事件；不触发评估
+        return request.app.state.observability.alerts_status()
+
+    @app.post("/api/devices/alerts/check")
+    def api_device_alerts_check(request: Request) -> dict[str, Any]:
+        # E4 立即执行一轮告警评估（规则同后台巡检）；写方法由网关/会话鉴权收口
+        return request.app.state.observability.evaluate_alerts()
 
     @app.post("/api/devices", status_code=201)
     async def api_device_create(request: Request) -> JSONResponse:

@@ -136,6 +136,11 @@ async function main() {
   assert.ok(distJs.includes('素材采集（方案 C）'), '前端缺少方案 C 素材采集引导文案')
   assert.ok(distJs.includes('运维统计'), '前端缺少运维统计面板')
   assert.ok(distJs.includes('/api/devices/stats'), '前端缺少设备统计接口调用')
+  // E4 可观测性面板：只读聚合接口进 bundle；前端不直接触发告警评估 POST
+  assert.ok(distJs.includes('运行指标与告警'), '前端缺少 E4 可观测性面板')
+  assert.ok(distJs.includes('/api/devices/metrics'), '前端缺少设备指标聚合接口调用')
+  assert.ok(distJs.includes('/api/devices/alerts'), '前端缺少设备告警状态接口调用')
+  assert.ok(!distJs.includes('/api/devices/alerts/check'), '前端不应内置告警评估写接口调用')
   // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
   assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
@@ -422,7 +427,9 @@ async function main() {
     assert.ok((await page.locator('text=待接入').count()) >= 1, '/devices 未显示预配设备状态')
     assert.ok((await page.locator('text=接入教程').count()) >= 1, '/devices 缺少接入教程')
     assert.ok((await page.locator('.stats-panel').count()) === 1, '/devices 缺少运维统计面板')
+    assert.ok((await page.locator('.obs-panel').count()) === 1, '/devices 缺少 E4 可观测性面板')
     assert.ok((await page.locator('text=在线率').count()) >= 1, '/devices 统计面板缺少在线率')
+    assert.ok((await page.getByRole('button', { name: '重试' }).count()) === 0, '只读账号不应看到失败项重试按钮')
     assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
     log('只读 /devices：添加入口/配置下载/重置/删除/下发全部隐藏，无写请求')
 
@@ -513,6 +520,7 @@ async function main() {
     writes = []
     await gotoPage('/devices', '/api/devices')
     assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /devices 不应出现只读横幅')
+    assert.ok((await page.locator('.obs-panel').count()) === 1, '管理员 /devices 缺少 E4 可观测性面板')
     assert.ok(await page.getByRole('button', { name: '添加 Switch 设备' }).isVisible(), '管理员 /devices 缺少添加按钮')
     assert.ok((await page.getByRole('button', { name: '复制配置' }).count()) > 0, '管理员 /devices 缺少复制配置按钮')
     assert.ok((await page.getByRole('button', { name: '下载配置' }).count()) > 0, '管理员 /devices 缺少下载配置按钮')

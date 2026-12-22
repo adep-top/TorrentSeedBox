@@ -42,6 +42,7 @@ _CATEGORY_BY_EVENT: dict[str, str] = {
     "device_offline": "on_device_state",
     "device_crash": "on_device_state",
     "device_crash_parse_failed": "on_device_state",
+    "device_alert": "on_device_state",
     "transfer_done": "on_transfer",
     "transfer_failed": "on_transfer",
     "screenshot_failed": "on_screenshot_fail",
@@ -59,6 +60,7 @@ _TITLE_BY_EVENT: dict[str, str] = {
     "screenshot_failed": "截图失败",
     "auto_action": "自动化动作已下发",
     "notify_test": "测试通知",
+    "device_alert": "设备告警",
 }
 
 _DELIVERY_OK = {"sent"}

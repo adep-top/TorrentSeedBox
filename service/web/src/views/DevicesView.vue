@@ -111,6 +111,124 @@
       </div>
     </div>
 
+    <!-- E4 可观测性与告警面板：只读聚合，写操作按权限隐藏 -->
+    <div class="panel obs-panel">
+      <div class="device-guide-head">
+        <h2 class="panel-title">运行指标与告警</h2>
+        <span class="muted">成功率 · 失败原因 · 传输速度 · 存储趋势 · 离线/崩溃时间线</span>
+      </div>
+      <div v-if="metricsLoading && !metrics" class="muted">指标加载中…</div>
+      <div v-else-if="!metrics" class="empty-inline">指标加载失败，稍后可点「刷新」重试。</div>
+      <template v-else>
+        <div v-if="alertEntries.length" class="alert-row">
+          <n-tag
+            v-for="[key, alert] in alertEntries"
+            :key="key"
+            :type="alertType(alert.level)"
+            size="small"
+            :bordered="false"
+          >
+            {{ alert.message }}<span v-if="alert.silenced" class="muted"> · 已静默</span>
+          </n-tag>
+        </div>
+        <div v-else-if="alerts && alerts.enabled" class="muted">当前无激活告警。</div>
+        <div v-else-if="alerts && !alerts.enabled" class="muted">告警总开关已关闭（阈值规则未外发）。</div>
+
+        <div class="stats-grid">
+          <div class="stat-item">
+            <span class="stat-label">任务成功率</span>
+            <span class="stat-value">{{ fmtPct(metrics.tasks.success_rate) }}</span>
+            <span class="muted">{{ metrics.tasks.done }}/{{ metrics.tasks.success_rate_denominator }} 终态 · 失败 {{ metrics.tasks.failed }}</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Job 成功率</span>
+            <span class="stat-value">{{ fmtPct(metrics.download_jobs.success_rate) }}</span>
+            <span class="muted">{{ metrics.download_jobs.done }}/{{ metrics.download_jobs.success_rate_denominator }} 终态 · 失败 {{ metrics.download_jobs.failed }}</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">传输总量</span>
+            <span class="stat-value">{{ fmtBytes(metrics.transfers.total.bytes) }}</span>
+            <span class="muted">
+              平均 {{ metrics.transfers.total.avg_rate_bps ? `${fmtBytes(metrics.transfers.total.avg_rate_bps)}/s` : '—' }}
+              · 峰值 {{ metrics.transfers.total.peak_rate_bps ? `${fmtBytes(metrics.transfers.total.peak_rate_bps)}/s` : '—' }}
+            </span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">平均转换耗时</span>
+            <span class="stat-value">{{ fmtDuration(metrics.conversion.avg_duration_sec) }}</span>
+            <span class="muted">
+              样本 {{ metrics.conversion.sample_count }} · 峰值内存 {{ metrics.conversion.peak_memory_rss ? fmtBytes(metrics.conversion.peak_memory_rss) : '暂无采样' }}
+            </span>
+          </div>
+        </div>
+
+        <div class="obs-cols">
+          <div class="obs-col">
+            <h3 class="obs-subtitle">任务失败原因</h3>
+            <div v-if="!failureReasons.length" class="muted">窗口内无失败任务。</div>
+            <div v-for="reason in failureReasons" :key="`t-${reason.bucket}-${reason.reason}`" class="reason-row">
+              <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
+              <span class="reason-text">{{ reason.reason }}</span>
+              <span class="reason-count">{{ reason.count }}</span>
+            </div>
+          </div>
+          <div class="obs-col">
+            <h3 class="obs-subtitle">下载 Job 失败原因</h3>
+            <div v-if="!jobFailureReasons.length" class="muted">窗口内无失败 Job。</div>
+            <div v-for="reason in jobFailureReasons" :key="`j-${reason.bucket}-${reason.reason}`" class="reason-row">
+              <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
+              <span class="reason-text">{{ reason.reason }}</span>
+              <span class="reason-count">{{ reason.count }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="obs-section">
+          <h3 class="obs-subtitle">SD 存储趋势</h3>
+          <div v-if="!storagePoints.length" class="muted">暂无心跳快照，接入后这里展示剩余空间趋势。</div>
+          <svg v-else viewBox="0 0 320 120" class="storage-trend" role="img" aria-label="SD 剩余空间趋势">
+            <polyline :points="storagePath" fill="none" stroke="#2080f0" stroke-width="2" />
+          </svg>
+          <div v-if="storagePoints.length" class="muted">
+            最新 {{ storagePoints[storagePoints.length - 1].sd_free !== null ? fmtBytes(storagePoints[storagePoints.length - 1].sd_free) : '未知' }}
+            / {{ storagePoints[storagePoints.length - 1].sd_total !== null ? fmtBytes(storagePoints[storagePoints.length - 1].sd_total) : '未知' }}
+          </div>
+        </div>
+
+        <div class="obs-section">
+          <div class="obs-subtitle-row">
+            <h3 class="obs-subtitle">离线 / 崩溃时间线</h3>
+            <n-select v-model:value="timelineFilter" size="small" :options="timelineOptions" style="width: 120px" />
+          </div>
+          <div v-if="!timelineItems.length" class="muted">所选范围内无离线/崩溃事件。</div>
+          <div v-for="item in timelineItems" :key="item.id" class="timeline-row">
+            <n-tag :type="eventType(item.event_type)" size="tiny" :bordered="false">{{ eventLabel(item.event_type) }}</n-tag>
+            <span class="timeline-message">{{ item.message }}</span>
+            <span class="muted">{{ relTime(item.created_at) }}</span>
+          </div>
+        </div>
+
+        <div v-if="canWrite" class="obs-section">
+          <h3 class="obs-subtitle">失败项重试</h3>
+          <div v-if="!hasRetryableItems" class="muted">当前没有可重试的失败项。</div>
+          <template v-for="dev in devices" :key="dev.device_id">
+            <div v-for="task in failedTasksOf(dev.device_id)" :key="`t-${task.id}`" class="retry-row">
+              <span>{{ dev.display_name }} · 任务 #{{ task.id }}（{{ task.action }}）</span>
+              <n-button size="tiny" type="primary" :loading="retryingId === `task:${task.id}`" @click="retryTask(dev.device_id, task)">
+                重试
+              </n-button>
+            </div>
+            <div v-for="job in failedJobsOf(dev.device_id)" :key="`j-${job.id}`" class="retry-row">
+              <span>{{ dev.display_name }} · Job #{{ job.id }}（{{ job.file_name || job.title || '' }}）</span>
+              <n-button size="tiny" type="primary" :loading="retryingId === `job:${job.id}`" @click="retryJob(job)">
+                重试
+              </n-button>
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
+
     <div v-if="devices.length === 0 && !loading" class="empty">
       还没有添加 Switch 设备：点击右上角「添加 Switch 设备」创建第一台，然后按上面的教程把配置放进 Switch SD 卡。
     </div>
@@ -381,6 +499,26 @@ const assetsHint = ref('')
 const stats = ref(null)
 const statsLoading = ref(false)
 
+// E4 可观测性：指标聚合 / 告警状态 / 失败任务明细 / 事件时间线筛选
+const metrics = ref(null)
+const metricsLoading = ref(false)
+const alerts = ref(null)
+const failedTasks = ref({})
+const timelineFilter = ref('all')
+const retryingId = ref(null)
+const TIMELINE_FILTERS = {
+  all: [],
+  offline: ['device_offline'],
+  online: ['device_online'],
+  crash: ['device_crash', 'device_crash_parse_failed'],
+}
+const timelineOptions = [
+  { label: '全部', value: 'all' },
+  { label: '离线', value: 'offline' },
+  { label: '上线', value: 'online' },
+  { label: '崩溃', value: 'crash' },
+]
+
 const OFFLINE_REASON_LABELS = {
   heartbeat_timeout: '心跳超时',
   unknown: '未知',
@@ -402,6 +540,43 @@ function stateCount(state) {
 const reasonEntries = computed(() =>
   Object.entries(stats.value?.offline_reasons || {}).map(([key, count]) => ({ key, count }))
 )
+
+const alertEntries = computed(() => Object.entries(alerts.value?.active || {}))
+const timelineItems = computed(() => {
+  const items = metrics.value?.timeline?.items || []
+  const types = TIMELINE_FILTERS[timelineFilter.value] || []
+  return types.length ? items.filter((item) => types.includes(item.event_type)) : items
+})
+const storagePoints = computed(() => metrics.value?.storage?.points || [])
+const failureReasons = computed(() => metrics.value?.tasks?.failure_reasons || [])
+const jobFailureReasons = computed(() => metrics.value?.download_jobs?.failure_reasons || [])
+const maxReasonCount = computed(() =>
+  Math.max(1, ...failureReasons.value.map((r) => r.count), ...jobFailureReasons.value.map((r) => r.count))
+)
+function alertType(level) {
+  if (level === 'critical') return 'error'
+  if (level === 'warning') return 'warning'
+  return 'info'
+}
+function failedTasksOf(deviceId) {
+  return failedTasks.value[deviceId] || []
+}
+function failedJobsOf(deviceId) {
+  return jobsOf(deviceId).filter((job) => job.state === 'failed')
+}
+const hasRetryableItems = computed(() =>
+  devices.value.some((dev) => failedTasksOf(dev.device_id).length || failedJobsOf(dev.device_id).length)
+)
+const storagePath = computed(() => {
+  const pts = storagePoints.value
+  if (pts.length < 2) return ''
+  const frees = pts.map((p) => p.sd_free ?? 0)
+  const max = Math.max(1, ...frees)
+  const stepX = 300 / (pts.length - 1)
+  return pts
+    .map((p, i) => `${(10 + i * stepX).toFixed(1)},${(110 - ((p.sd_free ?? 0) / max) * 90).toFixed(1)}`)
+    .join(' ')
+})
 
 const createShow = ref(false)
 const createName = ref('')
@@ -446,6 +621,9 @@ const EVENT_LABELS = {
   screenshot_failed: '截图失败',
   auto_action: '自动动作',
   notify_test: '测试通知',
+  device_crash: '设备崩溃',
+  device_crash_parse_failed: '崩溃解析失败',
+  device_alert: '设备告警',
 }
 const EVENT_TYPES = {
   install_done: 'success',
@@ -456,6 +634,9 @@ const EVENT_TYPES = {
   transfer_failed: 'warning',
   screenshot_failed: 'warning',
   auto_action: 'info',
+  device_crash: 'error',
+  device_crash_parse_failed: 'warning',
+  device_alert: 'warning',
 }
 const DELIVERY_LABELS = {
   sent: '已推送',
@@ -545,13 +726,83 @@ async function load({ silent = false } = {}) {
   try {
     const data = await apiGet('/api/devices')
     devices.value = data.items || []
-    await Promise.all(devices.value.flatMap((dev) => [loadJobs(dev.device_id), loadActivity(dev.device_id)]))
+    await Promise.all(
+      devices.value.flatMap((dev) => [loadJobs(dev.device_id), loadActivity(dev.device_id), loadTasks(dev.device_id)])
+    )
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设备失败')
   } finally {
     if (!silent) loading.value = false
   }
   loadStats().catch(() => {})
+  loadMetrics().catch(() => {})
+}
+
+async function loadMetrics() {
+  metricsLoading.value = true
+  try {
+    const [metricData, alertData] = await Promise.all([apiGet('/api/devices/metrics'), apiGet('/api/devices/alerts')])
+    metrics.value = metricData
+    alerts.value = alertData
+  } catch {
+    metrics.value = null
+    alerts.value = null
+  } finally {
+    metricsLoading.value = false
+  }
+}
+
+async function loadTasks(deviceId) {
+  if (!canWrite.value) return
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/tasks`)
+    failedTasks.value = {
+      ...failedTasks.value,
+      [deviceId]: (data.items || []).filter((task) => task.state === 'failed'),
+    }
+  } catch {
+    failedTasks.value = { ...failedTasks.value, [deviceId]: [] }
+  }
+}
+
+async function retryTask(deviceId, task) {
+  const confirmed = await dialog.warning({
+    title: '重试失败任务？',
+    content: `将重试任务 #${task.id}（${task.action}）；确定性失败（票据失效/权限/参数等）不会重复下发，删除/卸载/关机类危险动作不可一键重试。`,
+    positiveText: '确认重试',
+    negativeText: '取消',
+  })
+  if (!confirmed) return
+  retryingId.value = `task:${task.id}`
+  try {
+    await apiPost(`/api/devices/${encodeURIComponent(deviceId)}/tasks/${task.id}/retry`, { confirmed: true })
+    message.success('已重新下发')
+    await load({ silent: true })
+  } catch (cause) {
+    message.error(cause.message || '重试失败')
+  } finally {
+    retryingId.value = null
+  }
+}
+
+async function retryJob(job) {
+  const confirmed = await dialog.warning({
+    title: '重试转换/下载任务？',
+    content: `将重试任务 #${job.id}（${job.file_name || job.title || ''}）；仅转换失败项可重试，删除/卸载/关机类危险动作不在此列。`,
+    positiveText: '确认重试',
+    negativeText: '取消',
+  })
+  if (!confirmed) return
+  retryingId.value = `job:${job.id}`
+  try {
+    await apiPost(`/api/device-download-jobs/${job.id}/retry`, { confirmed: true })
+    message.success('已重新进入转换/下载')
+    await load({ silent: true })
+  } catch (cause) {
+    message.error(cause.message || '重试失败')
+  } finally {
+    retryingId.value = null
+  }
 }
 
 async function loadStats() {

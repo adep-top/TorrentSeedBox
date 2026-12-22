@@ -1,0 +1,743 @@
+"""E4 设备可观测性聚合与告警规则（docs/17 §E4）。
+
+职责：
+- **只读聚合**：任务成功率/失败原因分布、下载 job 口径、传输速度（平均/峰值/按状态字节）、
+  转换耗时与峰值内存口径、SD 存储趋势快照、离线/崩溃事件时间线。所有聚合只读，鉴权与
+  admin/只读角色兼容；响应不返回票据、命令、URL 敏感参数或 token。
+- **告警规则**：设备离线/心跳超时、崩溃事件、转换失败率/耗时异常、存储低于阈值、任务连续失败；
+  阈值可配置、默认保守不刷屏；去重/限流/脱敏复用既有通知渠道（`NotificationService`）；
+  无通知配置时仅落事件记录，不阻断指标 API。告警恢复/静默语义与状态持久化在 settings
+  `device_alert.state`，结构与既有 `AlertService` 的 active/sent 口径对齐。
+
+口径边界（不伪造数据）：
+- 传输速度基于终态记录的字节/耗时估算，平台未做秒级时间序列采样，峰值为单条记录内的
+  字节/耗时最大值，不是实时速率曲线。
+- 转换峰值内存：当前转换器未持久化 RSS 历史，接口返回 `peak_memory_rss=null` 与
+  `memory_sampling="none"`，不填伪造数值。
+- 存储趋势来自 `device_storage_snapshots`（心跳快照 + 迁移回填）；回填点之前无历史序列。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from .config import Settings
+from .crash_reports import redact
+from .db import connect, read_setting, write_settings
+from .retry_policy import classify_failure
+
+# 事件时间线纳入的设备状态/崩溃类型。
+_TIMELINE_EVENT_TYPES = (
+    "device_online",
+    "device_offline",
+    "device_crash",
+    "device_crash_parse_failed",
+)
+
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# 阈值配置键（与 settings.py EDITABLE_SETTINGS / db.default_settings 保持一致）。
+_CFG_DEFAULTS: dict[str, Any] = {
+    "alert.device_enabled": True,
+    "alert.device_offline_after_sec": 90,
+    "alert.device_storage_free_mb": 2048,
+    "alert.device_convert_fail_rate": 0.5,
+    "alert.device_min_samples": 3,
+    "alert.device_convert_duration_sec": 1800,
+    "alert.device_consecutive_failures": 3,
+    "alert.device_cooldown_minutes": 30,
+    "alert.device_silenced": [],
+}
+
+_MAX_REASON_LEN = 120
+_MAX_REASON_TASKS = 20
+_MAX_TIMELINE = 200
+_MAX_SNAPSHOT_POINTS = 500
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _clamp(value: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, value))
+
+
+def _reason_bucket(result_code: int, result_msg: str) -> tuple[str, str]:
+    """失败分类桶 + 短原因（脱敏、截断）。返回 (bucket, short_reason)。"""
+    retryable, reason = classify_failure(result_code, result_msg)
+    if retryable:
+        bucket = "retryable_transient"
+    elif reason == "not_failed":
+        bucket = "not_failed"
+    else:
+        bucket = "non_retryable"
+    raw = str(result_msg or "").strip().splitlines()[0] if str(result_msg or "").strip() else ""
+    short = redact(raw)[:_MAX_REASON_LEN] or bucket
+    return bucket, short
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+class ObservabilityService:
+    """设备指标聚合 + 告警评估（只读为主；告警状态写入 settings）。"""
+
+    def __init__(self, settings: Settings, notifier: Any | None = None) -> None:
+        self.settings = settings
+        self.notifier = notifier
+        self._lock = threading.RLock()
+
+    def _connect(self) -> sqlite3.Connection:
+        return connect(self.settings.db_path)
+
+    # —— 配置读取 ——
+
+    def _config(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        cfg: dict[str, Any] = {}
+        for key, default in _CFG_DEFAULTS.items():
+            raw = read_setting(conn, key)
+            if raw is None:
+                cfg[key] = default
+            elif isinstance(default, bool):
+                cfg[key] = bool(raw)
+            elif isinstance(default, float):
+                try:
+                    cfg[key] = float(raw)
+                except (TypeError, ValueError):
+                    cfg[key] = default
+            elif isinstance(default, list):
+                cfg[key] = [str(item).strip() for item in raw] if isinstance(raw, (list, tuple)) else []
+            else:
+                try:
+                    cfg[key] = int(raw)
+                except (TypeError, ValueError):
+                    cfg[key] = default
+        cfg["alert.device_offline_after_sec"] = _clamp(cfg["alert.device_offline_after_sec"], 30, 3600)
+        cfg["alert.device_storage_free_mb"] = _clamp(cfg["alert.device_storage_free_mb"], 0, 10**6)
+        cfg["alert.device_min_samples"] = _clamp(cfg["alert.device_min_samples"], 1, 100)
+        cfg["alert.device_consecutive_failures"] = _clamp(cfg["alert.device_consecutive_failures"], 1, 50)
+        cfg["alert.device_cooldown_minutes"] = _clamp(cfg["alert.device_cooldown_minutes"], 1, 1440)
+        cfg["alert.device_convert_fail_rate"] = _clamp(cfg["alert.device_convert_fail_rate"], 0.0, 1.0)
+        cfg["alert.device_convert_duration_sec"] = _clamp(cfg["alert.device_convert_duration_sec"], 0, 86400)
+        return cfg
+
+    def _validate_device_id(self, device_id: str | None) -> str | None:
+        if not device_id:
+            return None
+        device_id = device_id.strip()
+        if not _DEVICE_ID_RE.fullmatch(device_id):
+            from .errors import ApiError
+
+            raise ApiError(400, "TSB_INVALID_REQUEST", "device_id 形状非法")
+        return device_id
+
+    # —— 指标聚合 ——
+
+    def metrics(self, *, device_id: str | None = None, window_hours: int = 24, limit: int = 50) -> dict[str, Any]:
+        """聚合设备任务/传输/转换/存储/事件指标。
+
+        参数：`device_id` 空=全局；`window_hours` 1–720；`limit` 时间线上限 1–200。
+        空数据时计数为 0、比率为 `null`，并在 `sample_note` 说明口径。
+        """
+        device = self._validate_device_id(device_id)
+        window_hours = _clamp(int(window_hours or 24), 1, 720)
+        limit = _clamp(int(limit or 50), 1, _MAX_TIMELINE)
+        start = _now() - window_hours * 3600
+
+        conn = self._connect()
+        try:
+            task_rows = self._query_tasks(conn, device, start)
+            job_rows = self._query_jobs(conn, device, start)
+            transfer_rows = self._query_transfers(conn, device)
+            storage_points = self._query_storage(conn, device, start)
+            timeline = self._query_timeline(conn, device, start, limit)
+        finally:
+            conn.close()
+
+        tasks = self._aggregate_tasks(task_rows)
+        jobs = self._aggregate_jobs(job_rows)
+        transfers = self._aggregate_transfers(transfer_rows)
+        conversion = self._aggregate_conversion(job_rows)
+        storage = self._aggregate_storage(storage_points)
+
+        return {
+            "window_hours": window_hours,
+            "device_id": device,
+            "tasks": tasks,
+            "download_jobs": jobs,
+            "transfers": transfers,
+            "conversion": conversion,
+            "storage": storage,
+            "timeline": timeline,
+            "sample_note": (
+                "传输速度按终态记录字节/耗时估算，无秒级时间序列；转换峰值内存暂无持久化采样；"
+                "存储趋势来自心跳快照与迁移回填，回填点之前无历史序列。"
+            ),
+        }
+
+    def _query_tasks(
+        self, conn: sqlite3.Connection, device: str | None, start: int
+    ) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT id, action, state, result_code, result_msg, retries, created_at, updated_at"
+            " FROM device_tasks WHERE created_at >= ?"
+        )
+        params: list[Any] = [start]
+        if device:
+            sql += " AND device_id = ?"
+            params.append(device)
+        return conn.execute(sql, params).fetchall()
+
+    def _query_jobs(
+        self, conn: sqlite3.Connection, device: str | None, start: int
+    ) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT id, state, convert_state, convert_error, error, created_at, updated_at,"
+            " convert_started_at, title, file_name"
+            " FROM device_download_jobs WHERE created_at >= ?"
+        )
+        params: list[Any] = [start]
+        if device:
+            sql += " AND device_id = ?"
+            params.append(device)
+        return conn.execute(sql, params).fetchall()
+
+    def _query_transfers(self, conn: sqlite3.Connection, device: str | None) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT id, direction, state, size, created_at, updated_at, error"
+            " FROM device_transfers WHERE 1=1"
+        )
+        params: list[Any] = []
+        if device:
+            sql += " AND device_id = ?"
+            params.append(device)
+        return conn.execute(sql, params).fetchall()
+
+    def _query_storage(
+        self, conn: sqlite3.Connection, device: str | None, start: int
+    ) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT device_id, captured_at, sd_free, sd_total, sd_mounted, source"
+            " FROM device_storage_snapshots WHERE captured_at >= ?"
+        )
+        params: list[Any] = [start]
+        if device:
+            sql += " AND device_id = ?"
+            params.append(device)
+        return conn.execute(sql, params).fetchall()
+
+    def _query_timeline(
+        self, conn: sqlite3.Connection, device: str | None, start: int, limit: int
+    ) -> dict[str, Any]:
+        placeholders = ",".join("?" for _ in _TIMELINE_EVENT_TYPES)
+        sql = (
+            "SELECT id, device_id, event_type, level, message, detail, delivery, created_at"
+            f" FROM device_events WHERE event_type IN ({placeholders}) AND created_at >= ?"
+        )
+        params: list[Any] = [*_TIMELINE_EVENT_TYPES, start]
+        if device:
+            sql += " AND device_id = ?"
+            params.append(device)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
+        total_sql = (
+            "SELECT COUNT(*) AS c FROM device_events"
+            f" WHERE event_type IN ({placeholders}) AND created_at >= ?"
+        )
+        total_params: list[Any] = [*_TIMELINE_EVENT_TYPES, start]
+        if device:
+            total_sql += " AND device_id = ?"
+            total_params.append(device)
+        total = int(conn.execute(total_sql, total_params).fetchone()["c"])
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"]) if row["detail"] else {}
+            except (ValueError, TypeError):
+                detail = {}
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "device_id": str(row["device_id"]),
+                    "event_type": str(row["event_type"]),
+                    "level": str(row["level"]),
+                    "message": str(row["message"]),
+                    "detail": detail,
+                    "delivery": str(row["delivery"]),
+                    "created_at": int(row["created_at"]),
+                }
+            )
+        return {"items": items, "total": total, "limit": limit}
+
+    @staticmethod
+    def _aggregate_tasks(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        done = failed = other = 0
+        reasons: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            state = str(row["state"])
+            if state == "done":
+                done += 1
+            elif state == "failed":
+                failed += 1
+                bucket, short = _reason_bucket(int(row["result_code"] or 0), str(row["result_msg"] or ""))
+                key = f"{bucket}|{short}"
+                entry = reasons.setdefault(
+                    key, {"bucket": bucket, "reason": short, "count": 0, "task_ids": []}
+                )
+                entry["count"] += 1
+                if len(entry["task_ids"]) < _MAX_REASON_TASKS:
+                    entry["task_ids"].append(int(row["id"]))
+            else:
+                other += 1
+        denominator = done + failed
+        return {
+            "total": len(rows),
+            "done": done,
+            "failed": failed,
+            "other": other,
+            "success_rate": round(done / denominator, 4) if denominator > 0 else None,
+            "success_rate_denominator": denominator,
+            "failure_reasons": sorted(reasons.values(), key=lambda item: -item["count"]),
+        }
+
+    @staticmethod
+    def _aggregate_jobs(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        done = failed = other = 0
+        reasons: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            state = str(row["state"])
+            if state == "done":
+                done += 1
+            elif state == "failed":
+                failed += 1
+                raw_err = str(row["error"] or "") or str(row["convert_error"] or "")
+                bucket, short = _reason_bucket(0, raw_err)
+                key = f"{bucket}|{short}"
+                entry = reasons.setdefault(
+                    key, {"bucket": bucket, "reason": short, "count": 0, "job_ids": []}
+                )
+                entry["count"] += 1
+                if len(entry["job_ids"]) < _MAX_REASON_TASKS:
+                    entry["job_ids"].append(int(row["id"]))
+            else:
+                other += 1
+        denominator = done + failed
+        return {
+            "total": len(rows),
+            "done": done,
+            "failed": failed,
+            "other": other,
+            "success_rate": round(done / denominator, 4) if denominator > 0 else None,
+            "success_rate_denominator": denominator,
+            "failure_reasons": sorted(reasons.values(), key=lambda item: -item["count"]),
+        }
+
+    @staticmethod
+    def _aggregate_transfers(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        by_direction: dict[str, dict[str, Any]] = {}
+        totals = {"count": 0, "bytes": 0, "duration_sec": 0.0}
+        peak_rate = 0.0
+        for row in rows:
+            direction = str(row["direction"])
+            size = int(row["size"] or 0)
+            duration = max(0, int(row["updated_at"] or 0) - int(row["created_at"] or 0))
+            entry = by_direction.setdefault(
+                direction, {"count": 0, "bytes": 0, "duration_sec": 0.0, "avg_rate_bps": None}
+            )
+            entry["count"] += 1
+            entry["bytes"] += size
+            entry["duration_sec"] += duration
+            totals["count"] += 1
+            totals["bytes"] += size
+            totals["duration_sec"] += duration
+            if duration > 0:
+                peak_rate = max(peak_rate, size / duration)
+        for entry in by_direction.values():
+            entry["avg_rate_bps"] = (
+                round(entry["bytes"] / entry["duration_sec"], 1) if entry["duration_sec"] > 0 else None
+            )
+        totals["avg_rate_bps"] = (
+            round(totals["bytes"] / totals["duration_sec"], 1) if totals["duration_sec"] > 0 else None
+        )
+        totals["peak_rate_bps"] = round(peak_rate, 1) if peak_rate > 0 else None
+        return {
+            "by_direction": by_direction,
+            "total": totals,
+            "sample_note": "速率=字节/耗时估算；峰值为单条记录内最大值，非实时速率曲线；进行中记录耗时不完整。",
+        }
+
+    @staticmethod
+    def _aggregate_conversion(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        durations: list[float] = []
+        converting = 0
+        convert_failed = 0
+        for row in rows:
+            state = str(row["state"])
+            if str(row["convert_state"]) == "converting":
+                converting += 1
+            if str(row["convert_state"]) == "convert_failed":
+                convert_failed += 1
+            started = row["convert_started_at"]
+            if state == "done" and started is not None:
+                duration = int(row["updated_at"] or 0) - int(started)
+                if duration >= 0:
+                    durations.append(float(duration))
+        durations.sort()
+        avg = round(sum(durations) / len(durations), 1) if durations else None
+        return {
+            "sample_count": len(durations),
+            "avg_duration_sec": avg,
+            "median_duration_sec": _median(durations),
+            "max_duration_sec": round(max(durations), 1) if durations else None,
+            "in_flight": converting,
+            "convert_failed": convert_failed,
+            # 峰值内存：转换器当前未持久化 RSS 历史，不填伪造数值。
+            "peak_memory_rss": None,
+            "memory_sampling": "none",
+            "memory_note": "平台未持久化转换峰值 RSS 历史，暂无采样；大样本 RSS 结论见 docs/12 §14。",
+        }
+
+    @staticmethod
+    def _aggregate_storage(points: list[sqlite3.Row]) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        for row in points[-_MAX_SNAPSHOT_POINTS:]:
+            items.append(
+                {
+                    "captured_at": int(row["captured_at"]),
+                    "sd_free": int(row["sd_free"]) if row["sd_free"] is not None else None,
+                    "sd_total": int(row["sd_total"]) if row["sd_total"] is not None else None,
+                    "sd_mounted": int(row["sd_mounted"]) if row["sd_mounted"] is not None else None,
+                    "source": str(row["source"]),
+                }
+            )
+        latest = items[-1] if items else None
+        return {"points": items, "latest": latest, "sample_count": len(items)}
+
+    # —— 告警规则与评估 ——
+
+    def _evaluate_rules(self, conn: sqlite3.Connection, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """按规则计算当前激活告警；返回 {key: {type, level, message, detail, device_id}}。"""
+        issues: dict[str, dict[str, Any]] = {}
+        now = _now()
+
+        device_rows = conn.execute("SELECT * FROM devices").fetchall()
+        for dev in device_rows:
+            device_id = str(dev["device_id"])
+            last_seen = int(dev["last_seen_at"] or 0)
+            age_sec = now - last_seen if last_seen else None
+            offline = str(dev["status"]) == "offline" or (
+                age_sec is not None and age_sec > cfg["alert.device_offline_after_sec"]
+            )
+            if offline:
+                issues[f"offline:{device_id}"] = {
+                    "type": "device_offline",
+                    "level": "warning",
+                    "message": f"设备离线（心跳超时 {age_sec if age_sec is not None else '未知'}s）",
+                    "detail": {
+                        "device_id": device_id,
+                        "machine_state": str(dev["machine_state"] or "unknown"),
+                        "last_seen_at": last_seen or None,
+                        "age_sec": age_sec,
+                    },
+                    "device_id": device_id,
+                }
+
+            # 存储水位：阈值 >0 才评估；无快照数据不告警。
+            if cfg["alert.device_storage_free_mb"] > 0:
+                snap = conn.execute(
+                    "SELECT sd_free, sd_total FROM device_storage_snapshots"
+                    " WHERE device_id = ? ORDER BY captured_at DESC LIMIT 1",
+                    (device_id,),
+                ).fetchone()
+                if snap is not None and snap["sd_total"] and int(snap["sd_total"]) > 0:
+                    free = int(snap["sd_free"] or 0)
+                    total = int(snap["sd_total"])
+                    threshold_bytes = cfg["alert.device_storage_free_mb"] * 1024 * 1024
+                    if free < threshold_bytes:
+                        ratio = free / total
+                        level = "critical" if ratio < 0.1 else "warning"
+                        issues[f"storage_low:{device_id}"] = {
+                            "type": "storage_low",
+                            "level": level,
+                            "message": f"SD 剩余空间低于阈值（{free / 1024**3:.1f} GiB / 共 {total / 1024**3:.1f} GiB）",
+                            "detail": {"device_id": device_id, "sd_free": free, "sd_total": total, "threshold_mb": cfg["alert.device_storage_free_mb"]},
+                            "device_id": device_id,
+                        }
+
+            # 任务连续失败：最近 N 条任务开头连续失败数达到阈值。
+            recent = conn.execute(
+                "SELECT state FROM device_tasks WHERE device_id = ? ORDER BY id DESC LIMIT ?",
+                (device_id, cfg["alert.device_consecutive_failures"]),
+            ).fetchall()
+            consecutive = 0
+            for row in recent:
+                if str(row["state"]) == "failed":
+                    consecutive += 1
+                else:
+                    break
+            if consecutive >= cfg["alert.device_consecutive_failures"]:
+                issues[f"consecutive_failures:{device_id}"] = {
+                    "type": "consecutive_failures",
+                    "level": "warning",
+                    "message": f"连续 {consecutive} 个任务失败",
+                    "detail": {"device_id": device_id, "consecutive": consecutive},
+                    "device_id": device_id,
+                }
+
+        # 崩溃事件：去重窗口内出现的 device_crash 告警（同错误码/Program ID 合并）。
+        crash_window = max(60, cfg["alert.device_cooldown_minutes"] * 60)
+        crashes = conn.execute(
+            "SELECT device_id, detail, level, message, created_at FROM device_events"
+            " WHERE event_type = 'device_crash' AND created_at >= ? ORDER BY id DESC",
+            (now - crash_window,),
+        ).fetchall()
+        for crash in crashes:
+            try:
+                detail = json.loads(crash["detail"]) if crash["detail"] else {}
+            except (ValueError, TypeError):
+                detail = {}
+            device_id = str(crash["device_id"])
+            error_code = str(detail.get("error_code") or "-")
+            program_id = str(detail.get("program_id") or "-")
+            key = f"crash:{device_id}:{error_code}:{program_id}"
+            if key in issues:
+                continue
+            issues[key] = {
+                "type": "device_crash",
+                "level": str(crash["level"] or "warning"),
+                "message": str(crash["message"] or "设备崩溃事件"),
+                "detail": {"device_id": device_id, **detail},
+                "device_id": device_id,
+            }
+
+        # 转换失败率 / 耗时异常：按设备在窗口内 job 样本评估。
+        by_device: dict[str, list[sqlite3.Row]] = {}
+        job_rows = conn.execute(
+            "SELECT id, device_id, state, convert_state, convert_started_at, updated_at, error, convert_error"
+            " FROM device_download_jobs WHERE created_at >= ?",
+            (now - cfg["alert.device_offline_after_sec"] * 10,),
+        ).fetchall()
+        for row in job_rows:
+            by_device.setdefault(str(row["device_id"]), []).append(row)
+        min_samples = cfg["alert.device_min_samples"]
+        for device_id, rows in by_device.items():
+            done = sum(1 for r in rows if str(r["state"]) == "done")
+            failed = sum(1 for r in rows if str(r["state"]) == "failed")
+            denominator = done + failed
+            if denominator >= min_samples:
+                fail_rate = failed / denominator
+                if fail_rate >= cfg["alert.device_convert_fail_rate"]:
+                    issues[f"convert_fail_rate:{device_id}"] = {
+                        "type": "convert_fail_rate",
+                        "level": "warning",
+                        "message": f"转换失败率 {fail_rate:.0%}（{failed}/{denominator}），高于阈值 {cfg['alert.device_convert_fail_rate']:.0%}",
+                        "detail": {"device_id": device_id, "failed": failed, "sample": denominator, "fail_rate": round(fail_rate, 4)},
+                        "device_id": device_id,
+                    }
+            durations = [
+                float(int(r["updated_at"] or 0) - int(r["convert_started_at"]))
+                for r in rows
+                if str(r["state"]) == "done" and r["convert_started_at"] is not None
+            ]
+            if len(durations) >= min_samples and cfg["alert.device_convert_duration_sec"] > 0:
+                avg_duration = sum(durations) / len(durations)
+                if avg_duration > cfg["alert.device_convert_duration_sec"]:
+                    issues[f"convert_duration_slow:{device_id}"] = {
+                        "type": "convert_duration_slow",
+                        "level": "warning",
+                        "message": f"转换平均耗时 {avg_duration:.0f}s，高于阈值 {cfg['alert.device_convert_duration_sec']}s",
+                        "detail": {"device_id": device_id, "avg_duration_sec": round(avg_duration, 1), "sample": len(durations)},
+                        "device_id": device_id,
+                    }
+        return issues
+
+    def evaluate_alerts(self) -> dict[str, Any]:
+        """执行一轮告警评估：更新激活/恢复状态，按规则外发或落事件。返回摘要。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cfg = self._config(conn)
+                prev_state = read_setting(conn, "device_alert.state")
+                if not isinstance(prev_state, dict):
+                    prev_state = {}
+                prev_active = prev_state.get("active") if isinstance(prev_state.get("active"), dict) else {}
+                sent = prev_state.get("sent") if isinstance(prev_state.get("sent"), dict) else {}
+                issues = self._evaluate_rules(conn, cfg)
+            finally:
+                conn.close()
+
+            now = _now()
+            cooldown_min = cfg["alert.device_cooldown_minutes"]
+            silenced = set(cfg["alert.device_silenced"])
+            events: list[dict[str, Any]] = []
+            new_sent = dict(sent)
+            notifications: list[tuple[str, str, dict[str, Any], str]] = []
+
+            for key, issue in issues.items():
+                prior = prev_active.get(key)
+                transition: str | None = None
+                if not isinstance(prior, dict):
+                    transition = "triggered"
+                elif str(prior.get("message") or "") != issue["message"]:
+                    transition = "changed"
+                else:
+                    last_sent = int(sent.get(key) or 0)
+                    if last_sent > 0 and now - last_sent >= cooldown_min * 60:
+                        transition = "reminder"
+                if transition is None:
+                    continue
+                notifications.append((transition, key, issue, "active"))
+            for key, prior in prev_active.items():
+                if key in issues or not isinstance(prior, dict):
+                    continue
+                notifications.append(
+                    ("resolved", key, {**prior, "type": prior.get("type", "resolved")}, "resolved")
+                )
+
+            for transition, key, issue, mode in notifications:
+                level = str(issue.get("level") or "warning")
+                message = str(issue.get("message") or key)
+                device_id = str(issue.get("device_id") or "")
+                if not cfg["alert.device_enabled"]:
+                    delivery = "disabled"
+                elif key in silenced:
+                    delivery = "skipped"
+                elif self.notifier is None:
+                    delivery = "unconfigured"
+                else:
+                    event = self.notifier.notify(
+                        device_id=device_id,
+                        event_type="device_alert",
+                        level=level,
+                        message=message,
+                        detail={"alert_key": key, "alert_type": issue.get("type"), **issue.get("detail", {})},
+                        dedup_key=key,
+                    )
+                    delivery = str(event.get("delivery") or "pending")
+
+                events.append(
+                    {
+                        "key": key,
+                        "type": issue.get("type"),
+                        "transition": transition,
+                        "level": level,
+                        "message": message,
+                        "detail": issue.get("detail") or {},
+                        "delivery": delivery,
+                        "created_at": now,
+                    }
+                )
+                if delivery == "sent":
+                    if mode == "resolved":
+                        new_sent.pop(key, None)
+                    else:
+                        new_sent[key] = now
+                elif delivery in ("disabled", "skipped", "unconfigured"):
+                    new_sent.pop(key, None)
+
+            active_out: dict[str, Any] = {}
+            for key, issue in issues.items():
+                active_out[key] = {
+                    "type": issue.get("type"),
+                    "level": issue.get("level"),
+                    "message": issue.get("message"),
+                    "detail": issue.get("detail") or {},
+                    "device_id": issue.get("device_id"),
+                    "silenced": key in silenced,
+                }
+
+            state = {"active": active_out, "sent": new_sent, "last_check": now}
+            conn = self._connect()
+            try:
+                write_settings(conn, {"device_alert.state": state})
+                # 告警触发/变更/提醒/恢复落 device_events，供时间线与审计追溯；无通知配置也留记录。
+                for event in events:
+                    detail = {
+                        "alert_key": event["key"],
+                        "alert_type": event["type"],
+                        "transition": event["transition"],
+                        "delivery": event["delivery"],
+                        **(event["detail"] or {}),
+                    }
+                    conn.execute(
+                        "INSERT INTO device_events (device_id, event_type, level, message, detail, delivery, created_at)"
+                        " VALUES (?, 'device_alert', ?, ?, ?, ?, ?)",
+                        (
+                            str(event.get("detail", {}).get("device_id") or ""),
+                            event["level"],
+                            redact(event["message"]),
+                            json.dumps(detail, ensure_ascii=False),
+                            event["delivery"],
+                            now,
+                        ),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            return {
+                "enabled": cfg["alert.device_enabled"],
+                "active_count": len(active_out),
+                "active": active_out,
+                "silenced": sorted(silenced),
+                "events": events,
+                "checked_at": now,
+            }
+
+    def alerts_status(self) -> dict[str, Any]:
+        """只读告警状态：激活项、静默名单、最近事件；不触发评估。"""
+        conn = self._connect()
+        try:
+            cfg = self._config(conn)
+            state = read_setting(conn, "device_alert.state")
+            if not isinstance(state, dict):
+                state = {}
+            active = state.get("active") if isinstance(state.get("active"), dict) else {}
+            rows = conn.execute(
+                "SELECT id, device_id, event_type, level, message, detail, delivery, created_at"
+                " FROM device_events WHERE event_type = 'device_alert'"
+                " ORDER BY id DESC LIMIT 50"
+            ).fetchall()
+        finally:
+            conn.close()
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"]) if row["detail"] else {}
+            except (ValueError, TypeError):
+                detail = {}
+            events.append(
+                {
+                    "id": int(row["id"]),
+                    "device_id": str(row["device_id"]),
+                    "event_type": str(row["event_type"]),
+                    "level": str(row["level"]),
+                    "message": str(row["message"]),
+                    "detail": detail,
+                    "delivery": str(row["delivery"]),
+                    "created_at": int(row["created_at"]),
+                }
+            )
+        return {
+            "enabled": cfg["alert.device_enabled"],
+            "webhook_configured": bool((self.settings.feishu_webhook or "").strip()),
+            "active": active,
+            "active_count": len(active),
+            "silenced": sorted(set(cfg["alert.device_silenced"])),
+            "last_check": state.get("last_check"),
+            "events": events,
+        }

@@ -55,6 +55,16 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "automation.retry_actions": ("plain_list", None, None),
     "automation.retry_window_sec": ("int", 0, 86400),
     "automation.retry_max_concurrent": ("int", 1, 20),
+    # E4 设备可观测性告警阈值（默认保守，不刷屏）
+    "alert.device_enabled": ("bool", None, None),
+    "alert.device_offline_after_sec": ("int", 30, 3600),
+    "alert.device_storage_free_mb": ("int", 0, 10**6),
+    "alert.device_convert_fail_rate": ("float", 0, 1),
+    "alert.device_min_samples": ("int", 1, 100),
+    "alert.device_convert_duration_sec": ("int", 0, 86400),
+    "alert.device_consecutive_failures": ("int", 1, 50),
+    "alert.device_cooldown_minutes": ("int", 1, 1440),
+    "alert.device_silenced": ("plain_list", None, None),
 }
 
 # 重试范围限定键：开关开启期间调整这些键同样视为扩大/变更重试范围，须二次确认。
@@ -101,6 +111,15 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "automation.retry_actions": [],
     "automation.retry_window_sec": 0,
     "automation.retry_max_concurrent": 2,
+    "alert.device_enabled": True,
+    "alert.device_offline_after_sec": 90,
+    "alert.device_storage_free_mb": 2048,
+    "alert.device_convert_fail_rate": 0.5,
+    "alert.device_min_samples": 3,
+    "alert.device_convert_duration_sec": 1800,
+    "alert.device_consecutive_failures": 3,
+    "alert.device_cooldown_minutes": 30,
+    "alert.device_silenced": [],
 }
 
 

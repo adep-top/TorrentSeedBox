@@ -763,6 +763,27 @@ class DeviceService:
                     f"UPDATE devices SET {', '.join(sd_fields)} WHERE device_id = ?",
                     tuple(sd_params),
                 )
+            # E4：落一条 SD 存储快照供趋势聚合；值与最近快照一致且未超过 10 分钟则跳过，避免灌水。
+            if sd_free is not None or sd_total is not None:
+                last_snap = conn.execute(
+                    "SELECT sd_free, sd_total, sd_mounted, captured_at FROM device_storage_snapshots"
+                    " WHERE device_id = ? ORDER BY captured_at DESC LIMIT 1",
+                    (device_id,),
+                ).fetchone()
+                same = (
+                    last_snap is not None
+                    and int(last_snap["sd_free"] or 0) == int(sd_free or 0)
+                    and int(last_snap["sd_total"] or 0) == int(sd_total or 0)
+                    and int(last_snap["sd_mounted"] or -1) == int(sd_mounted if sd_mounted is not None else -1)
+                    and now - int(last_snap["captured_at"] or 0) < 600
+                )
+                if not same:
+                    conn.execute(
+                        "INSERT INTO device_storage_snapshots"
+                        " (device_id, captured_at, sd_free, sd_total, sd_mounted, source)"
+                        " VALUES (?, ?, ?, ?, ?, 'heartbeat')",
+                        (device_id, now, sd_free, sd_total, sd_mounted),
+                    )
             conn.commit()
         finally:
             conn.close()
