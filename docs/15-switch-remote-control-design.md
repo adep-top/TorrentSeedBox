@@ -845,7 +845,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **接口**：`GET /api/settings/notify`（配置只读回显，含 `webhook_configured` 布尔）、`POST /api/settings/notify/test`（管理员测试发送，审计 `notify.test`）、`GET /api/devices/{id}/activity?limit=20`（最近活动时间线）；契约详见 `docs/05`「设备活动事件与通知自动化」。
 - **前端**：设置页「通知与自动化」面板（订阅开关/限流/去重窗口/重试/超时/自动动作下拉，Webhook 状态 + 帮助提示 + 测试发送）；设备工作台「最近活动」时间线（类型标签/投递状态/相对时间/展开 detail），只读账号可见。
 - **本地门禁**：`pytest` 206 passed（`test_notifications.py` 6 例：发送/去重/限流/异常兜底、未配置/关闭、测试发送不回显、重试与超时清理、自动关机下发与审计、活动接口与枚举校验；`test_db.py` 补 015 断言）；`ruff check app` 通过；`bun run build` 成功；`bun run e2e:readonly` 全过。本机回环 mock Webhook 冒烟：sent/deduped/测试发送通过，外发 POST 2 条，事件落库泄露地址 0 条。
-- **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠离线，设备 8099 TCP 超时、ICMP 丢包；自动关机下发与回写、失败重试重入队、超时清理、真机飞书外发可达性均未跑通。待设备解锁上线后：核对活动时间线与投递状态，触发安装完成验证自动关机链路，把状态/耗时/外发结果回填本节与 `docs/12`/`docs/17`。
+- **阻塞（未真机验证，不得标 done）**：本轮 Switch 息屏休眠离线，设备 8099 TCP 超时、ICMP 丢包；自动关机下发与回写、失败重试重入队、超时清理、真机飞书外发可达性均未跑通。待设备解锁上线后：核对活动时间线与投递状态，触发安装完成验证自动关机链路，把状态/耗时/外发结果回填本节与 `docs/12`/`docs/17`。**（历史记录）**：该阻塞已在后续窗口补齐；安装完成自动关机真机全链路已于第七轮窗口闭环，见 §13.26。
 
 ### 13.15 D3 截图与录屏能力：根因排查与 applet 探针（2026-12-22，源码/证据级；真机阻塞离线）
 
@@ -914,7 +914,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 生产 r56 `GET /api/devices/sw-qodznsrvkt/apps`（真机最近一次 `app_list` 回传）：312 条安装项 / 81 个 TitleID，`matched=true` 246 条（名称/封面/目录版本命中，如 Super Mario Odyssey、Unruly Heroes、Celeste 等），未收录项保留 TitleID 且 `matched=false`、名称/封面为空；`app_exit` 三态要求前台运行游戏，窗口内未执行。
 
 **D4 通知与活动（部分生产/真机验证）**
-- `GET /api/settings/notify` → `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent","message":"测试通知已发送"}`（真实飞书外发）；`GET /api/devices/sw-qodznsrvkt/activity` → 真机 `device_offline` 事件（`level=warning`、`delivery=sent`、带 detail）。自动关机/失败重试/超时清理的真机触发链路未及执行。
+- `GET /api/settings/notify` → `webhook_configured=true`；admin `POST /api/settings/notify/test` → `{"ok":true,"delivery":"sent","message":"测试通知已发送"}`（真实飞书外发）；`GET /api/devices/sw-qodznsrvkt/activity` → 真机 `device_offline` 事件（`level=warning`、`delivery=sent`、带 detail）。自动关机/失败重试/超时清理的真机触发链路未及执行。**（历史记录）**：超时清理/失败重试见 §13.18 第二轮窗口；自动关机已于第七轮窗口闭环，见 §13.26。
 
 **D1 文件传输（平台/网关就绪，真机闭环待补测）**
 - r56 已上线；adep 网关放行设备自鉴权 `/api/devices/me/transfers...` 后，匿名请求返回到达 TSB 的 `401 TSB_DEVICE_UNAUTHORIZED`（管理端点仍 `401 BOX_UNAUTHORIZED`）；带设备 token 的 `GET /api/devices/me/transfers` 经生产网关 200（待办为空）。上传/下载小文件及 ≥100 MB 闭环、取消/断网重试未执行（设备复睡离线）。
@@ -956,7 +956,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **D4 通知与自动化**
 - 超时清理：`automation.timeout_cleanup_sec` 临时 1 s → 任务 #26 `album_list` 被标记 `failed`，`result_msg=超时未完成，平台自动清理`；恢复 1800。
 - 失败自动重试：`retry_failed=true`、`max_retries=1` 时历史 failed 任务与 #26 被重派 1 次（`retries=1`），#26/#3 `album_list` 重试后 `done`，#7/#8 `install` 重试仍 `failed`；测试后关闭 `retry_failed`。提醒：该开关全局重派所有 failed 且 retries<max 的任务。**（该危险全局重放行为已于 r60 收口：限定设备/动作/时间窗/可重试错误码、并发与次数上限、二次确认 + 审计，见 §13.21。）**
-- 安装完成自动关机：窗口末尾设备离线未触发；解锁后按 `docs/17` §D4 补测清单执行（复用 torrent_task#39 2048 NSP 触发真实 install done）。
+- 安装完成自动关机：窗口末尾设备离线未触发；解锁后按 `docs/17` §D4 补测清单执行（复用 torrent_task#39 2048 NSP 触发真实 install done）。**该项已于第七轮窗口真机闭环，见 §13.26。**
 - 测试残留 `/switch/agent/ca-bundle-bad.crt` 已删除（`DEL rc=0x00000000`）。
 
 **设备离线证据**：阶段测试后 PING 超时、平台 `/api/devices` `link_state=offline`；#8 保持 queued。补测清单见 `docs/17` §D1–§D4。
@@ -1004,6 +1004,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **待解锁判定**：用户在相册 → hbmenu 手动运行 `sdmc:/switch/sshots.nro` 一次后读回 `shot_probe.txt`；任一路径返回 0 且相册可见新图，再评估接入 bridge 伴生闭环；全拒则固化「程序主动截屏不可达」，素材采集维持 §10 方案 C。
 
 **D4 通知与自动化（真机触发阻塞，in_progress）**
+- **2026-12-22 第七轮窗口已闭环**：自动关机真机触发全链路通过（install #37 done → 自动 shutdown #38 → 审计 #74 `device.auto_shutdown` → 活动 #58 `auto_action` → 设备 `SHUTTING DOWN rc=0` 并离线），配置已恢复 `none` 并读回确认；证据见 §13.26、12 第七轮窗口、17 §D4。以下为第四轮窗口当时的阻塞记录，保留作历史。
 - 本轮未执行真机自动关机触发。阻塞：① 环境无管理员写会话（Hub CLI 凭据为只读账号，TSB 写接口 403 `TSB_FORBIDDEN_READONLY`）；② 受控环境禁止下发关机/重启类系统控制指令；③ 设备在线窗口抖动。
 - 后端链路就绪并由单测覆盖：`report_task` 在 install `done` 且 `automation.on_install_done_action=shutdown` 时 `_dispatch_auto_shutdown` 自动下发 `shutdown` 任务、写审计 `device.auto_shutdown`、活动 `auto_action`（`test_auto_shutdown_dispatch_when_enabled`：默认 `none` 不下发；开启后 1 条 shutdown 任务 + 1 条审计 + 1 条活动事件）。超时清理（`timeout_cleanup_sec`）与失败重试（`retry_failed`/`max_retries`）既有真机证据见 §13.18。
 - **授权/解锁窗口补测清单**：① 读取并备份 `automation.on_install_done_action` 现值（代码默认 `none`；本轮生产只读基线：`on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`，本轮未改配置）；② 设为 `shutdown`；③ 经既有 2048 NSP（btih `9e5df33e859d4b76bce9a341693042d27133ef52`，title_id `010081a00ee62000`）触发真实 install done；④ 核对自动 shutdown 任务、审计 `device.auto_shutdown`、活动 `auto_action`、设备实际关机/离线；⑤ 恢复配置为 `none`/原值；⑥ 确认 `timeout_cleanup`/`retry_failed` 未在本次误触发（不开全局 `retry_failed` 重派历史 failed 任务）。另注：历史 2048 安装多次回 `install rc=-5 nomem`（任务 #7/#8/#9/#11 及 09:10/09:11 两次），install 侧内存约束排除前，D4 链路难以自然走到 `done`。
@@ -1125,3 +1126,35 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - r61 之前终态的 install 任务 #7–#12 未回刷脱敏，DB 内仍存明文 `nsp_url`/`command`；未做一次性迁移回刷，不阻塞 D24 结论。
 - 下载传输记录终态后 `sha256` 列留空（摘要已由独立 GET 对账一致），属记录展示小缺口。
 - 配置复核：`retry_failed=false`、`on_install_done_action=none`；本轮未开启自动关机、未下发关机/重启指令。
+
+### 13.26 第七轮窗口：D4 安装完成自动关机真机全链路闭环（2026-12-22，设备已关机，需手动开机）
+
+**背景**：§13.20 的自动关机真机触发此前因无管理员写会话、受控环境拦截与设备在线抖动未执行；本轮设备 `sw-qodznsrvkt`（示例内网 `10.0.99.229:8099`）v40 在线，在生产 r61（commit `b010798`，rev 138）经平台自动化规则完成一次真实 install done → 自动关机闭环。本轮未改代码，无构建/部署。
+
+**设置备份基线（管理员会话 `GET /api/settings`）**：`automation.on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`、`retry_devices=[]`、`retry_actions=[]`、`retry_window_sec=0`、`retry_max_concurrent=2`；其余通知/做种/分享设置未改动。
+
+**开启自动关机（`PUT /api/settings`，顶层 `confirmed:true`）**：
+- 请求体 `{"settings":{"automation.on_install_done_action":"shutdown"},"confirmed":true}` → 200，响应 `on_install_done_action=shutdown`。
+- 审计 #71 `settings.auto_shutdown_enabled`（「开启安装完成后自动关机；自动下发的关机任务走既有二次确认门禁」，admin）；#72 `settings.update`。
+
+**真实 install done 触发（`POST /api/devices/sw-qodznsrvkt/magnet`）**：
+- 磁力 btih `9e5df33e859d4b76bce9a341693042d27133ef52`，title_id `010081a00ee62000` → 201：下载 job #5、torrent_task #39（seeding，`duplicate=true`，2,464,679 B）。
+- 设备任务 #37（install）`state=done`、`result_code=0`（13:10:07），回传 `PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`；活动 #57 `install_done`（#37，delivery=sent）。
+
+**平台自动关机链路（非人工下发关机命令）**：
+- #37 终态后 `_dispatch_auto_shutdown` 自动插入 shutdown 任务 #38；审计 #74 `device.auto_shutdown`（actor_role=guest，target=38，detail「安装完成自动关机：源任务 #37，自动任务 #38」）。
+- 活动 #58 `auto_action`：`source_task_id=37`、`auto_task_id=38`，delivery=sent。
+
+**设备执行关机与离线证据**：
+- 任务 #38（shutdown）`state=done`、`result_code=0`、`result_msg=SHUTTING DOWN`（13:10:12，reported_at=1797916212）；活动 #59 `install_done`（shutdown #38，`SHUTTING DOWN`，delivery=sent）。
+- 心跳停止：平台 `GET /api/devices` `status=offline / link_state=offline`，`last_seen_at` 停在 1797916212；活动 #60 `device_offline`（13:12:45，心跳超时，delivery=sent）。
+- 直连示例内网 `10.0.99.229:8099` PING `TimeoutError`（TCP 不可达），与平台离线一致。
+
+**配置恢复（关机确认后立即，服务端设置不依赖设备在线）**：
+- `PUT /api/settings` 恢复 `automation.on_install_done_action=none`（`confirmed:true`）→ 200；审计 #75 `settings.update`。
+- `GET /api/settings` 读回确认：`on_install_done_action=none`、`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=1800`、范围键与并发上限均为基线值；本轮未误触发全局重试/超时清理。
+
+**结论 / 遗留**：
+- 全链路真机通过：`install done → 平台自动 shutdown 任务 → 审计 device.auto_shutdown → 活动 auto_action → 设备执行关机并离线`；D4 安装完成自动关机验收闭环。
+- **设备现已关机，需用户手动开机**；关机为系统电源动作，本轮未在主机侧目视确认屏幕，离线判定依据为 shutdown 回执 `SHUTTING DOWN rc=0` + 心跳停止 + 8099 TCP 不可达（与既有离线口径一致）。
+- 已知小缺口：代码仅在开启时写 `settings.auto_shutdown_enabled` 审计，恢复 `none` 只落 `settings.update`，无独立关闭审计事件；不阻塞本轮结论。
