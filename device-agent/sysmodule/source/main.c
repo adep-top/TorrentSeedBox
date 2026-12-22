@@ -85,8 +85,10 @@ static volatile bool g_wake_pending = false;
 static volatile u8 g_sd_mounted = 0;
 static volatile u64 g_sd_total = 0, g_sd_free = 0;
 /* v41：平台任务进程内调度（不经回环 8099 TCP）；命令回包同时收集到内存缓冲，
- * 长任务下载/安装期间命令通道抖动不再误报 `ERR no response`。 */
-static char g_disp_sink[512];
+ * 长任务下载/安装期间命令通道抖动不再误报 `ERR no response`。
+ * v42：仅捕获进程内任务（c < 0）的回包，避免并发的 8099 查询（如 PING）把回包
+ * 混入任务响应缓冲；同时覆盖 tseed_manage.cpp 直接调用 tseed_send 的 say()。 */
+static char g_disp_sink[8192];
 static size_t g_disp_sink_len = 0;
 static volatile int g_disp_capture = 0;
 
@@ -206,15 +208,9 @@ static int recvLine(int c, char* out, int max) {
     out[i] = 0; return i;
 }
 void tseed_send(int c, const char* p, long n) {
-    long off = 0;
-    while (off < n) { int r = send(c, p + off, (size_t)(n - off), 0); if (r <= 0) return; off += r; }
-}
-
-/* v41：命令回包写出。进程内任务路径开启收集时把回包追加到内存缓冲，不再写 fd；
- * 控制台/远程路径行为与旧版一致（透传到 c）。 */
-static void dispSend(int c, const char* p, long n) {
-    if (g_disp_capture) {
-        /* 回包缓冲仅由任务线程串行写入，无需加锁。 */
+    /* v42：只有进程内任务 dispatch(-1, ...) 的回包进入收集缓冲；普通 8099 连接
+     * （c >= 0）始终直写 socket，且 tseed_manage 的 say() 也走同一捕获逻辑。 */
+    if (c < 0 && g_disp_capture) {
         size_t room = sizeof(g_disp_sink) - 1 - g_disp_sink_len;
         if (n > (long)room) n = (long)room;
         if (n > 0) {
@@ -224,6 +220,12 @@ static void dispSend(int c, const char* p, long n) {
         }
         return;
     }
+    long off = 0;
+    while (off < n) { int r = send(c, p + off, (size_t)(n - off), 0); if (r <= 0) return; off += r; }
+}
+
+/* v41/v42：命令回包写出统一走 tseed_send，捕获逻辑按 c<0 判定。 */
+static void dispSend(int c, const char* p, long n) {
     tseed_send(c, p, n);
 }
 static void setRecvTimeout(int c, int sec) {
@@ -729,7 +731,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -954,7 +956,7 @@ static void dispatch(int c, const char* cmd) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         sdRefreshStatus();
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v41 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v42 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
@@ -1357,18 +1359,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v41\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v42\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v41\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v42\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v41\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v42\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     char url[256];
@@ -1391,7 +1393,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1575,7 +1577,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1606,7 +1608,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1908,7 +1910,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1969,7 +1971,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1998,7 +2000,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v41");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -2085,7 +2087,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v41 boot ====");
+    logf_("==== tseed-sys v42 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
