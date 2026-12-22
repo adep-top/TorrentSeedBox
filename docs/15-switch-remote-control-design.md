@@ -1207,6 +1207,16 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **设备/清理**：`APP LIST` 含 `A 010081a00ee62000 v=0 st=sd type=80` 与 `A 010081a00ee62000 v=1507328 st=sd type=81`；`APP NAME` → `rc=0 v=1.4.0 name=Boomerang Fu`；Vivitter type80/type81 保留；`/switch/agent/push.nsp` 已删，`PWR` `sdfree=35,733,307,392`。旧重复转换产物 `convert/0000000010`、`0000000011` 已清理，保留 `0000000012`（base）与 `0000000013`（patch）；`/api/settings` `on_install_done_action=none`、`timeout_cleanup_sec=3600` 未变。平台无代码改动（既有 `selected_file` PATCH + magnet 流水线已覆蓋），未构建/部署 r67。
 - **未验证**：用户点击启动是否不再要求更新并能进入游戏；D26/B5 仍 partial。
 
+
+### 13.31 第十二轮窗口：Boomerang Fu 收尾 + D30 唯一推送路径上线真机复验（2026-12-22 23:55，r67 / rev 153）
+
+- **Boomerang Fu 闭环**：用户确认 Boomerang Fu 现在可以正常运行（base `010081a00ee62000` v0 + 补丁 `010081A00EE62800` v1507328，图标无占位、启动不再要求更新）。`docs/13` D26、`docs/17` B5/B6 按事实改 **done**；B7 主链路验收①闭环，D28 `NCZBLOCK` 样本与 D29 阶段 B 真实顺序下载在线重叠仍为单列残余，B7 保持 partial。
+- **D30 修复（commit `ea4646f`）**：平台 `dispatch` 对未指定 path 的 install 生成唯一 `tsb_push_<16hex>.nsp`；下载 job 的 install 固定使用 `/switch/agent/tsb_push_job_<job_id>.nsp`（同一任务 retry 保持路径供 Range 续传）；安装终态 `done` 后自动下发 `fs_delete` 清理该平台路径并写 `device.auto_cleanup` 审计（旧固定 `/switch/agent/push.nsp` 与显式自定义路径不自动删除；失败任务保留断点不清理）。新增 3 个 D30 单测 + 适配自动清理任务，`pytest` **302 passed**、`ruff check app/devices.py` 通过。
+- **r67 部署**：build `650068b0-fe7e-4b16-8628-6270ccb32333`（imageId `sha256:eeb8fe1d3ce4027a8a064a544df43a04b7ecd358a2250837be447ebb0890193a`）→ `services deploy` rev 153 running；`/healthz` → 200 `r67/ea4646f` MATCH；`/api/settings` `on_install_done_action=none`、`timeout_cleanup_sec=3600`；`/api/device-assets` 仍 v41、bridge v2（未部署 v42，未重启设备）。
+- **真机验证（设备 v41 在线，游戏前台中）**：job #14（临时选补丁 NSZ → 转换产物 303,362,830 B / `ee0b9adf…c4f3e`，选片恢复 base）自动派发任务 #45，`params={"path":"/switch/agent/tsb_push_job_14.nsp"}`；设备日志 `task: exec #45 PUSH … /switch/agent/tsb_push_job_14.nsp`、`cdl: done 303362830/303362830 code=200`、`install: nsp size=303362830 files=7`。因载荷是已安装同版本补丁，`install: FAIL register content rc=0x00000805`、`push: install rc=-1`（重复内容）；既有 base+补丁保持正常（`APP LIST` base+patch、`APP NAME v=1.4.0`、Vivitter 保留、`PING fg=010081a00ee62000` 仍在游戏前台）。随后平台自动派发任务 #46 `fs_delete`：设备 `task: exec #46 DEL /switch/agent/tsb_push_job_14.nsp`、`task: #46 ok=1 resp=DEL rc=0x00000000`、`report http=200`；审计 `device.auto_cleanup` target 46；`LS /switch/agent` 无 `push.nsp`/`tsb_push_*` 残留；`device_download_tickets` 0 行；job #14 done 且 `data/convert/0000000014` 已删（`data/convert` 为空）。
+- **口径/D31 复现**：D30 的「唯一路径 + 自动清理」已单测 + 部署 + 真机验证，D30 标 done；重装同版本补丁失败不作为安装成功证据。任务 #45 期间普通 PING 回包混入 `result_msg`（两段 `PONG v41…`），平台把实际 `install rc=-1` 误记 done，属 D31 v41 捕获缺陷复现；D31 仍 open，v42 未部署，部署需重启设备并经用户明确授权。
+- **清理**：job #12/#13/#14 转换产物均删除；保留 torrent #38 seeding 源与 `precheck_main`；`data/_backup` 空；设备无 `push.nsp`/`tsb_push_*`；未做关机/重启。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
@@ -1471,3 +1481,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **真机进展（2026-12-22 20:58 CST，r65 / rev 149）**：r65 修复终态脱敏后重试 install 任务重签票据并重建 `PUSH` 命令后，设备完成 Boomerang Fu 主包真机安装（job #10/任务 #40：92,897,225 B 处 `http 0 rc=7` 失败，retry 后 Range 续传至 427,721,476 B，`install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`，`APP LIST`/`APP NAME` 命中，任务/Job done）。但 job #10 源 torrent #38 在排队前已 seeding，转换实际走 `convert_mode=after_download`（11 s），**仍无真实 BT 顺序下载 + 边下边转在线重叠的耗时/收益观测**；阶段 B/D29 维持 partial，性能与 `NCZBLOCK` 回退样本待验。另发现固定 `/switch/agent/push.nsp` 仅按文件大小 Range 续传的跨产物前缀风险（D30），本轮通过删除旧断点规避，平台/设备侧未改代码。详见 `docs/12`、`docs/13` D29/D30。
 
 **后续（2026-12-22 21:55 CST，r66 / rev 151 + job #11）**：因桌面占位问题，经 `APP DEL` 后以 job #11/任务 #42 重新干净安装成功（`install rc=0`、4 NCA 注册、`nsPushApplicationRecord rc=0`、任务/job done）；job #11 源 torrent 已 seeding，仍走 `convert_mode=after_download`，**阶段 B 真实 BT 顺序下载 + 边下边转在线重叠仍无真机观测**，D29 维持 partial。详见 §13.28。
+
+**后续（2026-12-22 23:55 CST，r67 / `ea4646f`）**：用户确认 Boomerang Fu base+补丁可正常运行（D26/B5/B6 闭环）；D30 平台唯一推送路径与安装完成自动清理已上线并真机验证（job #14/任务 #45/#46），详见 §13.31。
