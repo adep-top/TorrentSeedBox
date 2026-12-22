@@ -193,3 +193,6 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 
 - **2026-12-23 v43 D32 修复构建（待授权部署）**：`treeWalk()` 子路径缓冲移出递归栈（堆分配+上限 4 层/32 子目录/FS_MAX_PATH 边界检查/行截断），保留 v42 D31 捕获修复；`tools/test_sysmodule_treewalk.py` 宿主机 C 边界测试（depth 4、40 子目录、超长路径）与 `service/tests/test_sysmodule_v43_static.py` 通过；产物 `device-agent/sysmodule/tseed-sys-v43.nsp` 527,990 B / sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。当前线上/设备资产仍 v41（r69）；v43 未部署、不重启设备，等待用户明确授权后再做一次部署+重启真机复验 D31+D32，失败按 v41 回滚。
+
+
+- **2026-12-23 v43 部署与 D31/D32 真机闭环（r70/rev 159）**：v43 资产（527,990 B / `00fda357…4208`）随 commit `8183ba5` 构建 r70 部署，`/healthz` `r70/8183ba5`、`/api/device-assets` v43；设备通过 `switch_ctl.py deploy tseed-sys-v43.nsp` 仅重启一次后 `PONG v43`/`firmware=v43`/`sd=1`/`tls=on`。直接 `TREE /switch 4` 成功（0.57s/74 行）无蓝屏；任务 #48 期间并发 84 次 PING 全为单行 PONG 无混入，任务 #48 done/无 PONG，任务 #49/#50 终态与设备 rc 一致，任务 #47 未复活；D31/D32 标 done。测试：pytest 319 passed、ruff 通过、前端 build 成功、E2E 通过。遗留空目录 `/switch/agent/tsb_v43_probe`（DEL 仅删文件，暂无 RMDIR）待 FTP/后续能力清理。D28/D29/B7 仍维持 open/partial。

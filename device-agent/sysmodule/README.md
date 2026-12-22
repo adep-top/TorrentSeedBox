@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上稳定版本 v41**（2026-12-23 已回滚；v43 D32 修复已本地构建待授权，见文末 v43 段；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上稳定版本 v43**（2026-12-23 真机验证 D32/D31 闭环；v41 回滚产物保留在 `tseed-sys-v41.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -361,4 +361,4 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
   - `python3 tools/test_sysmodule_treewalk.py`：宿主机 C 测试原样抽取 `treeWalk`，构造 40 个同级目录（截断到 32）、4 层嵌套、765 字符超长目录名、深度 99 clamp；结果 `rc=0 lines=929`、无越界/越深通过。
   - `cd service && .venv/bin/python -m pytest -q tests/test_sysmodule_v43_static.py`：2 passed（栈安全/边界/版本串）。
   - 容器构建 `bash device-agent/tools/build_in_docker.sh sysmodule` 成功无编译 warning；产物保留为 `device-agent/sysmodule/tseed-sys-v43.nsp`：**527,990 B**，sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。
-- **当前状态/等待授权**：未部署、未重启设备；`device-agent/sysmodule/tseed-sys.nsp`、`device-agent/dist`、manifest 与生产 `/api/device-assets` 仍保持 v41（527,412 B / `98d2c259…3e5c`）。用户明确授权后再执行 `tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v43.nsp`（会重启一次设备），随后核对 `PONG v43`、心跳 `firmware=v43`、`TREE /switch 4` 不崩溃、D31 任务期间并发 PING 不污染 `result_msg`；若异常，按 v41 `tseed-sysmodule.nsp` 覆盖回滚（见 `docs/12` 第十一节）。
+- **已部署与真机验证（2026-12-23）**：经用户授权，r70/rev 159 部署后资产为 v43（`device-agent/dist`/manifest/平台 `/api/device-assets` 均 v43）；设备执行一次 `tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v43.nsp` 后重启，核验 `PONG v43 sd=1 tls=on boot=3919`、心跳 `firmware=v43`。直接 `TREE /switch 4` 0.57s/74 行成功无蓝屏；平台任务 #48 运行期间 84 次并发 PING 全为单行 `PONG v43` 无污染，#48 done/result_code=0/result_msg 含 `TREE END lines=73` 无 PONG；#49/#50 终态与设备 rc 一致，#47 未复活。回滚产物保留 `device-agent/sysmodule/tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`；若需回滚，覆盖 SD `/atmosphere/contents/010000000000bda2/exefs.nsp` 后重启）。

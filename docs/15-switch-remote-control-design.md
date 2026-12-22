@@ -1496,3 +1496,9 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 - `treeWalk()` 改为堆分配子路径缓冲（`malloc(32 * sizeof(char[FS_MAX_PATH]))` + `free`），不再把约 24 KiB 数组放进递归栈帧；`TREE_MAX_DEPTH=4`/`TREE_MAX_CHILDREN=32`，`cmdTree` 与 `treeWalk` 双重 clamp 深度，拼接前检查 `plen+1+elen < FS_MAX_PATH`（0x301），输出行按 600 B 截断。保留 v42 D31 回包捕获修复。
 - 验证：`tools/test_sysmodule_treewalk.py`（宿主机 C 边界测试抽取真实函数，覆盖 depth=4/超 32 子目录/超长路径/深度 clamp）通过；`service/tests/test_sysmodule_v43_static.py` 通过；devkitPro 容器构建 `tseed-sys-v43.nsp` 527,990 B / sha256 `00fda357…4208` 无 warning。未部署：线上资产仍 v41，等用户授权一次部署+重启做真机 D31+D32 复验，回滚产物保留 v41 `98d2c259…3e5c`。
+
+
+### §13.34 2026-12-23 v43 部署与 D31/D32 真机闭环
+
+- r70（commit `8183ba5`，rev 159 running）资产为 v43（`527,990 B` / `00fda357…4208`）；设备一次 `switch_ctl.py deploy tseed-sys-v43.nsp` 后重启 `PONG v43 sd=1 tls=on boot=3919`，心跳 `firmware=v43 hbcode=200`。
+- `TREE /switch 4` 直接执行 0.57s/74 行及平台任务 #48 执行均成功，8099 持续在线无蓝屏；任务 #48 期间 84 次并发普通 PING 全为单行 `PONG v43` 无污染，`result_msg` 无 PONG 且含 `TREE END lines=73`；#49 MKDIR done、#50 DEL 空目录 rc=0x202 平台 failed 一致，#47 未复活。D31/D32 真机闭环，回滚 v41 产物保留。
