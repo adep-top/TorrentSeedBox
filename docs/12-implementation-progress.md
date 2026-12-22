@@ -1140,3 +1140,27 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **E5 权限与安全加固**：设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、所有删除/卸载/关机二次确认+审计；免重启。
 - **E6 阶段 C 设备端流式解压/边下边装 R&D 评估**：先出技术可行性与风险/收益评估文档，不直接实施、不改 sysmodule。
 - 执行口径：按 E1→E2→E3→E4→E5→E6 逐项派发独立子代理；每项完成后由主代理验收 pytest/ruff/前端 build/e2e、按需按 r72+ 流程部署并核对 `/healthz`/`/api/device-assets`/settings、回填 docs/12/13/17 与 README、提交并推送 origin/github 后再派下一项。全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏；未实测闭环不得标 done。
+
+## 十四、2026-12-23 E1 大样本流式转换性能/内存优化（隔离压测草稿，未部署生产）
+
+> 基线 r71 / commit `43bab18`；本轮只在 FEVM1 隔离 `/tmp/e1-bench`（复用 nsz 工具 venv 的 `zstandard==0.26.0` / `pycryptodome==4.8.0`）压测，源文件只读数据卷，产物写 `/tmp`；**未重启/改动生产容器、未写生产 DB/任务/设置、未操作 Switch**。代码与单测在本地仓库落地，尚未 commit/部署。
+
+- **样本 1（1.3 GB 级真实 NSZ，含参考 NSP 对齐）**：
+  - 源：BotW DLC The Master Trials `01007EF00011F001 v196608` NSZ，`1,059,002,315 B`，sha256 `ce100f5d31bb777c0f2941024630c18f8c87f787cc42b8d90450b5b7c1d31d04`；solid NCZ、单段 CTR（off=0x4000，size 1,393,164,288，crypto=3），zstd 帧窗口 128 MiB；另有 4 个直通条目（cert 1792 / tik 704 / cnmt.nca 3584 / cnmt.xml 927）。
+  - 参考 NSP：`1,393,188,015 B`，sha256 `615a049b441b62db99b6ebcb266fe5a17821fefb5c11f0f00a42363372a3d599`。
+  - **基线（优化前 r71 代码）**：阶段 A 4.211 s / 峰值 RSS 152,172 KB；阶段 B 4.338 s / 峰值 RSS 1,056,060 KB（≈1007 MiB，整包源哈希一次性入内存所致）；流式路径残留 `*.body.part` 1,393,187,679 B。
+  - **优化后**：阶段 A 3.823 s / RSS 152,228 KB；阶段 B 3.610 s / RSS 153,296 KB（≈149.9 MiB，较基线阶段 B 峰值下降约 85%）；无 `.body.part` 残留。产物 `1,393,188,011 B`，sha256 `8c33f2076005fbc3f5a07b62b3b7a7b95205688150c681ac039ea40a312fe1a6`；阶段 A 与阶段 B 产物逐字节一致；按条目核对，cert/tik/NCZ 派生 NCA/`cnmt.nca`/`cnmt.xml` 5 条与参考 NSP 全部 MATCH（NCZ 派生 NCA `b201291d…d2a94d` 两端一致）。
+- **样本 2（更大真实 NSZ，多段 NCZ）**：Hollow Knight Silksong `010013C00E930000 v0` NSZ，`1,901,110,250 B`；solid NCZ 三段（明文 98,304 B / CTR 2,424,225,792 B / CTR 66,977,792 B），zstd 窗口 8 MiB；直通 6 条目。解压产物 `2,492,438,796 B`。优化后阶段 A 5.586 s / RSS 29,312 KB；阶段 B 5.278 s / RSS 31,420 KB；A/B 逐字节一致、NCA 哈希自洽；数据卷内无同标题参考 NSP，一致性以 A/B 逐字节 + 文件名前缀 NCA 哈希为准。
+- **改动要点（`service/app/nsz_convert.py`）**：
+  1. 消除 NCZ 前缀重复解析：首遍扫描记录 `stream_off`，写出阶段直接定位 zstd 数据流起点，不再二次解析 0x4000 头/段表/块表。
+  2. 阶段 B 去掉 `.body.part` 中间文件与整包复制：前缀在前、条目 body 顺序直写 `.part`，减少一遍产物全量落盘/回读。
+  3. 产物与源哈希改为增量/分块计算：`_HashingWriter` 随写随算产物 SHA-256，源哈希分块回读，不再把整包 NSZ/NSP 读入内存。
+  4. AES-CTR 上下文跨连续分块复用（`seek` 仅在偏移变化时重建计数器）；块表解压上下文在单读者内复用；单次读窗口最多拼接两个解压块。
+  5. 明确内存口径：转换器自身缓冲为单块 `CHUNK_SIZE`（64 KiB）；zstd 窗口跟随帧内 `window_size` 逐 NCZ 释放；同一时刻仅一个 NCZ 解压（`MAX_CONCURRENT_NCZ=1`）；失败回退语义不变——删半成品、保留源 NSZ。
+- **ETA 落地（迁移 022 + API + 前端）**：
+  - 迁移 `022_device_convert_eta.sql` 为 `device_download_jobs` 增加 `convert_started_at INTEGER`（可 NULL）；历史行回填 NULL。流式转换进入 converting 时写入当前 epoch 秒（`COALESCE` 幂等），done/failed/fallback/重试重置/失败终态一律清空。
+  - API job 视图新增 `convert_started_at`（整数或 null）与 `convert_eta_sec`：仅 `convert_state='converting'` 且 `0 < progress < 1` 时按 `elapsed/progress*(1-progress)` 估算，向下取整并钳制 24h 上限；progress=0、done、pending、failed、fallback 均返回 `null`。
+  - 前端 `DevicesView.vue` 磁力推送任务卡片：`converting` 时展示「转换 进度% · 已转/总量 · 约 ETA」，复用 `fmtPct/fmtBytes/fmtDuration`；非 converting/旧数据不渲染、不报错。
+  - 单测 `test_convert_eta_only_when_converting_and_progress_positive` 覆盖：mid-progress 估算、progress=0 无 ETA、done 无 ETA、failed 清空、重试重置清空、fallback 清空、异常长 elapsed 钳制 24h；`test_db.py` 迁移清单同步 022。
+- **门禁**：`service` pytest **326 passed**；`ruff check app tests` 全过；前端 `npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过。
+- **状态与未决**：E1 仍 **open**——优化代码与 ETA 字段尚未按 r72+ 流程部署生产；生产在线 BT 链路上的大样本阶段 B 重叠、RSS 与 ETA 展示待部署后复核。

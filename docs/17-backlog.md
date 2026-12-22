@@ -168,13 +168,13 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 > 规划基线：v43 sysmodule / r71 平台（commit `804ee51`）。顺序 E1 → E2 → E3 → E4 → E5 → E6；每项独立验收、回填 `docs/12`/`docs/13`/`docs/17` 与 `README` 并推送双远端。E1/E2/E4/E5/E6 原则上不重启设备；E3 为唯一可能需部署 sysmodule 并重启一次的任务，部署前须向主代理报备并保留 v43 回滚产物。全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏。每项完成前状态保持 `open`，实测闭环后才可改 `done`。
 
-### E1 大样本流式转换性能/内存优化（open，免重启）
+### E1 大样本流式转换性能/内存优化（open，免重启；隔离压测草稿已落 docs/12 §14、docs/13 §14）
 
-- [ ] **压测与基线**：对 1.3 GB Biped2 及更大真实 NSZ 样本（优先复用 FEVM1 数据卷已有真实样本，先记录来源/大小/sha256）分别采阶段 A（after_download）与阶段 B（streaming）峰值 RSS、总耗时、CPU、临时磁盘/产物大小、进度刷新频率；同时补测真实小样本回归。
-- [ ] **算法/内存优化**：评估并实现 NCZ 前缀重复读取消除（流式解码保留上次已解前缀/定位而非整段重读）、zstd 流缓冲与并发内存上限控制、块表缓存/解压缓冲复用、无谓整包复制消除；必须有清晰内存上限与超限回退/失败语义，不牺牲阶段 B 正确性。
-- [ ] **进度可观测**：完善 `convert_progress`/`convert_bytes`/`convert_total`（若可行增加 ETA 字段，后端与前端同步），多条目/直通条目/回退阶段 A 时进度单调不回退；超时/取消/失败清理临时文件与线程。
-- [ ] **一致性与回归**：阶段 A 与阶段 B 产物对同一样本逐字节一致且 NCA SHA-256 与原始/参考一致；补性能护栏与内存上限单测/夹具回归；大样本实测数据写回 `docs/12`/`docs/13`/`docs/17`。
-- **验收标准**：真实大样本实测报告（样本来源+哈希、RSS/耗时前后对比）+ 阶段 A 一致性回归 + `pytest`/`ruff`/前端 build/e2e 门禁；如需上线按 r72+ 流程部署并核对 `/healthz`、`/api/device-assets`、settings 不变；不改设备。
+- [x] **压测与基线**：两个真实 NSZ 样本（1.30 GB BotW DLC Master Trials，源 `1,059,002,315 B` / sha256 `ce100f5d…1d04`；1.90 GB HK Silksong，`1,901,110,250 B`）已在 FEVM1 隔离 `/tmp` 采阶段 A/B 峰值 RSS、耗时、临时盘/产物大小、进度刷新；基线 r71 与优化后数据对比见 docs/12 §14。小样本回归随单测覆盖。
+- [x] **算法/内存优化**：消除 NCZ 前缀重复解析（直定位 `stream_off`）；阶段 B 去掉 body 中间文件与整包复制，直写 `.part`；产物/源哈希增量分块计算；AES-CTR 与块表解压上下文复用；明确内存口径（单块缓冲 + zstd 帧窗口跟随、单 NCZ 并发）与失败回退语义，阶段 B 正确性由 A/B 逐字节一致回归保证。
+- [x] **进度可观测**：`convert_progress/convert_bytes/convert_total` 跨条目/直通单调不回退、累计正确已补单测；ETA 已落地——迁移 022 `convert_started_at`、API `convert_eta_sec`（converting 且进度 >0 时按 `elapsed/progress*(1-progress)` 估算，钳制 24h 向下取整）、前端 DevicesView 转换进度 + 「约 N 秒」展示；边界（progress=0、done、failed、fallback、重试重置、上限钳制）有单测；超时/取消/失败清理临时文件与线程口径保持。
+- [x] **一致性与回归**：样本 1 阶段 A/B 产物逐字节一致，5 条目与参考 NSP 全部 MATCH（NCZ 派生 NCA SHA-256 对齐）；样本 2 A/B 逐字节一致；性能护栏/内存上限单测已补；大样本实测数据写回 docs/12/13/17。
+- **验收标准**：真实大样本实测报告（样本来源+哈希、RSS/耗时前后对比）+ 阶段 A 一致性回归 + `pytest`/`ruff`/前端 build/e2e 门禁——隔离环境已过；**尚未按 r72+ 流程部署生产**，部署后需复核 `/healthz`、`/api/device-assets`、settings 不变；不改设备。
 
 ### E2 合集一键安装 base+patch+DLC（open，免重启）
 

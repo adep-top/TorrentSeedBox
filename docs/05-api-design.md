@@ -281,6 +281,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `convert_mode` | 转换路径（迁移 021） | `after_download`（下载完成后整包转换）/ `streaming`（边下边转） |
 | `convert_progress` | 流式转换进度（0.0–1.0，迁移 021） | 实数 |
 | `convert_bytes` / `convert_total` | 已重建 / 总产物字节（迁移 021） | 整数 |
+| `convert_started_at` | 阶段 B 进入 converting 的 epoch 秒（迁移 022） | 整数或 `null`；终态/失败/回退/重试重置时清空 |
+| `convert_eta_sec` | 转换剩余秒数估算（迁移 022） | 仅 `converting` 且进度 >0 时为整数（`elapsed/progress*(1-progress)`，上限 24h 向下取整），否则 `null` |
 | `source_sha256` / `product_sha256` | 源 NSZ 与产物 NSP 摘要 | hex，空值允许 |
 | `product_path` | 产物 NSP 相对数据根路径（直通时为空） | 路径，供票据签发与重试清理 |
 
@@ -463,6 +465,6 @@ WebSocket 消息示例：
 - `POST /api/devices/{device_id}/dispatch`：`{action, title_id?, title?, nsp_url?, params?, confirmed?}`，`action` 白名单见 `012_device_remote_actions.sql` / `014_device_app_exit.sql`；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 须 `confirmed=true`；受保护路径缺确认 400 `TSB_CONFIRM_REQUIRED`。
 - `GET /api/devices/{device_id}/apps`（admin/只读）：取最近一次 `app_list` 回传并按目录库 `games.title_id`（大小写不敏感）关联，返回 `{device_id, updated_at, items:[{title_id, version, storage, type, type_label, matched, name, cover, catalog_version, size_bytes}]}`；未命中 `matched=false`、`name/cover` 为空、`size_bytes=null`，保留 TitleID 不伪造信息；设备不存在 404 `TSB_DEVICE_NOT_FOUND`。
 - `POST /api/devices/{device_id}/magnet`（admin）：`{game_id?, variant_id?, magnet?, title?, title_id?}` → `{job, torrent_task, duplicate}`；平台下载完成后自动下发 install。
-- `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|converting|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`，以及 NSZ 转换字段 `source_format/converted_format/convert_state/convert_error/source_sha256/product_sha256/product_path`（迁移 020 落地）；`POST /api/device-download-jobs/{job_id}/retry` 重试转换失败任务。
+- `GET /api/device-download-jobs?device_id=`（admin）：`{items:[job]}`，job 含 `state=downloading|converting|dispatching|dispatched|done|failed`、`progress`、`file_name`、`error`，以及 NSZ 转换字段 `source_format/converted_format/convert_state/convert_error/convert_mode/convert_progress/convert_bytes/convert_total/convert_started_at/convert_eta_sec/source_sha256/product_sha256/product_path`（迁移 020/021/022 落地）；`POST /api/device-download-jobs/{job_id}/retry` 重试转换失败任务。
 - `GET /api/device-downloads/{ticket}`（公开读）：按 1 h TTL 随机票据下发 NSP 文件，支持 `Range` 206；票据形状 16–128 位 `[A-Za-z0-9_-]`，Hub 网关只放行 GET/HEAD。（D22 加固：`device_download_tickets.ticket_hash` 与 `device_download_jobs.ticket_hash` 仅存 SHA-256 哈希，明文票据不再落库。D24 收紧：票据绑定 `device_id` + `device_task_id`，跨设备/跨任务 403 `TSB_DOWNLOAD_TICKET_FORBIDDEN`；任一终态（done/failed/超时清理/取消）立即删哈希吊销并把任务行 `nsp_url`/`command` 脱敏为 `<redacted>`；过期由巡检清理；有效期内允许重复 GET/Range 续传。）
 - 设备端任务：`GET /api/devices/me/tasks` 返回项新增 `params` 与 `command`（sysmodule 8099 文本命令）；`POST /api/devices/me/tasks/{id}/report` 回传多行 `result_msg`（上限 12000 字符）与结构化 `detail`（上限 60000 字符）。

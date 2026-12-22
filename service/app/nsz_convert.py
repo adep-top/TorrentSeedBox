@@ -7,7 +7,12 @@
 - NCZ 前 `0x4000` 字节为加密 NCA 头原样保留；`0x4000` 起为 `NCZSECTN` 段表，
   可选 `NCZBLOCK` 块表；无块表时段数据整体是一条 zstd 流。
 - 段密钥/计数器已内嵌段表，**解压重建标准 NSP 本身不需要** `prod.keys`/`title.keys`。
-- 全程分块流式、内存有界（64 KiB 块），不把整包读入内存。
+
+内存口径（E1）：
+
+- 转换器自身缓冲为单块 `CHUNK_SIZE`；不把整包源 NSZ 或产物 NSP 读入内存。
+- zstd 解压窗口跟随帧内 `window_size`（本批真实样本为 128 MiB），逐 NCZ 释放；
+  同一时刻只处理一个 NCZ，不做解压并发。
 - 失败回退：删除半成品产物文件，保留源 NSZ，不产生半成品 NSP。
 
 参考实现：nicoboss/nsz `IndependentNczDecompressor.py` / `BlockDecompressorReader.py`
@@ -33,6 +38,8 @@ CHUNK_SIZE = 1 << 16
 NCA_HEADER_SIZE = 0x4000
 #: 段表每条记录长度（offset/size/cryptoType/padding/key[16]/counter[16]）。
 SECTION_RECORD_SIZE = 64
+#: zstd 解压上下文复用实例数上限：同一时刻仅一个 NCZ 处于解压状态。
+MAX_CONCURRENT_NCZ = 1
 
 # cryptoType 取值（nsz `Crypto` 枚举，见 docs/15 §14.2.2）。
 _CRYPTO_NONE = 1
@@ -205,27 +212,45 @@ def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHea
 
 
 class _CtrCipher:
-    """AES-CTR 重加密；nonce 取段计数器前 8 字节，初始计数器 = 偏移 >> 4（16 字节粒度）。"""
+    """AES-CTR 重加密；nonce 取段计数器前 8 字节，初始计数器 = 偏移 >> 4（16 字节粒度）。
+
+    连续分块加密时不重建 AES 上下文：`seek` 仅在偏移发生变化时重置计数器，
+    避免每块都新建 Counter/AES 对象的 CPU 与内存开销。
+    """
 
     def __init__(self, key: bytes, counter: bytes) -> None:
         self._key = key
         self._nonce = counter
+        self._aes: object | None = None
+        self._offset: int | None = None
 
     def seek(self, offset: int) -> None:
+        if self._aes is not None and self._offset == offset:
+            return
         from Crypto.Cipher import AES
         from Crypto.Util import Counter
 
         self._ctr = Counter.new(64, prefix=self._nonce[0:8], initial_value=offset >> 4)
         self._aes = AES.new(self._key, AES.MODE_CTR, counter=self._ctr)
+        self._offset = offset
 
     def transform(self, data: bytes) -> bytes:
-        return self._aes.encrypt(data)
+        assert self._aes is not None
+        out = self._aes.encrypt(data)
+        self._offset = (self._offset or 0) + len(data)
+        return out
 
 
 class _BlockDecompressorReader:
-    """NCZBLOCK 块表随机读（端口自 nsz `BlockDecompressorReader`，单块缓存）。"""
+    """NCZBLOCK 块表随机读（端口自 nsz `BlockDecompressorReader`，单块缓存）。
+
+    解压上下文在单读者内复用；单次读窗口最多拼接当前块与下一块，
+    缓冲不超过两个解压块。
+    """
 
     def __init__(self, stream: BinaryIO, header: _BlockHeader) -> None:
+        from zstandard import ZstdDecompressor
+
         self._stream = stream
         self._header = header
         self._block_size = 2 ** header.exponent
@@ -235,6 +260,7 @@ class _BlockDecompressorReader:
         self._position = 0
         self._cache_block = -1
         self._cache_data = b""
+        self._dctx = ZstdDecompressor()
 
     def _decompress_block(self, block_id: int) -> bytes:
         if block_id == self._cache_block:
@@ -249,23 +275,21 @@ class _BlockDecompressorReader:
         self._stream.seek(self._offsets[block_id])
         compressed_size = self._header.compressed_sizes[block_id]
         if compressed_size < decomp_size:
-            from zstandard import ZstdDecompressor
-
-            self._cache_data = ZstdDecompressor().decompress(self._stream.read(compressed_size))
+            self._cache_data = self._dctx.decompress(self._stream.read(compressed_size))
         else:
             self._cache_data = self._stream.read(decomp_size)
         self._cache_block = block_id
         return self._cache_data
 
     def read(self, length: int) -> bytes:
-        buffer = b""
         block_id = self._position // self._block_size
         block_off = self._position % self._block_size
+        buffer = self._decompress_block(block_id)
         while len(buffer) - block_off < length:
+            block_id += 1
             if block_id >= len(self._offsets):
                 break
             buffer += self._decompress_block(block_id)
-            block_id += 1
         result = buffer[block_off : block_off + length]
         self._position += length
         return result
@@ -290,17 +314,51 @@ def _expected_nca_hash(entry_name: str) -> str | None:
     return None
 
 
-def _decompress_ncz(
-    stream: BinaryIO,
-    out_handle: BinaryIO,
-    header: bytes,
-    sections: Sequence[_Section],
-    use_block: bool,
-    block_header: _BlockHeader | None,
-) -> str:
-    """把单个 NCZ 重建为标准 NCA，流式写入 out_handle；返回整条 NCA 的 SHA-256。"""
-    from zstandard import ZstdDecompressor, ZstdError
+class _HashingWriter:
+    """写入真实文件的同时增量更新 SHA-256，避免收尾再整包回读产物算哈希。"""
 
+    def __init__(self, handle: BinaryIO) -> None:
+        self._handle = handle
+        self._digest = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        self._digest.update(data)
+        return self._handle.write(data)
+
+    @property
+    def digest(self) -> hashlib._Hash:
+        return self._digest
+
+
+def _make_ncz_reader(stream: BinaryIO, plan: dict[str, object]) -> BinaryIO | _BlockDecompressorReader:
+    """按 plan 构造块表随机读或 zstd 顺序流读者。"""
+    from zstandard import ZstdDecompressor
+
+    if plan["use_block"]:
+        block_header: _BlockHeader | None = plan["block_header"]  # type: ignore[assignment]
+        if block_header is None:
+            raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "块压缩 NCZ 缺少块表头")
+        return _BlockDecompressorReader(stream, block_header)
+    return ZstdDecompressor().stream_reader(stream)
+
+
+def _decompress_ncz_body(
+    reader: BinaryIO | _BlockDecompressorReader,
+    out_handle: BinaryIO,
+    plan: dict[str, object],
+    *,
+    progress_base: int = 0,
+    convert_total: int = 0,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> str:
+    """把单个 NCZ 重建为标准 NCA body，流式写入 out_handle；返回整条 NCA 的 SHA-256。
+
+    阶段 A / 阶段 B 共用同一口径：段加密类型校验、首段 overlap 跳过、CTR 重加密、
+    逐块摘要；进度回调上报已重建 body 字节（含 base 偏移，跨条目累计不回退）。
+    """
+    from zstandard import ZstdError
+
+    sections: Sequence[_Section] = plan["sections"]  # type: ignore[assignment]
     for section in sections:
         if section.crypto_type not in (_CRYPTO_NONE, _CRYPTO_CTR, _CRYPTO_CTR_EX):
             raise ConvertError(
@@ -308,18 +366,14 @@ def _decompress_ncz(
                 "TSB_CONVERT_FORMAT_UNSUPPORTED",
                 f"NCZ 段加密类型 {section.crypto_type} 暂不支持（XTS/未识别变体需显式拒绝）",
             )
-    if use_block and block_header is None:
-        raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "块压缩 NCZ 缺少块表头")
 
+    header: bytes = plan["header"]  # type: ignore[assignment]
     digest = hashlib.sha256()
     digest.update(header)
     out_handle.write(header)
-
-    reader: BinaryIO | _BlockDecompressorReader
-    if use_block:
-        reader = _BlockDecompressorReader(stream, block_header)
-    else:
-        reader = ZstdDecompressor().stream_reader(stream)
+    written = len(header)
+    if progress_cb is not None:
+        progress_cb(progress_base + written, convert_total)
 
     first_section = True
     for section in sections:
@@ -356,6 +410,9 @@ def _decompress_ncz(
             out_handle.write(chunk)
             digest.update(chunk)
             pos += len(chunk)
+            written += len(chunk)
+            if progress_cb is not None:
+                progress_cb(progress_base + written, convert_total)
     return digest.hexdigest()
 
 
@@ -467,23 +524,17 @@ def convert_nsz_to_nsp(
     try:
         prefix = _container_prefix(plans)
         with part_path.open("wb") as out:
-            out.write(prefix)
+            writer = _HashingWriter(out)
+            writer.write(prefix)
 
             with src.open("rb") as stream:
                 for plan in plans:
                     entry: PfsEntry = plan["entry"]
                     if plan["kind"] == "ncz":
-                        stream.seek(data_off + entry.offset)
-                        # 重新解析头部/段表/可选块表，把流定位到 zstd 数据流起点。
-                        _header, _sections, use_block, block_header = _parse_ncz(stream)
-                        digest = _decompress_ncz(
-                            stream,
-                            out,
-                            plan["header"],
-                            plan["sections"],
-                            use_block,
-                            block_header,
-                        )
+                        # 直接定位到首遍扫描记录的 zstd 数据流起点，不再重复解析 NCZ 前缀。
+                        stream.seek(int(plan["stream_off"]))
+                        reader = _make_ncz_reader(stream, plan)
+                        digest = _decompress_ncz_body(reader, writer, plan)
                         expected_hash = plan["expected_hash"]
                         if expected_hash is not None and digest[:32] != expected_hash:
                             raise ConvertError(
@@ -499,10 +550,10 @@ def convert_nsz_to_nsp(
                             chunk = stream.read(min(CHUNK_SIZE, remaining))
                             if not chunk:
                                 raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "直通条目读取截断")
-                            out.write(chunk)
+                            writer.write(chunk)
                             remaining -= len(chunk)
 
-        product_sha256 = _sha256_file(part_path)
+        product_sha256 = writer.digest.hexdigest()
         part_path.replace(product_path)
         # 票据/安装口径用磁盘文件实际大小（含 PFS0 头部与字符串表），不是条目体之和。
         product_size = product_path.stat().st_size
@@ -629,82 +680,6 @@ class _PrefixReader:
         return data
 
 
-def _stream_ncz_body(
-    reader: _PrefixReader,
-    body_handle: BinaryIO,
-    plan: dict[str, object],
-    *,
-    convert_total: int,
-    progress_base: int,
-    progress_cb: Callable[[int, int], None] | None,
-) -> str:
-    """把单个 NCZ 按连续前缀重建为标准 NCA body；返回整条 NCA 的 SHA-256。
-
-    解压/重加密/校验口径与阶段 A `_decompress_ncz` 完全一致（同一 stream_reader 路径），
-    只是源换成可增长前缀读取器；进度回调上报已重建 body 字节。
-    """
-    from zstandard import ZstdDecompressor, ZstdError
-
-    sections: Sequence[_Section] = plan["sections"]  # type: ignore[assignment]
-    for section in sections:
-        if section.crypto_type not in (_CRYPTO_NONE, _CRYPTO_CTR, _CRYPTO_CTR_EX):
-            raise ConvertError(
-                400,
-                "TSB_CONVERT_FORMAT_UNSUPPORTED",
-                f"NCZ 段加密类型 {section.crypto_type} 暂不支持（XTS/未识别变体需显式拒绝）",
-            )
-    header: bytes = plan["header"]  # type: ignore[assignment]
-    digest = hashlib.sha256()
-    digest.update(header)
-    body_handle.write(header)
-    written = len(header)
-    if progress_cb is not None:
-        progress_cb(progress_base + written, convert_total)
-
-    reader.seek(int(plan["stream_off"]))
-    zreader = ZstdDecompressor().stream_reader(reader)
-    first_section = True
-    for section in sections:
-        cipher: _CtrCipher | None = None
-        if section.crypto_type in (_CRYPTO_CTR, _CRYPTO_CTR_EX):
-            cipher = _CtrCipher(section.key, section.counter)
-        pos = section.offset
-        end = section.offset + section.size
-        if first_section:
-            first_section = False
-            # 与阶段 A _decompress_ncz 同口径：首段可能从 0xc00 开始并跨过 0x4000，
-            # 0x4000 之前的 overlap 已由 header 原样写出，不能再从 zstd 流读取。
-            if pos < NCA_HEADER_SIZE:
-                skip = NCA_HEADER_SIZE - pos
-                if skip >= end - pos:
-                    continue
-                pos += skip
-        while pos < end:
-            if cipher is not None:
-                cipher.seek(pos)
-            try:
-                chunk = zreader.read(min(CHUNK_SIZE, end - pos))
-            except ZstdError as exc:
-                raise ConvertError(
-                    500,
-                    "TSB_CONVERT_DECOMPRESS_ERROR",
-                    "NCZ zstd 解压失败（文件损坏或结构不受支持）",
-                ) from exc
-            if not chunk:
-                raise ConvertError(
-                    500, "TSB_CONVERT_DECOMPRESS_ERROR", "NCZ zstd 流提前结束（文件损坏或结构不受支持）"
-                )
-            if cipher is not None:
-                chunk = cipher.transform(chunk)
-            body_handle.write(chunk)
-            digest.update(chunk)
-            pos += len(chunk)
-            written += len(chunk)
-            if progress_cb is not None:
-                progress_cb(progress_base + written, convert_total)
-    return digest.hexdigest()
-
-
 def convert_nsz_to_nsp_streaming(
     provider: SourceProvider,
     product_dir: Path,
@@ -719,8 +694,8 @@ def convert_nsz_to_nsp_streaming(
 ) -> ConvertResult:
     """阶段 B 流式转换：按连续前缀增量重建标准 NSP；产物口径与 `convert_nsz_to_nsp` 一致。
 
-    - 先写 body 临时文件，全部条目重建且 NCA 哈希校验通过后再组装最终 `.part` 并原子改名；
-    - 任意失败删除 `.body.part`/`.part`，保留源 NSZ，不产生半成品 NSP；
+    - 先写 `.part`（前缀在前、条目 body 顺序追加），全部条目重建且 NCA 哈希校验通过后原子改名；
+    - 任意失败删除 `.part`，保留源 NSZ，不产生半成品 NSP；
     - `product_stem` 为产物文件名主干（通常为源 NSZ 文件名去掉扩展名）；
     - 源未完整到达时 `source_sha256` 留空，由流水线在下载收尾后回填。
     """
@@ -759,19 +734,25 @@ def convert_nsz_to_nsp_streaming(
 
     product_dir.mkdir(parents=True, exist_ok=True)
     product_path = product_dir / f"{product_stem}.nsp"
-    body_path = product_path.with_name(product_path.name + ".body.part")
     part_path = product_path.with_suffix(product_path.suffix + ".part")
 
     nca_hashes: dict[str, str] = {}
     progress_written = 0
+    writer: _HashingWriter | None = None
     try:
-        with body_path.open("wb") as body:
+        prefix = _container_prefix(plans)
+        with part_path.open("wb") as out:
+            writer = _HashingWriter(out)
+            writer.write(prefix)
+
             for plan in plans:
                 entry: PfsEntry = plan["entry"]
                 if plan["kind"] == "ncz":
-                    digest = _stream_ncz_body(
-                        reader,
-                        body,
+                    reader.seek(int(plan["stream_off"]))
+                    ncz_reader = _make_ncz_reader(reader, plan)
+                    digest = _decompress_ncz_body(
+                        ncz_reader,
+                        writer,
                         plan,
                         convert_total=convert_total,
                         progress_base=progress_written,
@@ -795,33 +776,34 @@ def convert_nsz_to_nsp_streaming(
                             raise ConvertError(
                                 500, "TSB_CONVERT_DECOMPRESS_ERROR", "直通条目读取截断"
                             )
-                        body.write(chunk)
+                        writer.write(chunk)
                         remaining -= len(chunk)
                         progress_written += len(chunk)
                         if progress_cb is not None:
                             progress_cb(progress_written, convert_total)
 
-        prefix = _container_prefix(plans)
-        with part_path.open("wb") as out:
-            out.write(prefix)
-            with body_path.open("rb") as body:
-                while True:
-                    chunk = body.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-        product_sha256 = _sha256_file(part_path)
+        product_sha256 = writer.digest.hexdigest()
         part_path.replace(product_path)
         product_size = product_path.stat().st_size
     except Exception:
-        for stale in (body_path, part_path):
-            if stale.exists():
-                stale.unlink()
+        if part_path.exists():
+            part_path.unlink()
         raise
 
     source_sha256 = ""
     if provider.is_complete():
-        source_sha256 = hashlib.sha256(provider.read_at(0, provider.available_bytes())).hexdigest()
+        # 分块回读源文件算摘要，不把整包 NSZ 一次读入内存。
+        source_digest = hashlib.sha256()
+        remaining = provider.available_bytes()
+        off = 0
+        while remaining > 0:
+            chunk = provider.read_at(off, min(CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            source_digest.update(chunk)
+            off += len(chunk)
+            remaining -= len(chunk)
+        source_sha256 = source_digest.hexdigest()
 
     rel_base_resolved = rel_base.resolve()
     product_resolved = product_path.resolve()

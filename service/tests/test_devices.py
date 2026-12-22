@@ -753,6 +753,106 @@ def test_staged_streaming_product_dispatches_without_phase_a(
     assert full.content == product.product_path.read_bytes()
 
 
+def test_convert_eta_only_when_converting_and_progress_positive(
+    client: TestClient, settings: Settings, engine: Any
+) -> None:
+    """022 ETA：仅 converting 且进度 > 0 时估算；progress=0/done/failed/fallback/retry 均不带剩余时间。"""
+    from app.nsz_convert import ConvertError
+
+    _register(client, "switch-eta")
+    btih = "e" * 40
+    resp = _admin_post(
+        client,
+        "/api/devices/switch-eta/magnet",
+        {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "ETA Fu", "title_id": "010081a00ee62800"},
+    )
+    assert resp.status_code == 201, resp.text
+    job_id = resp.json()["job"]["id"]
+    devices = client.app.state.devices
+
+    def set_row(**fields: Any) -> None:
+        conn = connect(settings.db_path)
+        cols = ", ".join(f"{key} = ?" for key in fields)
+        conn.execute(
+            f"UPDATE device_download_jobs SET {cols} WHERE id = ?",
+            (*fields.values(), job_id),
+        )
+        conn.commit()
+        conn.close()
+
+    # converting 且进度 0.5、已过 60s → ETA ≈ 60s（elapsed/progress*(1-progress)）
+    set_row(
+        convert_state="converting",
+        convert_mode="streaming",
+        convert_progress=0.5,
+        convert_bytes=100,
+        convert_total=200,
+        convert_started_at=int(time.time()) - 60,
+    )
+    job = _get_job(client, job_id)
+    assert job["convert_state"] == "converting"
+    assert job["convert_started_at"] is not None
+    assert job["convert_eta_sec"] is not None
+    assert 59 <= job["convert_eta_sec"] <= 61
+
+    # 进度停滞在 0 → 无 ETA
+    set_row(convert_progress=0.0, convert_bytes=0, convert_total=0)
+    job = _get_job(client, job_id)
+    assert job["convert_eta_sec"] is None
+
+    # done 终态 → 无 ETA（即便 started_at 残留）
+    set_row(
+        state="dispatching",
+        convert_state="done",
+        convert_progress=1.0,
+        convert_bytes=200,
+        convert_total=200,
+    )
+    job = _get_job(client, job_id)
+    assert job["convert_eta_sec"] is None
+
+    # 失败 → started_at 清空，无 ETA
+    devices._mark_convert_failed(job_id, ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "boom"))
+    job = _get_job(client, job_id)
+    assert job["convert_state"] == "convert_failed"
+    assert job["convert_started_at"] is None
+    assert job["convert_eta_sec"] is None
+
+    # 重试重置 → pending，started_at 清空，无 ETA
+    retry = client.post(
+        f"/api/device-download-jobs/{job_id}/retry",
+        headers=_signed("POST", f"/api/device-download-jobs/{job_id}/retry"),
+    )
+    assert retry.status_code == 200, retry.text
+    job = retry.json()["job"]
+    assert job["state"] == "converting"
+    assert job["convert_state"] == "pending"
+    assert job["convert_mode"] == "after_download"
+    assert job["convert_started_at"] is None
+    assert job["convert_eta_sec"] is None
+
+    # 流式回退 → pending，started_at 清空，无 ETA
+    devices._streaming_fallback(job_id, ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "boom"))
+    job = _get_job(client, job_id)
+    assert job["convert_state"] == "pending"
+    assert job["convert_mode"] == "after_download"
+    assert job["convert_started_at"] is None
+    assert job["convert_eta_sec"] is None
+
+    # 异常长 elapsed → ETA 被上限钳制，不放失真大值
+    set_row(
+        state="downloading",
+        convert_state="converting",
+        convert_mode="streaming",
+        convert_progress=0.5,
+        convert_bytes=100,
+        convert_total=200,
+        convert_started_at=int(time.time()) - 1_000_000,
+    )
+    job = _get_job(client, job_id)
+    assert job["convert_eta_sec"] == 86_400
+
+
 def test_magnet_job_nsz_failure_marks_convert_failed_and_retry(
     client: TestClient, settings: Settings, engine: Any
 ) -> None:

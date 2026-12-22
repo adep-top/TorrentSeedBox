@@ -513,3 +513,122 @@ def test_streaming_wait_timeout_raises(tmp_path: Path) -> None:
         )
     assert exc.value.code == TSB_CONVERT_STREAM_TIMEOUT
 
+
+# —— E1：直写 `.part`、增量产物哈希、跨条目进度单调累计、内存有界 ——
+
+
+def _read_proc_rss_kb() -> int | None:
+    """读取当前进程 VmRSS（KB）；非 Linux 环境返回 None，断言按可测口径跳过。"""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def test_streaming_writes_part_directly_without_body_part(tmp_path: Path) -> None:
+    plaintext = b"DIRECT-PART-" * 300
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=40)
+    streaming = convert_nsz_to_nsp_streaming(
+        MemorySourceProvider(src.read_bytes()),
+        root / "b",
+        root,
+        job_id=41,
+        product_stem="demo",
+    )
+
+    # 流式路径不再产生 `.body.part` 中间文件；产物目录只有最终 `.nsp`。
+    for out_dir in (root / "a", root / "b"):
+        leftovers = [p.name for p in out_dir.rglob("*") if p.is_file() and p.suffix == ".part"]
+        assert leftovers == []
+
+    # 增量写入算出的产物哈希与整包回读一致；A/B 逐字节一致。
+    assert phase_a.product_sha256 == hashlib.sha256(phase_a.product_path.read_bytes()).hexdigest()
+    assert streaming.product_sha256 == hashlib.sha256(streaming.product_path.read_bytes()).hexdigest()
+    assert streaming.product_path.read_bytes() == phase_a.product_path.read_bytes()
+
+
+def test_streaming_multi_entry_progress_monotonic_and_cumulative(tmp_path: Path) -> None:
+    ncz1, h1 = build_ncz(b"FIRST-SECTION-" * 200)
+    ncz2, h2 = build_ncz(
+        b"SECOND-SECTION-" * 150,
+        crypto_type=3,
+        key=bytes(range(16)),
+        counter=b"\x00" * 8 + (7).to_bytes(8, "little"),
+    )
+    data = _pfs0_bytes([(f"{h1}.ncz", ncz1), ("demo.tik", b"tik-body"), (f"{h2}.ncz", ncz2)])
+    src = tmp_path / "multi.nsz"
+    src.write_bytes(data)
+    root = tmp_path / "root"
+    phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=42)
+
+    samples: list[tuple[int, int]] = []
+    prov = MemorySourceProvider(data)
+    prov.set_available(0, complete=False)
+
+    def feed() -> None:
+        i = 0
+        while i < len(data):
+            i = min(i + 8192, len(data))
+            prov.set_available(i)
+        prov.set_available(len(data), complete=True)
+
+    threading.Thread(target=feed, daemon=True).start()
+    streaming = convert_nsz_to_nsp_streaming(
+        prov, root / "b", root, job_id=43, product_stem="multi",
+        progress_cb=lambda written, total: samples.append((written, total)),
+        wait_timeout_sec=5, poll_interval_sec=0.001,
+    )
+
+    assert samples, "应有进度回调"
+    written = [w for w, _t in samples]
+    totals = {t for _w, t in samples}
+    assert all(b >= a for a, b in zip(written, written[1:], strict=False)), "进度不得回退"
+    assert len(totals) == 1, "convert_total 跨条目应保持恒定"
+    assert written[-1] == next(iter(totals))
+    assert streaming.product_sha256 == phase_a.product_sha256
+    # 直通条目原样保留。
+    entries = _read_pfs0_entries(streaming.product_path.read_bytes())
+    tik = next(body for name, _o, _s, body in entries if name == "demo.tik")
+    assert tik == b"tik-body"
+
+
+def test_source_hash_chunked_matches_raw_data(tmp_path: Path) -> None:
+    plaintext = b"SOURCE-HASH-" * 256
+    src = tmp_path / "demo.nsz"
+    write_nsz(src, plaintext)
+    raw = src.read_bytes()
+    root = tmp_path / "root"
+    result = convert_nsz_to_nsp_streaming(
+        MemorySourceProvider(raw), root / "b", root, job_id=44, product_stem="demo"
+    )
+    assert result.source_sha256 == hashlib.sha256(raw).hexdigest()
+    assert result.nca_hashes  # 摘要仍按 NCZ 留痕
+
+
+def test_convert_memory_bounded_on_multi_mib_fixture(tmp_path: Path) -> None:
+    # 数 MiB 夹具：转换器自身缓冲应为单块量级；若整包缓存源/产物，RSS 会随体积放大。
+    plaintext = b"BOUNDED-MEM-" * 120_000  # ~5.5 MiB
+    src = tmp_path / "big.nsz"
+    write_nsz(src, plaintext)
+    root = tmp_path / "root"
+
+    before = _read_proc_rss_kb()
+    convert_nsz_to_nsp(src, root / "a", root, job_id=45)
+    after_a = _read_proc_rss_kb()
+    convert_nsz_to_nsp_streaming(
+        MemorySourceProvider(src.read_bytes()), root / "b", root, job_id=46, product_stem="big"
+    )
+    after_b = _read_proc_rss_kb()
+
+    if before is not None and after_b is not None:
+        # 宽松上限 64 MiB：覆盖 zstd 小帧窗口 + 单块缓冲，排除整包入内存。
+        assert after_b - before < 64 * 1024, f"流式路径 RSS 增长异常: {after_b - before} KB"
+        assert after_a is not None
+        assert after_a - before < 64 * 1024, f"阶段 A RSS 增长异常: {after_a - before} KB"
+

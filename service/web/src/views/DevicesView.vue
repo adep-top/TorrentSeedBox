@@ -217,6 +217,11 @@
             <span class="muted">平台下载 {{ fmtPct(job.progress) }} · {{ fmtBytes(job.downloaded_bytes) }} / {{ fmtBytes(job.total_size) }}</span>
             <span class="muted">{{ fmtTime(job.updated_at) }}</span>
           </div>
+          <div v-if="job.convert_state === 'converting'" class="meta-row" style="margin-top: 2px">
+            <span class="muted">
+              转换 {{ fmtPct(job.convert_progress) }} · {{ fmtBytes(job.convert_bytes) }} / {{ fmtBytes(job.convert_total) }}<template v-if="job.convert_eta_sec != null"> · 约 {{ fmtDuration(job.convert_eta_sec) }}</template>
+            </span>
+          </div>
           <n-progress
             v-if="job.state !== 'failed'"
             type="line"

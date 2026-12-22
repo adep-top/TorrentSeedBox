@@ -154,3 +154,11 @@
   - **E5 权限与安全加固**（免重启）：设备 token 轮换/重置界面、单设备 ACL、高风险接口限流、所有删除/卸载/关机二次确认+审计。
   - **E6 阶段 C 设备端流式解压/边下边装 R&D 评估**（不实施）：先出技术可行性与风险/收益评估文档，不改 sysmodule。
 - 约束：全程禁止自动关机、禁止改 `on_install_done_action=none`、不得删除用户正式游戏；每项完成须验收 pytest/ruff/前端 build/e2e、按需部署 r72+ 并核对 `/healthz`/`/api/device-assets`/settings、回填文档并推送双远端后才可标 done。
+
+## 十四、2026-12-23 E1 隔离压测残余与待部署核对（open）
+
+- **E1 优化代码尚未上生产**：本轮性能/内存结论来自 FEVM1 隔离 `/tmp` 压测（两真实 NSZ 样本，见 docs/12 第十四节）；部署 r72+ 后需复核：大样本 job 阶段 A/B 峰值 RSS、产物 SHA-256 与隔离基准一致、临时文件无残留、`/healthz`/`/api/device-assets`/settings 不变。
+- **ETA 已在本地落地、待部署后线上复核**：迁移 022 `convert_started_at` + API `convert_eta_sec`（converting 且进度 >0 时按 `elapsed/progress*(1-progress)` 估算，钳制 24h）+ 前端 DevicesView 转换进度/ETA 展示；单测覆盖 progress=0、done、failed、fallback、重试重置、上限钳制边界。部署 r72+ 后需在线核对：流式 converting 时 ETA 非 null 且随进度收敛、终态/回退后回到 null、前端旧数据/离线不报错。
+- **zstd 窗口内存上限随帧波动**：样本 1 帧窗口 128 MiB（阶段 A RSS ≈152 MiB 主要由该窗口构成），样本 2 窗口 8 MiB（RSS ≈30 MiB）；转换器自身缓冲已压到单块量级。若后续出现更大窗口帧，需在转换内存预算/磁盘水位上复核，不在本轮放宽缓冲。
+- **在线链路未复测优化后流式路径**：D29 在线重叠闭环基于 r71 代码；E1 改动合并部署后，大样本在线 BT 顺序下载 + 边下边转的重叠窗口与 RSS 需再观测一轮。
+- **未覆盖变体**：XTS/未识别 cryptoType 仍显式拒绝；`NCZBLOCK` 块表路径仅合成夹具 + D28 真实小块样本回归，未在大样本块压缩帧上压测。

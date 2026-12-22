@@ -204,6 +204,10 @@ def _now() -> int:
     return int(time.time())
 
 
+# ETA 估算上限（24 小时）：进度停滞/异常速率时不放出失真的超大剩余时间。
+_ETA_MAX_SEC = 86_400
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -1460,6 +1464,19 @@ class DeviceService:
             progress = 0.0
         else:
             progress = 1.0 if row["state"] in ("dispatching", "dispatched", "done") else 0.0
+        convert_progress = float(row["convert_progress"] or 0.0)
+        started_at = row["convert_started_at"]
+        # 仅在 converting 且进度 > 0 时按 elapsed/progress 估算 ETA；终态/失败/回退/重置不带剩余时间。
+        convert_eta_sec: int | None = None
+        if (
+            str(row["convert_state"] or "none") == "converting"
+            and started_at is not None
+            and 0.0 < convert_progress < 1.0
+        ):
+            elapsed = _now() - int(started_at)
+            if elapsed > 0:
+                eta = int(elapsed * (1.0 - convert_progress) / convert_progress)
+                convert_eta_sec = min(max(eta, 0), _ETA_MAX_SEC)
         return {
             "id": row["id"],
             "device_id": row["device_id"],
@@ -1479,9 +1496,11 @@ class DeviceService:
             "convert_state": str(row["convert_state"] or "none"),
             "convert_error": str(row["convert_error"] or ""),
             "convert_mode": str(row["convert_mode"] or "after_download"),
-            "convert_progress": float(row["convert_progress"] or 0.0),
+            "convert_progress": convert_progress,
             "convert_bytes": int(row["convert_bytes"] or 0),
             "convert_total": int(row["convert_total"] or 0),
+            "convert_started_at": int(started_at) if started_at is not None else None,
+            "convert_eta_sec": convert_eta_sec,
             "source_sha256": str(row["source_sha256"] or ""),
             "product_sha256": str(row["product_sha256"] or ""),
             "error": row["error"] or row["torrent_error"] or "",
@@ -1689,8 +1708,9 @@ class DeviceService:
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET convert_state = 'converting', convert_bytes = ?,"
-                " convert_total = ?, convert_progress = ?, updated_at = ? WHERE id = ?",
-                (written, total, min(1.0, progress), _now(), job_id),
+                " convert_total = ?, convert_progress = ?, convert_started_at = COALESCE(convert_started_at, ?),"
+                " updated_at = ? WHERE id = ?",
+                (written, total, min(1.0, progress), _now(), _now(), job_id),
             )
             conn.commit()
         finally:
@@ -1717,8 +1737,9 @@ class DeviceService:
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET convert_mode = 'streaming', convert_state = 'converting',"
-                " convert_error = '', updated_at = ? WHERE id = ?",
-                (_now(), job_id),
+                " convert_error = '', convert_started_at = COALESCE(convert_started_at, ?),"
+                " updated_at = ? WHERE id = ?",
+                (_now(), _now(), job_id),
             )
             conn.commit()
         finally:
@@ -1754,7 +1775,8 @@ class DeviceService:
                     "UPDATE device_download_jobs SET source_format = 'nsz', convert_mode = 'streaming',"
                     " convert_state = 'done', converted_format = 'nsp', product_path = ?, product_sha256 = ?,"
                     " source_sha256 = ?, file_name = ?, convert_progress = 1.0, convert_bytes = ?,"
-                    " convert_total = ?, convert_error = '', error = '', updated_at = ? WHERE id = ?",
+                    " convert_total = ?, convert_started_at = NULL, convert_error = '', error = '',"
+                    " updated_at = ? WHERE id = ?",
                     (
                         result.product_rel,
                         result.product_sha256,
@@ -1794,7 +1816,7 @@ class DeviceService:
             conn.execute(
                 "UPDATE device_download_jobs SET convert_mode = 'after_download', convert_state = 'pending',"
                 " convert_error = ?, convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
-                " updated_at = ? WHERE id = ?",
+                " convert_started_at = NULL, updated_at = ? WHERE id = ?",
                 (summary, _now(), job_id),
             )
             conn.commit()
@@ -1846,7 +1868,8 @@ class DeviceService:
                 "UPDATE device_download_jobs SET state = 'dispatching', convert_state = 'done',"
                 " convert_mode = 'after_download', converted_format = 'nsp', product_path = ?,"
                 " product_sha256 = ?, source_sha256 = ?, file_name = ?, convert_progress = 1.0,"
-                " convert_bytes = ?, convert_total = ?, error = '', updated_at = ? WHERE id = ?",
+                " convert_bytes = ?, convert_total = ?, convert_started_at = NULL, error = '',"
+                " updated_at = ? WHERE id = ?",
                 (
                     result.product_rel,
                     result.product_sha256,
@@ -1872,7 +1895,7 @@ class DeviceService:
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'failed', convert_state = 'convert_failed',"
-                " convert_error = ?, error = ?, updated_at = ? WHERE id = ?",
+                " convert_error = ?, error = ?, convert_started_at = NULL, updated_at = ? WHERE id = ?",
                 (summary, exc.message[:_MAX_TEXT], _now(), job_id),
             )
             conn.commit()
@@ -1904,7 +1927,7 @@ class DeviceService:
                 "UPDATE device_download_jobs SET state = 'converting', convert_state = 'pending',"
                 " convert_mode = 'after_download', convert_error = '', error = '', product_path = '',"
                 " product_sha256 = '', convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
-                " updated_at = ? WHERE id = ?",
+                " convert_started_at = NULL, updated_at = ? WHERE id = ?",
                 (_now(), job_id),
             )
             conn.commit()
@@ -2213,7 +2236,8 @@ class DeviceService:
         conn = self._connect()
         try:
             conn.execute(
-                "UPDATE device_download_jobs SET state = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                "UPDATE device_download_jobs SET state = 'failed', error = ?, convert_started_at = NULL,"
+                " updated_at = ? WHERE id = ?",
                 (error[:_MAX_TEXT], _now(), job_id),
             )
             conn.commit()
