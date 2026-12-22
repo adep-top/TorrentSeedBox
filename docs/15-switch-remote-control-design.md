@@ -1192,6 +1192,13 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **未验证 / 待用户确认**：桌面「空云/未下载」占位是否消失、点击启动是否不再报「发生错误」需用户目视/点击；若仍占位，需用户同意后重启 HOME/设备再验。v42 捕获修复未真机复验（D31 open）。阶段 B 真实 BT 顺序下载重叠仍未观测（job #11 `after_download`，D29 维持 partial）。固定 `push.nsp` 跨产物前缀风险代码未修（D30 open，本轮靠安装后删文件规避）。
 
+### 13.29 第十轮窗口：用户从 HOME 手动删除占位并重启后重装（2026-12-22 22:36，job #12 / 任务 #43，视觉待用户确认）
+
+- 任务 #42 后用户复验仍「空云/未下载」且启动报错；用户从 Switch HOME 手动删除 Boomerang Fu 并重启 Switch（本轮不再重启/关机）。
+- 删除后核实：`PING` v41（`boot=8db5`）；`APP LIST` 696 条且无 `010081a00ee62000`；`/emuMMC/SD00/Nintendo/Contents/registered` 4 个旧 NCA 文件清空；`sdfree=36,468,031,488`；Vivitter（type80/type81）与 2048（type80）记录保留。重启后安装前 `APP NAME` 返回 `0x0000e401`（ns 会话未初始化），不视为标题异常。
+- `POST /api/devices/sw-qodznsrvkt/magnet` 同磁力创建 job #12（产物 427,721,476 B / `a703104f…d25f76f2`，`after_download`），自动派发任务 #43。结果：`cdl: done 427721476/427721476 code=200` → `install: nsp size=427721476 files=7` → 4 NCA 注册 → `esImportTicket rc=0` → `meta committed` → `nsPushApplicationRecord rc=0` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3` → `report #43 ok state=done`；任务 #43 `done/rc=0`、job #12 `done`。
+- `APP LIST` 仅 `A 010081a00ee62000 v=0 st=sd type=80`（无旧 patch/DLC 记录）；`APP NAME` → `rc=0x0 v=1.0 name=Boomerang Fu`；Vivitter 保留；`sdfree=35,610,165,248`，`PING busy=0`；`push.nsp` 暂留。**未验证**：桌面占位是否消失、启动是否正常需用户确认；若仍异常，下一步对比正常标题的 NS/NCM 元数据，不擅自重启或部署 v42。本轮无代码变更，未构建/部署 r67。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
