@@ -73,3 +73,4 @@ storage=sd                        ; sd | nand
 - 线上稳定 **v43**；**v44 为本地候选**，新增安全 `RMDIR <path>`（仅 `/switch/agent/` 下空目录，越界/文件/非空拒绝，不递归），未上传/未部署。
 - 升级前备份、失败回滚（首选 v43、兜底 v41）与审计脚本在仓库 `tools/switch_ctl.py`，步骤草稿见 `docs/06` E3 节；崩溃解析/脱敏/去重/上报在平台侧 `service/app/crash_reports.py`，事件 `device_crash`，真机联调债见 `docs/13` §16。
 - 纪律：部署/重启/关机/安装均需主代理报备后执行；不自动关机、不改 `on_install_done_action=none`、不删用户正式游戏。
+- **Token 轮换/重连（E5，平台侧落地，sysmodule 未改动）**：平台重置 token 后旧 token 立即 401；设备按既有空闲退避继续重试，不蓝屏/崩溃。把新 `remote.conf`（或部署包内 `switch/agent/remote.conf`）替换到 SD 卡对应路径，下次心跳携带新 token 即鉴权通过、`link_state` 自动回 online。轮换期间在跑任务绑定旧身份可能被拒，建议无在途任务时轮换；协议口径见 `docs/15` §13.36。本轮/测试未替换生产设备当前 token。

@@ -168,7 +168,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/catalog/sources` | 上游源列表：配置、启用、优先级、上次同步、状态、条目数、错误、是否 304 |
 | POST | `/api/catalog/sources` | 新增上游源：`{name, type, url, mirrors?, lang, priority?, enabled?, sync_interval_hours?, headers?}` |
 | PUT | `/api/catalog/sources/{id}` | 修改上游源（部分字段；修改后立即重聚合，`aggregate.changed` 时自动发布；敏感请求头返回值掩码为 `***`，回传 `***` 保留旧值） |
-| DELETE | `/api/catalog/sources/{id}` | 删除上游源并立即重聚合/自动发布（缓存文件清理；已发布墓碑在下一次重建生成） |
+| DELETE | `/api/catalog/sources/{id}` | 删除上游源并立即重聚合/自动发布（缓存文件清理；已发布墓碑在下一次重建生成）；请求体须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED` |
 | POST | `/api/catalog/sources/{id}/test` | 只抓取解析不入库，返回状态码、条目数、耗时、样例 |
 | POST | `/api/catalog/sources/{id}/sync` | 单独同步某个源 |
 
@@ -208,7 +208,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | GET | `/api/tasks/{id}` | 详情（`task.files` 元数据文件列表：元数据就绪后返回，libtorrent 2.1 索引 API 并过滤 `.pad` 填充文件；S2 起关联 `game_id` 任务） |
 | POST | `/api/tasks/{id}/pause` / `resume` / `recheck` | 暂停 / 恢复 / 重新校验；做种上限已满时恢复已完成任务 409 `TSB_MAX_ACTIVE_SEEDS`；下载任务的活跃下载槽位已满时恢复不报错而进入 `queued` 下载队列；暂停 / 删除 / 下载完成 / 修改并发上限都会触发下载与做种槽位重排（自动恢复排队任务） |
 | PATCH | `/api/tasks/{id}` | 修改 `download_limit`、`upload_limit`、`seeding`、`title` |
-| DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享 |
+| DELETE | `/api/tasks/{id}?delete_data=false` | 移除任务；`delete_data=true` 同时删数据目录并撤销分享；请求体须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED` |
 | POST | `/api/tasks/import` | 导入 `data/` 下已有数据做种（r14 已实现）：`{path, magnet? \| game_id?, title?, seed_mode?}`；`path` 相对数据根且须为 `data/` 下非空目录（越界/空目录/不存在 400 `TSB_IMPORT_PATH_INVALID`）；`magnet` 与 `game_id` 二选一，二者皆缺时要求目录名为 40 位 hex/32 位 base32 infohash 并据此匹配目录库 `games.btih`（未匹配用最小 btih magnet）；默认全量哈希校验本地数据后做种，`seed_mode=true` 跳过校验直接做种；重复 btih 返回已有任务 `duplicate:true`（200）；`notes=import:<path>`（`seed_mode` 追加 ` (seed_mode)`）；受磁盘阈值 507 约束；导入做种任务（`notes=import:*`）不占用下载并发槽位 |
 | POST | `/api/tasks/import/batch` | 批量扫描父目录下子目录逐个导入做种（17 A1）：`{parent_path, seed_mode?, recursive?}`；`parent_path` 须为 `data/` 内目录（可为 `data/` 本身，越界 400 `TSB_IMPORT_PATH_INVALID`）；逐项复用单任务 `import_task` 路径；返回 `{parent_path, total, imported, duplicate, skipped, failed, items:[{path, status, btih?, title?, reason?}]}`；空目录/非法名等 400/404 记 `skipped`，其余异常记 `failed`，不中断整批；`recursive=true` 时递归扫描全部子目录，默认仅直接子目录 |
 
@@ -218,7 +218,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | --- | --- | --- |
 | POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?, download_limit?, max_concurrent?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`password` 为 1~128 字符可选访问密码（PBKDF2-HMAC-SHA256 加盐存 hash，明文不入库）；`download_limit` 为单分享限速字节/秒（0 跟随 `share.global_download_limit`，两者均非零取较小值）；`max_concurrent` 为单分享下载并发上限（0 跟随全局 `share.max_concurrent_downloads`）；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
 | GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
-| DELETE | `/api/shares/{id}` | 撤销分享 |
+| DELETE | `/api/shares/{id}` | 撤销分享；请求体须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED` |
 | — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内下载链接一律用相对路径跟随当前访问地址（`https://box.<域名>` 访问 → IPv4/Hub 转发；`http://[IPv6]:18080` 访问 → IPv6 直连），不取网关注入的 `X-Adep-Direct-Base`（2026-12-19 r20）；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
 | — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；窗口内失败达阈值（5 次/10 分钟，内存计数）后再尝试返回 429 `TSB_SHARE_PASSWORD_LOCKED`（form 返回锁定提示 HTML）；成功验证后清空该分享失败计数；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
 | — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量；该分享并发下载会话达上限时返回 429 `TSB_SHARE_CONCURRENCY_LIMIT`。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
@@ -267,7 +267,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | --- | --- | --- | --- |
 | POST | `/api/devices` | admin | 预配设备 `{name}`，返回 `{device, token, config}`，初始 `link_state=pending` |
 | PATCH | `/api/devices/{device_id}` | admin | 改显示名 `{name}` |
-| POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token，返回新 `{token, config}`，旧 token 立即失效 |
+| POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token；请求体须 `{"confirmed": true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；返回新 `{token, config}`，**新 token 明文仅本次响应返回一次**，库内只存哈希/提示串，旧 token 立即失效；响应与审计日志不回显旧/新明文；写审计 `device.token.rotate` |
 | GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计）；自注册设备未保存 token 时 409 `TSB_DEVICE_CONFIG_UNAVAILABLE`，需先重置 Token |
 | GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（**包内即为 SD 卡最终目录结构**：`atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`、`switch/tseed-bridge.nro`、`switch/agent/{awake.flag,remote.conf}`、`安装说明.txt`、`SHA256SUMS.txt`；解压后整目录拖到卡根目录即可；`no-store`，写审计） |
 | DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |
@@ -277,6 +277,35 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/me/heartbeat` | 设备 | `X-Device-Token` 鉴权，上报 `{machine_state, foreground_title_id?, battery?, charging?, storage_free?, uptime_s?, firmware?, capabilities?}`，刷新在线状态与机器状态 |
 
 `link_state`（`pending/online/offline`，TTL `max(45s, 3×poll_interval_s)`）与 `machine_state`（`idle/in_game/installing/sleeping/unknown`）分离；详情见 `docs/15` §13.2–13.5。
+
+### 单设备 ACL 与分级权限（E5，2026-12-23；r79 已部署）
+
+> 管理员全权 bypass；普通/只读账号按「身份 + 设备」授权。权限分级：`view`（查看设备/任务/应用/活动/传输）、`transfer`（文件传输下发/取消/暂存）、`install`（安装/磁力/合集安装下发）、`danger`（重启/关机/卸载/退出游戏/文件删除移动/重置 Token/删除设备/清理传输记录）。
+
+- **兼容口径**：某身份在 ACL 表中**没有任何条目**时沿用现状——只读账号可查看现有设备、不可写；一旦为该身份配置任意条目，进入最小权限模式：只可见/可操作被授权的设备，未授权设备在列表、详情、任务、应用、活动、传输等接口一律 404 `TSB_DEVICE_NOT_FOUND`（防跨设备 IDOR）。
+- **身份键**：网关模式存归一化邮箱（`actor_kind=email`）；独立部署会话存 subject（`actor_kind=subject`）。ACL 只存标识与权限列表，不存 token/密码/URL 凭据。
+- **动作→权限映射**：dispatch 按 action 映射（查询类 view；安装/磁力/合集安装 install；重启/关机/卸载/退出游戏/文件删除移动 danger）；传输创建/取消/清理→transfer；任务/Job 重试、合集创建/取消/重试→install；未命中动作归 danger。Token 重置、设备新增/删除/改名、ACL 管理、配置/部署包下载、平台记录写仍仅 admin，不随 ACL 分级放开。
+- **校验顺序**：先校验设备可见性（不可见 404 `TSB_DEVICE_NOT_FOUND`），再校验具体动作权限（缺权 403 `TSB_FORBIDDEN_DEVICE`；身份无任何 ACL 条目时回退只读 403 `TSB_FORBIDDEN_READONLY`）。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/devices/{device_id}/acl` | admin | 列出该设备的授权条目 `{items:[{id, actor_kind, actor_key, device_id, permissions, created_at, created_by}]}` |
+| PUT | `/api/devices/{device_id}/acl` | admin | 新增/覆盖授权；体 `{actor_kind, actor_key, permissions:[view/transfer/install/danger]}`；`permissions` 含非法值 400 `TSB_INVALID_REQUEST`；至少保留 `view`；写审计 `device.acl.update` |
+| DELETE | `/api/devices/{device_id}/acl/{entry_id}` | admin | 撤销授权；条目不存在 404 `TSB_ACL_NOT_FOUND`；写审计 `device.acl.revoke` |
+
+`/api/me` 响应 `permissions` 增补：`all_devices`（admin 为 true）、`devices`（按设备映射已授权限列表）、`acl_configured`（只读身份是否已配置 ACL）、`can_write`（是否持有任一写权限）、`role`（`admin` / `device`（已授权写）/ `readonly`）。
+
+**高风险接口限流（E5）**：内存固定窗口，按 `身份 + 动作 + 设备` 隔离；只读 GET/心跳/轮询不经过限流。超限返回 429 `TSB_RATE_LIMITED`，拒绝事件随既有审计中间件入账。阈值为 `app/ratelimit.py` 常量：
+
+| 动作键 | 覆盖接口 | 窗口 / 上限 |
+| --- | --- | --- |
+| `auth.login` | 独立部署密码登录 | 300s / 20 次（失败锁定另见既有失败计数） |
+| `device.dispatch` | 查询类 dispatch（note/power_info/app_list/fs_list/fs_tree/album_list/screenshot 等 view 动作） | 60s / 30 次 |
+| `device.install` | install dispatch、磁力下发、任务重试、下载 Job 重试 | 60s / 12 次 |
+| `device.danger` | dispatch 危险动作（reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move） | 60s / 10 次 |
+| `device.token_rotate` | 设备 Token 重置 | 600s / 5 次 |
+| `device.transfer_write` | 传输创建/暂存/完成/取消/清理 | 60s / 30 次 |
+| `device.bundle_write` | 合集预览/创建/取消/重试 | 60s / 10 次 |
 
 ### 安装包格式与 NSZ 转换（2026-12-22 设计定稿；ADR 见 `docs/15` §14）
 
@@ -468,10 +497,10 @@ WebSocket 消息示例：
 管理端「发布游戏」页（`/library`，需登录）用于上传游戏文件/文件夹或指定 `data/` 下已有本地文件夹，后台制种生成 `.torrent` 与磁力链并以 `seed_mode` 开始做种，同时写入游戏目录（自建游戏，可编辑详情/封面/截图）。所有 `/api/library/*` 需登录（gateway 模式下需完整 query 参与签名）。
 
 - 路径浏览与检查：`GET /api/library/browse?path=data` 列出数据卷目录（隐藏 `data/library/media` 与点文件）；`GET /api/library/inspect?path=data/...` 返回来源统计（文件数/大小/保存路径/预览）。
-- 分片上传：`POST /api/library/uploads`（`filename`、`relative_path`、`folder`、`total_size`）创建会话 → `PUT /api/library/uploads/{id}/chunk?offset=N`（原始字节，单分片 ≤16 MiB，偏移不连续返回 409 `TSB_UPLOAD_OFFSET`）→ `POST /api/library/uploads/{id}/complete` 原子移动到 `data/library/<folder>/<rel_path>`；`DELETE /api/library/uploads/{id}` 取消并清理；`GET /api/library/uploads` 列出未完成会话。不自动解压压缩包，磁盘不足按 `bt.min_free_space_gb` 返回 507。
+- 分片上传：`POST /api/library/uploads`（`filename`、`relative_path`、`folder`、`total_size`）创建会话 → `PUT /api/library/uploads/{id}/chunk?offset=N`（原始字节，单分片 ≤16 MiB，偏移不连续返回 409 `TSB_UPLOAD_OFFSET`）→ `POST /api/library/uploads/{id}/complete` 原子移动到 `data/library/<folder>/<rel_path>`；`DELETE /api/library/uploads/{id}` 取消并清理（须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED`）；`GET /api/library/uploads` 列出未完成会话。不自动解压压缩包，磁盘不足按 `bt.min_free_space_gb` 返回 507。
 - 制种与做种：`POST /api/library/publish`（`path` 必填，可为 `data/...` 目录/文件或上传完成后的 `data/library/<folder>`；`game_id` 复用已有自建游戏，或用 `game` 创建新自建游戏，`title` 缺省取来源目录名）→ 202 `{job_id, ...}`。后台任务 `GET /api/library/jobs/{id}` 返回 `status`（`running`/`done`/`error`）、`stage`、`progress`（0–100）、`error`、`result`。成功后 `result` 含 `game_id`、`game`、`task`、`duplicate_task`、`btih`、`magnet`、`torrent_url`（`/t/<btih>.torrent`）、`name`、`size_text`、`size_bytes`、`file_count`、`piece_length`、`piece_count`、`path`、`publish`。`.torrent` 存 `state/torrents/<btih>.torrent`；任务 `notes=library:<root_name>`、`save_path` 为游戏目录父目录，以 `seed_mode` 直接做种；下载队列仲裁排除 `library:%`。删除此类任务且 `delete_data=true` 时只删除 `save_dir/root_name`，不影响同父目录其他游戏。
-- 自建游戏管理：`GET /api/library/games`（`{items, total}`）、`POST /api/library/games`（`title` 必填，可选 `magnet`/`description`/`developer`/`publisher`/`genre`/`year`/`interface_lang`/`voice_lang`/`multiplayer`/`version`/`titles`/`cover`/`screenshots`）→ 201；`GET/PUT/DELETE /api/library/games/{id}`（PUT 为部分更新合并）。游戏视图在既有字段基础上增加 `is_custom`、`btih`、`has_task`、`task_state`、`publishable` 等。
-- 封面与截图：`POST /api/library/games/{id}/images?kind=cover|screenshot`（原始图片字节，≤12 MB，Pillow 统一转 WebP 存 `data/library/media/<uuid>.webp`，截图最多 24 张）返回更新后的游戏与 `uploaded_image`；`DELETE /api/library/games/{id}/images?url=...`（删除封面时加 `kind=cover`）。PUT `screenshots` 数组可重排或把截图设为封面。DB 中保存相对 URL `/media/custom/<file>`。
+- 自建游戏管理：`GET /api/library/games`（`{items, total}`）、`POST /api/library/games`（`title` 必填，可选 `magnet`/`description`/`developer`/`publisher`/`genre`/`year`/`interface_lang`/`voice_lang`/`multiplayer`/`version`/`titles`/`cover`/`screenshots`）→ 201；`GET/PUT/DELETE /api/library/games/{id}`（PUT 为部分更新合并；DELETE 须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED`）。游戏视图在既有字段基础上增加 `is_custom`、`btih`、`has_task`、`task_state`、`publishable` 等。
+- 封面与截图：`POST /api/library/games/{id}/images?kind=cover|screenshot`（原始图片字节，≤12 MB，Pillow 统一转 WebP 存 `data/library/media/<uuid>.webp`，截图最多 24 张）返回更新后的游戏与 `uploaded_image`；`DELETE /api/library/games/{id}/images?url=...`（删除封面时加 `kind=cover`；须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED`）。PUT `screenshots` 数组可重排或把截图设为封面。DB 中保存相对 URL `/media/custom/<file>`。
 - 公开资源（无需鉴权，不在 `/api` 下）：`GET/HEAD /media/custom/{filename}` 提供自建游戏媒体；`GET/HEAD /t/{btih}.torrent` 提供种子文件下载。**adep 网关部署时需把这两个前缀加入匿名只读白名单**；目录导出时 `cover`/`screenshots` 的相对地址自动改写为 `public_base_url` 绝对地址。
 - 上游兼容：自建游戏归属隐藏源（`catalog_sources.url='custom://library'`、`hidden=1`），上游同步/聚合只重建 `is_custom=0` 行并保留自建游戏，`item_count` 含自建数量；隐藏源不出现在上游源列表与告警中。手动创建且无磁力的自建游戏在目录可见但 `publishable=false`，不会导出到发布目录。
 - 错误码：`TSB_LIBRARY_PATH_INVALID`(400)、`TSB_LIBRARY_EMPTY`(400)、`TSB_LIBRARY_UPLOAD_INVALID`(400)、`TSB_UPLOAD_NOT_FOUND`(404)、`TSB_UPLOAD_NOT_ACTIVE`(409)、`TSB_UPLOAD_OFFSET`(409)、`TSB_UPLOAD_OVERFLOW`(413)、`TSB_UPLOAD_CORRUPT`(400)、`TSB_UPLOAD_INCOMPLETE`(409)、`TSB_UPLOAD_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_INVALID`(400)、`TSB_LIBRARY_MEDIA_TOO_LARGE`(413)、`TSB_LIBRARY_MEDIA_LIMIT`(400)、`TSB_CUSTOM_GAME_NOT_FOUND`(404)、`TSB_LIBRARY_JOB_NOT_FOUND`(404)、`TSB_TORRENT_NOT_FOUND`(404)。

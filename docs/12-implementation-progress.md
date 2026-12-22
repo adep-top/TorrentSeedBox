@@ -1264,3 +1264,38 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 ### 未闭环项（见 docs/13 §十七）
 
 - 告警规则未在生产/真机采样验证；转换峰值内存、秒级速率曲线、长周期存储趋势待后续采样；管理员 e2e 仅覆盖面板可见性，未在夹具内制造失败项跑通重试链路。
+
+## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79 已部署，D48/D49 open）
+
+> 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）与 r79（告警冷却修复 `3288327`），未操作/重启/关机 Switch，未替换生产设备 token。
+
+### 后端实现（`app/acl.py`、`app/ratelimit.py`、`app/main.py`、`app/devices.py`、`app/audit.py` + 迁移 025）
+
+- **设备 Token 轮换/重置**：`POST /api/devices/{id}/token/rotate` 服务端强制 `confirmed=true` 门禁（缺/假值 400 `TSB_CONFIRM_REQUIRED`）；新 token 明文仅在本次响应返回一次，库内仍只存哈希/提示串；旧 token 立即失效；响应与审计不落明文、不回显旧值；审计动作 `device.token.rotate`。前端重置弹窗确认后携带 `confirmed: true`，新 token 一次性展示（可复制/下载配置，关闭后不回显）。
+- **单设备 ACL**：迁移 `025_device_acl.sql` 新增 `device_acl` 表（身份键 + 设备 + 分级权限 JSON，唯一约束）；`app/acl.py` 提供授权/撤销/查询/权限判定。权限四级：`view/transfer/install/danger`。管理员全权 bypass；身份无任何 ACL 条目时沿用现状（只读可见、不可写）；配置 ACL 后进入最小权限，未授权设备在列表/详情/任务/应用/活动/传输/指标接口 404（防 IDOR）。设备路由统一接入 `_require_device_view` / `_require_device_perm`：`_require_device_perm` 先校验可见性（不可见 404）再校验动作权限（缺权 403 `TSB_FORBIDDEN_DEVICE`；无条目身份沿用只读 403 `TSB_FORBIDDEN_READONLY`）。被授 `transfer/install/danger` 的非 admin 可调用对应设备级写接口（dispatch/传输/重试/磁力/合集）；Token 重置、设备增删、ACL 管理、配置下载仍仅 admin。新增 admin 管理接口 `GET/PUT/DELETE /api/devices/{id}/acl`；`/api/me` 增补 `all_devices/devices/acl_configured`，`can_write` 按是否持有任一写权限计算，`role=device/readonly`。
+- **高风险接口限流**：`app/ratelimit.py` 内存固定窗口，按身份+动作+设备隔离；覆盖登录、dispatch、安装、危险动作、Token 重置、传输写、合集写；超限 429 `TSB_RATE_LIMITED` 并写审计；只读 GET/心跳/轮询不经限流。阈值为模块常量（口径见 `docs/05` §E5）。
+- **危险操作二次确认 + 审计**：复核设备侧全部危险动作——dispatch 危险动作（reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move）与受保护路径、任务重试、传输创建/取消/清理、合集取消/重试、设备删除、Token 重置均服务端强制 `confirmed=true`；平台侧任务/分享/目录源/游戏库/自建游戏图片/在传上传记录删除同样补服务端 `confirmed=true` 门禁（缺门禁 400 `TSB_CONFIRM_REQUIRED`）。审计脱敏不落 token/密码/URL 凭据。新增审计动作 `device.acl.update` / `device.acl.revoke`。
+- **兼容迁移**：025 空表初始化，不回填授权；既有管理员与生产设备不受影响；`test_db.py` 迁移清单/表名同步。
+
+### 前端实现（`web/src/views/DevicesView.vue`、`web/src/components/SwitchRemotePanel.vue`、`web/src/permission.js`）
+
+- 设备卡片「权限」入口（仅管理员可见）：弹窗列出授权条目（邮箱 + 权限分级标签 + 撤销），可按邮箱勾选查看/文件传输/安装下发/危险操作后保存。
+- 设备级写入口按 `/api/me` 设备权限显隐：`SwitchRemotePanel` 接收 `permissions`（view/transfer/install/danger），只读瓦片需 view，安装/合集瓦片需 install，系统控制需 danger；上传/新建文件夹归 transfer，删除/重命名/退出/卸载/合集取消归 danger；无权限入口不渲染、不发写请求。设备新增/删除/Token 重置/ACL 管理/配置下载仍仅 admin。
+- Token 重置：二次确认后携带 `confirmed: true`；新 token 一次性展示，支持复制/下载配置；只读横幅保留。
+- `permissionState` 增补 `allDevices/devices`，`canDevice(deviceId, perm)` 供前端按设备权限判定；沿用现有 Naive UI 设计语言。
+
+### 测试与门禁（本机夹具/mock，未触真机）
+
+- 新增 `tests/test_security_acl.py`（9 例：管理员 bypass/默认兼容/授权可见与 IDOR 404/分级权限/校验与未知设备/被授 transfer 可写、缺 install/danger 403、未授权设备 404/无条目只读 403、被授 install+danger 成功调用、管理员全权）；`tests/test_security_ratelimit.py`（5 例：窗口阈值触发 429/按身份设备隔离/窗口恢复/路由 dispatch 429 且只读不受影响/Token 重置限流）；`tests/test_security_tokens.py`（4 例：确认门禁/旧 token 失效新 token 可用/审计不落明文/不回显旧 token）；`tests/test_security_confirmed.py`（2 例：平台记录删除缺 confirmed 400、带 confirmed 放行后服务层 404）。
+- 既有测试同步：`/api/me` 权限结构断言、Token 轮换携带 `confirmed: true`、平台记录删除携带 `confirmed: true`、迁移清单 025。
+- 门禁证据：`cd service && .venv/bin/python -m pytest -q` **394 passed**（E5 完成时）；r79 告警冷却补测后 **395 passed**；`.venv/bin/ruff check app tests` 通过；`cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读无写请求、写按钮隐藏；管理员面板可见）。
+
+### 生产部署与线上复核（r78 → r79）
+
+- **r78**：代码 commit `6b45860`；`tools/package_service_tar.py -o /tmp/tsb-r78.tar` 2,775,040 B / 91 文件 / assets=6（v44）；Hub build `04440cb1-9cb2-4538-8ef8-d7f4cb48f686` 成功，image `sha256:af807ceafb91d405156a0abee5f937c35d1741f3dff4c933927ca8346dc4d091`；部署后 `/healthz` `r78/6b45860`（declared rev 175 / desired 176）。线上核对：迁移 `025_device_acl` 已应用、`device_acl` 表存在且 0 行；`GET /api/devices/sw-qodznsrvkt/acl` 200 空列表；`GET /api/me` 为 admin 全权（`can_write=true/all_devices=true`）；`POST …/token/rotate {}` 返回 400 `TSB_CONFIRM_REQUIRED`（未替换生产 token）；`/api/device-assets` 仍 v44（528,843 B / `e8620665…bcfd6f`）；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；历史 job 仍 #1–#14。
+- **r79（告警抖动冷却修复）**：主代理检查发现 E4 告警在设备心跳间歇（offline/online 抖动）时一小时产生 18 条 `device_alert`（含 5 次 sent），原因是冷却只约束同状态 reminder，未约束触发/恢复反复切换。commit `3288327`：同一告警键在冷却窗口内对 triggered/changed/resolved 一律不重复落事件/外发，冷却到期后恢复 reminder/resolved；新增 `test_alert_flapping_suppressed_within_cooldown`，`pytest 395 passed`。打包 2,775,040 B / 91 文件 → build `6efe98d7-4682-436f-9b02-017401623e44`，image `sha256:b75ecbbc02f5944176b032b003ce8df38eae43909ef6e8ec238140072736b990` → **r79**（declared rev 177 / desired 178，`/healthz` `r79/3288327`）。部署后观察 15s 无新增 `device_alert`（保持 18 条/最大 id 183，待冷却到期后才可能提醒）。
+
+### 未闭环项（见 docs/13 §十八）
+
+- 限流为进程内存态，多实例部署不共享窗口；未在生产/真机采样（D48）。Token 轮换能力已提供，但本轮与测试中**未替换生产设备当前 token**，既有设备继续正常工作，真机闭环待授权窗口（D49）。
+- 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。

@@ -47,6 +47,7 @@
 | 合集一键安装 base+patch+DLC（E2） | ✅（夹具口径；r73 已部署） | 解析 NSP/NSZ ContentMeta，按本体 → 最高版本补丁 → DLC 排序逐项走既有转换→票据→`PUSH`→安装→重试→自动清理；单项失败隔离可重试，已装同版本跳过；未改 `on_install_done_action=none`、不自动关机。真机合集端到端等持续验证见 `docs/13` §15（D33/D34/D35/D37） |
 | 设备升级备份/失败回滚 + 崩溃感知上报（E3） | 🟡 partial：v44/RMDIR/升级/D31 真机闭环；崩溃日志自动上传 D40/D41 open | sysmodule v44 安全 `RMDIR`（仅 `/switch/agent/` 下空目录，已清理 `tsb_v43_probe`）；`tools/switch_ctl.py` 升级前备份基线 + 显式回滚 v43/v41（不自动关机、不二次重启）；平台解析崩溃错误码/Program ID、脱敏限长去重、落 `device_crash` 事件走既有通知渠道；v44 已上线（r75/rev 169，528,843 B / `e8620665…bcfd6f`），设备端主动上报链路未实现，详见 `docs/13` §16 |
 | 可观测性与告警面板（E4） | ✅（r77 已部署；持续验证债 D42–D46 open） | 只读指标聚合（任务/Job 成功率与失败原因、传输平均/峰值速率、转换耗时、存储快照趋势、离线/崩溃时间线）+ 可配置告警规则（离线/崩溃/失败率/耗时/存储水位/连续失败，冷却去重、静默/恢复、复用既有通知渠道）；前端「运行指标与告警」面板，写操作按权限隐藏；峰值内存无持久化历史返回空值标注，不伪造。r76 上线发现告警刷屏已修复；阈值校准/内存采样/重试链路 e2e 等待闭环，详见 `docs/17` §E4、`docs/13` §17 |
+| 权限与安全加固（E5） | ✅（r79 已部署；D48/D49 open） | 设备 Token 二次确认轮换、旧 token 立即失效、新 token 一次性返回且审计不落明文；单设备 ACL（查看/传输/安装/危险分级，防跨设备 IDOR，管理员全权；被授分级权限的非 admin 可调用对应设备级写接口，未授权设备 404、缺权 403）；高风险接口限流 429；危险动作与平台记录删除服务端强制确认门禁。限流多实例共享（D48）、生产 Token 轮换真机实测（D49）待后续，详见 `docs/17` §E5、`docs/13` §18 |
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
 | 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`，TREE 深度上限 4） |
 
@@ -255,6 +256,8 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开目录整包与 `catalog_diff.json` |
 | `WS` | `/api/ws` | 每秒推送任务/系统/目录快照 |
 | `GET/POST` | `/api/devices/{device_id}/bundles…` | 合集一键安装（base→patch→DLC）：预览/创建/明细时间线/取消/整体与单项重试；详见 `docs/05-api-design.md` |
+| `POST` | `/api/devices/{device_id}/token/rotate` | 设备 Token 重置（admin，`confirmed=true` 二次确认；旧 token 立即失效，新 token 仅一次性返回） |
+| `GET/PUT/DELETE` | `/api/devices/{device_id}/acl…` | 单设备 ACL 授权管理（admin）：查看/授予/撤销 `view/transfer/install/danger` 分级权限；详见 `docs/05-api-design.md` |
 
 鉴权规则：`/api/*` 中除公开只读目录接口（`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`）与登录接口外均需登录；公开路由 `/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz` 免登录。完整接口说明见 [service/README.md](service/README.md)。
 

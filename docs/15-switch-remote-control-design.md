@@ -1517,3 +1517,26 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **真实 NCZ 首段 overlap 修正**：真实 nsz 5.0.0 生成的 NCZ 首段 offset=0xc00、跨 0x4000 不可压缩头边界；阶段 A `_decompress_ncz` 与阶段 B `_stream_ncz_body` 现在跳过 header 已覆盖的 overlap 前缀，`_decompressed_size` 改为 header 与各段末尾最大值（不再 `0x4000 + sum(section.size)` 重复计数），流式进度改为跨条目累计。真实 NCZBLOCK 样本（220,966 B / `f4349325…353e`）转换产物 331,468 B / `15d62934…b791`，3 条 NCA SHA-256 与原始 2048 NSP 逐条一致（nsz 5.0.0 `-D` 参考 NSP 自身也有同源 PFS0 尺寸膨胀，已如实以原始有效 NSP 为基准）。
 - **真实 BT 在线重叠**：真实 solid NSZ（220,935 B / `59b0e436…94e5`）构造新 torrent（btih `c7ab6494…a706`，14×16KiB）与独立 seeder 容器/本地 tracker，限速 4096 B/s；生产 job #17/task #44 下载 120 s 期间 DB 持续可见 `convert_mode=streaming/convert_state=converting`，`convert_progress 0→0.049→0.178→0.474→0.729→0.778→1.0` 与 `downloaded_bytes` 同步增长；转换完成时 task 仍显示 204,551/220,935（1–2 s 后下载完成、2 s 后 job dispatched），产物 331,468 B / `15d62934…b791` 与阶段 A/本地流式一致；所有测试夹具、torrent、seeder 容器与产物已清理，未接触真实 Switch。
 - **收口**：D28/D29 done，B7 done；r71（commit `c036187`，rev 161）已部署且 `/healthz` `r71/c036187`、设备资产仍 v43、settings 安全项不变。大样本 RSS/耗时优化与设备端阶段 C（流式解压/下载中安装）仍为后续演进项；设备空目录 `/switch/agent/tsb_v43_probe` 因 FTP 5000 拒连待清理。
+
+### §13.36 2026-12-23 E5 设备 Token 轮换 / 重连协议（本地落地，待部署与真机验证）
+
+> 对应 `docs/17` §E5、`docs/05` §E5。平台侧轮换/确认门禁/审计脱敏已实现并有单测；设备端 sysmodule v44 无需改动即可按既有配置文件机制重连，尚未在真机走完整轮换闭环（见 `docs/13` D49）。
+
+**平台侧流程**
+
+1. 管理员在设备卡片点「重置 Token」，前端二次确认弹窗；请求 `POST /api/devices/{device_id}/token/rotate`，体 `{"confirmed": true}`。缺确认服务端 400 `TSB_CONFIRM_REQUIRED`。
+2. 平台生成新 token：`tsbd_` + `secrets.token_urlsafe(32)`；覆盖 `token_hash` / `token_enc` / `token_hint` / `token_rotated_at`，清空 `last_seen_at`，`link_state` 回 `pending`。**旧 token 所有请求立即 401**（无宽限窗口）。
+3. 新 token 明文仅在本次响应与对应配置（`remote.conf` / 部署包）中返回一次；库内只存哈希/掩码提示串；审计日志不记录旧/新明文。
+4. 审计动作 `device.token.rotate`，记录操作者、设备、时间，不落凭据。
+
+**设备侧重连（sysmodule 既有行为，无协议变更）**
+
+- 设备轮询/心跳始终读 `sdmc:/switch/agent/remote.conf` 中的 `token`；旧 token 被平台拒为 401 后，设备按既有空闲退避继续重试，不会蓝屏/崩溃。
+- 管理员把新配置（`remote.conf` 或一键部署包内 `switch/agent/remote.conf`）替换到 SD 卡对应路径；设备下次心跳携带新 token 即鉴权通过，`link_state` 自动回 `online`。
+- 若设备长期在线不重启：可在替换配置后由平台侧下发一次只读 `power_info` 触发设备重新读取配置（当前 sysmodule 每次请求读文件，未缓存 token；以真机复核为准）。
+- 安全约束：轮换期间在跑任务的票据/下载绑定旧设备身份，旧 token 失效后在途传输会被拒；建议在无在途任务时轮换。不在本轮/测试中替换生产设备当前 token。
+
+**降级与边界**
+
+- 未配置「短宽限」：本轮口径为旧 token 立即失效；如需宽限窗口（如 5 分钟双 token 并行），后续在 `device_token` 增加 `previous_hash` + 过期时间并补设备端/单测。
+- ACL 分级与限流为平台侧能力，不涉及设备端协议；设备自服务端点仍只认设备 token。
