@@ -731,7 +731,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -832,20 +832,37 @@ static Result setAutoSleep(bool disable) {
     return rc;
 }
 
-/* 递归目录树：每目录一行 `D <path> files=n dirs=m`，返回输出行数。 */
+/* D32/v43：目录树递归深度上限 4、每层最多下钻 32 个子目录；子路径缓冲改堆分配，
+ * 不再在递归栈帧里放 32*FS_MAX_PATH（约 24 KiB），避免 taskThread 64 KiB 栈溢出。 */
+#define TREE_MAX_DEPTH 4
+#define TREE_MAX_CHILDREN 32
+
+/* 递归目录树：每目录一行 `D <path> files=n dirs=m`，返回 0 或错误码。 */
 static int treeWalk(int c, FsFileSystem* sd, const char* path, int depth, int maxDepth, int* lines) {
+    if (maxDepth < 1) maxDepth = 1;
+    if (maxDepth > TREE_MAX_DEPTH) maxDepth = TREE_MAX_DEPTH;
     FsDir d;
     Result rc = fsFsOpenDirectory(sd, path, FsDirOpenMode_ReadFiles | FsDirOpenMode_ReadDirs, &d);
     if (R_FAILED(rc)) return (int)rc;
-    int files = 0, dirs = 0;
-    char subs[32][FS_MAX_PATH]; int nsub = 0;
+    int files = 0, dirs = 0, nsub = 0;
+    char (*subs)[FS_MAX_PATH] = NULL;
+    if (depth < maxDepth) {
+        subs = malloc((size_t)TREE_MAX_CHILDREN * sizeof(*subs));
+    }
     FsDirectoryEntry ent; s64 nr = 0;
     while (R_SUCCEEDED(fsDirRead(&d, &nr, 1, &ent)) && nr > 0) {
         if (ent.type == FsDirEntryType_Dir) {
             dirs++;
-            if (depth < maxDepth && nsub < 32) {
-                snprintf(subs[nsub], sizeof(subs[nsub]), "%s/%s", path, ent.name);
-                nsub++;
+            if (subs && depth < maxDepth && nsub < TREE_MAX_CHILDREN) {
+                size_t plen = 0, elen = 0;
+                while (plen < FS_MAX_PATH && path[plen]) plen++;
+                while (elen < FS_MAX_PATH && ent.name[elen]) elen++;
+                if (plen < FS_MAX_PATH && elen < FS_MAX_PATH && plen + 1 + elen < FS_MAX_PATH) {
+                    memcpy(subs[nsub], path, plen);
+                    subs[nsub][plen] = '/';
+                    memcpy(subs[nsub] + plen + 1, ent.name, elen + 1);
+                    nsub++;
+                }
             }
         } else {
             files++;
@@ -854,9 +871,13 @@ static int treeWalk(int c, FsFileSystem* sd, const char* path, int depth, int ma
     fsDirClose(&d);
     char line[600];
     int n = snprintf(line, sizeof(line), "D %s files=%d dirs=%d\n", path, files, dirs);
-    dispSend(c, line, n);
+    if (n > 0) {
+        if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
+        dispSend(c, line, n);
+    }
     (*lines)++;
     for (int i = 0; i < nsub; i++) treeWalk(c, sd, subs[i], depth + 1, maxDepth, lines);
+    free(subs);
     return 0;
 }
 
@@ -865,6 +886,7 @@ static void cmdTree(int c, const char* cmd) {
     int k = path ? sscanf(cmd + 5, "%767s %d", path, &depth) : 0;
     if (k < 1) { free(path); dispSend(c, "ERR args\n", 9); return; }
     if (depth < 1) depth = 1;
+    if (depth > TREE_MAX_DEPTH) depth = TREE_MAX_DEPTH;
     FsFileSystem sd;
     Result rc = fsOpenSdCardFileSystem(&sd);
     if (R_FAILED(rc)) {
@@ -873,9 +895,13 @@ static void cmdTree(int c, const char* cmd) {
         dispSend(c, m, n); return;
     }
     int lines = 0;
-    treeWalk(c, &sd, path, 0, depth, &lines);
+    int trc = treeWalk(c, &sd, path, 0, depth, &lines);
+    if (trc != 0) {
+        char m[96]; int n = snprintf(m, sizeof(m), "TREE rc=0x%08x\n", (unsigned)trc);
+        if (n > 0) dispSend(c, m, n);
+    }
     char end[96]; int n = snprintf(end, sizeof(end), "TREE END lines=%d\n", lines);
-    dispSend(c, end, n);
+    if (n > 0) dispSend(c, end, n);
     fsFsClose(&sd); free(path);
 }
 
@@ -956,7 +982,7 @@ static void dispatch(int c, const char* cmd) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         sdRefreshStatus();
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v42 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v43 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
@@ -1359,18 +1385,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v42\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v43\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v42\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v43\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(body, sizeof(body),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v42\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v43\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     char url[256];
@@ -1393,7 +1419,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1577,7 +1603,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1608,7 +1634,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1910,7 +1936,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -1971,7 +1997,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -2000,7 +2026,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v42");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v43");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -2087,7 +2113,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v42 boot ====");
+    logf_("==== tseed-sys v43 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

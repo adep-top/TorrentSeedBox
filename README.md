@@ -45,7 +45,9 @@
 | HTTP 推送下载后安装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
 | 平台选片 → BT 下载 → NSZ→NSP 转换 → 下发安装 | ✅ | 平台下载 job + 票据/HTTP 分享 + sysmodule 出站 `PUSH`；Boomerang Fu 主包与更新补丁已真机验证（2026-12-22，含用户启动确认） |
 | 卸载应用、列出已装软件 | ✅ | `ncm` 内容数据库 + `ns` 应用记录 |
-| 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`） |
+| 上传 / 下载 / 改名 / 删文件、新建目录、递归列目录 | ✅ | 自研 TCP 8099 协议（`PUT/GET/DEL/MV/LS/TREE`，TREE 深度上限 4） |
+
+> **设备端版本状态**：线上稳定版本 **v41**（2026-12-23 已由 v42 回滚）。v42 因 `TREE /switch 4` 递归栈溢出触发 D32 蓝屏事故已撤回；v43 修复已本地构建/测试通过（`device-agent/sysmodule/tseed-sys-v43.nsp`），等待用户授权后再部署并真机复验 D31+D32，当前平台资产与 dist 保持 v41。
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
 | 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
 | 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |

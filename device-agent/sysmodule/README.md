@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前版本 **v41**（2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上稳定版本 v41**（2026-12-23 已回滚；v43 D32 修复已本地构建待授权，见文末 v43 段；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -347,3 +347,18 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **构建产物（devkitPro 容器，真机已部署）**：`tseed-sys.nsp` 527,412 B，sha256 `98d2c2598c6dd31f627d4fdf5966d022683f3fe122626e9a6263dfb5427e3e5c`；`device-agent/dist/`、`SHA256SUMS.txt`、`manifest.json` 由 `tools/package_device_assets.sh` 同步。
 - **真机验收（2026-12-22，本机 Range 服务 `192.168.2.1:8899`）**：427,721,486 B 本地主包 NSP，传到 16%/70.7 MB 人为中断 10 s 后恢复；设备日志 `dl: done 72111376/427721486 state=3 attempt=0` → 重试 attempt 1–3 连接被拒 → `dl: status=206 clen=355610110 total=427721486`（断点续传）→ `dl: done 355610110/355610110 state=2 attempt=4`；`install: nsp size=427721486 files=7` → `esImportTicket rc=0x00000000 ok` → `push: install rc=0 id=0x010081A00EE62000 v0 type=0x80 contents=3`。另 59.0 MB vivitter 补丁 NSP `install rc=0 id=0x01007EE01D93A800 v65536 type=0x81 contents=4`。断点 `push.nsp` 154,613,840 B 全程保留。证据回填 `docs/13` D27、`docs/15` §13.27、`docs/17` B5/B6。
 - **遗留显示口径**：续传期间 PING `dl=done/total` 分母取 206 分段长度（展示可 >100%），纯显示、不影响完整性判断，后续窗口修正。
+
+
+## v43：D32 修复——`treeWalk()` 子路径缓冲移出递归栈（2026-12-23，**本地构建/测试完成，待用户授权部署**）
+
+- **背景（D32 事故）**：v42 部署后只读任务 `TREE /switch 4` 触发蓝屏 `2168-0002 (0x4a8)`，Program `010000000000bda2`；根因不是 v42 捕获改动，而是 v27 起 `treeWalk()` 在递归栈帧内分配 `char subs[32][FS_MAX_PATH]`（libnx `FS_MAX_PATH=0x301=769`，约 24 KiB/帧），`taskThread` 栈仅 `STACK_POLL=0x10000`（64 KiB），depth 4 递归超过栈上限。
+- **v43 修改（`source/main.c`）**：
+  - `treeWalk()` 将 `subs` 改为按层堆分配 `malloc(TREE_MAX_CHILDREN * sizeof(*subs))`，返回前 `free(subs)`，不再占用递归栈；每层最多下钻 32 个子目录。
+  - 新增 `TREE_MAX_DEPTH=4`、`TREE_MAX_CHILDREN=32`；`cmdTree` 和 `treeWalk` 双重 clamp 深度（`depth > 4` 强制为 4），避免直接控制台传入超大 depth。
+  - 子路径拼接前显式校验 `plen + 1 + elen < FS_MAX_PATH`（`%767s` 与 769 B 实际上限一致），避免截断/越界；`snprintf(line, 600)` 按 `sizeof(line)-1` 截断后再 `dispSend`；根目录打开失败打印 `TREE rc=...`。
+  - 保留 v42 的 `tseed_send` 仅在 `c < 0 && g_disp_capture` 捕获任务回包修复；版本串升 **v43**（PONG / firmware / User-Agent / boot log）。
+- **本地验证**：
+  - `python3 tools/test_sysmodule_treewalk.py`：宿主机 C 测试原样抽取 `treeWalk`，构造 40 个同级目录（截断到 32）、4 层嵌套、765 字符超长目录名、深度 99 clamp；结果 `rc=0 lines=929`、无越界/越深通过。
+  - `cd service && .venv/bin/python -m pytest -q tests/test_sysmodule_v43_static.py`：2 passed（栈安全/边界/版本串）。
+  - 容器构建 `bash device-agent/tools/build_in_docker.sh sysmodule` 成功无编译 warning；产物保留为 `device-agent/sysmodule/tseed-sys-v43.nsp`：**527,990 B**，sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。
+- **当前状态/等待授权**：未部署、未重启设备；`device-agent/sysmodule/tseed-sys.nsp`、`device-agent/dist`、manifest 与生产 `/api/device-assets` 仍保持 v41（527,412 B / `98d2c259…3e5c`）。用户明确授权后再执行 `tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v43.nsp`（会重启一次设备），随后核对 `PONG v43`、心跳 `firmware=v43`、`TREE /switch 4` 不崩溃、D31 任务期间并发 PING 不污染 `result_msg`；若异常，按 v41 `tseed-sysmodule.nsp` 覆盖回滚（见 `docs/12` 第十一节）。

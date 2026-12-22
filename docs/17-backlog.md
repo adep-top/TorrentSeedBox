@@ -190,3 +190,6 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 
 - **2026-12-23 r68 平台加固 + v42 事故 D32 与 v41 回滚**：commit `9f7885a` 部署 r68（D31 平台回包结构校验、D29 流式状态/防重启、D28 合成 NCZBLOCK 夹具与 D29 夹具测试，全量 `pytest` 317 passed）。用户授权部署 v42 后，只读验证任务 #47 `fs_tree /switch 4` 触发 sysmodule 栈溢出蓝屏 `2168-0002 (0x4a8)`（Program `010000000000DBA2`）；根因是 v27 起既有 `treeWalk()` 递归帧 `char subs[32][FS_MAX_PATH]` 约 24 KiB × depth 4 超 64 KiB taskThread 栈，v42 捕获修复本身无新增越界。立即停止设备远程操作、取消 #47，从 r67 镜像核对提取 v41（527,412 B / sha256 `98d2c259…3e5c`），本地 `device-agent/dist`、manifest、打包脚本与生产资产回滚 v41；B7 维持 partial（D28 无真实样本、D29 无真实 BT 顺序重叠），D31 设备端待 v43 修复 D32 后真机复验。详见 `docs/13` D32/第十一节、`docs/12` 第十一节。
+
+
+- **2026-12-23 v43 D32 修复构建（待授权部署）**：`treeWalk()` 子路径缓冲移出递归栈（堆分配+上限 4 层/32 子目录/FS_MAX_PATH 边界检查/行截断），保留 v42 D31 捕获修复；`tools/test_sysmodule_treewalk.py` 宿主机 C 边界测试（depth 4、40 子目录、超长路径）与 `service/tests/test_sysmodule_v43_static.py` 通过；产物 `device-agent/sysmodule/tseed-sys-v43.nsp` 527,990 B / sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。当前线上/设备资产仍 v41（r69）；v43 未部署、不重启设备，等待用户明确授权后再做一次部署+重启真机复验 D31+D32，失败按 v41 回滚。

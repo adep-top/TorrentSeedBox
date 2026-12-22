@@ -1490,3 +1490,9 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - v42（sha256 `b75bcf51…b4c40`，527,540 B）在 r68 窗口部署后，D31 真机复验派发 `fs_tree /switch 4`（只读）触发 Switch 蓝屏 `2168-0002 (0x4a8)`，Program `010000000000DBA2`；用户手动重启后因任务 #47 仍 pending 被再次取回而再次蓝屏。平台已取消 #47，停止一切设备远程操作。
 - 根因：`treeWalk()` 递归帧内 `char subs[32][FS_MAX_PATH]`（约 24 KiB/帧）+ taskThread 64 KiB 栈，depth 4 超栈；v27 起既有，不是 v42 捕获修复引入；v42 改动（`tseed_send`/`g_disp_capture`/version）本身未见新增越界。D32 详见 `docs/13`。
 - 处置：v41 从 r67 镜像核对提取（527,412 B / `98d2c259…3e5c`），本地 dist/打包脚本/平台资产回滚 v41；v43 修复方案为去除 `treeWalk` 栈上大数组（静态/堆/显式迭代栈）+ 深目录测试，构建与真机验证前不得再部署 v42。恢复步骤见 `docs/12` 第十一节；平台任务不再下发未经真机审核的 depth>2 TREE 测试载荷。
+
+
+### §13.33 2026-12-23 D32 修复 v43（本地构建完成，待授权真机验证）
+
+- `treeWalk()` 改为堆分配子路径缓冲（`malloc(32 * sizeof(char[FS_MAX_PATH]))` + `free`），不再把约 24 KiB 数组放进递归栈帧；`TREE_MAX_DEPTH=4`/`TREE_MAX_CHILDREN=32`，`cmdTree` 与 `treeWalk` 双重 clamp 深度，拼接前检查 `plen+1+elen < FS_MAX_PATH`（0x301），输出行按 600 B 截断。保留 v42 D31 回包捕获修复。
+- 验证：`tools/test_sysmodule_treewalk.py`（宿主机 C 边界测试抽取真实函数，覆盖 depth=4/超 32 子目录/超长路径/深度 clamp）通过；`service/tests/test_sysmodule_v43_static.py` 通过；devkitPro 容器构建 `tseed-sys-v43.nsp` 527,990 B / sha256 `00fda357…4208` 无 warning。未部署：线上资产仍 v41，等用户授权一次部署+重启做真机 D31+D32 复验，回滚产物保留 v41 `98d2c259…3e5c`。
