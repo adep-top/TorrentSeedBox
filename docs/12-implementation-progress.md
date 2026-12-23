@@ -1433,5 +1433,5 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **前端**：设置页「通知与自动化」新增「设备离线通知冷却（分钟，30–1440）」输入项，读取/提交 `notify.device_offline_cooldown_minutes`；只读身份禁用。
 - **版本与概览**：`alerts_status.thresholds` 新增 `offline_cooldown_minutes` 便于只读核对。
 - **测试**：新增 `test_offline_notify_uses_long_cooldown_across_maintenance_and_alert`（长冷却 + 双链路共用去重键）、`test_offline_alert_reminder_respects_long_offline_cooldown`（60 分钟不提醒、361 分钟才 reminder）；更新离线告警恢复用例至新的 360 分钟冷却并断言恢复文案。门禁：`pytest` **433 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过。
-- **生产部署（r86）**：见 `docs/06-deployment.md` r86 条目（待回填实测）。
+- **生产部署（r86）**：commit `13fdf61`，打包 2,826,240 B；Hub build `d308eb26-ea14-4e52-8b7f-dbddef0b189f`，imageId `sha256:729c7daf…b201`；`services deploy` baseline rev 189 → declared rev 191 → **running desiredRevision 192**；`/healthz` 200 `r86/13fdf61`（commit MATCH）。线上复核：`GET /api/settings` 读回 `notify.device_offline_cooldown_minutes=360`，`GET /api/devices/alerts` 的 `thresholds.offline_cooldown_minutes=360`；部署前近 24h 基线 `device_offline sent=50`、`device_alert sent=26`（合计 76 条），部署后至复核无新增离线事件。详见 `docs/06-deployment.md` r86 条目。
 
