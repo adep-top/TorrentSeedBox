@@ -45,8 +45,10 @@ _MAX_FILE_BYTES = 64 * 1024 * 1024  # 单文件 64 MiB
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 单同步总字节 512 MiB
 _MAX_LIMIT = 50  # 请求 limit 参数硬上限（与单轮文件数上限同口径）
 _ENUM_TIMEOUT_SEC = 60.0  # 枚举总预算（45–60s 区间）；墙钟共享，单次 LS 不再各自重置预算
-_ENUM_PER_CALL_SEC = 20.0  # 单次 LS 等待上限；总预算优先
+_ENUM_PER_CALL_SEC = 35.0  # 单次 LS 等待上限（设备异步通道实测 13–41s 回包）；总预算优先
 _ENUM_POLL_SEC = 1.0
+# 确认目录不存在/无权限的根目录记入摘要缓存，后续枚举不再慢速探测（清理后失效）。
+_DEAD_ROOT_REASONS = ("directory_not_found", "permission_denied")
 _DRIVER_POLL_SEC = 2.0  # 后台驱动线程两轮推进之间的间隔
 
 _ITEM_STATES = ("pending", "synced", "skipped", "failed")
@@ -155,17 +157,31 @@ class MediaSyncService:
             "SELECT * FROM device_media_sync WHERE device_id = ?", (device_id,)
         ).fetchone()
 
-    def _params(self, row: Any) -> dict[str, Any]:
+    @staticmethod
+    def _summary(row: Any) -> dict[str, Any]:
         if row is None:
-            return {"subdir": "", "limit": _MAX_FILES_PER_SYNC}
+            return {}
         try:
-            summary = dict(json.loads(str(row["last_summary"] or "{}")))
+            return dict(json.loads(str(row["last_summary"] or "{}")))
         except ValueError:
-            summary = {}
+            return {}
+
+    def _params(self, row: Any) -> dict[str, Any]:
+        summary = self._summary(row)
         return {
             "subdir": str(summary.get("subdir") or ""),
             "limit": int(summary.get("limit") or _MAX_FILES_PER_SYNC),
         }
+
+    def _dead_roots(self, row: Any) -> list[str]:
+        roots = self._summary(row).get("dead_roots")
+        return [str(x) for x in roots] if isinstance(roots, list) else []
+
+    def _persist_summary(self, conn: sqlite3.Connection, device_id: str, summary: dict[str, Any]) -> None:
+        conn.execute(
+            "UPDATE device_media_sync SET last_summary = ?, updated_at = ? WHERE device_id = ?",
+            (json.dumps(summary, ensure_ascii=False), _now(), device_id),
+        )
 
     def _is_running(self, device_id: str) -> bool:
         conn = self._connect()
@@ -274,6 +290,9 @@ class MediaSyncService:
                     (device_id,),
                 )
                 summary = {"subdir": subdir_norm, "limit": limit_norm, "started_at": now}
+                prev_dead = self._dead_roots(row)
+                if prev_dead:
+                    summary["dead_roots"] = prev_dead
                 summary_json = json.dumps(summary, ensure_ascii=False)
                 conn.execute(
                     "INSERT INTO device_media_sync (device_id, state, last_cursor, last_sync_at, last_summary,"
@@ -392,12 +411,19 @@ class MediaSyncService:
         subdir = str(params.get("subdir") or "")
         candidates = [f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS]
         enum_deadline = time.monotonic() + _ENUM_TIMEOUT_SEC
+        dead_roots = self._dead_roots(row)
+        dead_set = set(dead_roots)
         listing: list[dict[str, Any]] = []
         last_reason: str | None = None
         for base in candidates:
+            if base in dead_set:
+                continue  # 已确认不存在/无权限：跳过慢速探测
             entries, root_reason = self._ls_dir(conn, device_id, base, enum_deadline)
             if root_reason is not None:
                 last_reason = root_reason
+                if root_reason in _DEAD_ROOT_REASONS and base not in dead_set:
+                    dead_roots.append(base)
+                    dead_set.add(base)
                 continue
             collected: list[tuple[str, int]] = []
             collected += [(f"{base}/{e['name']}", e["size"]) for e in entries if e["kind"] == "file"]
@@ -426,6 +452,11 @@ class MediaSyncService:
             if collected or dirs:
                 listing = [{"source_path": source, "size": size} for source, size in collected]
                 break
+        if dead_roots:
+            # 持久化已确认不存在/无权限的根；清理后该缓存失效。
+            summary = self._summary(self._row(conn, device_id))
+            summary["dead_roots"] = dead_roots
+            self._persist_summary(conn, device_id, summary)
         if not listing:
             # 枚举不到条目：如实降级。只有真实超时/离线/权限/目录不存在才记 failed；
             # 目录真实存在但为空视为正常完成（0 素材），不伪造文件。
@@ -669,7 +700,9 @@ class MediaSyncService:
         synced = sum(1 for i in items if i["state"] == "synced")
         bytes_total = sum(int(i["size"] or 0) for i in items if i["state"] == "synced")
         prev = self._row(conn, device_id)
-        summary = self._params(prev)
+        summary = self._summary(prev)
+        summary.setdefault("subdir", "")
+        summary.setdefault("limit", _MAX_FILES_PER_SYNC)
         summary.update({
             "enumerated": True,
             "synced": synced,

@@ -332,6 +332,49 @@ def test_enumeration_budget_in_safe_range() -> None:
     assert media_sync_mod._ENUM_PER_CALL_SEC <= media_sync_mod._ENUM_TIMEOUT_SEC
 
 
+def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatch: Any) -> None:
+    """首根目录不存在不阻塞次根；死根记入缓存，后续枚举不再慢速探测。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    second_root = "/Nintendo/Album"
+    replies = {_ALBUM_ROOT: "ERR 0x202 NOT FOUND", second_root: "F real.jpg 80\nEND"}
+    _patch_ls(monkeypatch, svc, replies)
+    dispatched: list[str] = []
+    orig_insert = svc._insert_internal_task
+
+    def _insert(dev: str, action: str, params: dict[str, Any], title: str, internal: str = "media_sync") -> int:
+        dispatched.append(str(params.get("path") or ""))
+        return orig_insert(dev, action, params, title, internal=internal)
+
+    monkeypatch.setattr(svc, "_insert_internal_task", _insert)
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "running"
+    assert _ALBUM_ROOT in status["summary"]["dead_roots"]
+
+    item = status["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"x" * item["size"])
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["summary"]["synced"] == 1
+
+    # 第二轮：已确认不存在的根不再下发枚举任务。
+    dispatched.clear()
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    assert _ALBUM_ROOT not in dispatched
+
+
 def test_missing_directory_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
     """目录不存在（ERR 0x202）才落 failed 并记录原因。"""
     device_id, _ = _provision_online(client)
