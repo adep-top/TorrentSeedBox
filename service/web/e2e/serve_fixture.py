@@ -21,6 +21,7 @@ if str(SERVICE_DIR) not in sys.path:
 import uvicorn  # noqa: E402
 
 from app.config import Settings  # noqa: E402
+from app.db import connect, initialize_database, write_settings  # noqa: E402
 from app.engine import FakeTorrentEngine  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -41,6 +42,14 @@ def main() -> None:
         auth_hub_url="http://127.0.0.1:9",
         admin_emails=frozenset({"admin@e2e.test"}),
     )
+    # 夹具仅种入合成数据：关闭真实磁盘预留阈值（bt.min_free_space_gb），避免本机剩余空间
+    # 不足 50 GB 时拦截 /api/tasks 等合成种子；不改动生产默认值。
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"bt.min_free_space_gb": 0})
+    finally:
+        conn.close()
     app = create_app(settings, engine=FakeTorrentEngine(settings))
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 

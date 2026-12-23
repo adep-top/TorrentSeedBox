@@ -64,6 +64,7 @@ from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
 from .devices import DeviceService
+from .diagnostic_pack import build_pack, build_zip
 from .engine import TorrentEngine, create_engine
 from .errors import ApiError
 from .library import (
@@ -1484,6 +1485,19 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 raise ApiError(403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作")
             raise ApiError(403, "TSB_FORBIDDEN_DEVICE", "当前账号无权对该设备执行此操作")
 
+    def _require_device_diagnostic(request: Request, device_id: str) -> None:
+        """诊断包导出：管理员 bypass；非管理员须可见设备且持有任一写权限（传输/安装/危险）。"""
+        if _is_admin(request):
+            return
+        acl = _acl_service(request)
+        actor = request.state.acl_actor
+        if not acl.can(actor, device_id, VIEW):
+            raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在或无权访问")
+        if not any(acl.can(actor, device_id, perm) for perm in (TRANSFER, INSTALL, DANGER)):
+            if acl.allowed_device_ids(actor) is None:
+                raise ApiError(403, "TSB_FORBIDDEN_READONLY", "当前账号为只读，仅管理员可执行写操作")
+            raise ApiError(403, "TSB_FORBIDDEN_DEVICE", "当前账号无权导出该设备诊断包")
+
     def _actor_key(request: Request) -> str:
         identity = getattr(request.state, "identity", None)
         if identity is not None:
@@ -1701,6 +1715,33 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         except ValueError as cause:
             raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为整数") from cause
         return svc.device_activity(device_id, limit)
+
+    @app.get("/api/devices/{device_id}/diagnostic-pack")
+    def api_device_diagnostic_pack(device_id: str, request: Request) -> Response:
+        # F1 设备一键诊断包：只读汇总平台侧数据，脱敏 ZIP（或 ?format=json）；不下发命令、不写设备。
+        _require_device_diagnostic(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        svc.get_device(device_id)  # 不存在 → 404
+        _audit_device_download(request, "device.diagnostic_pack", device_id)
+        pack = build_pack(
+            devices=svc,
+            observability=request.app.state.observability,
+            resolved=resolved,
+            device_id=device_id,
+            now=int(time.time()),
+            log_dir=resolved.data_root / "diagnostic-logs",
+        )
+        if (request.query_params.get("format") or "zip").lower() == "json":
+            return JSONResponse(pack)
+        body = build_zip(pack)
+        return Response(
+            content=body,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="tsb-diag-{device_id}.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/devices/{device_id}/dispatch", status_code=201)
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:

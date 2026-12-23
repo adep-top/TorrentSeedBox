@@ -332,6 +332,17 @@
         <n-button size="small" type="error" secondary @click="openDelete(dev)">删除</n-button>
       </div>
 
+      <div v-if="isAdmin || canWrite" class="actions-row device-actions">
+        <n-button
+          size="small"
+          secondary
+          :loading="diagPackId === dev.device_id"
+          @click="downloadDiagnosticPack(dev)"
+        >
+          导出诊断包
+        </n-button>
+      </div>
+
       <!-- 远程控制台：按设备权限显隐；只读瓦片需 view，安装/合集需 install，系统控制需 danger -->
       <SwitchRemotePanel
         v-if="canPerm(dev.device_id, 'view')"
@@ -536,7 +547,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { apiDelete, apiGet, apiPatch, apiPost, apiPut, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime } from '../api'
+import { apiDelete, apiFetchBlob, apiGet, apiPatch, apiPost, apiPut, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime, saveBlob } from '../api'
 import { canWrite } from '../auth'
 import { canDevice, permissionState } from '../permission'
 import { dialog, message } from '../ui'
@@ -549,6 +560,7 @@ const activityMap = ref({})
 const expandedActivity = ref(new Set())
 const loading = ref(false)
 const rotatingId = ref(null)
+const diagPackId = ref(null)
 const guideOpen = ref(false)
 
 // 管理员全权；ACL 分级身份按设备授权。设备级写入口（传输/安装/危险）按权限显隐，
@@ -1043,6 +1055,19 @@ async function downloadDeviceFile(deviceId, kind) {
 
 function downloadBundle(dev) {
   return downloadDeviceFile(dev.device_id, 'bundle')
+}
+
+// F1 设备一键诊断包：管理员/写权限可见，只读隐藏；导出脱敏 ZIP，失败态提示。
+async function downloadDiagnosticPack(dev) {
+  diagPackId.value = dev.device_id
+  try {
+    const blob = await apiFetchBlob(`/api/devices/${encodeURIComponent(dev.device_id)}/diagnostic-pack`)
+    saveBlob(blob, `tsb-diag-${dev.device_id}.zip`)
+  } catch (cause) {
+    message.error(cause.message || '导出诊断包失败')
+  } finally {
+    diagPackId.value = null
+  }
 }
 
 async function downloadAsset(item) {

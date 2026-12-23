@@ -475,6 +475,7 @@ async function main() {
         '下载 tseed-bridge',
         '下载安装脚本',
         '下载 SHA256SUMS',
+        '导出诊断包',
       ],
       '/devices'
     )
@@ -580,6 +581,7 @@ async function main() {
     assert.ok((await page.getByRole('button', { name: '复制配置' }).count()) > 0, '管理员 /devices 缺少复制配置按钮')
     assert.ok((await page.getByRole('button', { name: '下载配置' }).count()) > 0, '管理员 /devices 缺少下载配置按钮')
     assert.ok((await page.getByRole('button', { name: '下载部署包' }).count()) > 0, '管理员 /devices 缺少下载部署包按钮')
+    assert.ok((await page.getByRole('button', { name: '导出诊断包' }).count()) > 0, '管理员 /devices 缺少导出诊断包按钮')
     assert.ok((await page.getByRole('button', { name: '重置 Token' }).count()) > 0, '管理员 /devices 缺少重置 Token 按钮')
     await page.getByRole('button', { name: '添加 Switch 设备' }).click()
     await page.waitForTimeout(200)
