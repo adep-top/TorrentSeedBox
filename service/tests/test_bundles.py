@@ -55,8 +55,94 @@ def _cnmt_body(title_id: str, version: int, cnmt_type: int, contents: int = 1) -
     head[0:8] = int(title_id, 16).to_bytes(8, "little")
     head[8:12] = struct.pack("<I", version)
     head[12] = cnmt_type
-    head[0x18:0x1A] = struct.pack("<H", contents)
+    # contentEntryCount u16 LE @0x10（对齐 nsz 5.0.0 `Fs/Cnmt.py`）。
+    head[0x10:0x12] = struct.pack("<H", contents)
     return bytes(head)
+
+
+# —— 真实 NCA3 头/段表布局夹具（nsz 5.0.0 参考口径；tmp_path 现造，样本不入库） ——
+
+
+def _inner_pfs0(files: list[tuple[str, bytes]]) -> bytes:
+    strtab = b"".join(name.encode("utf-8") + b"\x00" for name, _ in files)
+    table = b""
+    cursor = 0
+    for name, data in files:
+        name_off = strtab.find(name.encode("utf-8"))
+        table += struct.pack("<QQII", cursor, len(data), name_off, 0)
+        cursor += len(data)
+    return (
+        b"PFS0" + struct.pack("<III", len(files), len(strtab), 0) + table
+        + strtab + b"".join(data for _, data in files)
+    )
+
+
+def _build_real_nca_cnmt(
+    title_id: str, version: int, cnmt_type: int, contents: int = 1
+) -> bytes:
+    """构造符合真实 NCA3 头/段表布局的 CNMT NCA 夹具。
+
+    对齐 nsz 5.0.0 `Fs/Nca.py`/`Fs/Pfs0.py`/`Fs/Cnmt.py`：签名1 0x100 + 签名2 0x100，
+    magic `NCA3` @0x200；段表 4×0x10 @0x240，`mediaOffset/mediaEndOffset` u32 ×0x200；
+    段 0 段文件系统头内 `sectionStart` @0x40，其后为内层 PFS0，内含 `<tid>.cnmt` 记录。
+    """
+    record = _cnmt_body(title_id, version, cnmt_type, contents)
+    inner_pfs0 = _inner_pfs0([(f"{title_id}.cnmt", record)])
+
+    sec_hdr = bytearray(0x200)
+    struct.pack_into("<Q", sec_hdr, 0x40, 0x200)
+    struct.pack_into("<Q", sec_hdr, 0x48, len(inner_pfs0))
+
+    nca = bytearray(0x280)
+    nca[0x200:0x204] = b"NCA3"
+    sec_off = ((0x280 + 0x1FF) // 0x200) * 0x200  # 0x400
+    nca += bytes(sec_off - len(nca))
+    sec_data = bytes(sec_hdr) + inner_pfs0
+    sec_end = sec_off + len(sec_data)
+    media_end = (sec_end + 0x1FF) // 0x200
+    struct.pack_into("<II", nca, 0x240, sec_off // 0x200, media_end)
+    nca += sec_data
+    nca += bytes(media_end * 0x200 - len(nca))  # NCA 按 0x200 media unit 对齐填充
+    return bytes(nca)
+
+
+def _build_nca3_section(media_off: int, media_end: int, sec_data: bytes) -> bytes:
+    """通用 NCA3 头夹具：段 0 表项由调用方给定，用于无效段/越界反例。"""
+    nca = bytearray(0x280)
+    nca[0x200:0x204] = b"NCA3"
+    struct.pack_into("<II", nca, 0x240, media_off, media_end)
+    nca += sec_data
+    return bytes(nca)
+
+
+def _build_nca3_inner_pfs0(inner_files: list[tuple[str, bytes]], *, sec_off: int = 0x400) -> bytes:
+    """NCA3 + 段 0 内层 PFS0 夹具；`inner_files` 可不含 `.cnmt` 或声明越界尺寸。"""
+    inner_pfs0 = _inner_pfs0(inner_files)
+    sec_hdr = bytearray(0x200)
+    struct.pack_into("<Q", sec_hdr, 0x40, 0x200)
+    struct.pack_into("<Q", sec_hdr, 0x48, len(inner_pfs0))
+    nca = bytearray(0x280)
+    nca[0x200:0x204] = b"NCA3"
+    nca += bytes(sec_off - len(nca))
+    sec_data = bytes(sec_hdr) + inner_pfs0
+    sec_end = sec_off + len(sec_data)
+    media_end = (sec_end + 0x1FF) // 0x200
+    struct.pack_into("<II", nca, 0x240, sec_off // 0x200, media_end)
+    nca += sec_data
+    nca += bytes(media_end * 0x200 - len(nca))
+    return bytes(nca)
+
+
+def _legacy_wrong_offset_blob(
+    title_id: str, version: int, cnmt_type: int, contents: int = 1
+) -> bytes:
+    """旧错误偏移口径夹具：magic @0x100、段记录 @0x4000（已被参考实现否定）。"""
+    record = _cnmt_body(title_id, version, cnmt_type, contents)
+    blob = bytearray(0x4020 + len(record))
+    blob[0x100:0x104] = b"NCA3"
+    struct.pack_into("<QQ", blob, 0x4000, 0x4020, len(record))
+    blob[0x4020:0x4020 + len(record)] = record
+    return bytes(blob)
 
 
 def _write_game_file(
@@ -107,6 +193,163 @@ def test_parse_container_reads_cnmt_title_id_version_type(tmp_path: Path) -> Non
     assert meta.content_type == "patch"
     assert meta.contents == 3
     assert meta.source == "cnmt"
+
+
+def _write_real_layout_file(
+    dir_path: Path,
+    file_name: str,
+    title_id: str,
+    version: int,
+    cnmt_type: int,
+    *,
+    contents: int = 1,
+) -> Path:
+    entries = {
+        f"{title_id}.program.nca": b"PROGRAM-NCA-PAYLOAD",
+        f"{title_id}.cnmt.nca": _build_real_nca_cnmt(title_id, version, cnmt_type, contents),
+    }
+    path = dir_path / file_name
+    _write_pfs0(path, entries)
+    return path
+
+
+def test_parse_container_real_layout_nca3_base_direct_read(tmp_path: Path) -> None:
+    """真实 NCA3 头/段表布局：本体 base 直读 title_id/version/type/contents。"""
+    path = _write_real_layout_file(tmp_path, "base.nsp", BASE_TID, 0, 0, contents=2)
+    meta = parse_container(path)
+    assert meta.title_id == BASE_TID
+    assert meta.version == 0
+    assert meta.content_type == "base"
+    assert meta.contents == 2
+    assert meta.source == "cnmt"
+    assert meta.warning == ""
+
+
+def test_parse_container_real_layout_nca3_patch_direct_read(tmp_path: Path) -> None:
+    """真实布局补丁：type=1 → patch，版本/contents 直读。"""
+    path = _write_real_layout_file(
+        tmp_path, "patch.nsp", PATCH_TID, 1507328, 1, contents=8
+    )
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.version == 1507328
+    assert meta.content_type == "patch"
+    assert meta.contents == 8
+    assert meta.source == "cnmt"
+
+
+def test_parse_container_real_layout_nca3_dlc_direct_read(tmp_path: Path) -> None:
+    """真实布局 DLC：type=2 → dlc。"""
+    path = _write_real_layout_file(tmp_path, "dlc.nsp", DLC1_TID, 0, 2, contents=1)
+    meta = parse_container(path)
+    assert meta.title_id == DLC1_TID
+    assert meta.version == 0
+    assert meta.content_type == "dlc"
+    assert meta.contents == 1
+    assert meta.source == "cnmt"
+
+
+def test_parse_container_real_layout_nca3_in_nsz_direct_read(tmp_path: Path) -> None:
+    """外层 NSZ 直通条目内的真实布局 CNMT NCA 同样直读。"""
+    entries = {
+        f"{PATCH_TID}.cnmt.nca": _build_real_nca_cnmt(PATCH_TID, 1507328, 1, contents=8),
+        "demo.tik": b"tik-body",
+    }
+    path = tmp_path / f"[{PATCH_TID}][v1507328].nsz"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.version == 1507328
+    assert meta.content_type == "patch"
+    assert meta.contents == 8
+    assert meta.source == "cnmt"
+
+
+def test_parse_container_real_layout_invalid_section_falls_back_filename(tmp_path: Path) -> None:
+    """段表 mediaEnd ≤ mediaOffset（无效段）：判不可读，回退文件名口径，不伪造元数据。"""
+    entries = {
+        f"{PATCH_TID}.cnmt.nca": _build_nca3_section(2, 2, b""),
+    }
+    path = tmp_path / f"[{PATCH_TID}][v1507328].nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.version == 1507328
+    assert meta.source == "filename"
+    assert meta.warning
+    assert meta.content_type == "patch"
+
+
+def test_parse_container_real_layout_section_out_of_bounds_falls_back(tmp_path: Path) -> None:
+    """段结束偏移越出条目尺寸：保守回退 filename/guess，不越界读取。"""
+    entries = {
+        f"{PATCH_TID}.cnmt.nca": _build_nca3_section(2, 0x10000, b""),
+    }
+    path = tmp_path / f"[{PATCH_TID}][v1507328].nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.source == "filename"
+    assert meta.warning
+    assert meta.content_type == "patch"
+
+
+def test_parse_container_legacy_wrong_offset_format_falls_back(tmp_path: Path) -> None:
+    """旧错误偏移布局（magic@0x100、段记录@0x4000）：新口径不直读，回退文件名/guess。"""
+    entries = {
+        f"{PATCH_TID}.cnmt.nca": _legacy_wrong_offset_blob(PATCH_TID, 1507328, 1),
+    }
+    path = tmp_path / f"[{PATCH_TID}][v1507328].nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.version == 1507328
+    assert meta.source == "filename"
+    assert meta.warning
+    assert meta.content_type == "patch"
+
+
+def test_parse_container_inner_pfs0_without_cnmt_falls_back(tmp_path: Path) -> None:
+    """内层 PFS0 无 `.cnmt` 条目：判不可读，回退文件名口径。"""
+    entries = {
+        f"{PATCH_TID}.cnmt.nca": _build_nca3_inner_pfs0([("data.bin", b"hello")]),
+    }
+    path = tmp_path / f"[{PATCH_TID}][v1507328].nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == PATCH_TID
+    assert meta.source == "filename"
+    assert meta.warning
+
+
+def test_parse_container_inner_pfs0_entry_out_of_bounds_falls_back(tmp_path: Path) -> None:
+    """内层 PFS0 条目声明尺寸越界：边界校验拦截，回退 guess（文件名无 TitleID）。"""
+    strtab = b"data.bin\x00"
+    entry_table = struct.pack("<QQII", 0, 0x100000, 0, 0)
+    inner_pfs0 = (
+        b"PFS0" + struct.pack("<III", 1, len(strtab), 0) + entry_table + strtab + b"hello"
+    )
+    sec_hdr = bytearray(0x200)
+    struct.pack_into("<Q", sec_hdr, 0x40, 0x200)
+    struct.pack_into("<Q", sec_hdr, 0x48, len(inner_pfs0))
+    nca = bytearray(0x280)
+    nca[0x200:0x204] = b"NCA3"
+    sec_off = 0x400
+    nca += bytes(sec_off - len(nca))
+    sec_data = bytes(sec_hdr) + inner_pfs0
+    sec_end = sec_off + len(sec_data)
+    struct.pack_into(
+        "<II", nca, 0x240, sec_off // 0x200, (sec_end + 0x1FF) // 0x200
+    )
+    nca += sec_data
+    entries = {"unknown.cnmt.nca": bytes(nca)}
+    path = tmp_path / "mystery.nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == ""
+    assert meta.source == "guess"
+    assert meta.warning
+    assert meta.content_type == "unknown"
 
 
 def test_plan_orders_base_patch_dlc(tmp_path: Path) -> None:
@@ -777,10 +1020,10 @@ def test_parse_container_reads_plaintext_cnmt_xml(tmp_path: Path) -> None:
 
 
 def _encrypted_cnmt_blob() -> bytes:
-    """构造段加密/不可读的 CNMT NCA 夹具：NCA3 魔数在位，段记录指向密文体（0xAA 填充）。
+    """构造段加密/不可读的 CNMT NCA 夹具：旧错误偏移布局 + 密文体（0xAA 填充）。
 
-    注意：夹具内偏移为合成口径（魔数 0x100、段记录 0x4000），不代表真实 NCA 头布局；
-    真实 NCA 直读偏移口径仍待真实样本复核（见 docs/13 §15 D35）。
+    新口径在 0x200 看不到 NCA3 魔数、正文首字节不符合程序 TitleID，判定不可读；
+    段加密/损坏场景的保守回退路径仍由本夹具覆盖。
     """
     blob = bytearray(0x4020 + 0x1A)
     blob[0x100:0x104] = b"NCA3"

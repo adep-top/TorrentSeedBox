@@ -2,9 +2,12 @@
 
 解析口径（按可信度从高到低）：
 
-1. **容器内 `*.cnmt.nca` 条目**：CNMT 头部首条记录——
-   `title_id u64 LE@0`、`version u32 LE@8`、`type u8@12`（0=本体 / 1=补丁 / 2=DLC）、
-   `entries_count u16 LE@0x18`；段加密导致正文不可读时回退文件名口径，不伪造元数据。
+1. **容器内 `*.cnmt.nca` 条目**：按 nsz 5.0.0 `Fs/Nca.py`/`Fs/Cnmt.py` 参考布局直读——
+   NCA 头签名1 0x100 + 签名2 0x100，magic `NCA3/NCA2` @0x200；段表 4×0x10 @0x240，
+   条目 `mediaOffset/mediaEndOffset` 为 u32、以 0x200（512B）media units 计；段 0 内层
+   PFS0 内取 `*.cnmt` 记录：`title_id u64 LE@0`、`version u32 LE@8`、`type u8@12`
+   （0=本体 / 1=补丁 / 2=DLC）、`contentEntryCount u16 LE@0x10`。段加密/结构不符导致
+   正文不可读时回退文件名口径，不伪造元数据。
 2. **文件名**：`[0100000000000000][v1507328]`、`...[v1507328].nsz`、后缀 `v<版本>`。
 3. **TitleID 后缀兜底推断类型**：`0000`=本体，`8000/800`=补丁，其余=DLC。
 
@@ -22,13 +25,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .nsz_convert import ConvertError, detect_format, parse_pfs0
+from .nsz_convert import ConvertError, _read_exact, detect_format, parse_pfs0
 
 #: XML 条目读取上限（1 MiB）；绝不整文件读入内存。
 _XML_READ_LIMIT = 1 << 20
-#: 二进制 CNMT NCA 头部读取上限（NCA 头 + 段记录区）。
+#: 二进制 CNMT NCA 头部读取上限（NCA 头 + 段表 + 内层 PFS0 头区）。
 _NCA_HEAD_LIMIT = 0x4020
 _NCA_MAGICS = (b"NCA3", b"NCA2")
+#: NCA 头/段表布局（对齐 nsz 5.0.0 `Fs/Nca.py`）。
+_NCA_MAGIC_OFF = 0x200
+_NCA_SECTION_TABLE_OFF = 0x240
+_NCA_SECTION_ENTRY_SIZE = 0x10
+_NCA_MEDIA_UNIT = 0x200
+#: CNMT 记录头最小长度（title_id/version/type/headerSize/contentCount/metaCount）。
+_CNMT_HEADER_MIN = 0x1A
 #: CNMT XML 类型名 → 平台口径。
 _XML_TYPE = {"Application": "base", "Patch": "patch", "AddOnContent": "dlc"}
 
@@ -194,32 +204,90 @@ def _parse_xml_meta(data: bytes) -> tuple[str, int | None, str, int | None] | No
     return id_text, version, _XML_TYPE.get(type_name, "unknown"), None
 
 
+def _read_inner_pfs0_cnmt(
+    handle: Any, data_off: int, entry: Any, section_off: int
+) -> bytes | None:
+    """段 0 内层 PFS0（参考 nsz `Fs/Pfs0.py`）内取 `*.cnmt` 记录字节；不符/越界返回 `None`。
+
+    段文件系统头内 `sectionStart` @0x40:0x48 指向内层 PFS0 数据起点；条目 offset 相对
+    内层 PFS0 数据区；所有偏移均在条目尺寸内做边界校验。
+    """
+    handle.seek(data_off + entry.offset + section_off)
+    sec_hdr = _read_exact(handle, 0x50)
+    section_start = 0
+    if len(sec_hdr) >= 0x48:
+        section_start = struct.unpack_from("<Q", sec_hdr, 0x40)[0]
+    inner_off = section_off + section_start
+    if inner_off > entry.size:
+        return None
+    abs_section = data_off + entry.offset + inner_off
+    handle.seek(abs_section)
+    hdr = _read_exact(handle, 0x10)
+    if len(hdr) < 0x10 or hdr[:4] != b"PFS0":
+        return None
+    file_count, strtab_size, _reserved = struct.unpack_from("<III", hdr, 4)
+    strtab_off = 0x10 + file_count * 0x18
+    data_region_off = strtab_off + strtab_size
+    if data_region_off > entry.size - inner_off:
+        return None
+    handle.seek(abs_section + strtab_off)
+    strtab = _read_exact(handle, strtab_size)
+    if len(strtab) < strtab_size:
+        return None
+    for i in range(file_count):
+        handle.seek(abs_section + 0x10 + i * _NCA_SECTION_ENTRY_SIZE)
+        raw = _read_exact(handle, 0x18)
+        if len(raw) < 0x18:
+            return None
+        offset, size, name_off = struct.unpack_from("<QQI", raw, 0)
+        if name_off >= len(strtab):
+            return None
+        end = strtab.find(b"\x00", name_off)
+        name = strtab[name_off:end].decode("utf-8", "replace").lower() if end >= 0 else ""
+        if not name.endswith(".cnmt"):
+            continue
+        if offset + size > entry.size - inner_off:
+            return None
+        handle.seek(abs_section + data_region_off + offset)
+        return _read_exact(handle, min(size, 0x200))
+    return None
+
+
 def _parse_binary_cnmt(handle: Any, data_off: int, entry: Any) -> tuple[str, int | None, str, int | None] | None:
     """从 CNMT NCA 条目解析 `(title_id, version, content_type, contents)`。
 
-    真实 NCA 头：NCA3/NCA2 魔数位于 0x100，段记录位于 0x4000；不是条目首字节。
-    段加密/结构不符时返回 `None`，由调用方回退文件名口径。
+    布局对齐 nsz 5.0.0 参考实现：magic @0x200；段表 4×0x10 @0x240，
+    `mediaOffset/mediaEndOffset` u32、×0x200 换算字节偏移；段 0 内层 PFS0 取 `.cnmt`。
+    段加密/结构不符/越界时返回 `None`，由调用方回退文件名口径。
     """
-    if entry.size < 0x1A:
+    if entry.size < _CNMT_HEADER_MIN:
         return None
     head = _read_entry_chunk(handle, data_off, entry, _NCA_HEAD_LIMIT)
-    if len(head) < 0x1A:
+    if len(head) < _CNMT_HEADER_MIN:
         return None
-    magic = head[0x100:0x104] if len(head) >= 0x104 else b""
+
+    magic = head[_NCA_MAGIC_OFF:_NCA_MAGIC_OFF + 4] if len(head) >= _NCA_MAGIC_OFF + 4 else b""
     if magic in _NCA_MAGICS:
-        # 段 0 记录：offset u64、size u64、crypto_type u32 ……
-        if len(head) < 0x4020:
+        if len(head) < _NCA_SECTION_TABLE_OFF + _NCA_SECTION_ENTRY_SIZE:
             return None
-        sec_off, sec_size = struct.unpack_from("<QQ", head, 0x4000)
-        if sec_off == 0 or sec_size < 0x1A:
+        media_off, media_end = struct.unpack_from("<II", head, _NCA_SECTION_TABLE_OFF)
+        if media_end <= media_off:
             return None
-        handle.seek(data_off + entry.offset + sec_off)
-        body = handle.read(0x1A)
-        if len(body) < 0x1A:
+        section_off = media_off * _NCA_MEDIA_UNIT
+        section_end = media_end * _NCA_MEDIA_UNIT
+        if section_end <= section_off or section_off >= entry.size or section_end > entry.size:
+            return None
+        body = _read_inner_pfs0_cnmt(handle, data_off, entry, section_off)
+        if body is None:
+            # 内层 PFS0 不符：段内裸 CNMT 记录口径（记录校验不通过仍判不可读）。
+            handle.seek(data_off + entry.offset + section_off)
+            body = _read_exact(handle, _CNMT_HEADER_MIN)
+        if body is None or len(body) < _CNMT_HEADER_MIN:
             return None
     else:
         # 合成夹具/无 NCA 头：条目正文即 CNMT 记录。
-        body = head[:0x1A]
+        body = head[:_CNMT_HEADER_MIN]
+
     (title_id_int,) = struct.unpack_from("<Q", body, 0)
     title_id = f"{title_id_int:016x}"
     if not title_id.startswith("01"):
@@ -227,8 +295,8 @@ def _parse_binary_cnmt(handle: Any, data_off: int, entry: Any) -> tuple[str, int
         return None
     (version,) = struct.unpack_from("<I", body, 8)
     cnmt_type = body[12]
-    (entries_count,) = struct.unpack_from("<H", body, 0x18)
-    return title_id, version, _CNMT_TYPE.get(cnmt_type, "unknown"), entries_count or None
+    (content_count,) = struct.unpack_from("<H", body, 0x10)
+    return title_id, version, _CNMT_TYPE.get(cnmt_type, "unknown"), content_count or None
 
 
 def parse_container(path: Path) -> ContentMeta:
