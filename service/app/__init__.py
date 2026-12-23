@@ -1,3 +1,3 @@
 """TorrentSeedBox Service（Phase 1 1b）。"""
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
