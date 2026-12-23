@@ -176,3 +176,25 @@
 - pytest **469 passed**（1 warning）；ruff `app tests` 全过；前端 `vite build` 成功；readonly e2e 通过（首次出现 `waitForResponse` 超时瞬时抖动，重跑「E2E 全部通过」，记为既有 flake，未改相关代码）。
 - 无应用/前端代码改动、未出新 release；生产 `/healthz` 保持 r91 / commit `5d95375`；settings 三项不变：`on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600`。
 - 未重启/关机设备，未删正式游戏，未碰 Boomerang 及 `/Volumes/data/nsp/` 商业目录，未拉取版权镜像。
+
+### 7.7 2026-12-24 凌晨：平台合集入口真机闭环（单件 base 真实 homebrew；D33 单件口径收口）
+
+**鉴权与入口（未绕平台直推）**：生产容器 `adep-torrentseedbox` 内以管理员身份调用本机 FastAPI（`127.0.0.1:8080`，`ADEP_GATEWAY_SECRET` 取自容器 env，不落盘/不打印/不入库），`GET /api/me` 201 口径 `authenticated=true / role=admin / can_write=true`；全部读写经平台 admin API（preview/create/detail/dispatch），未走旧版 console 直推、未直连生产 DB 写库。
+
+**基线（真机只读 ping）**：`PONG v46 sd=1 sdfree=35,694,444,4544 … boot=489e up_s=15274 fg=0 dl=0/0 busy=0 hbcode=200 tls=on`；`device_install_bundles` / `device_bundle_items` 0 行；历史 job 11 条。
+
+**平台合集流程（BundleService 链路）**：
+
+1. `POST /api/devices/sw-qodznsrvkt/bundles/preview`（magnet 指向既有任务 #39，`title_id=01179e9b38a60000`）→ 200：`source_file_count=1`，计划 1 项 `content_type=base`、`status=planned`、`source=filename`，warning「CNMT 段不可读，已按文件名口径解析（置信度低于 CNMT 直读）」，issues 空。
+2. `POST /api/devices/sw-qodznsrvkt/bundles` → 201，**合集 #1**（`torrent_task_id=39`，复用既有任务，`duplicate=true`，未新建种子/下载），项 #1 `source_file_rel=data/9e5df33e…/nx.js runtime for Nintendo Switch [NSP]/2048 (nx.js) [01179e9b38a60000].nsp`，初态 `queued/planned`。
+3. 后台编排：解析 → 票据 → PUSH → 真机安装 → 自动清理，全程平台链路执行；NSP 已是标准 NSP，`convert_state=none`（无 NSZ→NSP 转换）。
+4. 终态核对（DB + API 明细）：合集 #1 `state=done`、`finished_at=2026-12-24 00:15:32`；项 #1 `state=done`、`result_code=0`、`device_download_job_id=15`、`device_task_id=54`；`source_sha256=product_sha256=5de4daa9f4bc3747e4c5d966cba28ce3bd05ecf8d7773f2a46371cc73653dbdb`（与生产卷源文件、本地样本三方一致）。job #15 `state=done`、`convert_state=none`、`source_file_rel` 绑定正确；任务 #54 `install` done/rc=0。
+5. 安装回包（任务 #54 `result_msg`）：`PUSH dl=331480 331480 install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`。
+6. 自动清理：平台自动下发任务 #55 `fs_delete /switch/agent/tsb_push_job_15.nsp`（审计 `device.auto_cleanup`，target 55，源任务 #54），设备 `DEL rc=0x00000000` done；`LS /switch/agent` 无 `tsb_push_job_15.nsp` / `push.nsp` 残留；服务端 `data/convert/` 空、无 `tsb_push_job_15*` 暂存。
+7. 真机存在性核对：`APP NAME 01179e9b38a60000` → `NAME 01179e9b38a60000 rc=0x00000000 v=1.0.0 name=2048 (nx.js)`，标题已在 NCM/NS 控制数据注册。SD 占用 917,504 B（331,480 B NSP + 元数据/NCA），`sdfree=35,693,527,040`。
+
+**APP LIST 快照口径说明（遗留观察，未虚报）**：本轮平台派发 `APP LIST`（任务 #56）回包受设备侧 8192 B 上报缓冲截断（`len=8191`，按字母序止于 `010060f0…`），目标 `01179e9b38a60000` 未出现在落库快照中；故真机存在性以安装回包 `id=0x01179E9B38A60000 v0 type=0x80 contents=2` + `APP NAME` 单查 rc=0 为准，不以截断的 APP LIST 列表断言命中。该缓冲截断为既有设备端上报口径，本轮未改设备端。
+
+**设备状态**：安装后 `PONG v46 … boot=489e up_s=15342 … dl=331480/331480 fg=0 … last=APP LIST`；`boot=489e` 与基线一致，**本轮重启 0 次**、未关机；未触碰 Boomerang 及其他正式游戏。2048 为本轮自属测试 homebrew，按口径保留在设备上（平台 `APP DEL` 可用，如需清理可经管理员二次确认下发 `app_uninstall`）。
+
+**覆盖边界（如实）**：真实样本仅此单件 base，无真实 homebrew patch/DLC 可组多件合集；本轮闭环只覆盖「真实 homebrew NSP 单件 base 经平台合集入口安装 → 票据 → PUSH → 真机安装 → 临时产物自动清理」，**不等同** base+patch+DLC 多件真机闭环。真实多件合集排序/已装跳过/版本依赖的真机表现仍待真实多件样本授权窗口复核。
