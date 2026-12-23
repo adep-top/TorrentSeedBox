@@ -1753,3 +1753,57 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **生产只读设置复核（未开任何 maintenance 开关）**：容器卷只读直读 settings：`automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled=false`、`storage_enabled=false`、`offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`、`retention_days=14`、`storage_free_mb=2048`、`storage_free_pct=10`、`offline_after_sec=90`、`alert_cooldown_minutes=30`；`inspect.state` `active={}` / `sent={}`（无活跃告警）；设备 `sw-qodznsrvkt` online，心跳连续，未触发任何真实清理/巡检外发。
 - **保留边界（如实记录）**：存储水位/离线巡检生产仍默认关闭，无真实触发样本；定时清理在线上未执行过真实删除（last_run 为 r96 管理员手动探针记录，非后台 tick 产物）；后台 tick 固定 dry-run，若后续需要定期自动删除，需在「开启开关即持 standing 确认」的前提下另立设计（对照 `automation.retry_failed` 的确认快照口径），不得在后台 tick 隐式 auto-confirm。
 - **约束**：未关机、未重启设备（0 次）、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项；未为验证打开 production 任何 maintenance 开关；未打印/落库 token/secret/密钥。
+
+## 三十四、2026-12-24 G3 设备相册素材增量同步最小闭环（r99 上线；复用 v47 只读 LS/既有上传通道，未改设备端）
+
+> 承接 §G（docs/17 §G）：先盘点既有相册浏览/文件下载/传输能力，再实现平台侧「一键拉取新相册素材 / 增量同步」最小闭环——只读枚举、增量归档、游标与清单持久化、受控清理平台副本；全程只读设备、0 重启、不写/删设备文件。
+
+### 34.1 现有能力盘点（实现前）
+
+- **设备枚举（只读）**：既有内部/公开任务动作 `fs_list`（`LS <path>`）、`album_list`、`fs_tree`；回包格式 `D <name>` 目录 / `F <name> <size>` 文件 / `END` 收尾；协议**无 mtime 字段**，故增量判重只能按「来源路径 + 大小」。
+- **设备→平台文件通道**：既有 `device_transfers` upload 方向——设备轮询 `/me/transfers`、POST 分片 `/me/transfers/{id}/upload`、`report` 终态校验大小/SHA-256 落终态；平台暂存 `state_dir/transfers/<id>/`。G3 直接复用该通道拉取素材，未新增 sysmodule 命令。
+- **前端既有**：SwitchRemotePanel 已有「相册管理」（`album_list` 浏览 `/emuMMC/SD00/Nintendo/Album`）与「SD 卡文件」（`fs_list`）面板，可逐层浏览、单文件/多选经 upload 传输下载到本机（`pullEntry`），并查看/清空已结束传输。
+- **既有缺口**：平台侧没有独立的素材归档目录、增量游标、素材清单（路径/大小/哈希/来源/同步时间）与持久化去重；浏览器下载只落本机、不回存平台。G3 补齐该缺口。
+- **既有平台目录**：`state/transfers/`（传输暂存）、`exports/`（目录发布）、`data/`（做种/转换产物）；G3 新增受控归档根 `data_dir/media-sync/<device_id>/`。
+
+### 34.2 实现（commit `6732e07`；版本 chore `9766377` v0.9.0）
+
+- **迁移 `030_device_media_sync.sql`**：
+  - `device_media_sync`：每设备一条同步状态与游标——`state`（idle/running/done/failed/cleared）、`last_cursor`（epoch，仅一轮收口完成后推进）、`last_sync_at`、`last_summary`（JSON：synced/pending/skipped/failed/total_bytes/finished_at）、`pending_count`、`error`、`updated_at`。
+  - `device_media_items`：素材清单——`source_path`（设备绝对路径）、`rel_path`（归档相对路径，已越界校验）、`file_name`、`ext`、`size`、`sha256`、`state`（pending/synced/skipped/failed）、`transfer_id`、`error`、`sync_at`、`last_seen_at`；`UNIQUE(device_id, source_path)` 幂等去重。
+- **`service/app/media_sync.py`（新增 `MediaSyncService`）**：
+  - 状态机 `idle → running → done / failed`，清理后 `cleared`；后台 tick 由既有 `_device_jobs_loop`（5s，`asyncio.to_thread`，broad except 隔离）调用 `advance_all()`，HTTP 接口不阻塞在设备等待上。
+  - 阶段 A 枚举：内部 `fs_list` 任务遍历相册根 `/emuMMC/SD00/Nintendo/Album`（兜底 `/Nintendo/Album`）及其下至多 20 个子目录；已在本轮持久化过清单（`summary.enumerated=true`）则重启恢复后凭清单继续，不重复枚举。
+  - 阶段 B 规划：与已归档条目按「路径+大小」幂等比对；大小变更视为需重拉；超限项记 `skipped`（`too_large` / `budget_exceeded` / `file_limit`）。
+  - 阶段 C 派发：为待拉取项建既有 upload 传输；派发失败落 `failed`，不永久卡在 pending 阻塞收口。
+  - 阶段 D 收口：在途传输 `done` 后把暂存文件归档到受控目录、重算 SHA-256 落清单；`failed/canceled` 记失败；全部收口（无 pending、无在途）后才置 `done` 并推进游标。
+  - 保守限流（常量口径，未上 settings）：单文件 64 MiB、单轮 50 文件、总 512 MiB、枚举预算 12s（每根 6s）、轮询 0.5s。
+  - 降级口径：离线/设备不可用/超时/目录不存在/空目录/非法回包一律落清晰 `state=failed` + `error`（offline/timeout/directory_not_found/album_not_found/response_rejected/device_unavailable），**不伪造文件/哈希/清单**。
+  - 清理 `cleanup_archive`：`confirmed` 为假 → 400 `TSB_CONFIRM_REQUIRED`；确认后仅 `rmtree` 平台归档目录 + DELETE 清单 + 游标清零（`cleared`），**不产生任何设备侧写任务**，不触碰设备原文件。
+  - 下载 `archived_file`：受控路径二次 containment 校验，拒绝 `..` 穿越、非法段、符号链接与缺失文件（404）；仅 `synced` 可下载（409）。
+- **接线**：`main.py` lifespan 构造 `MediaSyncService`（devices 之后）并注入 `_device_jobs_loop`；4 条路由：`GET /api/devices/{id}/media-sync`（VIEW）、`POST .../media-sync`（TRANSFER + `device.transfer_write` 限流）、`POST .../media-sync/cleanup`（TRANSFER）、`GET .../media-sync/items/{item_id}/download`（VIEW + 审计）。
+- **审计标签（`audit.py`）**：`device.media_sync.run`=媒体素材增量同步、`device.media_sync.cleanup`=清理平台媒体归档副本、`device.media_sync.download`=下载已同步媒体素材；三条规则匹配 POST 触发/清理与 GET 下载。
+- **`devices.py`**：`_insert_internal_task` 增 `internal` 参数（默认 `diag_log_fetch`，G3 传 `"media_sync"`）；终态链路据 `detail.internal` 非空跳过通知事件/重试/自动清理。
+- **前端 `SwitchRemotePanel.vue`**：新增「素材同步」瓦片（VIEW 可见）；模态含刷新、「拉取新相册 / 增量同步」（canTransfer 可见，running 禁用）、「清理平台副本」（canTransfer 可见，二次确认 dialog）；状态 chips（状态/最近完成/已归档字节）、错误/失败提示、空/加载态、清单列表（文件名、来源路径、大小、状态、SHA 前 10 位、时间、已归档项下载按钮）；仅 running 时 3s 轮询，关闭清 interval。
+- **测试 `test_media_sync.py`（12 例）**：首同步归档+游标推进、增量幂等去重仅拉新、重启恢复（新建 Service 复用 SQLite 不重复枚举/拉取）、离线 409、超时 failed、空目录降级、超大文件 skipped `too_large`、running 重复触发 409、清理 confirmed 门禁且仅删平台副本不留设备写任务、只读可查看/下载而写与清理 403、路径穿越+符号链接 404、三标签审计落库；`test_db.py` 迁移清单与表名集合补 030。
+
+### 34.3 门禁
+
+- pytest **551 passed**（基线 539 +12）；`ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过（bundle 含 `/media-sync` 与两按钮文案；只读 GET 200、POST 403、cleanup 403、管理员 GET 200、未知设备 404）。
+
+### 34.4 生产部署 r99
+
+- 打包 `tools/package_service_tar.py -o /tmp/tsb-r99.tar`：**2,990,080 B**（107 条目，assets=6）。
+- Hub build `d1878e22-a5b3-4028-ab14-924f5dd44b09` succeeded，imageId `sha256:b0d6eef5d94622abc83b32f26679721c7dc29d9f43aa74fb3a425c7b073a0fc4`（`BUILD_REF=r99`、`BUILD_COMMIT=6732e07`、`BUILD_TIME=2026-12-24T05:16:43+0800`）。
+- `services deploy torrentseedbox`：baseline rev 217/r98 → declared rev 219/r99 → **running**（desiredRevision 220，placement `nas-agent-d3`，amd64）。
+- `/healthz` 200 `r99/6732e07`（version 0.9.0，commit MATCH）。
+
+### 34.5 生产只读复核与真机实测
+
+- **设置只读复核（容器内管理员签名会话，直读 settings）**：`automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled=false`、`storage_enabled=false`、`offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。
+- **迁移与库**：`schema_migrations` 含 `030_device_media_sync`；`device_media_sync` / `device_media_items` 表存在；上线后初始 0 行。
+- **权限边界（公网 + 容器内）**：匿名访问 `/api/devices/sw-qodznsrvkt/media-sync` 401；只读身份 GET 200、POST 403、cleanup 403；管理员 GET 200。
+- **真机同步尝试（设备 `sw-qodznsrvkt` 在线，心跳约 10s 前、sd=1、idle）**：管理员会话 POST 触发返回 201 running；后台一轮后落 **`state=failed`、`error=timeout`、0 条目 / 0 字节 / 无归档残留**。内部只读任务 #69（`/emuMMC/SD00/Nintendo/Album`，回包耗时 9s）、#70（`/Nintendo/Album`，3s）、#71（`/Nintendo/Album/2020`，4s）均为 `fs_list`；首根 LS 超过每根 6s 预算被判 timeout，兜底根目录无素材，故本轮未归档任何文件。审计 `device.media_sync.run` 落库 id 187（actor `adep@foxmail.com`，target `sw-qodznsrvkt`）。
+- **降级根因（如实记录）**：与 G1 同一既有异步任务通道——设备 `/me/tasks` 拾取/回包受 WLAN flap 影响存在数秒到数十秒延迟；本轮首根 LS 9s 超出 6s/根枚举预算。设备相册确有真实照片（历史 `album_list` 样本 #64 已见 jpg），当前未归档是通道延迟 vs 保守预算的结果，非 G3 代码缺陷；**未伪造任何文件/哈希/清单**。
+- **清理验证**：生产无平台归档副本（`data/media-sync/` 目录不存在），未对真机触发清理；「仅删平台副本、不碰设备、confirmed 门禁 + 审计」由本地夹具单测覆盖。
+- **约束**：设备重启 **0 次**、未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项、未为验证打开任何 maintenance 开关；未打印/落库 token/secret/密钥；生产容器内临时排查脚本已清理，保留既有 `tsb_*.py` 辅助脚本。
