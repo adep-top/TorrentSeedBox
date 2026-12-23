@@ -1443,11 +1443,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **真机边界发现（v45 身份缓存）**：配置写入 SD 后设备心跳持续 `hbcode=401`（成功计数冻结、失败计数爬升），复测 30 s+ 未恢复。核对 sysmodule v45 源码：`pollThread` 仅启动时 `loadRemoteConf()` 一次，token 缓存在 `g_device_token`，主循环不重读 `remote.conf`——现版本设备身份在模块启动期固化，换配置后须模块/设备重启才生效（本轮禁止重启设备，未重启）。`docs/15` §13.36 早先「每次请求读文件、未缓存 token」的假设由本次真机复核纠正。
 - **回滚（审计 #134，17:32:24 CST，revert `confirmed=true`）**：平台把 `prev_*` 恢复为当前 token 并清空 `prev_*`；响应恢复 token 与备份逐字一致；恢复 token `tasks` 200、heartbeat 200 `{"ok":true,…}`，被换下的轮换 token 401。备份 `remote.conf` 写回 SD（读回 sha1 `b39ba9ef…` 一致）；设备下一轮心跳即 `hbcode=200`（成功计数 79→87，失败计数稳定 78），平台 online/online、idle，只读 `LS /switch/agent` 控制通道可用。
 - **最终状态**：保持回滚恢复的原始 provisioned token（提示串 `tsbd_CDdS…2yrM`），**未做第二次正向轮换**——现版本缓存身份下二次轮换会再次 401 直到重启，违反「不锁死设备/不重启」约束。平台 `prev_token_*` 已清空、`token_rotated_at=NULL`；审计 #133/#134 仅记动作/目标/路径，不落旧/新明文。
-- **留债（设备侧）**：sysmodule 需支持轮询周期内重读 `remote.conf`（或提供 8099 软重载命令），使平台轮换后设备无需重启即可用新身份重连；在该能力落地前，真机轮换的设备侧重连仍需一次受控重启（计入重启预算）。
+- **留债（设备侧）**：sysmodule 需支持轮询周期内重读 `remote.conf`（或提供 8099 软重载命令），使平台轮换后设备无需重启即可用新身份重连；在该能力落地前，真机轮换的设备侧重连仍需一次受控重启（计入重启预算）。**注：该留债已随 v46/r89 收口（见本章 §22、`docs/13` §18 D49）。**
 
 ### 未闭环项（见 docs/13 §十八）
 
-- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 平台侧轮换/回滚链路与真机回滚恢复已闭环（closed）；残留设备侧留债：v45 启动期缓存 token，配置热生效/软重载待 sysmodule 跟进。
+- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 平台侧轮换/回滚链路与真机回滚恢复已闭环（closed）；设备侧 v45 启动期缓存 token 的配置热生效留债**已随 v46 热重载收口**（见本章 §22）。
 - 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。
 
 ## 十九、2026-12-23 E6 阶段 C 设备端流式解压/边下边装 R&D 评估（评估 done；未实施）
@@ -1489,3 +1489,23 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **测试**：新增 `test_automation_offline_threshold_follows_alert_setting`（阈值 300s 时 120s 无心跳不判离线，400s 才判离线并落 `device_offline`、去重键 `offline:{device_id}`）。门禁：`pytest` **434 passed**、`ruff check app tests` 全过、前端 `vite build` 成功。
 - **生产调优与部署（r87）**：生产设置 `notify.device_offline_cooldown_minutes=1440`（24h）与 `alert.device_offline_after_sec=300`（5 分钟）；代码与部署记录见 `docs/06-deployment.md` r87 条目。
 
+
+## 二十二、2026-12-23 D49 设备侧收口：sysmodule v46 remote.conf 热重载（r89 / v46 真机闭环）
+
+> 对应 `docs/17` §E5 D49 设备侧留债、`docs/13` §18。v45 启动期一次性 `loadRemoteConf()` 后 token/URL/CA 缓存于全局，写 `remote.conf` 必须重启才生效；本轮 v46 改为 pollThread 轮询内重读配置，token 轮换/回滚可免重启热生效。
+
+- **设备侧实现（`device-agent/sysmodule/source/main.c`）**：
+  - 配置抽为 `RemoteConf` 暂存/生效两段：解析纯函数 `confParseText` 先填暂存结构，只有 `platform_url` + `token` 均完整有效才在 `g_conf_mtx` 锁内整体切换到 `g_conf`；解析/读取失败、SD 未挂载/flap 一律保留旧配置，不崩、不回退内网裸奔。
+  - `pollThread` 5s 切片周期检测 `remote.conf`：先比 size + mtime（`fsFsGetFileTimeStampRaw`），变化再读内容算 sha256 比对；哈希不同才解析。心跳/任务/传输收到 401 置 `g_conf_reload_req`，下一轮强制重读。
+  - 读取线程（心跳/任务/传输/下载）发请求前锁内快照到本地，不在锁内发 HTTP；任务/传输线程配置未就绪时挂起等待而非退出，后补配置可被热重载捡到。
+  - 版本串全部升 v46：`PONG v46`、`firmware":"v46"`、UA `tseed-sys/v46`、boot 日志 `tseed-sys v46 boot`。
+- **测试**：宿主 C 新增 `tools/test_sysmodule_remoteconf.py`（解析完整/缺项/裁剪/TLS/轮询钳制 5–300/保留旧值边界，纯函数抽取不依赖设备）；静态测试 `test_sysmodule_v44_static.py` 升 v46 断言 + 热重载埋点/快照/401 标记计数断言。
+- **门禁**：`pytest` **438 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过；宿主 C 四测（crash/rmdir/treewalk/remoteconf）PASS。
+- **产物**：`tools/package_device_assets.sh`（`SYS_VERSION=v46`）重建 dist；sysmodule v46 531,801 B / sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`（sha1 `9631ffa90f078c93c35f58b1f0ad92bc3651f92e`）、bridge v2 221,184 B / `5582bfb9…216`、zip `tseed-sdcard-v46.zip` 510,012 B / `3fc558c3…78657`。
+- **生产部署（r89）**：commit `03b726e`；`tools/package_service_tar.py` 打包 2,836,480 B / 95 文件 / assets=6；Hub build `97fddafb-3ad6-4e72-bdc2-c724ab3caca1`（`BUILD_REF=r89`、`BUILD_COMMIT=03b726e`）成功，imageId `sha256:f90b055ab1442c515833813473d09cad977d916e8028b544d9c21f547c239974`；deploy baseline rev 195/r88 → declared rev 197 → **running desiredRevision 198**；`/healthz` 200 `r89/03b726e`（commit MATCH）。管理员签名读 `/api/device-assets`：sysmodule v46 531,801 B / `64fdd50e…36087`、bridge v2 221,184 B / `5582bfb9…216`；`/api/settings` 三项 automation 保持 `none`/`false`/`3600` 不变。
+- **真机闭环（设备 `sw-qodznsrvkt` 10.0.99.229:8099）**：
+  - 基线只读：`PONG v45 sd=1 hbcode=200 boot=5760`、fg=0、dl=0/0、busy=0；build#4 530,805 B / `3d722d5e…195916`；`remote.conf` 294 B / sha1 `b39ba9ef…c317`；`sys25.log` 41 条 boot 标记。
+  - v46 上机：`deploy tseed-sys-v46.nsp --want v46`（部署流程一次 sysmodule REBOOT）；回包 `PONG v46 sd=1 tls=on hbcode=200`、boot `5760→489e`、`firmware=v46`、`sd_mounted=1`；`sys25.log` boot 标记 41→42，新 v46 boot 块线程全 ok，`remote: conf reloaded` + `conf ok` 各 1 条，心跳 `hb ok #1/#2 code=200`。
+  - **免重启热重载（正向轮换）**：受控 rotate（admin `adep@foxmail.com`，`confirmed=true`），平台侧旧 token 401 / 新 token 200（token 长度 48，hint `tsbd_CDdS…2yrM` → `tsbd_nwVX…BIas`）；设备先 401，PUT 新 `remote.conf`（294 B，保留 `tls_verify`/`ca_bundle_path`）后约 5s 内 `sys25.log` 出现 `remote: conf reloaded`，心跳回到 `hbcode=200`；**boot `489e` 未变、`up_s` 单调前进（201→222→274），未重启**；平台 online、新 hint。
+  - **回滚方向**：admin revert 恢复上一版 token（旧 200 / 被换下 401），备份 `remote.conf` 逐字写回（294 B / sha1 `b39ba9ef…c317`，与基线一致），再次 `conf reloaded` 后 `hbcode=200`；boot 仍 `489e` 未变、`up_s` 继续前进；平台 online、hint 回到 `tsbd_CDdS…2yrM`。最终设备身份与轮换前一致，`prev_*` 已清空；审计不落旧/新明文，容器/本机临时 token 响应文件已清理。
+- **重启记账**：v46 部署 1 次有效重启（sysmodule REBOOT，部署流程必需）；热重载 rotate/revert 方向 **0 次重启**（boot `489e` 全程不变、up_s 单调）。v45 累计 4 次重启不变；设备未关机、未删正式游戏、未碰 Boomerang、未改 automation 三项。

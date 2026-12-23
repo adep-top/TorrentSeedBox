@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上稳定版本 v45 build#4**（2026-12-23 18:25:39 CST 单次重启部署；`PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=5760`；v45 起含本 PID 崩溃转储主动上报；v44/v43/v41 与 build#3 回滚产物保留在 `tseed-sys-v44.nsp`/`tseed-sys-v43.nsp`/`tseed-sys-v41.nsp`/`backups/…60c706a2b5c1c.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上稳定版本 v46**（2026-12-23 r89 一次 sysmodule REBOOT 部署；`PONG v46 sd=1 tls=on`、`hbcode=200`、`boot=489e`；v46 起 `remote.conf` 热重载免重启；v45 含本 PID 崩溃转储主动上报；回滚产物保留：build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`/v43 `00fda357…4208`/v41 `98d2c259…3e5c`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -378,6 +378,14 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **测试/构建**：宿主 C 边界 `tools/test_sysmodule_crash.py`（签名命中/普通日志/空文本、本 PID 文件名大小写匹配/其他 PID/空名、mark 清单匹配 CRLF/空白/空清单、追加空清单/已存在/双名）通过；静态 v45 断言 + 埋点存在性/缓冲不进栈检查通过；服务全量 `pytest` **437 passed**；容器 `build_in_docker.sh sysmodule` 构建成功，版本串核对无 v44 功能串残留。
 - **真机（2026-12-23 18:25:39 CST，build#4 上机重启）**：18:24:55 UTC 备份基线 build#3（530,519 B / `60c706a2…b5c1c`），单次 `deploy tseed-sys-v45.nsp --want v45` 上传/暂存/安装/备份/切换/切换校验全 OK，`REBOOTING` 后回包 `PONG v45 sd=1 tls=on`、`hbcode=200`、boot `3567→5760`、心跳 `firmware=v45`、`sd_mounted=1`；`crash_reported.mark` **131 B 非 0**，含全部 4 份本 PID 转储名；`sys25.log` 16,171 行、v45 boot 标记 4 条，无 mark open/write/flush 错误，writer `wrc=0x00000000`。
 - **产物/留债**：build#4 **530,805 B** / sha256 `3d722d5e6b884aba276678dbdccf725b8190098767a0b00153c50cc6dc195916`；平台 r88 `notify` 对 `device_crash` 窗口内重复项不再插 `device_events` deduped 行（首次 sent、窗口过后可重发；其他事件类型语义不变）。生产只读复核：基线 263 行（7 sent + 256 deduped）→ 稳态 280 行（11 sent + 269 deduped），4 份转储各 1 条 sent，10:26:32 后 7 分钟无新增，0 条 parse_failed；历史 269 条 deduped 为修复前累积保留未清理。v44/v43/v41 与 build#3 回滚产物保留。
+
+## v46：`remote.conf` 热重载（D49 设备侧收口，2026-12-23，**r89 真机闭环**）
+
+- **实现（`source/main.c`）**：配置抽为 `RemoteConf` 暂存/生效两段；`confParseText` 纯函数先填暂存结构，`platform_url` + `token` 均完整有效才在 `g_conf_mtx` 锁内整体切换到 `g_conf`；解析/读取失败、SD 未挂载/flap 一律保留旧配置不崩。`pollThread` 5s 切片周期检测 `remote.conf`：先比 size + mtime（`fsFsGetFileTimeStampRaw`），变化再读内容算 sha256 比对；心跳/任务/传输收到 401 置 `g_conf_reload_req`，下一轮强制重读。读取线程发请求前锁内快照到本地，不在锁内发 HTTP；任务/传输线程配置未就绪挂起等待，后补配置可被热重载捡到。
+- **版本串**：`PONG v46`、心跳 `firmware=v46`、User-Agent `tseed-sys/v46`、boot log `tseed-sys v46 boot` 同步。
+- **测试/构建**：新增宿主 C `tools/test_sysmodule_remoteconf.py`（解析完整/缺项/裁剪/TLS/轮询钳制 5–300/保留旧值边界，纯函数抽取）；静态 `service/tests/test_sysmodule_v44_static.py` 升 v46 断言 + 热重载埋点/快照/401 标记计数；服务全量 `pytest` **438 passed**、ruff/前端 build/readonly e2e 全过，宿主 C 四测（crash/rmdir/treewalk/remoteconf）PASS；容器 `build_in_docker.sh sysmodule` 干净重建无 warning。
+- **真机（2026-12-23 r89）**：基线 v45 build#4（530,805 B / `3d722d5e…195916`）在线；单次 `deploy tseed-sys-v46.nsp --want v46` 上传/校验/备份/切换全 OK，伴随一次 sysmodule REBOOT，回包 `PONG v46 sd=1 tls=on hbcode=200`、boot `5760→489e`、`firmware=v46`、`sd_mounted=1`。受控 rotate：旧 token 401/新 token 200，PUT 新 `remote.conf` 后约 5s 内日志 `remote: conf reloaded`，心跳回 `hbcode=200`，**boot `489e` 未变、`up_s` 单调前进（免重启）**；revert 恢复旧 token 200/被换下 401，备份配置逐字写回（294 B / sha1 `b39ba9ef…c317`）后再次 `conf reloaded`、`hbcode=200`，boot 仍 `489e` 未变；最终身份回到原始 provisioned token。
+- **产物**：v46 **531,801 B** / sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`（sha1 `9631ffa90f078c93c35f58b1f0ad92bc3651f92e`）；zip `tseed-sdcard-v46.zip` 510,012 B / `3fc558c3…78657`。回滚保留：build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`、v43 `00fda357…4208`、v41 `98d2c259…3e5c`。重启记账：v46 部署 1 次 REBOOT，热重载两方向 0 次重启；v45 累计 4 次不变。
 
 ### E3 遗留债收口（2026-12-23，D39/D40/D41）
 

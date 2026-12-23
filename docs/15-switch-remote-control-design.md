@@ -114,7 +114,7 @@
 - **v44 升级/崩溃防护协议补充（E3，2026-12-23，本地候选；待真机验收）**：
   - **`RMDIR <path>`**：仅允许删除 `/switch/agent/` 下空目录（可清理探针残留 `/switch/agent/tsb_v43_probe`）。先 `fsFsGetEntryType` 判类型（文件回 `RMDIR ERR notdir`），再枚举条目确认非空（非空回 `RMDIR ERR nonempty`），最后 `fsFsDeleteDirectory`；不递归删除。拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径，分别回 `RMDIR ERR path_scope / path_escape / path_empty / path_long`。成功 `RMDIR rc=0x00000000`。
   - **心跳崩溃现场**：`POST /api/devices/me/heartbeat` payload 可选 `crash`（字符串或 `{source, text}`），平台解析错误码（如 `2168-0002`）/hex 结果码（如 `0x4a8`）/Program ID，脱敏限长后落 `device_events`；解析失败隔离为 `device_crash_parse_failed`（info），不阻塞心跳。
-  - **设备自上报端点**：`POST /api/devices/me/crash`，body `{text, source?, firmware?}`（设备 token 鉴权）；预留供后续 sysmodule 主动上报崩溃现场。当前 sysmodule（v43/v44）尚未主动发送。
+  - **设备自上报端点**：`POST /api/devices/me/crash`，body `{text, source?, firmware?}`（设备 token 鉴权）；预留供后续 sysmodule 主动上报崩溃现场。v45 起 sysmodule 已经心跳可选 `crash` 对象上报本 PID 转储（见 v45 段），`/me/crash` 端点仍为预留。
   - **升级/回滚纪律**：deploy 前先备份当前 `exefs.nsp`（版本/大小/sha256 入清单与审计 JSONL）；升级后核对 `PONG v44`/心跳 `firmware=v44`/`sd=1`/`tls=on`；失败回滚到保留的 v43（v41 兜底）；**严禁自动关机**，8099 未恢复先等待重试、不二次重启。
 
 ## 4. 控制台（Web）信息架构
@@ -1519,9 +1519,9 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **真实 BT 在线重叠**：真实 solid NSZ（220,935 B / `59b0e436…94e5`）构造新 torrent（btih `c7ab6494…a706`，14×16KiB）与独立 seeder 容器/本地 tracker，限速 4096 B/s；生产 job #17/task #44 下载 120 s 期间 DB 持续可见 `convert_mode=streaming/convert_state=converting`，`convert_progress 0→0.049→0.178→0.474→0.729→0.778→1.0` 与 `downloaded_bytes` 同步增长；转换完成时 task 仍显示 204,551/220,935（1–2 s 后下载完成、2 s 后 job dispatched），产物 331,468 B / `15d62934…b791` 与阶段 A/本地流式一致；所有测试夹具、torrent、seeder 容器与产物已清理，未接触真实 Switch。
 - **收口**：D28/D29 done，B7 done；r71（commit `c036187`，rev 161）已部署且 `/healthz` `r71/c036187`、设备资产仍 v43、settings 安全项不变。大样本 RSS/耗时优化与设备端阶段 C（流式解压/下载中安装）仍为后续演进项；设备空目录 `/switch/agent/tsb_v43_probe` 因 FTP 5000 拒连待清理。
 
-### §13.36 2026-12-23 E5 设备 Token 轮换 / 重连协议（平台侧已落地；真机轮换/回滚闭环已验证，设备侧热重连留债）
+### §13.36 2026-12-23 E5 设备 Token 轮换 / 重连协议（平台侧已落地；真机轮换/回滚闭环；v46 起设备侧免重启热重载）
 
-> 对应 `docs/17` §E5、`docs/05` §E5。平台侧轮换/确认门禁/审计脱敏已实现并有单测；2026-12-23 真机闭环（D49）：rotate 旧 token 401/新 token 200、revert 恢复旧 token 200/新版 401、设备回滚后心跳 200 控制通道可用，最终恢复原始 provisioned token。**真机复核纠正**：v45 sysmodule `pollThread` 仅启动时 `loadRemoteConf()` 一次，token 缓存于 `g_device_token`，主循环不重读 `remote.conf`；写入新配置后须模块/设备重启才生效，现版本不具备免重启热重连能力（见下方「设备侧重连」与 `docs/13` D49 留债）。
+> 对应 `docs/17` §E5、`docs/05` §E5。平台侧轮换/确认门禁/审计脱敏已实现并有单测；2026-12-23 真机闭环（D49）：rotate 旧 token 401/新 token 200、revert 恢复旧 token 200/新版 401、设备回滚后心跳 200 控制通道可用，最终恢复原始 provisioned token。**设备侧热重载（v46/r89 收口）**：sysmodule v46 `pollThread` 周期重读 `remote.conf`（size/mtime/sha256 变更检测 + 401 强制重读 + 锁内原子切换），写入新配置后下一轮即免重启热生效；真机 rotate/revert 两方向 boot 不变、心跳回 200。历史背景：v45 仅启动时 `loadRemoteConf()` 一次、缓存 token，配置写入须重启才生效（见下方「设备侧重连」历史口径与 `docs/13` §18 D49）。
 
 **平台侧流程**
 
@@ -1537,11 +1537,11 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 回滚层级：仅最近一版；回滚后再轮换，更早一版不再可恢复。
 - 设备侧兜底：轮换前先下载/备份 SD 上既有 `remote.conf`（`GET /api/devices/{id}/config`）；若新配置上线失败，平台 revert 恢复旧 token 后，把备份配置写回 SD 对应路径即可按旧身份重连。
 
-**设备侧重连（v45 真机行为 + 留债）**
+**设备侧重连（v46 热重载真机闭环；v45 历史口径留档）**
 
-- v45 现状（真机复核）：`pollThread` 启动时读一次 `sdmc:/switch/agent/remote.conf`，`token`/`device_id`/URL 缓存于内存；后续心跳/任务拉取/传输均用缓存值，主循环不重读配置文件。旧 token 被平台拒为 401 后，设备按既有空闲退避继续重试，不会蓝屏/崩溃。
-- 因此把新配置替换到 SD 后，现版本**不会**在下次心跳携带新 token；须受控重启 sysmodule/设备后新身份才生效（计入重启预算）。D49 真机：revert 恢复旧 token + 备份配置写回 SD 后，设备用缓存旧身份下一轮心跳即恢复 200；新配置路径在未重启窗口内不生效。
-- 设备侧留债（待 sysmodule 跟进）：pollThread 每轮（或每 N 轮）重读 `remote.conf`，或提供 8099 软重载命令，使平台轮换后设备免重启热重连；落地前，真机轮换的设备侧重连仍需一次受控重启。
+- v46 现状（真机复核，r89）：`pollThread` 5s 切片重读 `sdmc:/switch/agent/remote.conf`，按 size/mtime/sha256 检测变更；401 置重读标记下一轮强制重读；解析完整有效（`platform_url` + `token` 非空）才在配置锁内整体切换，解析/读取失败/SD flap 保留旧配置。把新配置替换到 SD 后，下一轮心跳即携带新 token，鉴权通过、`link_state` 回 online，**无需重启 sysmodule**；任务/传输线程配置未就绪时挂起等待，后补配置可被热重载捡到。
+- 真机闭环（2026-12-23）：rotate 旧 token 401/新 token 200，PUT 新配置后约 5s 内日志 `remote: conf reloaded`、心跳回 200，boot 不变、`up_s` 单调；revert 恢复旧 token 200/被换下 401，备份配置逐字写回后再次热重载、心跳 200，boot 仍不变；最终身份回到原始 provisioned token。
+- v45 历史口径（留档）：`pollThread` 启动时读一次 `remote.conf`，token/URL/CA 缓存于内存，主循环不重读；旧 token 被平台拒为 401 后按空闲退避重试，不蓝屏/崩溃；配置写入须受控重启才生效。该缓存留债已随 v46 收口。
 - 安全约束：轮换期间在跑任务的票据/下载绑定旧设备身份，旧 token 失效后在途传输会被拒；建议在无在途任务时轮换。D49 真机闭环后最终恢复原始 provisioned token。
 
 **降级与边界**
