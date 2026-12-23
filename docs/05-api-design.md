@@ -404,6 +404,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `notify.on_screenshot_fail` | bool | true | 截图失败订阅 |
 | `notify.rate_limit_per_minute` | int 1–600 | 20 | 每分钟外发上限 |
 | `notify.dedup_window_sec` | int 10–3600 | 600 | 同去重键重复事件抑制窗口 |
+| `notify.device_offline_cooldown_minutes` | int 30–1440 | 360 | 设备离线通知冷却（分钟）。维护巡检 `device_offline` 与可观测性离线 `device_alert` 共用去重键 `offline:{device_id}`，冷却窗口内不重复外发；离线告警提醒间隔取 `max(alert.device_cooldown_minutes, 本值)`；离线恢复文案为「设备恢复在线（心跳恢复）」 |
 | `automation.retry_failed` | bool | false | 失败任务自动重试开关；**默认不回放历史 failed**。开启（或开启期间调整范围）须请求体带 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED`；开启时落库策略快照 `automation.retry_snapshot_at`，早于快照的失败任务不自动重派；开/关均写审计 `settings.retry_failed_enabled` / `settings.retry_failed_disabled` |
 | `automation.max_retries` | int 0–5 | 1 | 单任务最大自动重试次数；`device_tasks.retries` 计数，达到上限不再重派 |
 | `automation.retry_devices` | str[] | `[]` | 重试设备白名单；空 = 全部设备；元素须为合法设备 ID 形状 |
@@ -446,7 +447,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `alert.device_cooldown_minutes` | int | 30 | 1–1440 | 同告警冷却/提醒窗口；窗口内不重复外发 |
 | `alert.device_silenced` | str[] | `[]` | 合法告警键 | 静默名单；命中告警落状态但不推送，前端标「已静默」 |
 
-**状态与恢复语义**：激活/已发送状态持久化在 settings `device_alert.state`（结构对齐既有 `AlertService` 的 `active/sent/last_check`）；条件消除后标记 `resolved` 并记事件；去重键 = 告警键；外发走 `NotificationService.notify`（事件类型 `device_alert`，复用 `on_device_state` 订阅与既有限流/去重/脱敏）。无通知配置时仅落事件记录，不阻断指标 API。
+**状态与恢复语义**：激活/已发送状态持久化在 settings `device_alert.state`（结构对齐既有 `AlertService` 的 `active/sent/last_check`）；条件消除后标记 `resolved` 并记事件；去重键 = 告警键；外发走 `NotificationService.notify`（事件类型 `device_alert`，复用 `on_device_state` 订阅与既有限流/去重/脱敏）。无通知配置时仅落事件记录，不阻断指标 API。离线类告警（`offline:{device_id}`）使用长冷却 `notify.device_offline_cooldown_minutes`（默认 360 分钟，替代原 30 分钟重复提醒），并与维护巡检的 `device_offline` 共用去重键与冷却窗口，心跳抖动时最多在该窗口内推送一次；恢复事件文案为「设备恢复在线（心跳恢复）」。
 
 **一键重试（复用既有路由，不新增重试入口）**：任务重试沿用 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（`{confirmed:true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非失败 400 `TSB_INVALID_REQUEST`；达上限 400 `TSB_RETRY_LIMIT_REACHED`；确定性失败 400 `TSB_TASK_NOT_RETRYABLE`）；下载 Job 重试沿用 `POST /api/device-download-jobs/{job_id}/retry`。仅可重试失败项可触发；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 等危险动作不在自动/一键重试白名单内，服务端强制校验，不信任前端。
 

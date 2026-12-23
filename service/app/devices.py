@@ -1417,7 +1417,7 @@ class DeviceService:
                             level="warning",
                             message="设备离线（心跳超时）",
                             detail={"machine_state": str(dev["machine_state"] or "unknown")},
-                            dedup_key=f"device_offline:{dev['device_id']}",
+                            dedup_key=f"offline:{dev['device_id']}",
                         )
             # 存储快照日聚合：超过保留期的原始点按天归档后清理（D45），近期原始点保留。
             self._rollup_storage_snapshots(conn, now)

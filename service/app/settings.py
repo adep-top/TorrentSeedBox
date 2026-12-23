@@ -45,6 +45,7 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "notify.on_screenshot_fail": ("bool", None, None),
     "notify.rate_limit_per_minute": ("int", 1, 600),
     "notify.dedup_window_sec": ("int", 10, 3600),
+    "notify.device_offline_cooldown_minutes": ("int", 30, 1440),
     # D4 自动化规则（危险动作默认关闭）
     "automation.retry_failed": ("bool", None, None),
     "automation.max_retries": ("int", 0, 5),
@@ -103,6 +104,7 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "notify.on_screenshot_fail": True,
     "notify.rate_limit_per_minute": 20,
     "notify.dedup_window_sec": 600,
+    "notify.device_offline_cooldown_minutes": 360,
     "automation.retry_failed": False,
     "automation.max_retries": 1,
     "automation.timeout_cleanup_sec": 1800,

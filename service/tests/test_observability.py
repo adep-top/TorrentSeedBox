@@ -344,13 +344,13 @@ def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings, monk
         conn.commit()
     finally:
         conn.close()
-    clock = {"v": NOW + 31 * 60}
+    clock = {"v": NOW + 361 * 60}
     monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
     again = svc.evaluate_alerts()
     assert again["active_count"] == 1
     assert again["events"] and again["events"][0]["transition"] == "triggered"
 
-    clock["v"] += 31 * 60
+    clock["v"] += 361 * 60
     conn = connect(settings.db_path)
     try:
         conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (clock["v"], "switch-01"))
@@ -613,8 +613,8 @@ def test_alert_resolved_event_emitted_after_condition_clears(settings: Settings,
     first = svc.evaluate_alerts()
     assert [e["transition"] for e in first["events"]] == ["triggered"]
 
-    # 设备恢复在线，跨过冷却窗口后本轮评估应产出 resolved
-    clock["v"] = NOW + 31 * 60
+    # 设备恢复在线，跨过离线长冷却窗口（默认 360 分钟）后本轮评估应产出 resolved
+    clock["v"] = NOW + 361 * 60
     conn = connect(settings.db_path)
     try:
         conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (clock["v"], "switch-01"))
@@ -623,7 +623,36 @@ def test_alert_resolved_event_emitted_after_condition_clears(settings: Settings,
         conn.close()
     resolved = svc.evaluate_alerts()
     assert resolved["active_count"] == 0
-    assert any(event["transition"] == "resolved" for event in resolved["events"])
+    resolved_events = [event for event in resolved["events"] if event["transition"] == "resolved"]
+    assert resolved_events
+    assert resolved_events[0]["message"] == "设备恢复在线（心跳恢复）"
+
+
+def test_offline_alert_reminder_respects_long_offline_cooldown(settings: Settings, monkeypatch) -> None:
+    """离线告警触发后 60 分钟不重复提醒；默认冷却 360 分钟到期后才发 reminder。"""
+    from app import observability as obs_mod
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01", status="offline", last_seen=NOW - 300)
+        conn.commit()
+    finally:
+        conn.close()
+
+    clock = {"v": NOW}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    svc = ObservabilityService(settings)
+    assert [e["transition"] for e in svc.evaluate_alerts()["events"]] == ["triggered"]
+
+    # 原 30 分钟冷却不再触发离线提醒
+    clock["v"] = NOW + 60 * 60
+    assert svc.evaluate_alerts()["events"] == []
+
+    # 跨过默认 360 分钟离线冷却后发出 reminder
+    clock["v"] = NOW + 361 * 60
+    reminder = svc.evaluate_alerts()
+    assert [e["transition"] for e in reminder["events"]] == ["reminder"]
 
 
 def test_alerts_status_exposes_thresholds_and_sample_summary(settings: Settings) -> None:

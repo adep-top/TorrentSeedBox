@@ -108,6 +108,66 @@ def test_notify_sent_deduped_rate_limited_and_failure_swallowed(tmp_path: Path) 
     assert "network down" in failed["message"]
 
 
+def test_offline_notify_uses_long_cooldown_across_maintenance_and_alert(tmp_path: Path, monkeypatch) -> None:
+    """离线通知（device_offline / 离线 device_alert）共享去重键与长冷却，默认 6 小时内只推一次。"""
+    from app import notifications as notify_mod
+
+    settings = Settings(data_root=tmp_path / "data", gateway_secret="secret", feishu_webhook=PLACEHOLDER_WEBHOOK)
+    initialize_database(settings)
+    sent: list[Any] = []
+    notifier = NotificationService(settings, sender=lambda url, payload: sent.append((url, dict(payload))))
+
+    clock = {"v": int(time.time())}
+    monkeypatch.setattr(notify_mod, "_now", lambda: clock["v"])
+
+    first = notifier.notify(
+        device_id="switch-d4",
+        event_type="device_offline",
+        level="warning",
+        message="设备离线（心跳超时）",
+        detail={"machine_state": "idle"},
+        dedup_key="offline:switch-d4",
+    )
+    assert first["delivery"] == "sent"
+    assert len(sent) == 1
+
+    # 同去重键的离线告警紧接着到达：被长冷却去重
+    alert = notifier.notify(
+        device_id="switch-d4",
+        event_type="device_alert",
+        level="warning",
+        message="设备离线（心跳超时）",
+        detail={"alert_key": "offline:switch-d4", "alert_type": "device_offline"},
+        dedup_key="offline:switch-d4",
+    )
+    assert alert["delivery"] == "deduped"
+    assert len(sent) == 1
+
+    # 超过普通去重窗口 10 分钟但仍在离线冷却 360 分钟内：不重发
+    clock["v"] += 600
+    still = notifier.notify(
+        device_id="switch-d4",
+        event_type="device_offline",
+        level="warning",
+        message="设备离线（心跳超时）",
+        dedup_key="offline:switch-d4",
+    )
+    assert still["delivery"] == "deduped"
+    assert len(sent) == 1
+
+    # 跨过 360 分钟冷却窗口后允许再次提醒
+    clock["v"] += 360 * 60
+    later = notifier.notify(
+        device_id="switch-d4",
+        event_type="device_offline",
+        level="warning",
+        message="设备离线（心跳超时）",
+        dedup_key="offline:switch-d4",
+    )
+    assert later["delivery"] == "sent"
+    assert len(sent) == 2
+
+
 def test_notify_unconfigured_and_disabled(tmp_path: Path) -> None:
     settings = Settings(data_root=tmp_path / "data", gateway_secret="secret", feishu_webhook=None)
     initialize_database(settings)

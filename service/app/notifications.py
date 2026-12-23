@@ -138,6 +138,9 @@ class NotificationService:
                 "on_screenshot_fail": self._read_bool(conn, "notify.on_screenshot_fail", True),
                 "rate_limit_per_minute": self._read_int(conn, "notify.rate_limit_per_minute", 20, 1, 600),
                 "dedup_window_sec": self._read_int(conn, "notify.dedup_window_sec", 600, 10, 3600),
+                "device_offline_cooldown_minutes": self._read_int(
+                    conn, "notify.device_offline_cooldown_minutes", 360, 30, 1440
+                ),
                 "retry_failed": self._read_bool(conn, "automation.retry_failed", False),
                 "max_retries": self._read_int(conn, "automation.max_retries", 1, 0, 5),
                 "timeout_cleanup_sec": self._read_int(conn, "automation.timeout_cleanup_sec", 1800, 0, 86400),
@@ -254,6 +257,16 @@ class NotificationService:
         key = dedup_key or ""
         delivery = "pending"
         webhook = self._webhook()
+        detail_map = detail if isinstance(detail, Mapping) else {}
+        is_offline_alert = event_type == "device_offline" or (
+            event_type == "device_alert"
+            and str(detail_map.get("alert_type") or "") == "device_offline"
+        )
+        # 离线通知（维护巡检 device_offline 与可观测性 device_alert）共用长冷却窗口，
+        # 避免设备心跳抖动时每 10 分钟/30 分钟反复推送同一句「设备离线（心跳超时）」。
+        dedup_window = int(cfg["dedup_window_sec"])
+        if is_offline_alert:
+            dedup_window = max(dedup_window, int(cfg["device_offline_cooldown_minutes"]) * 60)
 
         if not cfg["enabled"]:
             delivery = "disabled"
@@ -263,7 +276,7 @@ class NotificationService:
             category = _CATEGORY_BY_EVENT.get(event_type)
             if category and not cfg[category]:
                 delivery = "skipped"
-            elif self._deduped(self._connect(), key, cfg["dedup_window_sec"]):
+            elif self._deduped(self._connect(), key, dedup_window):
                 delivery = "deduped"
             elif self._over_rate_limit(cfg["rate_limit_per_minute"]):
                 delivery = "rate_limited"

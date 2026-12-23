@@ -52,6 +52,8 @@ _CFG_DEFAULTS: dict[str, Any] = {
     "alert.device_consecutive_failures": 3,
     "alert.device_cooldown_minutes": 30,
     "alert.device_silenced": [],
+    # 离线通知与离线告警共用长冷却窗口（与 settings.notify.device_offline_cooldown_minutes 对齐）
+    "notify.device_offline_cooldown_minutes": 360,
 }
 
 _MAX_REASON_LEN = 120
@@ -130,6 +132,9 @@ class ObservabilityService:
         cfg["alert.device_min_samples"] = _clamp(cfg["alert.device_min_samples"], 1, 100)
         cfg["alert.device_consecutive_failures"] = _clamp(cfg["alert.device_consecutive_failures"], 1, 50)
         cfg["alert.device_cooldown_minutes"] = _clamp(cfg["alert.device_cooldown_minutes"], 1, 1440)
+        cfg["notify.device_offline_cooldown_minutes"] = _clamp(
+            cfg["notify.device_offline_cooldown_minutes"], 30, 1440
+        )
         cfg["alert.device_convert_fail_rate"] = _clamp(cfg["alert.device_convert_fail_rate"], 0.0, 1.0)
         cfg["alert.device_convert_duration_sec"] = _clamp(cfg["alert.device_convert_duration_sec"], 0, 86400)
         return cfg
@@ -661,13 +666,21 @@ class ObservabilityService:
 
             now = _now()
             cooldown_min = cfg["alert.device_cooldown_minutes"]
+            offline_cooldown_min = max(cooldown_min, cfg["notify.device_offline_cooldown_minutes"])
             silenced = set(cfg["alert.device_silenced"])
             events: list[dict[str, Any]] = []
             new_sent = dict(sent)
             notifications: list[tuple[str, str, dict[str, Any], str]] = []
 
+            def _cooldown_for(key: str, rule_type: Any) -> int:
+                # 离线类告警走长冷却（设备心跳抖动时不再每 30 分钟提醒一次）
+                if str(rule_type or "") == "device_offline" or str(key).startswith("offline:"):
+                    return offline_cooldown_min
+                return cooldown_min
+
             for key, issue in issues.items():
                 prior = prev_active.get(key)
+                key_cooldown = _cooldown_for(key, issue.get("type"))
                 transition: str | None = None
                 if not isinstance(prior, dict):
                     transition = "triggered"
@@ -679,20 +692,21 @@ class ObservabilityService:
                     transition = "changed"
                 else:
                     last_sent = int(sent.get(key) or 0)
-                    if last_sent > 0 and now - last_sent >= cooldown_min * 60:
+                    if last_sent > 0 and now - last_sent >= key_cooldown * 60:
                         transition = "reminder"
                 if transition is None:
                     continue
                 # 冷却窗口内同一告警键不重复外发/落事件（含设备心跳抖动导致 offline→online→offline 反复）
                 last_sent = int(sent.get(key) or 0)
-                if last_sent > 0 and now - last_sent < cooldown_min * 60:
+                if last_sent > 0 and now - last_sent < key_cooldown * 60:
                     continue
                 notifications.append((transition, key, issue, "active"))
             for key, prior in prev_active.items():
                 if key in issues or not isinstance(prior, dict):
                     continue
+                key_cooldown = _cooldown_for(key, prior.get("type"))
                 last_sent = int(sent.get(key) or 0)
-                if last_sent > 0 and now - last_sent < cooldown_min * 60:
+                if last_sent > 0 and now - last_sent < key_cooldown * 60:
                     continue
                 notifications.append(
                     ("resolved", key, {**prior, "type": prior.get("type", "resolved")}, "resolved")
@@ -701,6 +715,9 @@ class ObservabilityService:
             for transition, key, issue, mode in notifications:
                 level = str(issue.get("level") or "warning")
                 message = str(issue.get("message") or key)
+                if mode == "resolved" and str(issue.get("type") or "") == "device_offline":
+                    # 恢复通知不再复用「设备离线（心跳超时）」文案，避免恢复时误读为又离线
+                    message = "设备恢复在线（心跳恢复）"
                 device_id = str(issue.get("device_id") or "")
                 persisted = False
                 if not cfg["alert.device_enabled"]:
@@ -866,6 +883,7 @@ class ObservabilityService:
                 "convert_duration_sec": cfg["alert.device_convert_duration_sec"],
                 "consecutive_failures": cfg["alert.device_consecutive_failures"],
                 "cooldown_minutes": cfg["alert.device_cooldown_minutes"],
+                "offline_cooldown_minutes": cfg["notify.device_offline_cooldown_minutes"],
             },
             "sample_summary": sample_summary,
             "last_check": state.get("last_check"),

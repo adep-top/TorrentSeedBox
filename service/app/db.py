@@ -96,6 +96,7 @@ def default_settings(settings: Settings) -> dict[str, Any]:
         "notify.on_screenshot_fail": True,
         "notify.rate_limit_per_minute": 20,
         "notify.dedup_window_sec": 600,
+        "notify.device_offline_cooldown_minutes": 360,
         "automation.retry_failed": False,
         "automation.max_retries": 1,
         "automation.timeout_cleanup_sec": 1800,

@@ -1422,3 +1422,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 未操作/重启/关机 Switch，未安装游戏，未删用户正式游戏；`on_install_done_action=none`、`timeout_cleanup_sec=3600` 等设置未变；设备 token 未替换。
 - 设备本地 `prod.keys`/`title.keys` 不上传平台、不入库、不进日志/文档示例；平台侧密钥仅经环境变量/只读 secret 注入。
 - 外部事实（zstd portlib、堆上限、固件内存缩减注记等）来源见 `docs/20` §14；标注「待验证」项未在本机固件/真机复核，立项前以真机测量与上游文档为准。
+
+## 二十、2026-12-23 设备离线通知降频（r86）
+
+> 现象：线上 `device_events` 近 24h 统计 `device_offline` 已发送 50 条、离线 `device_alert` 已发送 26 条（合计 76 条「设备离线（心跳超时）」飞书消息）。根因：维护巡检 `device_offline` 走 10 分钟去重（`notify.dedup_window_sec=600`），可观测性离线告警每 `alert.device_cooldown_minutes=30` 分钟重复提醒，且两条链路去重键不同（`device_offline:{id}` vs `offline:{id}`），设备心跳抖动（任何鉴权请求会把状态置 online，随后 90s 无心跳再判离线）时反复触发。
+
+- **离线通知长冷却**：新增可热生效设置 `notify.device_offline_cooldown_minutes`（int 30–1440，默认 360 分钟；`settings.py`/`db.py` 默认值）。`NotificationService.notify` 对 `device_offline` 以及 `detail.alert_type=device_offline` 的 `device_alert` 使用 `max(notify.dedup_window_sec, device_offline_cooldown_minutes*60)` 作为去重窗口，其它事件仍走原 `notify.dedup_window_sec`。
+- **双链路去重键统一**：`devices.automation_maintenance` 的离线事件去重键由 `device_offline:{device_id}` 改为 `offline:{device_id}`，与 `observability` 离线告警键一致；同一心跳抖动窗口内两条链路最多只有一条真正外发（另一条落库标 `deduped`）。
+- **离线告警提醒间隔**：`observability.evaluate_alerts` 对 `offline:*` / `device_offline` 规则的 triggered/reminder/resolved 冷却统一取 `max(alert.device_cooldown_minutes, notify.device_offline_cooldown_minutes)`；其它规则（存储/转换/崩溃/连续失败）仍按 `alert.device_cooldown_minutes`。恢复通知文案改为「设备恢复在线（心跳恢复）」，不再复用「设备离线（心跳超时）」。
+- **前端**：设置页「通知与自动化」新增「设备离线通知冷却（分钟，30–1440）」输入项，读取/提交 `notify.device_offline_cooldown_minutes`；只读身份禁用。
+- **版本与概览**：`alerts_status.thresholds` 新增 `offline_cooldown_minutes` 便于只读核对。
+- **测试**：新增 `test_offline_notify_uses_long_cooldown_across_maintenance_and_alert`（长冷却 + 双链路共用去重键）、`test_offline_alert_reminder_respects_long_offline_cooldown`（60 分钟不提醒、361 分钟才 reminder）；更新离线告警恢复用例至新的 360 分钟冷却并断言恢复文案。门禁：`pytest` **433 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过。
+- **生产部署（r86）**：见 `docs/06-deployment.md` r86 条目（待回填实测）。
+

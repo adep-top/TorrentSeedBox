@@ -176,6 +176,10 @@
           <n-input-number v-model:value="form.notifyDedupWindow" :min="10" :max="3600" :show-button="false" :disabled="!canWrite" />
         </div>
         <div class="form-row">
+          <span class="form-label">设备离线通知冷却（分钟，30–1440；冷却期内重复离线/离线提醒不再推送）</span>
+          <n-input-number v-model:value="form.notifyOfflineCooldown" :min="30" :max="1440" :show-button="false" placeholder="360" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
           <span class="form-label">失败任务自动重试（危险开关，默认关闭）</span>
           <n-switch v-model:value="form.autoRetryFailed" :disabled="!canWrite" />
         </div>
@@ -308,6 +312,7 @@ const form = reactive({
   notifyOnScreenshotFail: true,
   notifyRateLimit: 20,
   notifyDedupWindow: 600,
+  notifyOfflineCooldown: 360,
   autoRetryFailed: false,
   autoMaxRetries: 1,
   autoTimeoutCleanupSec: 1800,
@@ -346,6 +351,7 @@ function apply(settings) {
   form.notifyOnScreenshotFail = settings['notify.on_screenshot_fail'] !== false
   form.notifyRateLimit = Number(settings['notify.rate_limit_per_minute'] ?? 20)
   form.notifyDedupWindow = Number(settings['notify.dedup_window_sec'] ?? 600)
+  form.notifyOfflineCooldown = Number(settings['notify.device_offline_cooldown_minutes'] ?? 360)
   form.autoRetryFailed = Boolean(settings['automation.retry_failed'])
   form.autoMaxRetries = Number(settings['automation.max_retries'] ?? 1)
   form.autoTimeoutCleanupSec = Number(settings['automation.timeout_cleanup_sec'] ?? 1800)
@@ -455,6 +461,7 @@ async function save() {
         'notify.on_screenshot_fail': Boolean(form.notifyOnScreenshotFail),
         'notify.rate_limit_per_minute': Math.min(600, Math.max(1, Math.round(Number(form.notifyRateLimit || 20)))),
         'notify.dedup_window_sec': Math.min(3600, Math.max(10, Math.round(Number(form.notifyDedupWindow || 600)))),
+        'notify.device_offline_cooldown_minutes': Math.min(1440, Math.max(30, Math.round(Number(form.notifyOfflineCooldown || 360)))),
         'automation.retry_failed': Boolean(form.autoRetryFailed),
         'automation.max_retries': Math.min(5, Math.max(0, Math.round(Number(form.autoMaxRetries || 0)))),
         'automation.timeout_cleanup_sec': Math.min(86400, Math.max(0, Math.round(Number(form.autoTimeoutCleanupSec || 0)))),
