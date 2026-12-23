@@ -1920,6 +1920,56 @@ def test_timeout_cleanup_skips_online_installing_device(client: TestClient, sett
     assert row_b["state"] == "failed"  # 离线滞留任务回收
 
 
+def test_automation_offline_threshold_follows_alert_setting(
+    client: TestClient, settings: Settings
+) -> None:
+    """维护巡检判离线阈值读取 alert.device_offline_after_sec；阈值内的心跳抖动不判离线。"""
+    reg = _register(client, "switch-offline-th")
+    assert reg["token"]
+    _write_settings(settings, {"alert.device_offline_after_sec": 300})
+    now = int(time.time())
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE devices SET last_seen_at = ? WHERE device_id = ?",
+            (now - 120, "switch-offline-th"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["offline"] == 0
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute(
+            "SELECT status FROM devices WHERE device_id = ?", ("switch-offline-th",)
+        ).fetchone()["status"] == "online"
+        conn.execute(
+            "UPDATE devices SET last_seen_at = ? WHERE device_id = ?",
+            (now - 400, "switch-offline-th"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = client.app.state.devices.automation_maintenance()
+    assert stats["offline"] == 1
+    conn = connect(settings.db_path)
+    try:
+        assert conn.execute(
+            "SELECT status FROM devices WHERE device_id = ?", ("switch-offline-th",)
+        ).fetchone()["status"] == "offline"
+        ev = conn.execute(
+            "SELECT event_type, dedup_key FROM device_events WHERE device_id = ? ORDER BY id DESC LIMIT 1",
+            ("switch-offline-th",),
+        ).fetchone()
+        assert ev["event_type"] == "device_offline"
+        assert ev["dedup_key"] == "offline:switch-offline-th"
+    finally:
+        conn.close()
+
+
 def test_transfer_terminal_revokes_ticket_hash(
     client: TestClient, settings: Settings, engine: FakeTorrentEngine
 ) -> None:

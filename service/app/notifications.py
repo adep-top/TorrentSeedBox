@@ -139,7 +139,7 @@ class NotificationService:
                 "rate_limit_per_minute": self._read_int(conn, "notify.rate_limit_per_minute", 20, 1, 600),
                 "dedup_window_sec": self._read_int(conn, "notify.dedup_window_sec", 600, 10, 3600),
                 "device_offline_cooldown_minutes": self._read_int(
-                    conn, "notify.device_offline_cooldown_minutes", 360, 30, 1440
+                    conn, "notify.device_offline_cooldown_minutes", 360, 30, 10080
                 ),
                 "retry_failed": self._read_bool(conn, "automation.retry_failed", False),
                 "max_retries": self._read_int(conn, "automation.max_retries", 1, 0, 5),

@@ -404,7 +404,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `notify.on_screenshot_fail` | bool | true | 截图失败订阅 |
 | `notify.rate_limit_per_minute` | int 1–600 | 20 | 每分钟外发上限 |
 | `notify.dedup_window_sec` | int 10–3600 | 600 | 同去重键重复事件抑制窗口 |
-| `notify.device_offline_cooldown_minutes` | int 30–1440 | 360 | 设备离线通知冷却（分钟）。维护巡检 `device_offline` 与可观测性离线 `device_alert` 共用去重键 `offline:{device_id}`，冷却窗口内不重复外发；离线告警提醒间隔取 `max(alert.device_cooldown_minutes, 本值)`；离线恢复文案为「设备恢复在线（心跳恢复）」 |
+| `notify.device_offline_cooldown_minutes` | int 30–10080 | 360 | 设备离线通知冷却（分钟）。维护巡检 `device_offline` 与可观测性离线 `device_alert` 共用去重键 `offline:{device_id}`，冷却窗口内不重复外发；离线告警提醒间隔取 `max(alert.device_cooldown_minutes, 本值)`；离线恢复文案为「设备恢复在线（心跳恢复）」 |
 | `automation.retry_failed` | bool | false | 失败任务自动重试开关；**默认不回放历史 failed**。开启（或开启期间调整范围）须请求体带 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED`；开启时落库策略快照 `automation.retry_snapshot_at`，早于快照的失败任务不自动重派；开/关均写审计 `settings.retry_failed_enabled` / `settings.retry_failed_disabled` |
 | `automation.max_retries` | int 0–5 | 1 | 单任务最大自动重试次数；`device_tasks.retries` 计数，达到上限不再重派 |
 | `automation.retry_devices` | str[] | `[]` | 重试设备白名单；空 = 全部设备；元素须为合法设备 ID 形状 |
@@ -438,7 +438,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | 键 | 类型 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- | --- |
 | `alert.device_enabled` | bool | true | — | 设备告警总开关；关闭后不推送，激活项保留 |
-| `alert.device_offline_after_sec` | int | 90 | 30–3600 | 心跳超时判离线阈值（与通知离线口径对齐） |
+| `alert.device_offline_after_sec` | int | 90 | 30–3600 | 心跳超时判离线阈值；可观测性告警与维护巡检 `device_offline` 共用同一阈值（维护巡检已读取该设置） |
 | `alert.device_storage_free_mb` | int | 2048 | 0–10^6 | SD 剩余空间低于阈值告警；0 = 关闭存储水位规则；剩余 <10% 总量级别升 `critical` |
 | `alert.device_convert_fail_rate` | float | 0.5 | 0–1 | 转换失败率阈值；样本数不足 `alert.device_min_samples` 不评估 |
 | `alert.device_min_samples` | int | 3 | 1–100 | 失败率/耗时异常规则的最小样本数 |

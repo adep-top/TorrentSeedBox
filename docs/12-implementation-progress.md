@@ -1435,3 +1435,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **测试**：新增 `test_offline_notify_uses_long_cooldown_across_maintenance_and_alert`（长冷却 + 双链路共用去重键）、`test_offline_alert_reminder_respects_long_offline_cooldown`（60 分钟不提醒、361 分钟才 reminder）；更新离线告警恢复用例至新的 360 分钟冷却并断言恢复文案。门禁：`pytest` **433 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过。
 - **生产部署（r86）**：commit `13fdf61`，打包 2,826,240 B；Hub build `d308eb26-ea14-4e52-8b7f-dbddef0b189f`，imageId `sha256:729c7daf…b201`；`services deploy` baseline rev 189 → declared rev 191 → **running desiredRevision 192**；`/healthz` 200 `r86/13fdf61`（commit MATCH）。线上复核：`GET /api/settings` 读回 `notify.device_offline_cooldown_minutes=360`，`GET /api/devices/alerts` 的 `thresholds.offline_cooldown_minutes=360`；部署前近 24h 基线 `device_offline sent=50`、`device_alert sent=26`（合计 76 条），部署后至复核无新增离线事件。详见 `docs/06-deployment.md` r86 条目。
 
+## 二十一、2026-12-23 设备离线通知进一步降频（r87）
+
+> 目标：在 r86 长冷却基础上继续降低「设备离线（心跳超时）」类推送；生产把离线通知冷却调至 24h，并把判离线阈值从 90s 提高到 300s，避免短暂心跳抖动频繁判离线。
+
+- **维护巡检阈值对齐**：`devices.automation_maintenance` 判离线不再写死 `_OFFLINE_AFTER_SEC=90`，改为读取 `alert.device_offline_after_sec`（缺省 90s，夹紧 30–3600s），与 `observability` 离线告警口径一致；读取异常回退 90s。
+- **冷却上限放宽**：`notify.device_offline_cooldown_minutes` 范围由 30–1440 放宽为 **30–10080**（最长 7 天），`settings.py`/`notifications.py`/`observability.py`/设置页输入上限同步更新；默认仍 360 分钟。
+- **测试**：新增 `test_automation_offline_threshold_follows_alert_setting`（阈值 300s 时 120s 无心跳不判离线，400s 才判离线并落 `device_offline`、去重键 `offline:{device_id}`）。门禁：`pytest` **434 passed**、`ruff check app tests` 全过、前端 `vite build` 成功。
+- **生产调优与部署（r87）**：生产设置 `notify.device_offline_cooldown_minutes=1440`（24h）与 `alert.device_offline_after_sec=300`（5 分钟）；代码与部署记录见 `docs/06-deployment.md` r87 条目。
+

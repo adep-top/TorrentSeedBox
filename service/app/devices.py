@@ -1398,13 +1398,24 @@ class DeviceService:
         now = _now()
         conn = self._connect()
         try:
-            # 离线对账：超过阈值无心跳的在线设备置离线并记事件
+            # 离线对账：超过阈值无心跳的在线设备置离线并记事件。
+            # 阈值与可观测性告警共用 `alert.device_offline_after_sec`（默认 90s，范围 30–3600s），
+            # 心跳短暂抖动时可调大阈值避免频繁判离线。
+            offline_after_sec = _OFFLINE_AFTER_SEC
+            try:
+                threshold_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'alert.device_offline_after_sec'"
+                ).fetchone()
+                if threshold_row is not None and threshold_row["value"] is not None:
+                    offline_after_sec = max(30, min(3600, int(threshold_row["value"])))
+            except (TypeError, ValueError, sqlite3.Error):
+                offline_after_sec = _OFFLINE_AFTER_SEC
             offline_rows = conn.execute(
                 "SELECT device_id, status, last_seen_at, machine_state FROM devices"
             ).fetchall()
             for dev in offline_rows:
                 last_seen = int(dev["last_seen_at"] or 0)
-                if str(dev["status"]) == "online" and last_seen and now - last_seen > _OFFLINE_AFTER_SEC:
+                if str(dev["status"]) == "online" and last_seen and now - last_seen > offline_after_sec:
                     conn.execute(
                         "UPDATE devices SET status = 'offline' WHERE device_id = ?",
                         (str(dev["device_id"]),),

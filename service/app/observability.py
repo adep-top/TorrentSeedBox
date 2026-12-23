@@ -133,7 +133,7 @@ class ObservabilityService:
         cfg["alert.device_consecutive_failures"] = _clamp(cfg["alert.device_consecutive_failures"], 1, 50)
         cfg["alert.device_cooldown_minutes"] = _clamp(cfg["alert.device_cooldown_minutes"], 1, 1440)
         cfg["notify.device_offline_cooldown_minutes"] = _clamp(
-            cfg["notify.device_offline_cooldown_minutes"], 30, 1440
+            cfg["notify.device_offline_cooldown_minutes"], 30, 10080
         )
         cfg["alert.device_convert_fail_rate"] = _clamp(cfg["alert.device_convert_fail_rate"], 0.0, 1.0)
         cfg["alert.device_convert_duration_sec"] = _clamp(cfg["alert.device_convert_duration_sec"], 0, 86400)
