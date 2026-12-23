@@ -1548,3 +1548,28 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 - 未配置「短宽限」：口径为旧 token 立即失效；上一版仅以密文/哈希保留单级回滚位（迁移 027 `prev_token_*`），不做双 token 并行宽限；如需宽限窗口（如 5 分钟双 token 并行），后续加 `previous_hash` + 过期时间并补设备端/单测。
 - ACL 分级与限流为平台侧能力，不涉及设备端协议；设备自服务端点仍只认设备 token。
+
+### §13.37 2026-12-24 v47 任务回包缓冲扩容（APP LIST 截断收口；平台 r92 上线，设备 v47 待授权重启上机）
+
+> 对应 `docs/13` D51、`docs/12` §26。**协议未变**：`APP LIST`（无参）命令与回包行格式保持兼容，未新增分页/分块命令；本轮为设备内部缓冲与平台落库上限扩容，不改变任务调度、回包字段或解析契约。
+
+**截断根因（三级链）**
+
+1. 设备捕获缓冲 `g_disp_sink`（旧 8192 B）：进程内任务（`c<0`）回包经 `tseed_send` 按剩余空间钳制，全量 `APP LIST` 枚举中途截断（任务 #56 `len=8191`，止于 `010060f0…`）。
+2. 设备任务结果缓冲 `g_task_resp`（旧 16384 B）：下游第二道闸。
+3. 平台落库上限 `_MAX_RESULT_MSG`（旧 12000）：回包入库前切片，设备扩容后仍会在平台侧再截断。
+
+真机全量列表直连 8099 只读探测：698 条 / 26,841 B，平均 ≈38.5 B/行；8099 命令通道与任务上报协议本身无分包/长度缺陷。
+
+**口径（v47）**
+
+- 设备：`g_disp_sink` / `g_task_resp` 各扩到 64 KiB（`DISP_SINK_CAP` / `TASK_RESP_CAP` 静态全局 BSS，不在 poll/worker 线程栈上放大数组）；捕获仍只认 `c<0 && g_disp_capture`，并发 `PONG`/普通 8099 查询不混入任务回包。64 KiB 相对 26.8 KiB 全量列表留约 2.4× 余量。
+- 平台：`_MAX_RESULT_MSG` 12000 → 65536；`result_msg` 为 SQLite TEXT 无定长上限；视图层 `[:500]` 仅展示截断，不落库。
+- 版本串：`PONG v47`、心跳 `firmware=v47`（3 处）、User-Agent `tseed-sys/v47`（7 处）、boot log `tseed-sys v47 boot`。
+- 内存：v47 ELF `.bss` 4,926,184 B（含 4 MiB 内部堆 + 栈段 + 缓冲），BSS 净增 ≈106 KiB；NSP 体积不随 BSS 增长（531,673 B）。
+
+**产物与状态**
+
+- sysmodule v47 531,673 B / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`；平台 r92/`3d10c69` rev 206 running、healthz commit MATCH，镜像内已带 v47 资产。
+- 设备仍 v46/`boot=489e`：本轮 sysmodule REBOOT 被环境重启安全闸门拦下，未上机；v46 回滚包留档（`64fdd50e…36087`）。
+- 待授权重启窗口：`deploy tseed-sys-v47.nsp --want v47` 后核对 `PONG v47`/`hbcode=200`/`firmware=v47`/`sd_mounted=1`/boot 变化，再验全量 `APP LIST` 无 8191 截断、`01179e9b38a60000` 入快照、回包无 PONG 污染；重启记账 +1。

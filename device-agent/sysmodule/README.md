@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上稳定版本 v46**（2026-12-23 r89 一次 sysmodule REBOOT 部署；`PONG v46 sd=1 tls=on`、`hbcode=200`、`boot=489e`；v46 起 `remote.conf` 热重载免重启；v45 含本 PID 崩溃转储主动上报；回滚产物保留：build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`/v43 `00fda357…4208`/v41 `98d2c259…3e5c`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上运行 v46**（2026-12-23 r89 一次 sysmodule REBOOT 部署；`PONG v46 sd=1 tls=on`、`hbcode=200`、`boot=489e`；v46 起 `remote.conf` 热重载免重启；v45 含本 PID 崩溃转储主动上报）。生产 r92/`3d10c69` 镜像内设备资产已为 **v47**（修复 `APP LIST` 回包截断，D51），但本轮 REBOOT 被环境闸门拦下、**v47 未上机**；真机全量列表完整性复验待授权重启窗口。回滚产物保留：v46 `64fdd50e…36087`、build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`/v43 `00fda357…4208`/v41 `98d2c259…3e5c`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -386,6 +386,15 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **测试/构建**：新增宿主 C `tools/test_sysmodule_remoteconf.py`（解析完整/缺项/裁剪/TLS/轮询钳制 5–300/保留旧值边界，纯函数抽取）；静态 `service/tests/test_sysmodule_v44_static.py` 升 v46 断言 + 热重载埋点/快照/401 标记计数；服务全量 `pytest` **438 passed**、ruff/前端 build/readonly e2e 全过，宿主 C 四测（crash/rmdir/treewalk/remoteconf）PASS；容器 `build_in_docker.sh sysmodule` 干净重建无 warning。
 - **真机（2026-12-23 r89）**：基线 v45 build#4（530,805 B / `3d722d5e…195916`）在线；单次 `deploy tseed-sys-v46.nsp --want v46` 上传/校验/备份/切换全 OK，伴随一次 sysmodule REBOOT，回包 `PONG v46 sd=1 tls=on hbcode=200`、boot `5760→489e`、`firmware=v46`、`sd_mounted=1`。受控 rotate：旧 token 401/新 token 200，PUT 新 `remote.conf` 后约 5s 内日志 `remote: conf reloaded`，心跳回 `hbcode=200`，**boot `489e` 未变、`up_s` 单调前进（免重启）**；revert 恢复旧 token 200/被换下 401，备份配置逐字写回（294 B / sha1 `b39ba9ef…c317`）后再次 `conf reloaded`、`hbcode=200`，boot 仍 `489e` 未变；最终身份回到原始 provisioned token。
 - **产物**：v46 **531,801 B** / sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`（sha1 `9631ffa90f078c93c35f58b1f0ad92bc3651f92e`）；zip `tseed-sdcard-v46.zip` 510,012 B / `3fc558c3…78657`。回滚保留：build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`、v43 `00fda357…4208`、v41 `98d2c259…3e5c`。重启记账：v46 部署 1 次 REBOOT，热重载两方向 0 次重启；v45 累计 4 次不变。
+
+## v47：`APP LIST` 回包缓冲扩容（D51，2026-12-24，**平台 r92 已带镜像，设备 v47 未上机**）
+
+- **缺陷**：任务 #56 `APP LIST` 回包 `len=8191`、字母序止于 `010060f0…`，2048 测试 homebrew（`01179e9b38a60000`）未落入库快照（`APP NAME` 单查能命中）。三级截断链：① `g_disp_sink[8192]` 捕获缓冲（主截断点）；② `g_task_resp[16384]` 任务结果缓冲；③ 平台 `_MAX_RESULT_MSG=12000` 落库上限。真机全量列表直连探测 698 条 / 26,841 B，平均 ≈38.5 B/行；协议与回包行格式无缺陷，旧 `APP LIST` 调用保持兼容。
+- **实现（`source/main.c`）**：`g_disp_sink` / `g_task_resp` 各扩到 64 KiB（`DISP_SINK_CAP` / `TASK_RESP_CAP` 静态全局 BSS，**不在线程栈上放大数组**）；捕获仍只认 `c<0 && g_disp_capture`，并发 `PONG`/普通 8099 查询不混入任务回包。64 KiB 相对 26.8 KiB 留约 2.4× 余量。平台侧 `_MAX_RESULT_MSG` 12000→65536。
+- **版本串**：`PONG v47`、心跳 `firmware=v47`（3 处）、User-Agent `tseed-sys/v47`（7 处）、boot log `tseed-sys v47 boot`。
+- **测试/构建**：新增宿主 C `tools/test_sysmodule_v47_sink.py`（抽取 `tseed_send`：捕获关闭走 socket、开启追加 NUL 收尾、超 64 KiB 钳到 `cap-1` 末字节 NUL、`c>=0` 隔离污染）；服务端 +4 例（大列表全量解析排序/污染排除/旧格式兼容/>12 KiB 完整落库）；静态断言升 v47 + 缓冲容量/BSS 全局/`c<0` 守卫。门禁 pytest **473 passed**、ruff/前端 build/readonly e2e 全过，宿主 C 五测 PASS；容器 `build_in_docker.sh sysmodule` 干净重建无 warning。
+- **产物**：v47 **531,673 B** / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`（sha1 `0a50cb485273696765557e994d973e32b6ccafc9`）；zip `tseed-sdcard-v47.zip` 509,874 B / `52b24a6199f877fcf78c4290e6832fe85b7a3cad7c6c2ab96c7e25ca712c917e`。BSS 4,926,184 B（含 4 MiB 内部堆），本轮净增 ≈106 KiB，NSP 体积不随 BSS 增长。
+- **状态（open）**：本轮 sysmodule REBOOT 被环境重启安全闸门拦下，设备仍 v46/`boot=489e`、重启 0 次；平台 r92/`3d10c69` rev 206 running、healthz MATCH，镜像已带 v47 资产。待授权重启窗口：`deploy tseed-sys-v47.nsp --want v47`，核对 `PONG v47`/`hbcode=200`/`firmware=v47`/`sd_mounted=1`/boot 变化/新 boot 条数，再验全量 `APP LIST` 无 8191 截断、`01179e9b38a60000` 入快照、回包无 PONG 污染，重启记账 +1。v46 回滚包留档 `backups/10-0-99-229-v46-64fdd50eadbb0.nsp`（531,801 B / `64fdd50e…36087`）。
 
 ### E3 遗留债收口（2026-12-23，D39/D40/D41）
 

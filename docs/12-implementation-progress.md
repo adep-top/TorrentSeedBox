@@ -1586,3 +1586,36 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：`pytest` **469 passed**（1 warning）、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过（`TMPDIR` 仓库内 `.tmp-e2e/`）；无应用/前端代码改动、未出新 release。
 - **生产复核**：`/healthz` 保持 r91/`5d95375`；settings 三项不变 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 - **覆盖边界**：真实样本仅此单件 base，无真实 homebrew patch/DLC；本轮只覆盖单件真实 homebrew base 的合集安装→票据→PUSH→安装→临时产物清理，不等同 base+patch+DLC 多件真机闭环；多件排序/已装跳过/版本依赖真机表现待真实多件样本（见 docs/13 D35 遗留）。证据 `docs/evidence/d33-sample-search/` §7.7。
+
+## 二十六、2026-12-24 v47 修复 APP LIST 回包截断：缓冲扩容 + 平台落库上限上调（r92 已部署；设备 v47 待授权重启窗口上机）
+
+> 收口项：任务 #56 `APP LIST` 回包 `len=8191`、字母序止于 `010060f0…`，2048 测试 homebrew（`01179e9b38a60000`）未落入库快照（`APP NAME` 单查能命中）。本轮定位为三级截断链并扩容收口；**平台侧 r92 已上线，设备端 v47 二进制已构建并打进镜像，但本轮 sysmodule REBOOT 被环境重启安全闸门拦下，未上机；真机完整性复验列为 open，待下一授权重启窗口**。
+
+- **根因（三级截断链，逐级核对）**：
+  1. **设备捕获缓冲（主截断点）**：`device-agent/sysmodule/source/main.c` `g_disp_sink[8192]` 收集进程内任务（`c<0`）回包，`tseed_send` 按 `sizeof(g_disp_sink)-1-len` 钳制，旧 8 KiB 在全量枚举中途截断（任务 #56 `len=8191`）。
+  2. **设备任务结果缓冲**：`g_task_resp[16384]` 为下游第二道闸，16 KiB 同样小于真机全量列表。
+  3. **平台落库上限**：`service/app/devices.py` `_MAX_RESULT_MSG=12000`，回包入库前切片，设备缓冲扩容后仍会在平台侧再截断。
+  - 真机全量列表（直连 8099 只读探测，绕过捕获缓冲）：**698 条 / 26,841 B**，`01179e9b38a60000` 在位；平均每行 ≈38.5 B。8099 命令通道与任务上报协议本身无分包/长度缺陷，未改动协议；旧版 `APP LIST`（无参）调用兼容保持不变。
+
+- **方案（最小安全改动，未走分页/分块命令）**：
+  - 设备：`g_disp_sink` / `g_task_resp` 各扩到 **64 KiB**（`DISP_SINK_CAP` / `TASK_RESP_CAP` 静态全局 BSS，**不在 poll/worker 线程栈上放大数组**）；捕获仍只认 `c<0 && g_disp_capture`，并发 `PONG`/普通 8099 查询不混入任务回包。64 KiB 相对 26.8 KiB 全量列表留约 2.4× 余量（≈1670 条标题空间）。
+  - 平台：`_MAX_RESULT_MSG` 12000 → **65536**，与设备缓冲对齐；`device_tasks.result_msg` 为 SQLite TEXT 无定长上限，HTTP body / DB 列无额外硬上限；视图层 `[:500]` 仅展示截断，不影响落库。
+  - 版本串 v46→v47 全量同步：`PONG v47`、心跳 `firmware=v47`（3 处）、User-Agent `tseed-sys/v47`（7 处）、boot log `tseed-sys v47 boot`；静态断言核对无 v46 功能串残留。
+  - 内存核算：v47 ELF `.bss` **4,926,184 B**（含 4 MiB 内部堆 `inner_heap` + 栈段 + 缓冲）；本轮 BSS 净增 ≈106 KiB（任务缓冲 +49,152、捕获缓冲 +57,344），二进制体积不随 BSS 增长（NSP 531,673 B，与 v46 531,801 B 基本持平）。
+
+- **测试**：
+  - 宿主 C 边界（新增 `tools/test_sysmodule_v47_sink.py`，从 `main.c` 原样抽取 `tseed_send` 编译运行）：捕获关闭时回包走 socket 不进缓冲；捕获开启逐条追加、NUL 收尾、长度如实；**超过 64 KiB 后钳到 `cap-1`、末字节保持 NUL、不越界**；`c>=0` 普通连接即使捕获开启也不进缓冲（隔离并发 `PONG`/查询污染）。
+  - 服务端（`service/tests/test_devices.py` +4 例）：701 条大列表全量解析、按 TitleID 排序、`PONG`/`ERR`/注释/汇总/`END`/空行不入快照；旧格式与未知类型兜底标签兼容；**>12 KiB 回包完整落库不被 12000 截断**、`/apps` 返回全部 400 条。
+  - 静态回归（`service/tests/test_sysmodule_v44_static.py`）：v47 版本串/三处 firmware/UA/boot 断言；64 KiB 缓冲容量与静态全局定义、旧小缓冲不残留、`c<0` 捕获守卫；平台 `_MAX_RESULT_MSG=65536` 断言。
+  - 门禁：`pytest` **473 passed**（基线 469 +4）、`ruff check app tests` 全过、前端 `vite build` 成功、readonly e2e 全过（`TMPDIR` 仓库内 `.pytest-tmp/`）；宿主 C 五测（crash / rmdir / treewalk / remoteconf / v47_sink）全部 PASS。
+
+- **设备产物（本地构建，未上机）**：
+  - sysmodule v47 **531,673 B** / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461` / sha1 `0a50cb485273696765557e994d973e32b6ccafc9`（`device-agent/sysmodule/tseed-sys-v47.nsp`、`tseed-sys.nsp`、dist `tseed-sysmodule.nsp`）；容器 `build_in_docker.sh sysmodule` 干净重建无 warning/error。
+  - bridge v2 221,184 B / sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`；SD 一键包 `tseed-sdcard-v47.zip` **509,874 B** / sha256 `52b24a6199f877fcf78c4290e6832fe85b7a3cad7c6c2ab96c7e25ca712c917e`；manifest/SHA256SUMS 核对一致。
+  - v46 回滚包留档：`backups/10-0-99-229-v46-64fdd50eadbb0.nsp`（531,801 B / `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087` / sha1 `9631ffa90f078c93c35f58b1f0ad92bc3651f92e`），`tools/switch_ctl.py` `ROLLBACK_ARTIFACTS` 已补 v46 首选回滚；`tseed-sys-v46.nsp` 同目录保留。
+
+- **生产部署（r92，平台侧；设备未动）**：commit `3d10c69`；`tools/package_service_tar.py -o /tmp/tsb-r92.tar` 打包 2,836,480 B / 95 文件 / assets=6（含 v47 nro/nsp/zip，无 `.tmp-e2e` 缓存）。Hub build `255219f8-f1a8-45f1-b6fc-e2de42520906`（`BUILD_REF=r92`、`BUILD_COMMIT=3d10c69`、`BUILD_TIME=2026-12-24T00:44:05+0800`）成功，imageId `sha256:9a33798afbd4d0ee8041c090f7a2e8879e2232a2d500bf40a0e51782adda6b6e`；`services deploy` baseline rev 204/r91 → declared rev 205 → **running desiredRevision 206**。`/healthz` 200 `r92/3d10c69`，commit MATCH。`/api/device-assets`、`/api/settings` 对只读/匿名 401 门禁生效（路由在线，非 404）；settings 三项 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600` 本轮代码未触碰、DB 卷未重建，基线不变。
+
+- **设备基线（只读探测，未下发任何写命令）**：`PONG v46 sd=1 sdfree=35,693,264,896 … up_s=17,222 boot=489e dl=331480/331480 fg=0000000000000000 hbcode=200 busy=0 tls=on`；设备仍运行 **v46**，`boot=489e` 未变，本轮**重启 0 次**、未关机、未删正式游戏、未碰 Boomerang、未改 automation 三项。
+
+- **遗留 open（下一授权重启窗口一步上机复验）**：单次 `deploy tseed-sys-v47.nsp --want v47`（伴随一次 sysmodule REBOOT）后核对：`PONG v47`、`hbcode=200`、心跳 `firmware=v47`、`sd_mounted=1`、boot 变化、`sys25.log` 新增 v47 boot 条数；再派发 `APP LIST`，核对 698 条全量、26.8 KiB 量级、无 8191 截断、`01179e9b38a60000` 入快照、回包无 `PONG`/其他任务污染；重启记账应为 +1。若 v47 上机异常按纪律回滚 v46（产物已留档）。
