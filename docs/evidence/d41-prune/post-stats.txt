@@ -1,0 +1,21 @@
+== device_crash by delivery ==
+{'delivery': 'deduped', 'n': 5, 'mn': 1798021318, 'mx': 1798021378}
+{'delivery': 'sent', 'n': 11, 'mn': 1798016936, 'mx': 1798021592}
+== deduped groups ==
+{'device_id': 'sw-qodznsrvkt', 'dedup_key': 'device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad', 'n': 5, 'min_id': 538, 'max_id': 542}
+== crash-related event types ==
+{'event_type': 'device_crash', 'delivery': 'deduped', 'n': 5}
+{'event_type': 'device_crash', 'delivery': 'sent', 'n': 11}
+== total device_events ==
+225
+== sent crash ids ==
+[264, 305, 341, 382, 422, 462, 503, 543, 544, 545, 546]
+== non-crash events by type (top) ==
+{'event_type': 'device_offline', 'n': 119}
+{'event_type': 'device_alert', 'n': 43}
+{'event_type': 'install_done', 'n': 26}
+{'event_type': 'install_failed', 'n': 12}
+{'event_type': 'transfer_done', 'n': 6}
+{'event_type': 'transfer_failed', 'n': 1}
+{'event_type': 'screenshot_failed', 'n': 1}
+{'event_type': 'auto_action', 'n': 1}

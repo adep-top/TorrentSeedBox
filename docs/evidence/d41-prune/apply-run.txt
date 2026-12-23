@@ -1,0 +1,8 @@
+模式：APPLY（已执行删除）
+设备过滤：全部设备；每组保留最近 5 条 deduped
+候选 device_crash/deduped：269 行；将删除 264 行；将保留 5 行
+必须原样保留：sent 11 行；其他投递结果崩溃 0 行；非崩溃事件 209 行
+按 dedup_key 分组：
+  - device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad：共 269，保留 5，删除 264
+备份完成：/var/lib/torrentseedbox/config/app.db.prune-20261223-122315.bak
+已删除 264 行；审计记录 id=137
