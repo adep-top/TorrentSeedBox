@@ -693,12 +693,27 @@ def test_parse_container_reads_plaintext_cnmt_xml(tmp_path: Path) -> None:
 
 
 def _encrypted_cnmt_blob() -> bytes:
-    """构造段加密/不可读的 CNMT NCA 夹具：NCA3 魔数在位，段记录指向密文体（0xAA 填充）。"""
+    """构造段加密/不可读的 CNMT NCA 夹具：NCA3 魔数在位，段记录指向密文体（0xAA 填充）。
+
+    注意：夹具内偏移为合成口径（魔数 0x100、段记录 0x4000），不代表真实 NCA 头布局；
+    真实 NCA 直读偏移口径仍待真实样本复核（见 docs/13 §15 D35）。
+    """
     blob = bytearray(0x4020 + 0x1A)
     blob[0x100:0x104] = b"NCA3"
     struct.pack_into("<QQ", blob, 0x4000, 0x4020, 0x1A)
     blob[0x4020:0x4020 + 0x1A] = b"\xaa" * 0x1A
     return bytes(blob)
+
+
+def _unreadable_cnmt_ncz() -> bytes:
+    """构造不可读的 CNMT NCZ 条目：0x4000 保留头 + NCZSECTN 占位，正文为 0xAA 密文填充。
+
+    合集解析路径不做 NCZ 解压/解密，条目落到不可读分支后回退文件名口径。
+    """
+    ncz = bytearray(0x4020 + 0x1A)
+    ncz[0x4000:0x4008] = b"NCZSECTN"
+    ncz[0x4020:0x4020 + 0x1A] = b"\xaa" * 0x1A
+    return bytes(ncz)
 
 
 def test_parse_container_encrypted_cnmt_falls_back_to_filename(tmp_path: Path) -> None:
@@ -725,6 +740,51 @@ def test_parse_container_encrypted_unknown_title_id_goes_review(tmp_path: Path) 
         "unknown.cnmt.nca": _encrypted_cnmt_blob(),
     }
     path = tmp_path / "random.nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == ""
+    assert meta.source == "guess"
+    assert meta.warning
+    plan = build_plan([meta], installed=None)
+    assert plan.items[0].status == "needs_review"
+    assert plan.items[0].content_type == "unknown"
+
+
+def test_parse_container_garbage_falls_back_to_guess(tmp_path: Path) -> None:
+    """D35：容器损坏/非 PFS0 时异常被隔离，不臆造元数据，计划项进 needs_review。"""
+    path = tmp_path / "random.nsp"
+    path.write_bytes(bytes(range(256)))
+    meta = parse_container(path)
+    assert meta.title_id == ""
+    assert meta.source == "guess"
+    assert meta.warning
+    assert meta.content_type == "unknown"
+    plan = build_plan([meta], installed={})
+    assert plan.items[0].status == "needs_review"
+    assert plan.items[0].content_type == "unknown"
+
+
+def test_parse_container_nsz_encrypted_cnmt_falls_back_to_filename(tmp_path: Path) -> None:
+    """D35：NSZ 内 CNMT 段不可读（NCZ 密文），回退文件名口径并带低置信度 warning。"""
+    tid = PATCH_TID
+    entries = {
+        f"{tid}.cnmt.ncz": _unreadable_cnmt_ncz(),
+        "demo.tik": b"tik-body",
+    }
+    path = tmp_path / f"[{tid}][v1507328].nsz"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == tid
+    assert meta.version == 1507328
+    assert meta.source == "filename"
+    assert meta.warning, "不可读 CNMT 回退应给出 warning"
+    assert meta.content_type == "patch"  # 后缀 8000 推断
+
+
+def test_parse_container_nsz_unknown_title_id_goes_review(tmp_path: Path) -> None:
+    """D35：NSZ 容器不可读且文件名无 TitleID → source=guess，计划项进 needs_review，不静默跳过。"""
+    entries = {"unknown.cnmt.ncz": _unreadable_cnmt_ncz()}
+    path = tmp_path / "mystery.nsz"
     _write_pfs0(path, entries)
     meta = parse_container(path)
     assert meta.title_id == ""
