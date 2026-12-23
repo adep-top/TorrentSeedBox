@@ -49,6 +49,15 @@ from .retry_policy import (
 _logger = logging.getLogger("tsb.devices")
 # 设备超过该秒数无心跳视为离线（与通知服务同口径）。
 _OFFLINE_AFTER_SEC = 90
+
+# G1：诊断包实时抓取设备 sys25.log 尾部（只读；复用 v47 既有 LS/GET 协议，不新增设备端命令/二进制）。
+_DIAG_LOG_PATH = "/switch/agent/sys25.log"
+_DIAG_LOG_DIR = "/switch/agent"
+_LOG_FETCH_TIMEOUT_SEC = 10  # 总超时 8–10s（可配常量，默认遵守）
+_LOG_FETCH_POLL_SEC = 0.5
+_LOG_FETCH_LS_BUDGET_SEC = 3.5
+_LOG_FETCH_MAX_BYTES = 16 * 1024  # 与诊断包 log_tail_bytes 对齐
+_LOG_FETCH_MAX_LINES = 200
 # 存储原始心跳快照保留期：超过后按天聚合进 device_storage_daily 并清理原始点（D45 归档口径）。
 _STORAGE_SNAPSHOT_RETENTION_SEC = 30 * 24 * 3600
 
@@ -57,8 +66,12 @@ _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
 _ACTIONS = (
     "install", "note", "reboot", "shutdown", "power_info",
     "app_list", "app_uninstall", "app_exit", "fs_list", "fs_tree", "fs_delete",
-    "fs_mkdir", "fs_move", "album_list", "screenshot",
+    "fs_mkdir", "fs_move", "album_list", "screenshot", "fs_read",
 )
+# 仅平台内部诊断包抓取使用的只读动作；不向公开 dispatch 路由暴露。
+_INTERNAL_ACTIONS = frozenset({"fs_read"})
+# 内部任务 detail 标记：终态链路据此跳过通知/重试/自动清理。
+_INTERNAL_TASK_DETAIL = {"internal": "diag_log_fetch"}
 _CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete", "fs_move")
 # v47：任务回包上限由 12000 提到 64 KiB。真机全量 APP LIST 698 条 ≈ 26.8 KiB，
 # 旧 12000 字符会在设备缓冲扩容后继续截断平台落库快照；SQLite TEXT 无定长上限，
@@ -159,6 +172,42 @@ def _parse_app_list(result_msg: str) -> list[dict[str, Any]]:
         )
     items.sort(key=lambda item: item["title_id"])
     return items
+
+
+def _parse_ls_entry_size(result_msg: str, name: str) -> int | None:
+    """解析 sysmodule `LS` 目录条目：`F <name> <size>`；未命中返回 None。"""
+    for raw_line in str(result_msg or "").splitlines():
+        parts = raw_line.strip().split(" ")
+        if len(parts) >= 3 and parts[0] == "F" and parts[1] == name:
+            try:
+                return int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_get_result(result_msg: str, *, max_bytes: int, max_lines: int) -> dict[str, Any] | None:
+    """解析 sysmodule `GET` 回包：首行 `OK <off> <want>`，其后为原始文件尾部字节。
+
+    按尾部 max_lines 行 / max_bytes 截断；非 UTF-8 字节按 replace 兜底。回包不符合
+    协议返回 None（由调用方降级 warning）。
+    """
+    raw = str(result_msg or "")
+    if not raw:
+        return None
+    nl = raw.find("\n")
+    header = raw[:nl] if nl >= 0 else raw
+    if not header.startswith("OK"):
+        return None
+    body = raw[nl + 1:] if nl >= 0 else ""
+    lines = body.splitlines()[-max_lines:]
+    text = "\n".join(lines)
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        encoded = encoded[-max_bytes:]
+        text = encoded.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+    return {"available": True, "tail_lines": lines, "tail_bytes": len(encoded)}
 
 
 def _best_catalog_match(rows: list[Any]) -> Any:
@@ -514,6 +563,19 @@ def _build_device_command(
         return f"MV {src} {dst}", {"source": src, "target": dst}
     if action == "screenshot":
         return "SHOT", {}
+    if action == "fs_read":
+        # G1 内部只读：只允许读取诊断日志本身，offset/want 由平台内部计算，不接受任意文件读。
+        path = _safe_device_path(params.get("path"), "path")
+        if path != _DIAG_LOG_PATH:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "fs_read 仅允许读取诊断日志路径")
+        try:
+            offset = int(params.get("offset") or 0)
+            want = int(params.get("want") or 0)
+        except (TypeError, ValueError) as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset/want 须为整数") from cause
+        if offset < 0 or want <= 0 or want > _LOG_FETCH_MAX_BYTES:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "offset/want 非法")
+        return f"GET {path} {offset} {want}", {"path": path, "offset": offset, "want": want}
     raise ApiError(400, "TSB_INVALID_REQUEST", f"action 须为 { '/'.join(_ACTIONS) }")
 
 
@@ -1193,6 +1255,13 @@ class DeviceService:
         task_id = int(row["id"])
         device_id = str(row["device_id"])
         action = str(row["action"])
+        # G1 内部只读抓取任务不产生通知事件、不重试、不触发自动清理/关机，避免噪音与副作用。
+        try:
+            detail_obj = json.loads(str(row["detail"] or "{}"))
+        except (json.JSONDecodeError, TypeError):
+            detail_obj = {}
+        if detail_obj.get("internal") == _INTERNAL_TASK_DETAIL["internal"]:
+            return
         title = str(row["title"] or "")
         if state == "failed":
             event_type = "screenshot_failed" if action == "screenshot" else "install_failed"
@@ -3163,6 +3232,143 @@ class DeviceService:
             return [self._task_view(r) for r in rows]
         finally:
             conn.close()
+
+    # —— G1：诊断包实时抓取设备 sys25.log 尾部（只读，内部使用） ——
+
+    @staticmethod
+    def _is_offline(row: Mapping[str, Any], now: int) -> bool:
+        last = row["last_seen_at"]
+        if last is None or int(last) == 0:
+            return True
+        return now - int(last) > _OFFLINE_AFTER_SEC
+
+    def _wait_task_terminal(self, task_id: int, deadline: float, poll: float) -> Mapping[str, Any] | None:
+        while time.monotonic() < deadline:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM device_tasks WHERE id = ?", (task_id,)).fetchone()
+            finally:
+                conn.close()
+            if row is not None and row["state"] in _TERMINAL_STATES:
+                return row
+            time.sleep(poll)
+        return None
+
+    def _scrub_internal_tasks(self, task_ids: list[int]) -> None:
+        """内部抓取任务落库的回包（可能含日志原文）在读取后覆盖为脱敏占位，平台库不留存敏感原文。"""
+        if not task_ids:
+            return
+        conn = self._connect()
+        try:
+            for task_id in task_ids:
+                conn.execute(
+                    "UPDATE device_tasks SET result_msg = ? WHERE id = ?",
+                    ("[internal diagnostic log fetch; redacted]", task_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _reason_for_row(row: Mapping[str, Any]) -> str:
+        msg = str(row["result_msg"] or "")
+        if msg.startswith("[platform] invalid"):
+            return "response_rejected"
+        return "device_error" if str(row["state"]) == "failed" else "unavailable"
+
+    def _insert_internal_task(
+        self,
+        device_id: str,
+        action: str,
+        params: dict[str, Any],
+        title: str,
+    ) -> int:
+        """插入内部只读抓取任务（不经过公开 dispatch 校验/确认链路）。
+
+        ``detail.internal`` 标记供终态链路识别：内部任务不产生通知事件、不重试、不触发自动清理。
+        """
+        command, norm = _build_device_command(action, "", "", params)
+        conn = self._connect()
+        try:
+            now = _now()
+            cur = conn.execute(
+                "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params,"
+                " command, state, detail, created_at, updated_at) VALUES (?, ?, '', ?, '', ?, ?,"
+                " 'dispatched', ?, ?, ?)",
+                (
+                    device_id,
+                    action,
+                    title,
+                    json.dumps(norm, ensure_ascii=False),
+                    command,
+                    json.dumps(_INTERNAL_TASK_DETAIL, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def read_device_log_tail(
+        self,
+        device_id: str,
+        *,
+        max_bytes: int = _LOG_FETCH_MAX_BYTES,
+        max_lines: int = _LOG_FETCH_MAX_LINES,
+        timeout_sec: float = _LOG_FETCH_TIMEOUT_SEC,
+        poll_sec: float = _LOG_FETCH_POLL_SEC,
+    ) -> dict[str, Any]:
+        """经既有只读任务协议（v47 `LS`/`GET`）实时抓取设备 sys25.log 尾部。
+
+        全程只读：不下发写命令、不写/删设备文件、不重启设备。任何失败都降级为
+        ``available=False`` + 原因，不抛异常（诊断包分区独立降级，不阻塞整包）。
+        内部任务回包在读取后即脱敏覆盖，平台库不留存日志原文。
+        """
+        started = time.monotonic()
+        try:
+            row = self.get_device(device_id)
+        except ApiError as exc:
+            return {"available": False, "reason": "device_unavailable", "message": f"设备不可用：{exc}"}
+        if self._is_offline(row, _now()):
+            return {"available": False, "reason": "offline", "message": "设备离线（心跳超时），未发起读取。"}
+
+        ls_id = self._insert_internal_task(
+            device_id, "fs_list", {"path": _DIAG_LOG_DIR}, "诊断包日志目录读取"
+        )
+        ls_row = self._wait_task_terminal(ls_id, started + min(_LOG_FETCH_LS_BUDGET_SEC, float(timeout_sec)), float(poll_sec))
+        if ls_row is None:
+            self._scrub_internal_tasks([ls_id])
+            return {"available": False, "reason": "timeout", "message": "目录列举任务超时，未读取日志。"}
+        size = _parse_ls_entry_size(ls_row["result_msg"], "sys25.log")
+        if size is None:
+            self._scrub_internal_tasks([ls_id])
+            return {"available": False, "reason": "file_not_found", "message": "设备未上报 sys25.log 条目。"}
+
+        remaining = max(0.0, float(timeout_sec) - (time.monotonic() - started))
+        if remaining <= 0.2:
+            self._scrub_internal_tasks([ls_id])
+            return {"available": False, "reason": "timeout", "message": "剩余预算不足，未读取日志尾部。"}
+        offset = max(0, size - max_bytes)
+        get_id = self._insert_internal_task(
+            device_id,
+            "fs_read",
+            {"path": _DIAG_LOG_PATH, "offset": offset, "want": max_bytes},
+            "诊断包日志尾部读取",
+        )
+        get_row = self._wait_task_terminal(get_id, time.monotonic() + remaining, float(poll_sec))
+        self._scrub_internal_tasks([ls_id, get_id])
+        if get_row is None:
+            return {"available": False, "reason": "timeout", "message": "日志读取任务超时。"}
+        parsed = _parse_get_result(get_row["result_msg"], max_bytes=max_bytes, max_lines=max_lines)
+        if parsed is None:
+            return {"available": False, "reason": self._reason_for_row(get_row), "message": "设备回包不含日志内容。"}
+        parsed["file_bytes"] = size
+        parsed["truncated"] = size > max_bytes
+        parsed["source"] = "device_real_time"
+        parsed["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        return parsed
 
     def _latest_app_snapshot(self, conn: sqlite3.Connection, device_id: str) -> tuple[list[dict[str, Any]], Any]:
         """读取最近一次 `app_list` 任务回传并解析为快照条目。"""

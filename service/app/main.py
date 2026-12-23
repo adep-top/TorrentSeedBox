@@ -63,7 +63,7 @@ from .bundles import BundleService
 from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
 from .db import connect, initialize_database
-from .devices import DeviceService
+from .devices import _INTERNAL_ACTIONS, DeviceService
 from .diagnostic_pack import build_pack, build_zip
 from .engine import TorrentEngine, create_engine
 from .errors import ApiError
@@ -1840,7 +1840,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     @app.get("/api/devices/{device_id}/diagnostic-pack")
     def api_device_diagnostic_pack(device_id: str, request: Request) -> Response:
-        # F1 设备一键诊断包：只读汇总平台侧数据，脱敏 ZIP（或 ?format=json）；不下发命令、不写设备。
+        # F1/G1 设备一键诊断包：只读汇总平台侧数据；G1 经既有只读任务协议实时抓取 sys25.log 尾部，
+        # 离线/超时/失败降级 warning，脱敏 ZIP（或 ?format=json）；不下发写命令、不写/删设备、不重启设备。
         _require_device_diagnostic(request, device_id)
         svc: DeviceService = request.app.state.devices
         svc.get_device(device_id)  # 不存在 → 404
@@ -1852,6 +1853,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             device_id=device_id,
             now=int(time.time()),
             log_dir=resolved.data_root / "diagnostic-logs",
+            log_fetcher=lambda **kwargs: svc.read_device_log_tail(device_id, **kwargs),
         )
         if (request.query_params.get("format") or "zip").lower() == "json":
             return JSONResponse(pack)
@@ -1869,6 +1871,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:
         payload = await _json_body(request)
         action = str(payload.get("action", "install") or "install")
+        if action in _INTERNAL_ACTIONS:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "该动作不对外开放")
         perm = ACTION_PERMISSION.get(action, VIEW)
         _require_device_perm(request, device_id, perm)
         limit_key = {INSTALL: "device.install", DANGER: "device.danger"}.get(perm, "device.dispatch")

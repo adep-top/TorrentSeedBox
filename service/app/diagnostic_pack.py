@@ -1,15 +1,16 @@
-"""设备一键诊断包（docs/17 §F F1）。
+"""设备一键诊断包（docs/17 §F F1、§G G1）。
 
 只读汇总单台设备的平台侧心跳快照、最新 APP LIST 快照、最近任务 / 事件 / 告警 / 审计，
 输出脱敏 ZIP（``manifest.json`` + 分类 JSON / 文本），或 ``?format=json`` 直接返回 JSON。
 
 口径与约束：
-- 只读：不向设备下发任何命令、不写设备文件、不触发实时 PING；所有数据来自平台已落库的
-  状态 / 心跳 / 任务 / 事件 / 告警 / 审计记录。
-- 平台侧若缓存了既有日志尾部（``<log_dir>/<device_id>/sys25.log``），按字节 / 行数上限读取；
-  文件缺失、读取失败或超时降级为包内 ``warning``，不阻塞其它分区。
+- 只读：不向设备下发任何写命令、不写/删设备文件、不重启设备。G1 起在既有平台缓存缺失时，
+  经既有只读任务协议（v47 `LS`/`GET`）实时抓取设备 ``/switch/agent/sys25.log`` 尾部；
+  离线 / 超时 / 权限失败 / 文件不存在 / 回包异常一律降级为包内 ``warning``，不阻塞其它分区。
+- 平台侧若缓存了既有日志尾部（``<log_dir>/<device_id>/sys25.log``），按字节 / 行数上限读取，
+  作为实时抓取失败后的兜底。
 - 脱敏：token、URL 查询串、下载票据、密钥 / 密码等敏感串在序列化前统一脱敏；
-  设备 token 密文 / 哈希列不进入诊断包。
+  设备 token 密文 / 哈希列不进入诊断包；实时抓取到的日志原文不落库（内部任务回包读取后即脱敏覆盖）。
 - 限制：总包大小、单文件大小、日志尾部字节 / 行数、各类记录条数均有上限。
 """
 
@@ -32,6 +33,7 @@ LIMITS: dict[str, int] = {
     "max_section_bytes": 512 * 1024,  # 单文件 512 KiB
     "log_tail_bytes": 16 * 1024,  # sys25.log 尾部 16 KiB
     "log_tail_lines": 200,  # sys25.log 尾部 200 行
+    "log_fetch_timeout_sec": 10,  # G1 实时抓取总超时 8–10s（可配常量，默认遵守）
     "read_timeout_sec": 3,  # 平台侧既有文件读取超时（本地文件，兜底用）
     "max_tasks": 30,
     "max_events": 30,
@@ -239,23 +241,42 @@ def _audit_section(resolved: Any, device_id: str) -> dict[str, Any]:
     return {"total": len(items), "items": items[: LIMITS["max_audit"]]}
 
 
-def _syslog_section(log_dir: Path | None, device_id: str) -> dict[str, Any]:
-    if log_dir is None:
+def _syslog_section(
+    log_dir: Path | None,
+    device_id: str,
+    *,
+    fetcher: Any = None,
+) -> dict[str, Any]:
+    # G1：优先经既有只读任务协议实时抓取设备日志尾部；失败降级到平台既有本地缓存。
+    fetched: dict[str, Any] | None = None
+    if fetcher is not None:
+        try:
+            fetched = fetcher(
+                max_bytes=LIMITS["log_tail_bytes"],
+                max_lines=LIMITS["log_tail_lines"],
+                timeout_sec=LIMITS["log_fetch_timeout_sec"],
+            )
+        except Exception as exc:  # noqa: BLE001 - 分区失败不得拖垮整包
+            fetched = {"available": False, "reason": "fetch_error", "message": f"{type(exc).__name__}: {exc}"}
+    if fetched is not None and fetched.get("available"):
+        return fetched
+    local_path = Path(log_dir) / device_id / "sys25.log" if log_dir is not None else None
+    if local_path is not None and local_path.exists():
+        return _read_log_tail(local_path, LIMITS["log_tail_bytes"], LIMITS["log_tail_lines"])
+    if fetched is not None:
+        return fetched
+    if local_path is None:
         return {
             "available": False,
             "reason": "no_cached_log_dir",
             "message": "平台未配置日志缓存目录，未向设备发起读取。",
         }
-    path = Path(log_dir) / device_id / "sys25.log"
-    if not path.exists():
-        return {
-            "available": False,
-            "reason": "file_not_found",
-            "path": str(path),
-            "message": "平台无该设备既有日志缓存文件；未向设备发起读取。",
-        }
-    tail = _read_log_tail(path, LIMITS["log_tail_bytes"], LIMITS["log_tail_lines"])
-    return tail
+    return {
+        "available": False,
+        "reason": "file_not_found",
+        "path": str(local_path),
+        "message": "平台无该设备既有日志缓存文件；设备实时抓取失败。",
+    }
 
 
 def _run_section(name: str, builder: Any, warnings: list[str], **kwargs: Any) -> dict[str, Any]:
@@ -273,6 +294,7 @@ def build_pack(
     device_id: str,
     now: int,
     log_dir: Path | None = None,
+    log_fetcher: Any = None,
 ) -> dict[str, Any]:
     """汇总单台设备诊断包；各分区独立降级，失败记入 ``manifest.warnings``。"""
     row = devices.get_device(device_id)  # 不存在 → 404（ApiError 由路由层抛出）
@@ -285,7 +307,14 @@ def build_pack(
         "events": _run_section("events", _events_section, warnings, devices=devices, device_id=device_id),
         "alerts": _run_section("alerts", _alerts_section, warnings, observability=observability, device_id=device_id),
         "audit": _run_section("audit", _audit_section, warnings, resolved=resolved, device_id=device_id),
-        "sys25_log": _run_section("sys25_log", _syslog_section, warnings, log_dir=log_dir, device_id=device_id),
+        "sys25_log": _run_section(
+            "sys25_log",
+            _syslog_section,
+            warnings,
+            log_dir=log_dir,
+            device_id=device_id,
+            fetcher=log_fetcher,
+        ),
     }
 
     manifest: dict[str, Any] = {

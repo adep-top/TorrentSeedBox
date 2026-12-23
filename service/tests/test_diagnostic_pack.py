@@ -220,12 +220,22 @@ def test_section_failure_degrades_to_warning(client: TestClient, monkeypatch: py
     assert pack["sections"]["device"]["device_id"] == device_id
 
 
-def test_syslog_missing_file_degrades_to_warning(client: TestClient) -> None:
+def test_syslog_missing_file_degrades_to_warning(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     device_id, _ = _seed_device(client)
+    svc = client.app.state.devices
+    monkeypatch.setattr(
+        svc,
+        "read_device_log_tail",
+        lambda _device_id, **kwargs: {
+            "available": False,
+            "reason": "offline",
+            "message": "设备离线（心跳超时），未发起读取。",
+        },
+    )
     pack = _pack_json(client, device_id)
     syslog = pack["sections"]["sys25_log"]
     assert syslog["available"] is False
-    assert syslog["reason"] == "file_not_found"
+    assert syslog["reason"] == "offline"
     assert any("sys25_log" in warning for warning in pack["manifest"]["warnings"])
 
 
@@ -276,3 +286,120 @@ def test_build_pack_contains_audit_record_for_export_action(client: TestClient) 
     pack = _pack_json(client, device_id)
     actions = [item.get("action") for item in pack["sections"]["audit"]["items"]]
     assert "device.diagnostic_pack" in actions
+
+
+# —— G1：实时抓取接入诊断包 ——
+
+
+def _patch_fetcher(client: TestClient, monkeypatch: pytest.MonkeyPatch, result: dict[str, Any] | Exception) -> None:
+    svc = client.app.state.devices
+
+    def _fetcher(_device_id: str, **kwargs: Any) -> dict[str, Any]:
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(svc, "read_device_log_tail", _fetcher)
+
+
+def test_real_time_tail_included_in_pack(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    device_id, _ = _seed_device(client)
+    _patch_fetcher(
+        client,
+        monkeypatch,
+        {
+            "available": True,
+            "source": "device_real_time",
+            "file_bytes": 765_852,
+            "truncated": True,
+            "tail_lines": ["boot line 1", "boot line 2"],
+            "tail_bytes": 30,
+            "elapsed_ms": 420,
+        },
+    )
+    pack = _pack_json(client, device_id)
+    syslog = pack["sections"]["sys25_log"]
+    assert syslog["available"] is True
+    assert syslog["source"] == "device_real_time"
+    assert syslog["tail_lines"] == ["boot line 1", "boot line 2"]
+    assert syslog["file_bytes"] == 765_852
+    assert syslog["elapsed_ms"] == 420
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["offline", "timeout", "file_not_found", "device_error"],
+)
+def test_real_time_fetch_degrades_without_blocking(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    device_id, _ = _seed_device(client)
+    _patch_fetcher(
+        client,
+        monkeypatch,
+        {"available": False, "reason": reason, "message": f"降级：{reason}"},
+    )
+    pack = _pack_json(client, device_id)
+    syslog = pack["sections"]["sys25_log"]
+    assert syslog["available"] is False
+    assert syslog["reason"] == reason
+    assert any("sys25_log" in warning for warning in pack["manifest"]["warnings"])
+    # 其它分区仍在
+    assert pack["sections"]["device"]["device_id"] == device_id
+    assert "tasks" in pack["sections"]
+
+
+def test_real_time_fetch_exception_degrades_to_warning(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device_id, _ = _seed_device(client)
+    _patch_fetcher(client, monkeypatch, RuntimeError("boom"))
+    pack = _pack_json(client, device_id)
+    syslog = pack["sections"]["sys25_log"]
+    assert syslog["available"] is False
+    assert syslog["reason"] == "fetch_error"
+
+
+def test_pack_redacts_fetched_log_secret(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device_id, _ = _seed_device(client)
+    secret_lines = [
+        "Authorization: Bearer tsbd_secretABC1234567890",
+        "download https://box.adep.top/s/path?token=secret789&name=keep",
+        "password=hunter2password",
+        "normal boot line",
+    ]
+    _patch_fetcher(
+        client,
+        monkeypatch,
+        {"available": True, "source": "device_real_time", "file_bytes": 900, "truncated": False,
+         "tail_lines": secret_lines, "tail_bytes": 180, "elapsed_ms": 300},
+    )
+    secrets = ["secretABC1234567890", "secret789", "hunter2password"]
+
+    pack = _pack_json(client, device_id)
+    json_text = json.dumps(pack["sections"]["sys25_log"], ensure_ascii=False)
+    for secret in secrets:
+        assert secret not in json_text
+
+    resp = client.get(
+        f"/api/devices/{device_id}/diagnostic-pack",
+        headers=_headers("GET", f"/api/devices/{device_id}/diagnostic-pack", _ADMIN),
+    )
+    assert resp.status_code == 200, resp.text
+    archive = zipfile.ZipFile(io.BytesIO(resp.content))
+    blob = "\n".join(archive.read(name).decode("utf-8", errors="replace") for name in archive.namelist())
+    for secret in secrets:
+        assert secret not in blob
+
+
+def test_fs_read_action_rejected_at_public_dispatch(client: TestClient) -> None:
+    path = "/api/devices/switch-01/dispatch"
+    resp = client.post(
+        path,
+        json={"action": "fs_read"},
+        headers=sign_headers(method="POST", path=path),
+    )
+    assert resp.status_code == 400
+

@@ -1,0 +1,192 @@
+"""G1：诊断包实时抓取设备 sys25.log 尾部（只读）单测。
+
+口径：复用 v47 既有 `LS`/`GET` 只读协议；离线 / 超时 / 权限失败 / 文件不存在 / 回包异常
+一律降级为 ``available=False``，不阻塞其它分区；内部任务回包读取后即脱敏覆盖，平台库不留存原文。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from app.db import connect
+from app.devices import (
+    _LOG_FETCH_MAX_BYTES,
+    _LOG_FETCH_MAX_LINES,
+    _parse_get_result,
+    _parse_ls_entry_size,
+)
+from tests.test_devices import _admin_post
+
+_HEARTBEAT_MINIMAL = {"machine_state": "idle"}
+
+
+def _online_device(client: TestClient) -> tuple[str, str]:
+    created = _admin_post(client, "/api/devices", {"name": "日志抓取设备"}).json()
+    device_id = created["device"]["device_id"]
+    token = created["token"]
+    hb = client.post(
+        "/api/devices/me/heartbeat",
+        json=_HEARTBEAT_MINIMAL,
+        headers={"X-Device-Token": token},
+    )
+    assert hb.status_code == 200, hb.text
+    return device_id, token
+
+
+# —— 协议解析（纯函数） ——
+
+
+def test_parse_ls_entry_size_hit_and_miss() -> None:
+    msg = "OK\nF sys25.log 765852\nD crash_reports 0\nEND\n"
+    assert _parse_ls_entry_size(msg, "sys25.log") == 765852
+    assert _parse_ls_entry_size("OK\nF other 10\nEND", "sys25.log") is None
+    assert _parse_ls_entry_size("", "sys25.log") is None
+
+
+def test_parse_get_result_ok_body() -> None:
+    body = "\n".join(f"line {i}" for i in range(1, 6))
+    parsed = _parse_get_result(f"OK 83616 16384\n{body}", max_bytes=_LOG_FETCH_MAX_BYTES, max_lines=_LOG_FETCH_MAX_LINES)
+    assert parsed is not None
+    assert parsed["available"] is True
+    assert len(parsed["tail_lines"]) == 5
+    assert parsed["tail_bytes"] > 0
+    assert parsed["tail_lines"][-1] == "line 5"
+
+
+def test_parse_get_result_truncated_to_tail_lines() -> None:
+    lines = [f"line {i}" for i in range(300)]
+    msg = "OK 0 16384\n" + "\n".join(lines)
+    parsed = _parse_get_result(msg, max_bytes=_LOG_FETCH_MAX_BYTES, max_lines=_LOG_FETCH_MAX_LINES)
+    assert parsed is not None
+    assert len(parsed["tail_lines"]) == _LOG_FETCH_MAX_LINES
+    assert parsed["tail_lines"][0] == "line 100"
+    assert parsed["tail_lines"][-1] == "line 299"
+
+
+def test_parse_get_result_truncated_to_tail_bytes() -> None:
+    lines = ["x" * 200 for _ in range(200)]  # 单行 200 B，合计约 40 KiB，超 16 KiB
+    msg = "OK 0 16384\n" + "\n".join(lines)
+    parsed = _parse_get_result(msg, max_bytes=_LOG_FETCH_MAX_BYTES, max_lines=_LOG_FETCH_MAX_LINES)
+    assert parsed is not None
+    assert parsed["tail_bytes"] <= _LOG_FETCH_MAX_BYTES
+
+
+def test_parse_get_result_rejects_bad_header() -> None:
+    assert _parse_get_result("ERR open 0x00000002", max_bytes=1024, max_lines=50) is None
+    assert _parse_get_result("", max_bytes=1024, max_lines=50) is None
+    assert _parse_get_result("PONG v47", max_bytes=1024, max_lines=50) is None
+
+
+# —— 服务级：降级分支 ——
+
+
+def test_offline_device_degrades_without_dispatching(client: TestClient) -> None:
+    created = _admin_post(client, "/api/devices", {"name": "离线设备"}).json()
+    device_id = created["device"]["device_id"]
+    svc = client.app.state.devices
+
+    result = svc.read_device_log_tail(device_id)
+    assert result["available"] is False
+    assert result["reason"] == "offline"
+
+    conn = connect(svc.settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT COUNT(*) AS n FROM device_tasks WHERE device_id = ?", (device_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert rows["n"] == 0  # 离线未派发任何内部任务
+
+
+def test_ls_missing_file_degrades_to_file_not_found(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+
+    def _ls(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        return {"id": tid, "state": "done", "result_msg": "OK\nEND", "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _ls)
+    result = svc.read_device_log_tail(device_id)
+    assert result["available"] is False
+    assert result["reason"] == "file_not_found"
+
+
+def test_get_timeout_degrades_without_blocking(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    calls: list[int] = []
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        calls.append(tid)
+        if tid % 2 == 1:  # LS 终态
+            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
+        return None  # GET 超时
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id)
+    assert result["available"] is False
+    assert result["reason"] == "timeout"
+    assert len(calls) == 2
+
+
+def test_get_bad_response_degrades_to_device_error(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        if tid % 2 == 1:
+            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
+        return {"id": tid, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id)
+    assert result["available"] is False
+    assert result["reason"] == "device_error"
+
+
+# —— 服务级：成功路径 + 脱敏覆盖 ——
+
+
+def test_success_path_parses_tail_and_scrubs_stored_result(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    secret = "sys25-secret-token-abc12345"
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        if tid % 2 == 1:
+            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
+        return {"id": tid, "state": "done", "result_msg": f"OK 83616 16384\nboot line 1\n{secret}", "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id)
+
+    assert result["available"] is True
+    assert result["source"] == "device_real_time"
+    assert result["file_bytes"] == 100000
+    assert result["truncated"] is True
+    assert result["tail_lines"] == ["boot line 1", secret]
+    assert result["elapsed_ms"] >= 0
+
+    # 平台库不留存日志原文：内部任务回包读取后即被脱敏覆盖。
+    conn = connect(svc.settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT action, result_msg FROM device_tasks WHERE device_id = ?", (device_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+    for row in rows:
+        assert secret not in str(row["result_msg"])
+        assert "redacted" in str(row["result_msg"])
