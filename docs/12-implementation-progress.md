@@ -1623,3 +1623,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - **重启记账**：本轮 v47 deploy 有效重启 **+1**，累计有效重启 **8 次**；未关机、未删正式游戏、未碰 Boomerang、未改 automation 三项。
 
 - **收口结论与残留边界**：设备捕获/任务缓冲扩容与平台落库上限已在真机生效，raw 通道全量列表完整、2048 标题命中、无截断/污染。残留边界：本轮 `APP LIST` 为 8099 raw 直连验证（绕过 `c<0` 任务捕获缓冲）；平台任务路径（任务派发 → `g_disp_sink` 捕获 → `result_msg` 入库 → 快照解析合并）由服务端单测（701 条大列表解析/污染排除/旧格式兼容/>12 KiB 完整落库）与宿主 C 捕获边界测试覆盖，未在本轮走真实平台任务端到端复验；下一次真实任务派发时顺带观察 `result_msg` 全量落库与快照即可。v46 回滚包已留档，若 v47 后续异常按纪律回滚。
+
+## 二十七、2026-12-24 01:17 CST D33 多件 / D35 真实多件样本再排查轮（纯验证 + 文档，无代码改动；D33 多件、D35 真实多件仍 open）
+
+> 收口项：仅推进 D33 多件合集真机口径与 D35 真实多件加密样本两项验证债。本轮完成 5 节点合法 homebrew NSP 生成工具链盘点、生产卷 ro 样本复核、r92 当前代码对真实 2048 NSP/NSZ 的离线回归；未取得合法多件样本，未发起真机写路径；无应用/前端/设备端代码改动，未发新 release。
+
+- **工具链盘点（5 节点，只读）**：
+  - 主 Mac：仅 nsz 5.0.0 隔离 venv（`/tmp/nsz-probe/venv`，pycryptodome 4.8.0、zstandard 0.26.0）；无 devkitPro/devkitA64、hacbrewpack、nut、nstool、switch-tools NCA 打包器。
+  - vm 云主机：`~/dkp_root/opt/devkitpro/` 下有 devkitA64 解压层 + libnx + switch-tools（elf2nro/elf2nso/npdmtool/nacptool/build_pfs0/hactool）；**无** hacbrewpack/nstool/nut/nsz（无 NCA/CNMT 打包器）；`aarch64-none-elf-gcc` 要求 GLIBC_2.36，主机 glibc 2.35，隔离 dkp libc 下运行段错误，编译链本机不可直接运行；hactool 仅 extract/decrypt/verify，不支持 NCA 打包。
+  - 两台 Windows（GPD、DESKTOP-73OEGMF）：无 devkitPro、nut、nsz、hacbrewpack、nstool。
+  - 第二台 Mac mini：`~/switch-poc/` 仅 NRO/poc-src，无打包器。
+- **自构样本可行性（红线，已验证不可行）**：要产出可被真机 NCM/ES 接受的 Application NSP，除编译 NSO/NRO 外，还需 NCA3/CNMT NCA 打包（prod.keys 加密 NCA 头/正文）+ CNMT 记录 + 合法签名/票据；NCA RSA 签名与 ticket 只能由任天堂签发，无法合法生成。nsz 只能压缩既有 NSP、不能造 NSP；forwarder 生成器只产单件 Application 转发 NSP，不出 patch/DLC。本轮不伪造任天堂签名/票据样本，不冒充可安装。
+- **生产卷 ro 复核（容器内 sqlite `?mode=ro`，未直改库）**：`device_install_bundles` 仅合集 #1「2048 (nx.js) homebrew」`done`（torrent_task_id=39）；`device_bundle_items` 仅项 #1（`01179e9b38a60000`，base，version null，`done/result_code=0`，源·产物哈希 `5de4daa9…3dbdb`，任务 #54）。磁盘多件集合全部为商业游戏：BOTW base+patch+2 DLC（`01007EF00011E000` 系列）、Boomerang Fu base+patch+3 DLC（`010081A00EE62000` 系列）、UFO 50 base+patch、Silksong base+patch+旧补丁、TotK base+patch；唯一合法 homebrew 为 2048 nx.js 单件 base（`data/9e5df33e…`）。未检视/未使用商业样本，未碰 Boomerang、未拉版权镜像、未检视 `/Volumes/data/nsp/`。
+- **设备 ro 状态**：`sw-qodznsrvkt` online、firmware v47、machine_state idle、foreground 空、battery 100/charging、sd_free 35,690,512,384 / sd_total 996,512,038,912；心跳新鲜（state_updated_at=last_seen_at）。本轮未 PUSH/安装/下发 reboot/shutdown/APP DEL，未删正式游戏；设备重启 0 次、未关机。
+- **D35 离线回归（r92 当前代码）**：本地真实 2048 NSP（331,480 B / `5de4daa9f4bc3747e4c5d966cba28ce3bd05ecf8d7773f2a46371cc73653dbdb`）与 nsz 真实加密 NSZ（220,935 B / `59b0e436dff8036c7876b9735a9a51ede95d7b12c5079522103ee86b5df294e5`）经 `service/app/contentmeta.py::parse_container`（Path 入参）解析，两者均 `title_id=01179e9b38a60000`、`version=null`、`content_type=base`、`source=filename`、warning「CNMT 段不可读，已按文件名口径解析」，未误判 patch/DLC。真实多件合集上的回退不误判、version 字段离线读取仍未核验。
+- **门禁**：`pytest` **473 passed**（1 warning）、`ruff check service/app service/tests` All checks passed、前端 `npm run build` 成功（2696 modules，chunk>500 kB 既有告警）、readonly e2e 全部通过（`TMPDIR` 仓库内 `.tmp-e2e/`）。
+- **生产复核**：`/healthz` `r92/3d10c69` commit MATCH；容器内 admin `GET /api/me` 200 `authenticated=true/role=admin/can_write=true`；settings 三项不变 `automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`、`automation.on_install_done_action=none`。无新 release，生产镜像保持 r92。
+- **剩余缺口（如实）**：缺合法可安装的真实 homebrew patch/DLC 或多件合集样本；缺 NCA/CNMT 打包与合法签名/票据环境；D33 多件真机闭环、D35 真实多件加密样本核验仍 open，待授权窗口取得合法多件样本后经平台 admin API 走预览→创建→编排→逐项安装→自动清理闭环。证据 `docs/evidence/d33-sample-search/` §7.8。

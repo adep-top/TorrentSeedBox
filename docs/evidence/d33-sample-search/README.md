@@ -198,3 +198,63 @@
 **设备状态**：安装后 `PONG v46 … boot=489e up_s=15342 … dl=331480/331480 fg=0 … last=APP LIST`；`boot=489e` 与基线一致，**本轮重启 0 次**、未关机；未触碰 Boomerang 及其他正式游戏。2048 为本轮自属测试 homebrew，按口径保留在设备上（平台 `APP DEL` 可用，如需清理可经管理员二次确认下发 `app_uninstall`）。
 
 **覆盖边界（如实）**：真实样本仅此单件 base，无真实 homebrew patch/DLC 可组多件合集；本轮闭环只覆盖「真实 homebrew NSP 单件 base 经平台合集入口安装 → 票据 → PUSH → 真机安装 → 临时产物自动清理」，**不等同** base+patch+DLC 多件真机闭环。真实多件合集排序/已装跳过/版本依赖的真机表现仍待真实多件样本授权窗口复核。
+
+## 7.8 2026-12-24 01:17 CST：多件样本再排查轮（D33 多件 / D35 真实多件仍 open）
+
+> 本轮目标：在既有单件 base 闭环之上，推进「合法自属 homebrew base+patch/DLC 多件合集」与「真实多件加密 CNMT 样本」两项。结论：5 节点无合法 homebrew 多件打包/签名环境，生产卷多件集合全部为商业游戏（禁碰），未取得合法多件样本；未发起真机写路径，D33 多件真机口径、D35 真实多件核验保持 open。
+
+### 7.8.1 五节点工具链盘点（只读）
+
+| 节点 | devkitPro / devkitA64 | NRO→NSP / NCA 打包器 | nsz / 压缩转换 | 结论 |
+| --- | --- | --- | --- | --- |
+| 主 Mac（仓库所在机） | 无 | 无 hacbrewpack / nstool / nut / switch-tools 打包器 | nsz 5.0.0 隔离 venv（`/tmp/nsz-probe/venv`，pycryptodome 4.8.0、zstandard 0.26.0） | 仅能压缩既有 NSP，不能造 NSP；无 homebrew 编译/打包链 |
+| vm 云主机（linux） | `~/dkp_root/opt/devkitpro/` 解压层：devkitA64、libnx | switch-tools 有 elf2nro/elf2nso/npdmtool/nacptool/build_pfs0/hactool；**无** hacbrewpack/nstool/nut（无 NCA/CNMT 打包器） | 无 nsz | `aarch64-none-elf-gcc` 要求 GLIBC_2.36，主机 glibc 2.35（隔离 dkp libc 下段错误），编译链本机不可直接运行；hactool 仅 extract/decrypt/verify，不支持 NCA 打包 |
+| GPD（Windows） | 无 | 无 | 无 | 无工具链 |
+| DESKTOP-73OEGMF（Windows） | 无 | 无 | 无 | 无工具链 |
+| 第二台 Mac mini | 无 | 无打包器（`~/switch-poc/` 仅 NRO/poc-src） | 无 | 无打包链 |
+
+### 7.8.2 自构样本可行性（红线，已验证不可行）
+
+- 要产出可被真机 NCM/ES 接受的 Application NSP：编译 NSO/NRO 之外，还需 NCA3/CNMT NCA 打包（prod.keys 加密 NCA 头/正文）+ CNMT 记录 + 合法签名/票据。
+- NCA RSA 签名与 ticket 只能由任天堂签发，本地环境无法合法生成；现有打包器（hacbrewpack/nstool）五节点全无。
+- nsz 只能压缩既有 NSP、不能造 NSP；forwarder 生成器（NRO→Application 转发 NSP）只产单件 Application，不出 patch/DLC。
+- 本轮不伪造任天堂签名/票据样本，不把占位/模板头 NSP 冒充可安装样本；样本与密钥不入库、不进文档/日志/提示词。
+
+### 7.8.3 生产卷 ro 样本清单（容器内 sqlite `?mode=ro` + 磁盘只读列举）
+
+- 合集表：`device_install_bundles` 仅合集 #1「2048 (nx.js) homebrew」`done`（torrent_task_id=39）；`device_bundle_items` 仅项 #1（`01179e9b38a60000`，base，version null，`done/result_code=0`，源·产物哈希 `5de4daa9f4bc3747e4c5d966cba28ce3bd05ecf8d7773f2a46371cc73653dbdb`，任务 #54）。
+- 磁盘多件集合（全部商业游戏，按约束未检视内容/未使用）：
+  - BOTW：`01007EF00011E000` base + `01007EF00011E800` patch + DLC `01007EF00011F001`/`01007EF00011F002`（NSP 与 NSZ 两份目录）。
+  - Boomerang Fu：`010081A00EE62000` base + `010081A00EE62800` patch + DLC `010081A00EE63001`/`63002`/`63003`。
+  - UFO 50：`01004F90239BA000` base + `01004F90239BA800` patch。
+  - Silksong：`010013C00E930000` base + `010013C00E930800` patch（含旧补丁 v131072）。
+  - TotK：`0100F2C0115B6800` base + `0100F2C0115B6800`/`115B6800` patch（旧固件补丁）。
+- 唯一合法 homebrew：2048 nx.js 单件 base（`data/9e5df33e859d4b76bce9a341693042d27133ef52/`）。未碰 Boomerang、未拉版权镜像、未检视 `/Volumes/data/nsp/`。
+
+### 7.8.4 设备 ro 状态（未触发写路径）
+
+- `sw-qodznsrvkt`：online、firmware v47、machine_state idle、foreground 空、battery 100/charging、sd_free 35,690,512,384 / sd_total 996,512,038,912；心跳新鲜（state_updated_at=last_seen_at）。
+- 本轮未 PUSH、未安装、未下发 reboot/shutdown/APP DEL，未删正式游戏；设备重启 0 次、未关机。未取得新的 `boot=`/`up_s=` 新鲜 PONG 字段（平台无只读 ping 任务动作）。
+
+### 7.8.5 D35 离线回归（r92 当前代码）
+
+| 样本 | 大小 | sha256 前缀 | parse_container 结果 |
+| --- | --- | --- | --- |
+| 真实 2048 NSP（本地 `/tmp/tsb-d33-2048/`） | 331,480 B | `5de4daa9f4bc3747` | `title_id=01179e9b38a60000`、`version=null`、`content_type=base`、`source=filename`、warning「CNMT 段不可读，已按文件名口径解析」，未误判 patch/DLC |
+| nsz 真实加密 NSZ（`nsz-out/`） | 220,935 B | `59b0e436dff8036c` | 同上，`base/filename/version=null`，未误判 patch/DLC |
+
+- 调用口径：`service/app/contentmeta.py::parse_container(Path)`（str 入参会报 `'str' has no attribute 'name'`）。
+- 遗留：合法真实多件（base+patch+DLC）加密样本仍不可得；真实多件上的回退不误判、version 字段离线读取、`needs_review` 边界仍 open，不用合成样本冒充真机。
+
+### 7.8.6 门禁与生产状态
+
+| 门禁 | 结果 |
+| --- | --- |
+| `service/.venv/bin/python -m pytest service/tests` | **473 passed**（1 warning），25.32s |
+| `ruff check service/app service/tests` | All checks passed |
+| 前端 `cd service/web && npm run build` | 成功（2696 modules；chunk >500 kB 既有体积告警） |
+| readonly e2e | `TMPDIR=<repo>/.tmp-e2e node e2e/readonly-audit.mjs` 全部通过（D46 重试链路 400 断言通过） |
+
+- `https://box.adep.top/healthz` → `r92/3d10c69`，commit MATCH；容器内 admin `GET /api/me` 200 `authenticated=true / role=admin / can_write=true`。
+- settings 三项不变：`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`、`automation.on_install_done_action=none`。
+- 无应用/前端/设备端代码改动、未出新 release；生产镜像保持 r92。
