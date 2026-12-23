@@ -149,6 +149,11 @@ def test_events_prune_action_label_is_registered() -> None:
     assert audit.ACTION_LABELS["device.events_prune"] == "清理设备历史事件"
 
 
+def test_auto_cleanup_action_label_is_registered() -> None:
+    """安装完成后自动清理临时推送文件的 device.auto_cleanup 必须在标签表内登记中文名称。"""
+    assert audit.ACTION_LABELS["device.auto_cleanup"] == "自动清理临时推送文件"
+
+
 def test_action_labels_are_nonempty_and_distinct() -> None:
     """每个登记动作都有非空中文标签，且不会回退成动作键本身。"""
     for action, label in audit.ACTION_LABELS.items():

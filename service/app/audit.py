@@ -75,6 +75,7 @@ ACTION_LABELS: dict[str, str] = {
     "device.transfer.clear_finished": "清空已结束设备文件传输",
     "device.transfer.download": "下载设备已上传文件",
     "device.auto_shutdown": "设备自动关机（自动化规则）",
+    "device.auto_cleanup": "自动清理临时推送文件",
     "device.task_retry": "重试设备任务",
     "device.acl.update": "修改设备 ACL 授权",
     "device.acl.revoke": "撤销设备 ACL 授权",
