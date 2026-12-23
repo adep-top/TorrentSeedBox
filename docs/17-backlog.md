@@ -254,7 +254,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
    - [ ] D33：真机合集端到端（安全测试样本/夹具，不动 Boomerang 与其他正式游戏）。**open（2026-12-23 收口轮）**：ping 只读可达（PONG v45 sd=1 tls=on），但无授权安全测试样本、8099/网桥间歇不可达；平台/夹具/前端部分已闭环，真机逐项终态/清理/失败隔离待授权窗口，未虚报。
    - [x] D34：只读合集浏览视图与下载超时口径。**done（2026-12-23）**：合集瓦片对 view 身份开放只读浏览（计划/进度/原因/时间线），写操作按 install/danger 隐藏；源任务超 `timeout_cleanup_sec` 无可用文件按下载超时 failed 并写明原因；夹具覆盖异步落计划/下载失败/超时回收。
    - [x] D37：`needs_review` 人工复核/放行 UX（确认门禁 + 审计）。**done（2026-12-23）**：后端 `approve`/`mark_installed` 受控放行 + 二次确认 + 跨设备 IDOR + 审计；APP LIST 快照回传后自动解除可判定复核项；前端展示阻塞原因与放行/标记已装按钮。
-   - [ ] D35：加密/不可读 NCA 回退样本核验（外部样本不可达则如实保留证据）。**open（2026-12-23 收口轮）**：nsz 5.0.0 隔离 venv 安装成功；自有 sysmodule NSP（NSO0/NPDM 布局、无 NCA3/CNMT）经 nsz `-C -V` 产出 NSZ 但无 CNMT 可解析，不构成真实加密样本；历史 2048 NSP 在 Mac/FEVM1/两台 Windows 均无保留，未拉取版权镜像。本轮夹具覆盖损坏容器/不可读 CNMT NCZ 回退 filename/guess 口径与 needs_review 分类，不可读容器不误判为已识别；D37 放行可覆盖 needs_review。留债：真实 NCA 直读偏移（magic 0x200、段表 0x240 media units）与平台现实现（0x100/0x4000）口径不符，待真实样本复核修偏；真实样本上不误判 base/patch/DLC 待复核。
+   - [ ] D35：加密/不可读 NCA 回退样本核验（外部样本不可达则如实保留证据）。**open（2026-12-23 收口轮）**：nsz 5.0.0 隔离 venv 安装成功；自有 sysmodule NSP（NSO0/NPDM 布局、无 NCA3/CNMT）经 nsz `-C -V` 产出 NSZ 但无 CNMT 可解析，不构成真实加密样本；历史 2048 NSP 在 Mac/FEVM1/两台 Windows 均无保留，未拉取版权镜像。本轮夹具覆盖损坏容器/不可读 CNMT NCZ 回退 filename/guess 口径与 needs_review 分类，不可读容器不误判为已识别；D37 放行可覆盖 needs_review。留债：真实 NCA 直读偏移（magic 0x200、段表 0x240 media units）与平台现实现（0x100/0x4000）口径不符，待真实样本复核修偏；真实样本上不误判 base/patch/DLC 待复核。门禁 pytest 434 passed、ruff/前端 build/readonly e2e 全过；无应用代码改动，未出新 release，生产保持 r87/`d377d09`、settings 三项不变。
 3. **E4 遗留**
    - [x] D42：告警阈值校准与规则触发/恢复/静默验证（夹具闭环；生产样本校准待复核）。
    - [x] D43：转换峰值内存采样落库与展示。
