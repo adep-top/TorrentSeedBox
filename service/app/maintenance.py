@@ -637,10 +637,20 @@ class MaintenanceService:
         }
 
     def run_scheduled(self) -> dict[str, Any]:
-        """后台 tick 调用：按设置执行一轮清理（dry-run 或受控执行）与巡检评估。"""
+        """后台 tick 入口（由 `_device_jobs_loop` 每轮调用）。
+
+        门控口径：
+        - 清理仅在 `maintenance.cleanup_enabled` 开启时进入；后台 tick 不持有前端二次确认，
+          因此定时清理强制 dry-run 预演（只刷新候选摘要与 `maintenance.last_run`，不删除文件）。
+          真实删除只能经手动 `POST /api/maintenance/cleanup/run`（`confirmed=true`）门禁完成。
+        - 巡检仅在 `maintenance.storage_enabled` / `maintenance.offline_enabled` 任一开启时
+          进入；双关时跳过评估，避免每轮无意义读写 settings 巡检状态。
+        """
         cfg = self.get_config()
         cleanup_result: dict[str, Any] | None = None
         if cfg["maintenance.cleanup_enabled"]:
-            cleanup_result = self.run_cleanup(actor="scheduled")
-        inspection_result = self.evaluate_inspection()
+            cleanup_result = self.run_cleanup(dry_run=True, actor="scheduled")
+        inspection_result: dict[str, Any] | None = None
+        if cfg["maintenance.storage_enabled"] or cfg["maintenance.offline_enabled"]:
+            inspection_result = self.evaluate_inspection()
         return {"cleanup": cleanup_result, "inspection": inspection_result}

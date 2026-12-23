@@ -1,10 +1,12 @@
-"""F3 定时维护与存储巡检单测（docs/17 §F F3）。
+"""F3 定时维护与存储巡检单测（docs/17 §F F3；G2 调度补强 docs/17 §G G2）。
 
 覆盖：
 - 设置默认值保守 / 旧配置兼容 / 范围与阈值校验；
 - dry-run 只读预演不删文件；执行模式二次确认门禁（缺确认 400）；
 - 白名单 / 终态 / 过期 / 路径越界 / 符号链接 / 非白名单拒绝；不删种子源与用户数据；
-- 存储阈值判定、离线巡检冷却与去重；权限门控；状态接口边界。
+- 存储阈值判定、离线巡检冷却与去重；权限门控；状态接口边界；
+- G2：`run_scheduled` 后台 tick 三开关门控、定时清理强制 dry-run、可控时钟下的
+  保留期到期 / 冷却去重 / reminder / resolve 状态机与 last_run、inspect.state 落库。
 """
 
 from __future__ import annotations
@@ -18,8 +20,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app import maintenance as maintenance_mod
 from app.config import Settings
-from app.db import connect, initialize_database, write_settings
+from app.db import connect, initialize_database, read_setting, write_settings
 from app.errors import ApiError
 from app.main import create_app
 from app.maintenance import MaintenanceService
@@ -420,3 +423,215 @@ def test_cleanup_run_audit_detail_reports_actual_deletion(
     assert row is not None
     assert "删除 1 项" in row["detail"]
     assert "候选 1 项" in row["detail"]
+
+
+# —— G2：后台 tick（run_scheduled）三开关门控 ——
+
+
+def test_run_scheduled_skips_everything_when_disabled(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """三开关默认关闭：tick 既不跑清理也不跑巡检。"""
+    cleanup_calls: list[dict[str, Any]] = []
+    inspect_calls: list[int] = []
+    monkeypatch.setattr(
+        service, "run_cleanup", lambda **kw: cleanup_calls.append(kw) or {"mode": "dry_run"}
+    )
+    monkeypatch.setattr(service, "evaluate_inspection", lambda: inspect_calls.append(1) or {})
+
+    result = service.run_scheduled()
+
+    assert cleanup_calls == []
+    assert inspect_calls == []
+    assert result == {"cleanup": None, "inspection": None}
+
+
+def test_run_scheduled_runs_cleanup_dry_run_when_enabled(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cleanup_enabled 开启：tick 进入清理，且定时口径强制 dry-run、actor=scheduled。"""
+    _set(settings, {"maintenance.cleanup_enabled": True})
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        service, "run_cleanup", lambda **kw: seen.update(kw) or {"mode": "dry_run", "dry_run": True}
+    )
+    monkeypatch.setattr(service, "evaluate_inspection", lambda: None)
+
+    result = service.run_scheduled()
+
+    assert seen == {"dry_run": True, "actor": "scheduled"}
+    assert result["cleanup"] is not None
+
+
+def test_run_scheduled_inspection_gated_by_switches(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """存储/离线任一开启才调用 evaluate_inspection；双关跳过。"""
+    inspect_calls: list[int] = []
+    monkeypatch.setattr(service, "run_cleanup", lambda **kw: None)
+    monkeypatch.setattr(service, "evaluate_inspection", lambda: inspect_calls.append(1) or {})
+
+    _set(settings, {"maintenance.storage_enabled": True})
+    service.run_scheduled()
+    assert inspect_calls == [1]
+
+    _set(settings, {"maintenance.storage_enabled": False, "maintenance.offline_enabled": True})
+    service.run_scheduled()
+    assert len(inspect_calls) == 2
+
+    _set(settings, {"maintenance.offline_enabled": False})
+    service.run_scheduled()
+    assert len(inspect_calls) == 2
+
+
+def test_scheduled_cleanup_never_deletes_even_in_execute_config(
+    service: MaintenanceService, settings: Settings
+) -> None:
+    """后台 tick 不持有二次确认：即使配置 dry_run=false，定时清理仍强制 dry-run 不删除。"""
+    _seed_jobs(settings)
+    paths = _lay_out(settings)
+    _set(settings, {"maintenance.cleanup_enabled": True, "maintenance.dry_run": False})
+
+    result = service.run_scheduled()
+
+    assert paths["eligible"].exists(), "定时 tick 不得删除候选文件"
+    assert result["cleanup"]["mode"] == "dry_run"
+    assert result["cleanup"]["deletion"] == {"deleted": 0, "bytes_freed": 0}
+    last_run = service.last_run()
+    assert last_run is not None
+    assert last_run["actor"] == "scheduled"
+    assert last_run["mode"] == "dry_run"
+    assert last_run["dry_run"] is True
+
+
+# —— G2：可控时钟下的保留期 / 冷却 / 状态机 ——
+
+
+def test_retention_clock_advance_makes_fresh_file_eligible(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """注入可控时钟：未过保留期跳过；时钟推进越过保留期后转为候选。"""
+    _seed_jobs(settings)
+    paths = _lay_out(settings)
+    clock = {"v": NOW}
+    monkeypatch.setattr(maintenance_mod, "_now", lambda: clock["v"])
+
+    report = service.run_cleanup(actor="test")
+    reasons = {i["rel_path"]: i["reason"] for i in report["items"]}
+    assert reasons["data/convert/0000000001/new.nsp"] == "within_retention"
+
+    clock["v"] = NOW + 20 * 86400  # 越过默认 14 天保留期
+    report = service.run_cleanup(actor="test")
+    reasons = {i["rel_path"]: i["reason"] for i in report["items"]}
+    assert reasons["data/convert/0000000001/new.nsp"] == "eligible"
+    # 未到期文件仍在磁盘（dry-run 未删）
+    assert paths["fresh"].exists()
+
+
+def test_offline_inspection_trigger_cooldown_reminder_resolve(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """离线巡检：首次触发一次；冷却内不重复；冷却后 reminder；设备恢复后 resolve 落库。"""
+    conn = connect(settings.db_path)
+    _seed_device(conn, "sw-9", status="offline", last_seen=NOW - 600)
+    conn.commit()
+    conn.close()
+    _set(
+        settings,
+        {
+            "maintenance.offline_enabled": True,
+            "maintenance.offline_after_sec": 90,
+            "maintenance.alert_cooldown_minutes": 30,
+        },
+    )
+    clock = {"v": NOW}
+    monkeypatch.setattr(maintenance_mod, "_now", lambda: clock["v"])
+
+    first = service.evaluate_inspection()
+    assert first["active_count"] == 1
+    key = next(iter(first["active"]))
+    conn = connect(settings.db_path)
+    assert len(_notify_rows(conn, key)) == 1
+    conn.close()
+
+    # 冷却窗口内：不重复外发，活跃告警仍在
+    second = service.evaluate_inspection()
+    assert second["active_count"] == 1
+    conn = connect(settings.db_path)
+    assert len(_notify_rows(conn, key)) == 1
+    conn.close()
+
+    # 越过冷却窗口 → reminder 允许再发一条
+    clock["v"] += 31 * 60
+    third = service.evaluate_inspection()
+    assert third["active_count"] == 1
+    conn = connect(settings.db_path)
+    assert len(_notify_rows(conn, key)) == 2
+    conn.close()
+
+    # 巡检状态落库：active/sent/last_check
+    state = read_setting(connect(settings.db_path), maintenance_mod._INSPECT_STATE_KEY)
+    assert state is not None
+    assert state["last_check"] == clock["v"]
+    assert state["active"][key]["type"] == "maintenance_offline"
+    assert state["sent"][key] == clock["v"]
+
+    # 设备恢复在线 → issue 解除，active 清空，sent 标记清除
+    conn = connect(settings.db_path)
+    conn.execute(
+        "UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = 'sw-9'",
+        (clock["v"],),
+    )
+    conn.commit()
+    conn.close()
+    fourth = service.evaluate_inspection()
+    assert fourth["active_count"] == 0
+    state = read_setting(connect(settings.db_path), maintenance_mod._INSPECT_STATE_KEY)
+    assert key not in state["active"]
+    assert key not in state["sent"]
+
+
+def test_storage_inspection_disabled_then_low_watermark_triggers(
+    service: MaintenanceService, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """存储巡检关闭时低水位也不产生 issue；开启后触发且冷却内不重复。"""
+    conn = connect(settings.db_path)
+    _seed_device(conn, "sw-10")
+    _seed_snapshot(conn, "sw-10", free=100 * 1024**2, total=64 * 1024**3)
+    conn.commit()
+    conn.close()
+
+    # 关闭：即使低水位也无 issue
+    result = service.evaluate_inspection()
+    assert result["active_count"] == 0
+
+    _set(
+        settings,
+        {
+            "maintenance.storage_enabled": True,
+            "maintenance.storage_free_mb": 2048,
+            "maintenance.storage_free_pct": 10,
+        },
+    )
+    first = service.evaluate_inspection()
+    assert any(v["type"] == "maintenance_storage_low" for v in first["active"].values())
+    key = next(k for k, v in first["active"].items() if v["type"] == "maintenance_storage_low")
+
+    second = service.evaluate_inspection()
+    assert second["active_count"] == 1
+    conn = connect(settings.db_path)
+    assert len(_notify_rows(conn, key)) == 1
+    conn.close()
+
+
+# —— G2：常驻接线固化 ——
+
+
+def test_device_jobs_loop_references_maintenance_scheduled() -> None:
+    """`_device_jobs_loop` 每轮确实调用 maintenance.run_scheduled（后台常驻接线）。"""
+    import inspect as _inspect
+
+    from app import main as main_mod
+
+    source = _inspect.getsource(main_mod._device_jobs_loop)
+    assert "maintenance.run_scheduled" in source
