@@ -1555,3 +1555,14 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 资产（`bash tools/package_device_assets.sh`，manifest `commit=6a15a98`）：`tseed-sysmodule.nsp` 531,801 B（v46，sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`）、`tseed-bridge.nro` 221,184 B（v2，`5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`）、`tseed-sdcard-v46.zip` 510,012 B（`ed3c1212033ae19d121cb881e81bb27624e3e120de5f1a25d1a747cf5d83e140`，内含 v46 `exefs.nsp` + v2 bridge + 两个 0 字节 flag + `安装说明.txt`）、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json`。
   - **发布后回验**：从 Release 重新下载全部资产，`shasum -a 256 -c SHA256SUMS.txt` 三项 OK；zip 内 `exefs.nsp` sha256 与 `64fdd50e…` 一致；`manifest.json` commit `6a15a98`、版本 v46 / v2。
   - **流水线实测**：tag push 触发的 Release run `51355623827` success → `plan: skip`（日志「Release v0.3.0 已存在，无需重复发布。」）；main push 触发的 Release run `51355668025` success → `plan: skip`（「HEAD 是版本提交（chore(release): v0.3.0），跳过。」）；main CI run `51355668219` success。自动 `auto` 分支（bump→tag→资产→Release）尚待下一次 `feat`/`fix` 提交合入 main 时首次真跑（本轮真机已验证推 tag / push main 的判定与跳过，自动分支用假 `gh` + 临时仓库本地走通）。
+
+## 二十四、2026-12-23 审计标签收口：`device.events_prune` 注册 + r91 部署（未改设备端）
+
+> 收口项：D41 清理工具 `tools/prune_device_events.py` 写入的审计 action `device.events_prune` 此前未登记进 `service/app/audit.py` 的 `ACTION_LABELS`，审计页对该动作回退显示动作键本身（无中文标签）。本轮补登记并补映射覆盖 / 未知回退单测。
+
+- **代码**：`ACTION_LABELS` 新增 `"device.events_prune": "清理设备历史事件"`。D41 工具只清理 `device_crash`/`deduped` 历史重复行；标签按「设备历史事件」口径表述，与动作键的泛化命名对齐。
+- **单测**（`service/tests/test_audit.py`，+5 例）：① `device.events_prune` 标签已登记且为「清理设备历史事件」；② 全部登记动作标签非空、且不回退为动作键本身；③ 未知 action 经 `ACTION_LABELS.get` / `_row_to_item` 回退为动作键本身，不抛错、不套用「写操作」兜底名；④ 未知路径 `resolve_action` 回退 `api.write` + 兜底中文标签；⑤ `/api/audit-logs` 下拉动作列表与 `ACTION_LABELS` 完全一致。
+- **门禁**：`pytest` **468 passed**（基线 463 +5）、`ruff check .` 全过、前端 `vite build` 成功、readonly e2e 全过（`TMPDIR` 指向仓库内 `.tmp-e2e/`）。
+- **生产部署（r91）**：commit `11e0da2`；`tools/package_service_tar.py -o /tmp/tsb-r91.tar` 打包 2,836,480 B / 95 文件 / assets=6。Hub build 首次 `783daa16-c854-4deb-901e-4dbea1450633` 在 `pip install --no-cache-dir -r requirements.txt` 步骤网络失败（code 2）；重试 build `d8fc0f38-9994-4c06-b48d-73f9f4a1f67f` 成功（`BUILD_REF=r91`、`BUILD_COMMIT=11e0da2`、`BUILD_TIME=2026-12-23T22:56:47+0800`），imageId `sha256:95c19fa533b65ba005f4d70c4a2e7c71ea108659a55545afae48c2bcf1e271cb`。`services deploy` baseline rev 199/r90 → declared rev 201 → **running desiredRevision 202**（placement `nas-agent-d3`）。`/healthz` 200 `version=0.3.0`、`r91/11e0da2`，commit MATCH。
+- **设置复核（容器 sqlite3 ro 直读 `app.db`）**：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`（`max_retries=1`），三项基线不变。
+- **边界**：未操作/重启/关机 Switch，未删正式游戏，未触碰 Boomerang，未改 automation 三项；本轮无设备端改动，设备资产仍 v46。
