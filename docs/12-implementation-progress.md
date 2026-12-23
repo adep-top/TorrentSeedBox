@@ -1842,3 +1842,44 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 只读身份：ops 会话（role readonly / can_write=false）经网关访问 `POST .../log-refresh`、`GET .../diagnostic-pack`、`GET .../log-refresh` 均 **403** `TSB_FORBIDDEN_READONLY`。
   - 设备侧只读：本轮近期内部任务仅 `LS /switch/agent` 与 `GET /switch/agent/sys25.log <off> 16384`，全部 done；无 install / 上传 / 删除 / 写命令，未改 sysmodule，未关机。
 - **降级路径**：离线 / 超时 / 权限失败 / 文件不存在降级由单测覆盖（§35.2 12 例）；线上离线降级本轮设备在线，未人为制造可控失败。容器内临时诊断 JSON / ZIP 已清理，缓存与库内不存未脱敏原文。
+
+## 三十六、2026-12-24 G3 收口：素材同步后台异步化 + 放宽枚举预算 + 真机闭环（r101 上线，commit `56a8b8d`）
+
+> 承接 §34（G3 r99）：既有 `MediaSyncService` 枚举预算仅 12s（每根 6s），设备异步任务通道实测 13–41s 回包，真机触发恒 `state=failed/error=timeout/0 文件`。本轮收口：① 触发接口改后台异步驱动，HTTP 立即 202 受理；② 枚举总预算放宽到 60s、单次 LS 上限 35s，适配慢通道；③ 支持 `subdir`/`limit` 小范围真实素材拉取；④ 已确认不存在/无权限的根目录记入缓存，后续不再慢速探测；⑤ 完成真机归档→哈希→下载→幂等→清理全链路验证。全程只读设备、0 重启、不写/删设备文件。
+
+### 36.1 实现（提交 `aae042c` → `51d7221` → `56a8b8d`）
+
+- **异步化（`main.py` / `media_sync.py`）**：`POST /api/devices/{id}/media-sync` 受理后立即落库 `running` 并起后台守护线程驱动一轮同步，HTTP 直接返回 **202** + 当前状态，不阻塞在设备等待上；线程随终态退出；`advance_all` 作为进程重启/线程异常后的兜底恢复路径。请求体容忍空 JSON；解析 `subdir`/`limit` 透传服务层。
+- **枚举预算（`media_sync.py`）**：总预算 `_ENUM_TIMEOUT_SEC=60s`（45–60s 区间）墙钟共享；单次 LS `_ENUM_PER_CALL_SEC=35s`（适配通道 13–41s 回包），总预算优先；等待截止后回查任务终态，迟到的 `ERR 0x202/EACCES` 按目录不存在/权限拒绝收口，不一律记 timeout。失败分类：`offline / timeout / permission_denied / directory_not_found / device_error / response_rejected / device_unavailable`；空目录按 done 0 归档不误报失败。
+- **小范围参数**：`subdir` 规范化（拒绝绝对路径、`..`、`.`、空段、非法字符，防穿越）；`limit` 夹紧 1–50；沿用既有保守上限（单文件 64 MiB、单轮 50 文件、总 512 MiB）。
+- **死根缓存**：目录不存在/无权限的根目录记入 `last_summary.dead_roots`，后续枚举跳过该根的慢速探测；某根失败不阻塞另一根成功枚举；清理后缓存失效。
+- **判重/游标/归档**：按「来源路径 + 大小」幂等去重（协议无 mtime）；游标仅一轮收口完成后推进；归档根 `data_dir/media-sync/<device_id>/`；下载受控路径校验（拒穿越/符号链接/越界）；清理 `confirmed=true` 门禁，仅删平台归档副本与清单，不产生设备侧写任务。
+- **前端 `SwitchRemotePanel.vue`**：素材同步面板新增 `subdir` 文本框与 `limit` 数字框（`canTransfer` 可见，只读隐藏）；提交体带 `{subdir, limit}`；轮询终态、按钮 loading/结果/失败提示与既有只读边界保持。
+- **测试 `test_media_sync.py`（20 例）**：202 立即返回 running/queued、在途重复触发 409、预算内成功、离线/超时/权限/目录不存在失败归类、超时后终态迟到错误归类、subdir/limit/穿越拒绝、预算区间、双根死根缓存 + 次根归档成功 + 二轮不再探测死根、游标仅成功后推进、重复同步幂等不重复下载、重启凭清单恢复、下载字节/SHA-256、cleanup 门禁审计、只读权限边界、路径穿越/符号链接拒绝。
+
+### 36.2 门禁
+
+- pytest **570 passed**（基线 563 + media 新增 7）；**1 例既有时间性 flake**：`tests/test_observability.py::test_storage_snapshot_rollup_archives_old_points` 在 clean HEAD 同现——两张快照 `old` 与 `old+3600` 落在不同 UTC 日导致分组 `point_count=1≠2`，与 G3 无关，按约束不动 F 系列观测代码，已记入 docs/13 验证债。
+- `ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过（只读隐藏写与清理按钮、无写请求；管理员可见触发/参数/清理）。
+
+### 36.3 生产部署 r101（commit `56a8b8d`）
+
+- 打包 `tools/package_service_tar.py -o /tmp/tsb-r101.tar`：3,010,560 B（102 文件，6 个 device-assets，sysmodule v47 未改）。
+- Hub build job `749bd422-4b61-4d86-8a1f-75b779ad17b9`（首轮 `188b2b24`/`aae042c`、次轮 `8f239f14`/`51d7221`，最终 `d78162ea…1b32db5`/`56a8b8d`）succeeded，镜像 `adep/torrentseedbox:r101`；`services deploy` Release **rev 228**，Service `running`。
+- `/healthz`：`status=ok`、`version=0.10.0`、`ref=r101`、**commit `56a8b8d` MATCH**（time 2026-12-24T07:37:07+0800）。
+- 部署后只读复核：`automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]` 不变；设备 `sw-qodznsrvkt` online、v47、sd_mounted=1，uptime 单调前进（23,835→24,740→24,936），**本轮 0 重启**。
+
+### 36.4 真机闭环（设备 `sw-qodznsrvkt` v47，在线）
+
+- **小范围触发**：管理员会话 `POST .../media-sync`，body `{"subdir":"2020/10","limit":5}` → **202**、`state=running/queued=true`；后台约 24s 内转 **`done`**，`error=""`、`synced=1`、`pending=0`、`skipped=0`、`failed=0`、`total_bytes=86,163`；游标推进到本轮 `finished_at`。
+- **归档素材（真实历史 jpg，非伪造）**：
+  - 源路径 `/Nintendo/Album/2020/10/17/2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg`；rel `2020/10/17/2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg`，ext JPG，size **86,163 B**，SHA-256 **`622fa857a37aa2ff315b6f6794497f7ba83de43a8cf22aaf507d22fcf681b730`**，transfer_id **11**。
+  - 平台归档文件 `/var/lib/torrentseedbox/data/media-sync/sw-qodznsrvkt/2020/10/17/2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg`：86,163 B，磁盘 SHA-256 与清单一致。
+- **下载回归**：`GET .../media-sync/items/1/download` → **200**、`application/octet-stream`、86,163 B、SHA-256 与清单一致（原始字节读取，不经 UTF-8 decode）。
+- **幂等复跑**：再触发一轮（同 subdir/limit），设备 upload 传输数 **n=2、max_id=11 不变**（无新传输）；条目仍 `synced` 86,163 B；轮询终态 **`done`**，游标再次推进，未重复拉取。
+- **清理闭环（仅平台副本）**：
+  - 门禁：`{"confirmed":false}` 与缺 body 均 **400** `TSB_CONFIRM_REQUIRED`（单测 + 真机双验证）。
+  - `POST .../media-sync/cleanup` body `{"confirmed":true}` → **200**，`removed=1, items=1`，note「仅清理平台归档副本，未删除设备原文件」；平台归档目录不存在、清单 **0 行**、`state=cleared`、游标/`last_sync_at` 清零。
+  - 设备侧核对（清理前后各一次只读 `LS` 内部任务，未下发写/删命令）：`/Nintendo/Album/2020/10/17` 下该 jpg **仍在、86,163 B**，设备原文件未被改动或删除。
+- **审计落库**：`device.media_sync.run`（POST 202）、`device.media_sync.download`（GET 200）、`device.media_sync.cleanup`（POST 200；另有两条 400 门禁记录）均记录 actor `adep@foxmail.com` / role admin；无 token/secret/密钥落库或打印。
+- **最终状态**：本轮真机验证用平台归档副本已按确认流程清理；设备原文件保留；清单与游标已随清理复位。未保留展示用平台副本（如需后续展示，可在授权窗口重新触发小范围同步归档）。

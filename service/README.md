@@ -19,6 +19,7 @@ service/
 │   ├── catalog.py       # 上游目录解析、聚合与查询
 │   ├── publish.py       # 目录整包/增量导出、版本历史与回滚
 │   ├── media.py         # 目录图片受控代理缓存
+│   ├── media_sync.py   # G3 设备相册素材增量同步：后台异步枚举/归档/游标/清单/受控清理
 │   ├── torrent_builder.py # 纯 Python 制种（bencode/分片 SHA-1/infohash/magnet）
 │   ├── library.py       # 自建游戏库：分片上传、后台制种做种、自建游戏与媒体管理
 │   ├── alerts.py        # 运行告警（日志 + 可选飞书 Webhook）
@@ -78,6 +79,10 @@ service/
 | `GET` | `/api/devices/{device_id}/diagnostic-pack` | admin / 写权限 | 设备一键诊断包：默认脱敏 ZIP，`?format=json` 返回 JSON；汇总状态/APP LIST 快照/任务/事件/告警/审计/日志尾部，脱敏 token/票据/密钥/密码；`?await_log=true` 实时抓取放宽到 60s 预算，默认快速导出不阻塞设备链路、优先携带后台刷新脱敏缓存；只读、不下发设备命令；见 `docs/12` §28、§35 |
 | `POST` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | admin / 写权限 | 后台异步刷新 `sys25.log` 脱敏缓存（202；后台线程只读 LS→GET，60s 预算；成功脱敏入进程内缓存；在途 409；只读 403；审计 `device.diagnostic_log_refresh`） |
 | `GET` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | admin / 写权限 | 查询后台刷新状态（idle/pending/success/failed + 脱敏结果与元数据）；只读 403 |
+| `GET` | `/api/devices/{device_id}/media-sync` | view（只读可看） | G3 素材同步状态：游标/清单/已归档字节/错误/`subdir`/`limit`；只读可查 |
+| `POST` | `/api/devices/{device_id}/media-sync` | admin / 写权限 | 后台异步触发一轮增量素材同步（202 受理、HTTP 不阻塞；在途 409）；body `{"subdir":"年/月/日(可选)","limit":1–50}`；只读 403；审计 `device.media_sync.run` |
+| `POST` | `/api/devices/{device_id}/media-sync/cleanup` | admin / 写权限 | 清理平台归档副本（`confirmed=true` 门禁，否则 400；仅删平台归档与清单、不产生设备写任务；审计 `device.media_sync.cleanup`） |
+| `GET` | `/api/devices/{device_id}/media-sync/items/{item_id}/download` | view（只读可下载） | 下载已归档素材（受控路径校验，拒穿越/符号链接/越界；审计 `device.media_sync.download`） |
 | `GET` | `/api/devices/{device_id}/apps/library` | view（只读可看） | 已安装应用库：`q` 搜索、`sort=title_id/name/type/version/size_bytes`、`order=asc/desc`、`type=all/base/patch/dlc/unknown`、`page`/`page_size`；目录 TitleID 精确匹配回填名称/封面，未命中 `matched=false` 保留 TitleID；附来源/版本/补丁标记与数据限制；见 `docs/12` §29 |
 | `GET` | `/api/devices/{device_id}/apps/export` | view（只读可导出） | 导出应用清单 `format=json|csv`（CSV 带 UTF-8 BOM），可按 `q`/`type` 筛选；审计 `device.app_library_export`；见 `docs/12` §29 |
 
