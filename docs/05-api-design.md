@@ -462,13 +462,13 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/maintenance/cleanup/run` | admin | 执行一轮清理，body `{dry_run?: bool, confirmed: bool}`；dry-run 只出报告；执行模式须 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED`；删除前二次复核白名单前缀/普通文件/非符号链接；写审计 `maintenance.cleanup_run` |
 | POST | `/api/maintenance/inspect/check` | admin | 立即评估一轮存储水位/离线巡检；返回活跃问题、通知投递摘要与阈值；写审计 `maintenance.inspect_check` |
 
-**清理白名单范围**：`convert_products`（`data/convert/<job_id:010d>/` 转换产物；Job 记录缺失/在途跳过，仅终态且超过保留期候选）；`cache_temp`（`cache/` 下残留临时文件 `.tmp-*` / `*.tmp` / `*.part`，非临时文件跳过）。条目报告上限 200 条；跳过原因含 `job_record_missing` / `job_in_progress` / `not_temp_file` / `within_retention` / `symlink` / `out_of_root` / `not_regular_file` 等。后台调度 tick 复用既有 `_device_jobs_loop`，仅当 `maintenance.cleanup_enabled` 才跑清理，巡检评估每轮常驻。
+**清理白名单范围**：`convert_products`（`data/convert/<job_id:010d>/` 转换产物；Job 记录缺失/在途跳过，仅终态且超过保留期候选）；`cache_temp`（`cache/` 下残留临时文件 `.tmp-*` / `*.tmp` / `*.part`，非临时文件跳过）。条目报告上限 200 条；跳过原因含 `job_record_missing` / `job_in_progress` / `not_temp_file` / `within_retention` / `symlink` / `out_of_root` / `not_regular_file` 等。后台调度 tick 复用既有 `_device_jobs_loop`（5s 轮询，异常隔离不拖垮主循环）：仅当 `maintenance.cleanup_enabled` 才进入清理；后台 tick 不持有前端二次确认，**定时清理强制 dry-run**（只刷新候选摘要与 `maintenance.last_run`，不自动删除），真实删除只能经手动 `/cleanup/run`（`confirmed=true`）门禁完成；巡检仅在 `storage_enabled` / `offline_enabled` 任一开启时进入，双关时跳过评估。
 
 **维护设置键（经 `PUT /api/settings` 写入；默认关闭或保守，旧配置兼容）**：
 
 | 键 | 类型 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- | --- |
-| `maintenance.cleanup_enabled` | bool | false | — | 定期自动清理开关；关闭时后台 tick 不跑清理 |
+| `maintenance.cleanup_enabled` | bool | false | — | 定期清理开关；关闭时后台 tick 不跑清理；后台 tick 固定 dry-run，真实删除走手动确认门禁 |
 | `maintenance.dry_run` | bool | true | — | 清理默认 dry-run 预演模式；执行模式需前端二次确认 + 后端 `confirmed=true` |
 | `maintenance.retention_days` | int | 14 | 1–3650 | 临时产物保留天数；mtime 晚于 cutoff 跳过 |
 | `maintenance.cleanup_scopes` | str[] | `["convert_products"]` | `convert_products`/`cache_temp` | 清理范围白名单；非法值 400 `TSB_INVALID_REQUEST` |

@@ -306,3 +306,18 @@
 - **最终设置复核（未留测试残留）**：`maintenance.cleanup_enabled=false`、`dry_run=true`、`retention_days=14`、`cleanup_scopes=["convert_products"]`、`storage_enabled=false`、`storage_free_mb=2048`、`storage_free_pct=10`、`offline_enabled=false`、`offline_after_sec=90`、`alert_cooldown_minutes=30`；既有 `automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变。设备重启 0 次，未关机、未删正式游戏、未碰 Boomerang。
 - **保留边界（如实记录）**：存储水位/离线巡检默认关闭，仍无真实触发样本，开启后需观察阈值/冷却/双发；白名单仍仅 `convert_products`/`cache_temp` 两类；管理员浏览器 UI 的按钮点击/视觉确认未在无头会话中截屏（接口/文件/审计已真实执行）。
 
+
+## 二十四、G2 定时维护/巡检调度验证补强（2026-12-24，r98/`6dc3f5a`，复核收口）
+
+> 承接 §23 F3 线上闭环：F3 三开关此前只在手动 preview/run/check 接口被验证，后台周期调度接线由 G2 用代码核对 + 可控时钟单测固化。生产保持默认关闭，本轮未为验证打开任何 production maintenance 开关。
+
+- **接线核对（代码层，常驻）**：
+  - `lifespan` 构造 `MaintenanceService` 并注入 `_device_jobs_loop`；循环每 5s 经 `asyncio.to_thread(maintenance.run_scheduled)` 调用；`try/except Exception` 隔离（`CancelledError` 上抛），单轮异常记日志后继续，主循环不被拖垮。源码固化测试 `test_device_jobs_loop_references_maintenance_scheduled`。
+  - 加固（commit `6dc3f5a`）：① 清理仅 `cleanup_enabled=true` 进入；后台 tick 无前端二次确认，**定时清理强制 dry-run**，不自动删除；真实删除仅手动 `/cleanup/run` `confirmed=true` 门禁；② 巡检仅 `storage_enabled`/`offline_enabled` 任一开启时进入，双关跳过。
+- **测试证据（本地，可控时钟/无真实 sleep）**：`test_maintenance.py` 共 21 例（F3 13 + G2 8）。G2 覆盖：三开关开/关门控（skip / dry-run 进入 / inspect 调用次数）；定时清理即使 `dry_run=false` 配置也不删文件；注入 `maintenance._now` 推进时钟——未过保留期 `within_retention`、越过保留期转 `eligible`；离线告警首次触发 1 条、30min 冷却内不重复、31min 后 reminder 再发、设备恢复后 resolve 且 `sent` 清除；存储关闭时低水位无 issue、开启后触发且冷却内不重复；`maintenance.last_run` 与 `maintenance.inspect.state`（active/sent/last_check）落库断言。
+- **门禁**：pytest **539 passed**（基线 531 +8）、`ruff check app tests` All checks passed；前端无改动，vite build 成功、readonly e2e 全部通过。
+- **生产只读复核（r98/`6dc3f5a`，容器卷只读直读 + 公网 healthz）**：`/healthz` 200 `r98/6dc3f5a`（version 0.8.1，commit MATCH）；`automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled=false`、`storage_enabled=false`、`offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`；`inspect.state` `active={}`/`sent={}`；设备 `sw-qodznsrvkt` online，心跳连续。设备重启 0 次，未关机、未删正式游戏、未碰 Boomerang。
+- **仍默认关闭、未在线上开启（如实标注）**：
+  - 存储水位巡检、离线巡检线上无真实触发样本；开启后需观察阈值命中、冷却去重、与既有 E4 可观测告警是否双发。
+  - 后台定时清理固定 dry-run，线上未发生过后台自动删除；`last_run` 现存记录为 §23 r96 管理员手动探针（execute，删 1/25 B），非后台 tick 产物。
+  - 若后续需要定期自动删除，须在「开启开关即 standing 确认」口径下另立设计（对照 `automation.retry_failed` 确认快照），后台 tick 不得隐式 auto-confirm。
