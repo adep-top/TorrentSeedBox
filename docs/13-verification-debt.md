@@ -255,27 +255,43 @@
 
 **当前基线**：生产 r95/`6005176`（rev 211，commit MATCH）；D41 标记持久化/清单去重 + 平台窗口内重复不落 deduped 行保持有效；审计 action `device.events_prune`（「清理设备历史事件」）、`device.auto_cleanup`（「自动清理临时推送文件」）、`device.diagnostic_pack`（「导出设备诊断包」，r93）、`device.app_library_export`（「导出已安装应用清单」，r94）、`maintenance.cleanup_preview`/`maintenance.cleanup_run`/`maintenance.inspect_check`（r95）已登记进 `ACTION_LABELS`（r91/r93/r94/r95，见 `docs/12` §24/§28/§29/§30），审计页不再回退显示动作键本身。设备运行 **v47**（531,673 B / `a35dd84a…f8461`），心跳 200 建链、online、`sd_mounted=1`、`boot=4cdd`；v47 修复 `APP LIST` 截断（D51）已真机闭环：raw 全量 26,841 B/703 行、`count=698`、`01179e9b38a60000` 命中、无截断/污染；平台任务 #57 端到端 done/rc=0，`result_msg` 26,840 字符/703 行/698 条，`/apps` 快照 698 条含 2048、无污染（详见 `docs/12` §26）。历史 v46（531,801 B / `64fdd50e…36087`）为回滚保留版本；`remote.conf` 热重载已真机验证（rotate/revert 免重启）。`device_crash` 识别口径不变（critical/`2168-0002`/`0x4a8`/bda2），mark 131 B 含 4 份转储名，稳态无新增事件行。历史 deduped 行已于 2026-12-23 20:23 CST 经 `tools/prune_device_events.py` 清理：删 264、留 5 deduped + 11 sent，备份 `app.db.prune-20261223-122315.bak`、审计 id 137（证据 `docs/evidence/d41-prune/`）。设置 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 
-## 二十一、F1 诊断包生产复核留债（2026-12-24，r93 已上线）
+## 二十一、F1 诊断包管理员线上复核（2026-12-24，r93 已上线，复核收口）
 
-> F1「设备一键诊断包」后端/前端/单测/e2e 已收口并部署 r93；下列项为生产会话侧待复核，不阻塞 F1 标 done。
+> F1「设备一键诊断包」后端/前端/单测/e2e 已收口并部署 r93；2026-12-24 通过生产容器内管理员签名会话（`adep@foxmail.com`）直连 FastAPI，完成管理员侧真实 HTTP 拉取核对，原「管理员导出实拉」留债关闭。
 
-- **管理员导出实拉待复核**：本机仅有只读身份会话，生产 `GET /api/devices/{id}/diagnostic-pack` 已实测只读身份 403 `TSB_FORBIDDEN_READONLY`；管理员/写权限身份的 ZIP/JSON 下载、分区完整性与脱敏结果，待下次 admin 会话顺带拉一份核对（单测已覆盖管理员 bypass、授 INSTALL 200、ZIP 结构/脱敏/降级/截断，e2e 覆盖管理员按钮可见）。
-- **sys25.log 缓存**：平台侧当前无既有 `diagnostic-logs/<device_id>/sys25.log` 缓存，`sys25_log` 分区以 warning 呈现；后续若平台落盘该缓存，再复核尾部读取与截断口径。
-- **超时口径**：`read_timeout_sec=3` 为本地既有文件读取预留上限，当前本地文件读取未强制超时；若后续接入慢/远端日志源，需补超时强制与降级断言。
+- **管理员 HTTP 实测（生产容器 → `http://127.0.0.1:8080`，真实路由/鉴权/审计，未打印凭据）**：
+  - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack` → **200**，`Content-Type: application/zip`，`Content-Disposition: attachment; filename="tsb-diag-sw-qodznsrvkt.zip"`，响应 **18,236 B**（两次拉取 18,236–18,238 B，随 `generated_at` 变化）；`zipfile.testzip()` 无坏条目，8 个条目：`device.json`(564 B)、`apps_list.json`(273,842 B)、`tasks.json`(84,055 B)、`events.json`(31 B)、`alerts.json`(18,101 B)、`audit.json`(14,754 B)、`sys25_log.json`(220 B)、`manifest.json`(729 B)，解压总计 392,296 B（远低于总包 4 MiB / 单文件 512 KiB 上限）。
+  - 七分区齐全：`device`（21 字段：在线/固件/能力/电池/存储/SD 白名单列）、`apps_list`（`total=698`、`items=698`、`truncated=false`）、`tasks`（`total=62`、`items=30`）、`events`（0 条）、`alerts`（`total=43`、`items=30`）、`audit`（`total=106`、`items=30`）、`sys25_log`（`available=false`、`reason=file_not_found`、`message=平台无该设备既有日志缓存文件；未向设备发起读取。`）。
+  - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack?format=json` → **200**，`Content-Type: application/json`，**538,420 B**；`manifest.limits` 为 `max_pack_bytes=4,194,304`、`max_section_bytes=524,288`、`log_tail_bytes=16,384`、`log_tail_lines=200`、`read_timeout_sec=3`、四类摘要各 30 条、`max_app_items=698`；`manifest.redaction` 明确声明 token / URL 查询串 / 下载票据 / 密钥 / 密码已脱敏且设备 token 密文/哈希未纳入。
+  - 脱敏扫描（ZIP 全部分区解压文本）：`tsbd_` token、`Bearer` 令牌、`ticket/token/secret/password/api_key=` 赋值、带查询串 URL 四类模式命中均为 **0**。
+  - 审计：`audit_logs` 新增 `device.diagnostic_pack` 管理员 200 行（id 157–159），与两次 ZIP/一次 JSON 拉取对应。
+- **保留边界（如实记录）**：平台侧当前无既有 `diagnostic-logs/sw-qodznsrvkt/sys25.log` 缓存文件，`sys25_log` 分区以 `available=false`/`file_not_found` warning 降级（不向设备发起读取）；后续若平台落盘该缓存，再复核尾部读取与截断口径。`read_timeout_sec=3` 仍为本地既有文件读取预留上限，本地文件读取未强制超时；若后续接入慢/远端日志源需补超时强制与降级断言。
 
-## 二十二、F2 应用库生产复核留债（2026-12-24，r94 已上线）
+## 二十二、F2 应用库管理员线上复核（2026-12-24，r94 已上线，复核收口）
 
-> F2「已安装应用库增强」后端/前端/单测/e2e 已收口并部署 r94；下列项为生产会话侧待复核，不阻塞 F2 标 done。
+> F2「已安装应用库增强」后端/前端/单测/e2e 已收口并部署 r94；2026-12-24 通过生产管理员签名会话真实 HTTP 调用 `/apps/library` 与 `/apps/export`，原「管理员视角导出实拉」留债关闭。
 
-- **管理员视角 UI 与导出实拉待复核**：本机仅有只读身份，生产网关签名身份未端到端打开应用库页面、未实拉 JSON/CSV 导出文件；当前复核为容器内服务层只读调用（698 条快照、匹配/未匹配/筛选/排序/导出结构与 BOM 已核对，见 `docs/12` §29）。待下次 admin 会话顺带核对：目录名称/封面展示、来源/版本/补丁标记与限制提示条渲染、导出文件下载与文件名。
-- **更新判定口径**：目录条目普遍缺可比较版本号，`update_status` 恒为 unknown 并附原因；后续若目录补齐稳定版本字段，需再评估是否放开「可更新」自动判定（当前不做猜测性结论）。
-- **来源推断覆盖**：生产快照 698 条中 695 条无任务/合集记录、标 unknown；若后续接入更多安装记录来源（如手动安装台账），可扩充来源索引口径。
+- **管理员 HTTP 实测（生产容器签名会话，设备 `sw-qodznsrvkt` 真实快照）**：
+  - `GET /api/devices/sw-qodznsrvkt/apps/library` → **200**，`total=698`；`page=1&page_size=10` 返回 10 条；类型筛选 `type=base` **180**、`type=patch` **144**、`type=dlc` **374**；搜索 `q=01179e` 命中 **1** 条；`sort=title_id&order=desc` 首条 `05efb6198e768000`，`sort=name&order=desc` 首条「雙人成行 (It Takes Two)」；`data_limits` 返回两条如实限制说明（目录条目通常不含可比较版本号、来源仅依据任务/合集记录不臆断手动安装）。
+  - 导出 JSON 汇总：`total=698`、`matched=461`、`unmatched=237`；按类型 `本体应用=180 / 更新补丁=144 / 追加内容/DLC=374`；按来源 `未知来源=695 / 平台任务=3`；`update_status` 698 条全 `unknown`；补丁状态 `missing_patch=180`、`not_base=518`（与 `docs/12` §29 口径一致）。
+  - 2048 homebrew `01179e9b38a60000` 在列：`matched=false`、`name/cover/catalog_version` 留空、`source=task`（`source_basis=平台任务 #54（install，done）`）、`update_status=unknown`（原因「目录未收录该 TitleID，无目录版本信息，无法判断是否可更新」）、`patch_status=missing_patch`（原因「快照内未发现配对补丁 01179e9b38a60800」）。
+  - `GET /api/devices/sw-qodznsrvkt/apps/export?format=json` → **200**，`Content-Type: application/json; charset=utf-8`，`Content-Disposition: attachment; filename="tsb-apps-sw-qodznsrvkt.json"`，**534,896 B**，`items` 698 条，`summary` 与上一致。
+  - `GET /api/devices/sw-qodznsrvkt/apps/export?format=csv` → **200**，`Content-Type: text/csv; charset=utf-8`，`Content-Disposition: attachment; filename="tsb-apps-sw-qodznsrvkt.csv"`，**180,914 B**；UTF-8 BOM 在位；**699 行**（1 表头 + 698 数据），**12 列**：TitleID、名称、类型、版本、存储、目录收录、来源、来源依据、大小(字节)、目录版本、补丁状态、更新说明。
+  - 审计：`audit_logs` 新增 `device.app_library_export` 管理员 200 行（id 160/161，分别对应 JSON/CSV 导出）。
+- **保留边界（如实记录）**：管理员浏览器 UI 的视觉渲染/点击下载未在本次无头会话中截屏复核（接口/文件/审计已真实拉取验证）；目录条目普遍缺可比较版本号，`update_status` 保持 `unknown` 并附原因，后续补齐稳定版本字段后再评估「可更新」判定；695 条无任务/合集记录来源为 unknown，后续接入更多安装记录来源可扩充索引。
 
-## 二十三、F3 维护巡检生产复核留债（2026-12-24，r95 已上线）
+## 二十三、F3 维护巡检管理员线上闭环（2026-12-24，r95→r96 已上线，复核收口）
 
-> F3「定时维护与存储巡检」后端/前端/单测/e2e 已收口并部署 r95；下列项为生产会话侧待复核，不阻塞 F3 标 done。
+> F3「定时维护与存储巡检」已收口并部署 r95；管理员线上执行清理实测发现审计摘要 bug（执行删除 1 项但审计 detail 记录「删除 0 项」），已用 r96 修复并完成真实白名单探针删除、last_cleanup 更新与审计落库闭环。
 
-- **管理员视角执行清理实拉待复核**：本机仅有只读身份，生产 `POST /api/maintenance/cleanup/preview`（dry-run 只读）与 `/cleanup/run`（执行模式）未在管理员会话端到端拉取；当前复核以只读 `/api/maintenance/status` 与服务层单测为准。待下次 admin 会话顺带核对：预览报告候选/跳过条目与字节数、执行模式二次确认门禁（缺 `confirmed` 400）、真实删除仅命中白名单终态过期产物、审计落 `maintenance.cleanup_run`。
-- **巡检阈值线上观察**：存储水位/离线巡检默认关闭（`storage_enabled=false` / `offline_enabled=false`），上线后无真实触发样本；后续若开启，需观察告警触发/变更/冷却提醒/恢复口径、去重键与既有观测告警是否双发，阈值按真实样本校准。
-- **白名单范围扩充**：当前仅 `convert_products` / `cache_temp` 两类白名单；其他平台暂存目录（推送残留、导出临时件等）如后续纳入，须先补扫描器白名单根与单测，不在本轮自动覆盖。
-- **产物目录实测**：生产 `data/convert/<job_id>/` 历史产物与 `cache/` 残留的实际布局、终态/过期判定口径，待 admin 会话用 dry-run 预览对照目录复核。
+- **r96 审计摘要修复（commit `6b07584`）**：`POST /api/maintenance/cleanup/run` 路由此前从清理前 `report["summary"]` 取 `deleted/bytes_freed`（该 summary 仅有 eligible/skipped 预演口径，实际删除数在 `report["deletion"]`/`last_run.summary`），导致审计 detail 固定显示「删除 0 项 / 0 B」。改为读取 `report["deletion"]`，并新增回归单测 `test_cleanup_run_audit_detail_reports_actual_deletion`（断言 detail 含「删除 1 项」「候选 1 项」）；全量 `pytest` **513 passed**、`ruff check app tests` All checks passed。r96 打包 2,928,640 B（assets=6），Hub build imageId `sha256:9dcbe7959aa820c1f00a52d33371652ca13852c8b51136e30c80ddb5bdc3429f`，`BUILD_REF=r96`、`BUILD_COMMIT=6b07584`；deploy baseline rev 211/r95 → declared rev 213 → **running desiredRevision 214**；`/healthz` 200 `r96/6b07584`（version `0.7.0`，commit MATCH）。
+- **管理员线上闭环实测（生产容器签名会话，`cache/` 白名单安全探针）**：
+  - 构造 `/var/lib/torrentseedbox/cache/tsb-maintenance-probe.tmp`，**25 B**、mtime 置为 **20 天前**（超过默认 14 天保留期）；为避免开启常驻 `cleanup_enabled`，仅临时以管理员 `PUT /api/settings`（`confirmed=true`）将 `maintenance.cleanup_scopes` 扩为 `["convert_products","cache_temp"]`，测试结束 `finally` 中恢复 `["convert_products"]`（两次 PUT 200）。
+  - `POST /api/maintenance/cleanup/preview`（强制 dry-run）→ **200**：`scanned=1981`、`eligible=1`、`skipped=1980`、`bytes_eligible=25`、`bytes_skipped=56,558,991`；探针条目 `rel_path=cache/tsb-maintenance-probe.tmp`、`scope=cache_temp`、`size_bytes=25`、`status=eligible`、`reason=eligible`（其余 cache 非临时文件与 in-retention 项均 skipped，未触碰种子源/转换产物）。
+  - `POST /api/maintenance/cleanup/run {"dry_run":false,"confirmed":true}` → **200**：`mode=execute`、`deletion={deleted:1, bytes_freed:25}`、`summary` 同上；探针文件 **已消失**（`FILE_EXISTS_AFTER_RUN=False`），无其他文件删除。
+  - `GET /api/maintenance/status`：`last_cleanup` 更新为 `started_at/finished_at=1798055340`、`actor=adep@foxmail.com`、`mode=execute`、`dry_run=false`、`scopes=["convert_products","cache_temp"]`、`summary.deleted=1`、`summary.bytes_freed=25`。
+  - `POST /api/maintenance/inspect/check` → **200**：`active_count=0`、`active={}`、`notifications=[]`（存储/离线巡检保持默认关闭，无异常告警）。
+  - 审计落库（`audit_logs` 只读直查）：`maintenance.cleanup_preview` id 178 详述「dry-run 预演：候选 1 项 / 25 B，跳过 1980 项」、id 179 伴生通用行；`maintenance.cleanup_run` id 180 详述「模式 execute；**删除 1 项 / 25 B**，候选 1 项」、id 181 伴生通用行；`maintenance.inspect_check` id 183 200；修复前 r95 探针行 id 173 的「删除 0 项」作为历史异常记录保留，r96 已纠正。
+- **最终设置复核（未留测试残留）**：`maintenance.cleanup_enabled=false`、`dry_run=true`、`retention_days=14`、`cleanup_scopes=["convert_products"]`、`storage_enabled=false`、`storage_free_mb=2048`、`storage_free_pct=10`、`offline_enabled=false`、`offline_after_sec=90`、`alert_cooldown_minutes=30`；既有 `automation.on_install_done_action=none`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变。设备重启 0 次，未关机、未删正式游戏、未碰 Boomerang。
+- **保留边界（如实记录）**：存储水位/离线巡检默认关闭，仍无真实触发样本，开启后需观察阈值/冷却/双发；白名单仍仅 `convert_products`/`cache_temp` 两类；管理员浏览器 UI 的按钮点击/视觉确认未在无头会话中截屏（接口/文件/审计已真实执行）。
+
