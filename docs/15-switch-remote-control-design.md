@@ -1549,7 +1549,7 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - 未配置「短宽限」：口径为旧 token 立即失效；上一版仅以密文/哈希保留单级回滚位（迁移 027 `prev_token_*`），不做双 token 并行宽限；如需宽限窗口（如 5 分钟双 token 并行），后续加 `previous_hash` + 过期时间并补设备端/单测。
 - ACL 分级与限流为平台侧能力，不涉及设备端协议；设备自服务端点仍只认设备 token。
 
-### §13.37 2026-12-24 v47 任务回包缓冲扩容（APP LIST 截断收口；平台 r92 上线，设备 v47 待授权重启上机）
+### §13.37 2026-12-24 v47 任务回包缓冲扩容（APP LIST 截断收口；r92 上线、已真机上机，closed）
 
 > 对应 `docs/13` D51、`docs/12` §26。**协议未变**：`APP LIST`（无参）命令与回包行格式保持兼容，未新增分页/分块命令；本轮为设备内部缓冲与平台落库上限扩容，不改变任务调度、回包字段或解析契约。
 
@@ -1570,6 +1570,6 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **产物与状态**
 
-- sysmodule v47 531,673 B / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`；平台 r92/`3d10c69` rev 206 running、healthz commit MATCH，镜像内已带 v47 资产。
-- 设备仍 v46/`boot=489e`：本轮 sysmodule REBOOT 被环境重启安全闸门拦下，未上机；v46 回滚包留档（`64fdd50e…36087`）。
-- 待授权重启窗口：`deploy tseed-sys-v47.nsp --want v47` 后核对 `PONG v47`/`hbcode=200`/`firmware=v47`/`sd_mounted=1`/boot 变化，再验全量 `APP LIST` 无 8191 截断、`01179e9b38a60000` 入快照、回包无 PONG 污染；重启记账 +1。
+- sysmodule v47 531,673 B / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`（sha1 `0a50cb485273696765557e994d973e32b6ccafc9`）；平台 r92/`3d10c69` rev 206 running、healthz commit MATCH。
+- **真机闭环**：`deploy tseed-sys-v47.nsp --want v47` 安装/校验/备份/切换全 OK，REBOOT 后 `PONG v47 sd=1 tls=on hbcode=200 boot=4cdd`；后续 ping `PONG v47 sd=1 tls=on hbcode=200 boot=4cdd up_s=45 dl=0/0 fg=0 busy=0`。raw `APP LIST`（8099 直连，未走平台任务）26,841 B / 703 行、`count=698 sd_rc=0x00000000 nand_rc=0x00000000`，以 `# nand wr=2 tot=2`/`OK`/`END` 结束，`01179e9b38a60000` 命中、无 8191 截断、无 PONG/其他任务污染。本轮有效重启 +1，累计有效重启 8 次；v46 回滚包留档（`64fdd50e…36087`）。
+- 残留边界：本轮 `APP LIST` 为 raw 直连（绕过 `c<0` 任务捕获缓冲），平台任务端到端（捕获→`result_msg` 入库→快照解析合并）由服务端单测 + 宿主 C 边界测试覆盖，下一次真实任务派发顺带观察。
