@@ -208,11 +208,17 @@
           >
             退出当前游戏
           </n-button>
+          <n-button size="small" secondary :loading="exportingApps === 'json'" @click="exportApps('json')">导出 JSON</n-button>
+          <n-button size="small" secondary :loading="exportingApps === 'csv'" @click="exportApps('csv')">导出 CSV</n-button>
           <n-button size="small" secondary :loading="appsLoading" @click="loadApps(true)">刷新列表</n-button>
         </div>
       </div>
 
       <div v-if="appsError" class="rc-alert warn">{{ appsError }}</div>
+
+      <div v-if="appsMeta.data_limits && appsMeta.data_limits.length" class="rc-alert warn">
+        <div v-for="(limit, idx) in appsMeta.data_limits" :key="idx">· {{ limit }}</div>
+      </div>
 
       <div v-if="appsActionResult" class="rc-alert" :class="appsActionResult.type">
         <strong>{{ appsActionResult.title }}</strong>
@@ -251,11 +257,29 @@
             {{ tab.label }}
           </button>
         </div>
+        <div class="rc-seg">
+          <button
+            v-for="tab in appTypeTabs"
+            :key="tab.value"
+            type="button"
+            class="rc-seg-btn"
+            :class="{ active: appTypeFilter === tab.value }"
+            @click="appTypeFilter = tab.value"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+        <n-select
+          v-model:value="appSort"
+          size="small"
+          :options="appSortOptions"
+          style="max-width: 130px"
+        />
         <n-input
           v-model:value="appQuery"
           size="small"
           clearable
-          placeholder="搜索 TitleID 或版本…"
+          placeholder="搜索 TitleID / 名称 / 版本…"
           style="max-width: 240px"
         />
       </div>
@@ -284,14 +308,18 @@
             <div class="app-title-line">
               <strong class="ellipsis">{{ app.name || formatTitleId(app.title_id) }}</strong>
               <span class="app-version">v{{ app.version }}</span>
+              <span v-if="app.patch_status === 'has_patch'" class="app-pill" title="快照内存在配对补丁">含补丁</span>
+              <span v-else-if="app.patch_status === 'missing_patch'" class="app-pill muted" title="快照内未发现配对补丁">未发现补丁</span>
             </div>
             <div class="app-sub">
               <span class="app-pill" :class="app.storage">{{ app.storage === 'sd' ? 'SD 卡' : '机身存储' }}</span>
               <span>{{ app.type_label }}</span>
+              <span class="app-pill muted">{{ app.source_label || '未知来源' }}</span>
               <span v-if="!app.matched" class="app-pill muted">未收录</span>
               <span class="app-size">{{ app.size_bytes != null ? fmtBytes(app.size_bytes) : '大小未知' }}</span>
             </div>
             <div class="app-tid mono">{{ formatTitleId(app.title_id) }}</div>
+            <div v-if="app.update_reason" class="app-hint">{{ app.update_reason }}</div>
           </div>
           <div class="app-actions">
             <n-button size="tiny" quaternary @click="copyText(app.title_id)">复制 ID</n-button>
@@ -1177,13 +1205,26 @@ const appsError = ref('')
 const appSnap = ref(null)
 const appQuery = ref('')
 const appFilter = ref('all')
+const appTypeFilter = ref('all')
+const appSort = ref('title_id')
 const uninstalling = ref('')
 const appExitBusy = ref(false)
 const appsActionResult = ref(null)
 const appsData = ref({ items: [], updated_at: null })
+const appsMeta = ref({ data_limits: [] })
+const exportingApps = ref('')
 const coverFailed = reactive({})
 
 const APP_TYPE_SHORT = { '128': 'APP', '129': 'UPD', '130': 'DLC' }
+const APP_TYPE_KEYS = { base: '128', patch: '129', dlc: '130' }
+
+const appSortOptions = [
+  { label: '按 TitleID', value: 'title_id' },
+  { label: '按名称', value: 'name' },
+  { label: '按类型', value: 'type' },
+  { label: '按版本', value: 'version' },
+  { label: '按大小', value: 'size_bytes' },
+]
 
 function appTypeShort(type) {
   return APP_TYPE_SHORT[type] || 'PKG'
@@ -1208,18 +1249,67 @@ const appTabs = computed(() => [
   { value: 'sd', label: `SD 卡 ${appsParsed.value.sdCount}` },
   { value: 'nand', label: `机身 ${appsParsed.value.nandCount}` },
 ])
+const appTypeTabs = computed(() => {
+  const counts = { all: appsParsed.value.items.length, base: 0, patch: 0, dlc: 0, unknown: 0 }
+  for (const item of appsParsed.value.items) {
+    if (item.type === '128') counts.base += 1
+    else if (item.type === '129') counts.patch += 1
+    else if (item.type === '130') counts.dlc += 1
+    else counts.unknown += 1
+  }
+  return [
+    { value: 'all', label: `类型 ${counts.all}` },
+    { value: 'base', label: `本体 ${counts.base}` },
+    { value: 'patch', label: `补丁 ${counts.patch}` },
+    { value: 'dlc', label: `DLC ${counts.dlc}` },
+    { value: 'unknown', label: `其他 ${counts.unknown}` },
+  ]
+})
+
+function _appSortValue(item) {
+  switch (appSort.value) {
+    case 'name':
+      return { text: (item.name || '').toLowerCase() }
+    case 'type':
+      return { text: `${item.type || ''}|${item.title_id || ''}` }
+    case 'version':
+      return { num: Number(item.version || 0), text: String(item.title_id || '') }
+    case 'size_bytes':
+      return { num: item.size_bytes == null ? -1 : item.size_bytes, text: String(item.title_id || '') }
+    default:
+      return { text: String(item.title_id || '') }
+  }
+}
+
 const filteredApps = computed(() => {
   const query = appQuery.value.trim().toLowerCase()
-  return appsParsed.value.items.filter((item) => {
+  const items = appsParsed.value.items.filter((item) => {
     if (appFilter.value !== 'all' && item.storage !== appFilter.value) return false
+    if (appTypeFilter.value !== 'all') {
+      if (appTypeFilter.value === 'unknown') {
+        if (['128', '129', '130'].includes(item.type)) return false
+      } else if (item.type !== APP_TYPE_KEYS[appTypeFilter.value]) {
+        return false
+      }
+    }
     if (!query) return true
     const name = (item.name || '').toLowerCase()
     return (
       item.title_id.includes(query) ||
       String(item.version).includes(query) ||
       item.type_label.toLowerCase().includes(query) ||
+      (item.source_label || '').toLowerCase().includes(query) ||
       name.includes(query)
     )
+  })
+  return [...items].sort((a, b) => {
+    const va = _appSortValue(a)
+    const vb = _appSortValue(b)
+    if (va.num != null && vb.num != null) {
+      if (va.num !== vb.num) return va.num - vb.num
+      return va.text < vb.text ? -1 : va.text > vb.text ? 1 : 0
+    }
+    return va.text < vb.text ? -1 : va.text > vb.text ? 1 : 0
   })
 })
 function formatTitleId(tid) {
@@ -1227,8 +1317,31 @@ function formatTitleId(tid) {
 }
 
 async function refreshApps() {
-  const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/apps`)
-  appsData.value = data || { items: [], updated_at: null }
+  const data = await apiGet(
+    `/api/devices/${encodeURIComponent(deviceId.value)}/apps/library?page_size=1000`
+  )
+  appsData.value = { items: data?.items || [], updated_at: data?.updated_at || null }
+  appsMeta.value = { data_limits: data?.data_limits || [] }
+}
+
+async function exportApps(fmt) {
+  if (!deviceId.value) return
+  exportingApps.value = fmt
+  try {
+    const params = new URLSearchParams({ format: fmt })
+    if (appTypeFilter.value !== 'all') params.set('type', appTypeFilter.value)
+    const query = appQuery.value.trim()
+    if (query) params.set('q', query)
+    const blob = await apiFetchBlob(
+      `/api/devices/${encodeURIComponent(deviceId.value)}/apps/export?${params.toString()}`
+    )
+    const stamp = new Date().toISOString().slice(0, 10)
+    saveBlob(blob, `tsb-apps-${deviceId.value}-${stamp}.${fmt}`)
+  } catch (cause) {
+    message.error(cause.message || '导出应用清单失败')
+  } finally {
+    exportingApps.value = ''
+  }
 }
 
 async function loadApps(manual = false) {
@@ -2778,6 +2891,12 @@ function openTile(id) {
   margin-top: 2px;
   color: var(--muted);
   font-size: 10px;
+}
+.app-hint {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
 }
 .app-size {
   margin-left: auto;

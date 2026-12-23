@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from . import app_library
 from .audit import record_event
 from .config import Settings
 from .crash_reports import CrashReportService
@@ -168,6 +169,76 @@ def _best_catalog_match(rows: list[Any]) -> Any:
     pool = with_cover or rows
     with_size = [row for row in pool if row["size_bytes"] is not None]
     return (with_size or pool)[0]
+
+
+def _catalog_fields(conn: sqlite3.Connection, title_id: str) -> dict[str, Any]:
+    """目录关联字段：命中回填名称/封面/目录版本/大小；未命中保留空值，不造假。"""
+    catalog_rows = conn.execute(
+        "SELECT title_clean, title, cover, size_bytes, raw_json FROM games"
+        " WHERE LOWER(title_id) = LOWER(?)",
+        (title_id,),
+    ).fetchall()
+    match = _best_catalog_match(list(catalog_rows))
+    if match is None:
+        return {
+            "matched": False,
+            "name": "",
+            "cover": "",
+            "catalog_version": "",
+            "size_bytes": None,
+        }
+    try:
+        raw = json.loads(match["raw_json"] or "{}")
+    except (ValueError, TypeError):
+        raw = {}
+    name = str(match["title_clean"] or match["title"] or "").strip()
+    return {
+        "matched": True,
+        "name": name,
+        "cover": str(match["cover"] or ""),
+        "catalog_version": str(raw.get("version") or raw.get("update_version") or ""),
+        "size_bytes": int(match["size_bytes"]) if match["size_bytes"] is not None else None,
+    }
+
+
+def _task_source_index(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    """平台安装任务索引：TitleID → 最近一条非空 TitleID 的任务（id/action/state/title）。"""
+    index: dict[str, dict[str, str]] = {}
+    rows = conn.execute(
+        "SELECT id, action, state, title, title_id FROM device_tasks"
+        " WHERE title_id != '' ORDER BY id DESC"
+    ).fetchall()
+    for row in rows:
+        tid = str(row["title_id"] or "").lower()
+        if tid and tid not in index:
+            index[tid] = {
+                "id": str(row["id"]),
+                "action": str(row["action"] or ""),
+                "state": str(row["state"] or ""),
+                "title": str(row["title"] or ""),
+            }
+    return index
+
+
+def _bundle_source_index(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    """合集安装项索引：TitleID → 最近一条合集项（id/state/file_name/合集名）。"""
+    index: dict[str, dict[str, str]] = {}
+    rows = conn.execute(
+        "SELECT bi.id, bi.state, bi.file_name, bi.title_id, ib.name AS bundle_name"
+        " FROM device_bundle_items bi"
+        " LEFT JOIN device_install_bundles ib ON ib.id = bi.bundle_id"
+        " WHERE bi.title_id != '' ORDER BY bi.id DESC"
+    ).fetchall()
+    for row in rows:
+        tid = str(row["title_id"] or "").lower()
+        if tid and tid not in index:
+            index[tid] = {
+                "id": str(row["id"]),
+                "state": str(row["state"] or ""),
+                "file_name": str(row["file_name"] or ""),
+                "bundle_name": str(row["bundle_name"] or ""),
+            }
+    return index
 _MAX_URL = 2048
 _MAX_CAP_LEN = 4096
 _MAX_NAME = 64
@@ -3093,6 +3164,35 @@ class DeviceService:
         finally:
             conn.close()
 
+    def _latest_app_snapshot(self, conn: sqlite3.Connection, device_id: str) -> tuple[list[dict[str, Any]], Any]:
+        """读取最近一次 `app_list` 任务回传并解析为快照条目。"""
+        latest = conn.execute(
+            "SELECT result_msg, updated_at FROM device_tasks"
+            " WHERE device_id = ? AND action = 'app_list'"
+            " ORDER BY id DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+        apps = _parse_app_list(str(latest["result_msg"] or "")) if latest else []
+        return apps, latest["updated_at"] if latest else None
+
+    def _assemble_apps(self, conn: sqlite3.Connection, apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """目录关联 + 来源/版本/更新与补丁标记；保持既有字段口径不变。"""
+        installed_tids = {item["title_id"] for item in apps}
+        task_index = _task_source_index(conn)
+        bundle_index = _bundle_source_index(conn)
+        enriched: list[dict[str, Any]] = []
+        for app in apps:
+            merged = dict(app)
+            merged.update(_catalog_fields(conn, app["title_id"]))
+            merged = app_library.enrich_item(
+                merged,
+                installed_tids=installed_tids,
+                task_index=task_index,
+                bundle_index=bundle_index,
+            )
+            enriched.append(merged)
+        return enriched
+
     def device_apps(self, device_id: str) -> dict[str, Any]:
         """已安装应用列表按目录库关联：TitleID 命中返回名称/封面/版本/大小；未命中保留
         TitleID 并标记未收录，不伪造名称或封面。数据来源为最近一次 `app_list` 任务回传。"""
@@ -3102,46 +3202,86 @@ class DeviceService:
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
-            latest = conn.execute(
-                "SELECT result_msg, updated_at FROM device_tasks"
-                " WHERE device_id = ? AND action = 'app_list'"
-                " ORDER BY id DESC LIMIT 1",
-                (device_id,),
-            ).fetchone()
-            apps = _parse_app_list(str(latest["result_msg"] or "")) if latest else []
-            for app in apps:
-                catalog_rows = conn.execute(
-                    "SELECT title_clean, title, cover, size_bytes, raw_json FROM games"
-                    " WHERE LOWER(title_id) = LOWER(?)",
-                    (app["title_id"],),
-                ).fetchall()
-                match = _best_catalog_match(list(catalog_rows))
-                if match is None:
-                    app.update(
-                        matched=False,
-                        name="",
-                        cover="",
-                        catalog_version="",
-                        size_bytes=None,
-                    )
-                    continue
-                try:
-                    raw = json.loads(match["raw_json"] or "{}")
-                except (ValueError, TypeError):
-                    raw = {}
-                name = str(match["title_clean"] or match["title"] or "").strip()
-                app.update(
-                    matched=True,
-                    name=name,
-                    cover=str(match["cover"] or ""),
-                    catalog_version=str(raw.get("version") or raw.get("update_version") or ""),
-                    size_bytes=int(match["size_bytes"]) if match["size_bytes"] is not None else None,
-                )
+            apps, updated_at = self._latest_app_snapshot(conn, device_id)
+            items = self._assemble_apps(conn, apps)
             return {
                 "device_id": device_id,
-                "updated_at": str(latest["updated_at"]) if latest else None,
-                "items": apps,
+                "updated_at": str(updated_at) if updated_at else None,
+                "items": items,
             }
+        finally:
+            conn.close()
+
+    def device_app_library(
+        self,
+        device_id: str,
+        *,
+        query: str = "",
+        sort: str = "title_id",
+        order: str = "asc",
+        type_filter: str = "all",
+        page: int = 1,
+        page_size: int = 200,
+    ) -> dict[str, Any]:
+        """F2 应用库：在完整快照上做搜索 / 类型筛选 / 排序 / 分页，附加来源与版本标记。"""
+        device_id = _clean_text(device_id, 64, "device_id")
+        clean_sort = sort if sort in app_library.SORT_FIELDS else "title_id"
+        clean_order = "desc" if order.lower() == "desc" else "asc"
+        clean_type = type_filter if type_filter in app_library.TYPE_BY_FILTER else "all"
+        try:
+            page = max(1, int(page))
+            page_size = max(1, min(int(page_size), app_library.MAX_PAGE_SIZE))
+        except (TypeError, ValueError):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "page/page_size 须为整数") from None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
+            apps, updated_at = self._latest_app_snapshot(conn, device_id)
+            items = self._assemble_apps(conn, apps)
+            items = app_library.filter_items(items, query=query, type_filter=clean_type)
+            total = len(items)
+            items = app_library.sort_items(items, sort=clean_sort, order=clean_order)
+            start = (page - 1) * page_size
+            page_items = items[start : start + page_size]
+            return app_library.library_payload(
+                page_items,
+                total=total,
+                page=page,
+                page_size=page_size,
+                updated_at=str(updated_at) if updated_at else None,
+                device_id=device_id,
+            )
+        finally:
+            conn.close()
+
+    def device_app_export(
+        self,
+        device_id: str,
+        *,
+        fmt: str = "json",
+        query: str = "",
+        type_filter: str = "all",
+    ) -> tuple[bytes, str, str]:
+        """F2 导出：按当前筛选产出全量 JSON / CSV；返回 (bytes, 文件名, MIME)。"""
+        device_id = _clean_text(device_id, 64, "device_id")
+        clean_type = type_filter if type_filter in app_library.TYPE_BY_FILTER else "all"
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
+            apps, updated_at = self._latest_app_snapshot(conn, device_id)
+            items = self._assemble_apps(conn, apps)
+            items = app_library.filter_items(items, query=query, type_filter=clean_type)
+            items = app_library.sort_items(items, sort="title_id")
+            updated_at_str = str(updated_at) if updated_at else None
+            if fmt == "csv":
+                body = app_library.serialize_csv(items)
+                return body, f"tsb-apps-{device_id}.csv", "text/csv; charset=utf-8"
+            body = app_library.serialize_json(items, device_id=device_id, updated_at=updated_at_str)
+            return body, f"tsb-apps-{device_id}.json", "application/json; charset=utf-8"
         finally:
             conn.close()
 

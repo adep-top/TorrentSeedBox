@@ -141,6 +141,11 @@ async function main() {
   assert.ok(distJs.includes('/api/devices/metrics'), '前端缺少设备指标聚合接口调用')
   assert.ok(distJs.includes('/api/devices/alerts'), '前端缺少设备告警状态接口调用')
   assert.ok(!distJs.includes('/api/devices/alerts/check'), '前端不应内置告警评估写接口调用')
+  // F2 已安装应用库：库查询 / 导出接口进 bundle；导出为只读操作，只读身份可见
+  assert.ok(distJs.includes('/apps/library'), '前端缺少应用库查询接口调用')
+  assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
+  assert.ok(distJs.includes('导出 JSON'), '前端缺少应用清单 JSON 导出按钮')
+  assert.ok(distJs.includes('导出 CSV'), '前端缺少应用清单 CSV 导出按钮')
   // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
   assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
@@ -227,6 +232,52 @@ async function main() {
     assert.ok(device.data.token, '预配设备未返回 token')
     assert.ok(device.data.device.device_id.startsWith('sw-'), '预配设备 device_id 异常')
     assert.equal(device.data.device.link_state, 'pending')
+    const fixtureDeviceId = device.data.device.device_id
+
+    // F2 应用库夹具：上报一份含 2048 未匹配条目的 APP LIST 快照
+    const appsDispatch = await api(
+      'POST', `/api/devices/${fixtureDeviceId}/dispatch`,
+      { action: 'app_list' }
+    )
+    assert.equal(appsDispatch.status, 201, `下发应用列表失败：${JSON.stringify(appsDispatch.data)}`)
+    const appsTaskId = appsDispatch.data.task.id
+    const appsReport = await deviceApi(
+      'POST', `/api/devices/me/tasks/${appsTaskId}/report`,
+      {
+        state: 'done',
+        result_code: 0,
+        result_msg: 'A 01179E9B38A60000 v=0 st=nand type=80\nA 01004EA00DF70000 v=65536 st=sd type=80\nEND\n',
+      },
+      device.data.token,
+    )
+    assert.equal(appsReport.status, 200, `应用列表上报失败：${JSON.stringify(appsReport.data)}`)
+
+    // F2 只读身份：应用库查看 / JSON / CSV 导出均为只读，应 200；无写请求
+    const readonlyLib = await api(
+      'GET', `/api/devices/${fixtureDeviceId}/apps/library`, undefined, READONLY_EMAIL
+    )
+    assert.equal(readonlyLib.status, 200, `只读应用库查询失败：${JSON.stringify(readonlyLib.data)}`)
+    assert.equal(readonlyLib.data.total, 2, '应用库快照条数异常')
+    assert.ok(
+      readonlyLib.data.items.some((item) => item.title_id === '01179e9b38a60000'),
+      '2048 未匹配条目应保留可见'
+    )
+    assert.ok(readonlyLib.data.data_limits.length >= 1, '应用库缺少数据限制提示')
+    const readonlyJson = await api(
+      'GET', `/api/devices/${fixtureDeviceId}/apps/export?format=json`, undefined, READONLY_EMAIL
+    )
+    assert.equal(readonlyJson.status, 200, `只读 JSON 导出失败：${JSON.stringify(readonlyJson.data)}`)
+    const readonlyCsv = await api(
+      'GET', `/api/devices/${fixtureDeviceId}/apps/export?format=csv`, undefined, READONLY_EMAIL
+    )
+    assert.equal(readonlyCsv.status, 200, `只读 CSV 导出失败：${JSON.stringify(readonlyCsv.data)}`)
+    assert.ok(readonlyCsv.data.includes('TitleID'), 'CSV 导出缺少表头')
+    // 管理员：应用库查询与导出同样 200
+    const adminLib = await api('GET', `/api/devices/${fixtureDeviceId}/apps/library`)
+    assert.equal(adminLib.status, 200, `管理员应用库查询失败：${JSON.stringify(adminLib.data)}`)
+    // 未知设备：404
+    const missingLib = await api('GET', '/api/devices/sw-missing/apps/library', undefined, READONLY_EMAIL)
+    assert.equal(missingLib.status, 404, '未知设备应用库应 404')
 
     // —— D46：种入重试链路夹具（瞬时可重试 / 确定性失败 / 危险动作）——
     const retryReg = await api('POST', '/api/devices/register', { device_id: 'sw-e2e-retry', firmware: 'v44' })
