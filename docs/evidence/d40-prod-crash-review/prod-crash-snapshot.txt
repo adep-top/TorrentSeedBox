@@ -1,0 +1,46 @@
+review_time: 2026-12-23 18:02:45 CST (UTC+8); container clock TZ=UTC, snapshot rows below are UTC
+query_path: SSH -> docker exec adep-torrentseedbox -> sqlite3 mode=ro app.db (read-only, no writes; no device operation)
+
+[1] device_crash delivery breakdown
+  ('deduped', 191)
+  ('sent', 5)
+  total: 196
+
+[2] dedup_key breakdown
+  ('device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad', 'deduped', 191)
+  ('device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad', 'sent', 5)
+
+[3] time range
+  first: 2026-12-23 09:08:56 UTC  last: 2026-12-23 10:02:40 UTC
+
+[4] field uniformity (error_code / hex_code / program_id)
+  ('2168-0002', '0x4a8', '010000000000bda2', 196)
+
+[5] summary keyword coverage (all crash rows)
+  total / Result / Program ID / Type / LR / SP / PC: (196, 196, 196, 196, 196, 196, 196)
+
+[6] latest crash row
+  id: 461  level: critical  delivery: deduped  ts: 2026-12-23 10:02:40 UTC
+  error_code: 2168-0002  hex_code: 0x4a8  program_id: 010000000000bda2
+  summary head: Atmosphère Crash Report (v1.7): | Result:                          0x4A8 (2168-0002) |     Program ID:                  010000000000bda2 |     Typ
+
+[7] sent rows (actual dispatch)
+  264 2026-12-23 09:08:56 UTC 2168-0002 0x4a8 010000000000bda2
+  305 2026-12-23 09:19:11 UTC 2168-0002 0x4a8 010000000000bda2
+  341 2026-12-23 09:32:27 UTC 2168-0002 0x4a8 010000000000bda2
+  382 2026-12-23 09:42:36 UTC 2168-0002 0x4a8 010000000000bda2
+  422 2026-12-23 09:52:47 UTC 2168-0002 0x4a8 010000000000bda2
+
+[8] parse_failed / abnormal crash event types
+  device_crash_parse_failed count: 0
+  crash-ish type: device_crash
+
+[9] device_alert crash-related
+  265 critical sent 2026-12-23 09:08:58 UTC device_crash crash:sw-qodznsrvkt:2168-0002:010000000000bda2 | 设备崩溃 010000000000bda2 2168-0002 0x4a8
+  367 critical sent 2026-12-23 09:39:01 UTC device_crash crash:sw-qodznsrvkt:2168-0002:010000000000bda2 | 设备崩溃 010000000000bda2 2168-0002 0x4a8
+
+[10] alert_events crash-related
+  count: 0
+
+[11] device row (non-sensitive fields)
+  sw-qodznsrvkt v45 online sd_mounted= 1 uptime_s= 3244 last_seen= 2026-12-23 10:02:43 UTC

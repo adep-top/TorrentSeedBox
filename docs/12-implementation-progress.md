@@ -1242,7 +1242,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **稳定性/D31**：`TREE /switch 4` 输出 `TREE END lines=73`（3101 字节），随后连续 PING 正常、不蓝屏；创建只读任务 #53 `TREE /switch 4`，任务执行期间并发 60 次普通 PING 全部单行 `PONG v44`、无 `TREE END`/任务 `result_msg` 混入；任务终态 `id=53 state=done result_code=0 result_msg=完整 TREE 输出`，随后仅删除该测试任务行。
 - **平台部署**：先构建部署 r74/rev 167（commit `b667e66`，崩溃上报/备份回滚工具；assets 暂 v43），再更新 `device-agent/dist` 为 v44（sysmodule 528,843 B / `e8620665…bcfd6f`，`tseed-sdcard-v44.zip` 507,687 B / `f2097743…76fe`）构建 r75/rev 169（image `sha256:6a381f33…ba8c`）；`/healthz` `r75/b667e66`；`/api/device-assets` sysmodule **v44**、bridge v2、`tseed-sdcard-v44.zip`；迁移保持 023；`device_tasks` 测试任务 #53 已清理，job 仅 #1–#14；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 - **回滚保留**：v43 备份 `backups/10-0-99-229-v43-00fda357d2fd.nsp`（527,990 B / `00fda357…4208`）与 `tseed-sys-v43.nsp`；v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`）；回滚命令 `rollback v43 --want v43` / `rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。未触发失败回滚演练；未关机、仅重启一次。
-- **收口复核（2026-12-23，见 §十八）**：D39 失败/回滚真机演练完成（2 次重启后恢复 v44）；D40 崩溃路径与受控夹具端到端联调在本地 TestClient 临时 DB 闭环；D41 设备端主动崩溃上报仍 open（评估后未实施）。
+- **收口复核（2026-12-23，见 §十八）**：D39 失败/回滚真机演练完成（2 次重启后恢复 v44）；D40 崩溃路径受控夹具端到端联调 + 生产 `device_crash` 行只读复核闭环（见 §十六·续 D40）；D41 设备端主动崩溃上报仍 open（评估后未实施）。
 
 ## 十六·续、2026-12-23 E3 遗留验证债收口（D39/D40/D41；本地受控；未 commit/push、未部署生产、未操作正式游戏）
 
@@ -1267,7 +1267,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **真机只读核对**：`/switch/agent/sys25.log` 12,948 行 / 765,852 B 可读；`/atmosphere/crash_reports/` 下本 sysmodule PID `010000000000bda2` 四个 `.log` 转储（26,631 / 43,145 / 43,144 B），Result `0x4A8` / `2168-0002`、Data Abort；其他 PID 正式游戏转储未触碰。`sys25.log` 内无明文 token/密钥（仅记 `token_len`），IP/URL 由平台 `redact` 脱敏。
 - **受控夹具上报**（`POST /api/devices/me/crash`，临时 DB）：`switch_crash_report.txt` → 事件 #2 `device_crash` critical，错误码 `2168-0002`、hex `0x4a8`、PID `010000000000dba2`、摘要落库；重复夹具 → 事件 #3；`sys25_tail.txt` → 事件 #4（`0x4a8`）；心跳 `crash` 字段 → 事件 #5；普通日志无信号 → `no_signal` 隔离、不落崩溃事件；心跳 POST 200 未被阻塞；崩溃事件进入 `/api/devices/metrics` 时间线。
 - **去重/隔离**：单测 `test_ingest_records_event_and_dedups` 重复条目 `delivery=deduped`、仅 1 次 `sent`、两条均落库；解析失败隔离为 `device_crash_parse_failed`（info），不抛异常、不阻塞心跳。本地演练无 Webhook 配置，重复条目记 `unconfigured`（不外发、不刷屏）。
-- **未做**：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话/SSH 到库）；生产解析/端点/去重已 r74/r75 上线并由单测覆盖。
+- **生产事件只读复核（2026-12-23 18:02 CST，证据 `docs/evidence/d40-prod-crash-review/prod-crash-snapshot.txt`）**：经 SSH → 容器 `adep-torrentseedbox` → sqlite3 `mode=ro` 直读生产 `app.db`（只读、未写库、未操作设备），按设备 `sw-qodznsrvkt` 核对 `device_events`：
+  - `device_crash` 快照 **196 行**（5 `sent` + 191 `deduped`），同一 dedup_key `device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad`；时间范围 2026-12-23 09:08:56→10:02:40 UTC（CST 17:08:56→18:02:40）。
+  - 最新行（id 461）级别 **critical**，`error_code=2168-0002`、`hex_code=0x4a8`、`program_id=010000000000bda2`；摘要含 Result / Program ID / Type / LR / SP / PC；全部 196 行错误码/hex/PID 一致，摘要均含 Result 与 Program ID。
+  - 5 条 `sent`（id 264/305/341/382/422，间隔约 10 分钟）与 `notify.dedup_window_sec=600` 冷却口径一致：窗口内重复记 `deduped`，窗口过后重发记 `sent`；其余 `deduped` 行按既有设计保留。
+  - 无 `device_crash_parse_failed` 记录，无其他异常崩溃事件类型；`device_alert` 崩溃相关 2 条 critical `sent`（alert_type `device_crash`，alert_key `crash:sw-qodznsrvkt:2168-0002:010000000000bda2`，source `sysmodule_dump`），离线告警为独立正常记录；`alert_events` 表无崩溃相关行。
+  - 事件行随心跳持续累积（设备 mark 未落盘属 D41 open 缺陷，本轮未改）；生产解析/端点/去重已 r74/r75 上线并由单测覆盖。
 
 ### D41 设备端主动崩溃上报（v45；build#3 修复版本地过门禁，待打包/r84/上机复验；历史过程见下，13:38 复测结论见本节末续记）
 
