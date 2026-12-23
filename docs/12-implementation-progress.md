@@ -1426,7 +1426,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 测试与门禁（本机夹具/mock，未触真机）
 
-- 新增 `tests/test_security_acl.py`（9 例：管理员 bypass/默认兼容/授权可见与 IDOR 404/分级权限/校验与未知设备/被授 transfer 可写、缺 install/danger 403、未授权设备 404/无条目只读 403、被授 install+danger 成功调用、管理员全权）；`tests/test_security_ratelimit.py`（窗口阈值触发 429/按身份设备隔离/窗口恢复/路由 dispatch 429 且只读不受影响/Token 重置限流/未登记动作不限/重启清空/未 configure 内存兜底）；`tests/test_security_ratelimit_shared.py`（6 例：两个独立连接共享同一 db 计数、达阈值互相同步拒绝、过期窗口恢复、reset 清表、按 action/key/device 隔离、未登记动作不限）；`tests/test_security_tokens.py`（4 例：确认门禁/旧 token 失效新 token 可用/审计不落明文/不回显旧 token）；`tests/test_security_confirmed.py`（2 例：平台记录删除缺 confirmed 400、带 confirmed 放行后服务层 404）。
+- 新增 `tests/test_security_acl.py`（9 例：管理员 bypass/默认兼容/授权可见与 IDOR 404/分级权限/校验与未知设备/被授 transfer 可写、缺 install/danger 403、未授权设备 404/无条目只读 403、被授 install+danger 成功调用、管理员全权）；`tests/test_security_ratelimit.py`（窗口阈值触发 429/按身份设备隔离/窗口恢复/路由 dispatch 429 且只读不受影响/Token 重置限流/未登记动作不限/重启清空/未 configure 内存兜底）；`tests/test_security_ratelimit_shared.py`（6 例：两个独立连接共享同一 db 计数、达阈值互相同步拒绝、过期窗口恢复、reset 清表、按 action/key/device 隔离、未登记动作不限）；`tests/test_security_ratelimit_concurrency.py`（7 例：两独立子进程共享 DB 计数互读/双进程达阈值互斥 429、进程内与跨进程并发放行上限、WAL+busy_timeout pragma、configure 切库不串窗、dispatch 路由 429 落审计，详见本章 §18 末「D48 补强验证」）；`tests/test_security_tokens.py`（4 例：确认门禁/旧 token 失效新 token 可用/审计不落明文/不回显旧 token）；`tests/test_security_confirmed.py`（2 例：平台记录删除缺 confirmed 400、带 confirmed 放行后服务层 404）。
 - 既有测试同步：`/api/me` 权限结构断言、Token 轮换携带 `confirmed: true`、平台记录删除携带 `confirmed: true`、迁移清单 025。
 - 门禁证据：`cd service && .venv/bin/python -m pytest -q` **394 passed**（E5 完成时）；r79 告警冷却补测后 **395 passed**；`.venv/bin/ruff check app tests` 通过；`cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读无写请求、写按钮隐藏；管理员面板可见）。
 
@@ -1444,6 +1444,24 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **生产部署（r82）**：commit `e24493b` 打包 2,816,000 B / 94 文件 / assets=6（v44，未跑 `package_device_assets.sh`）→ Hub build `e5efe523-ef55-42ad-993c-417de12b9ab7`（imageId `sha256:9b0e30d9…efa871`）→ deploy **rev 183 running**（desired 184，`nas-agent-d3`）；`/healthz` `r82/e24493b`（commit MATCH）；settings 三项约束保持 `none`/`false`/`3600`；迁移 027 随启动应用，revert 路由在线（只读身份 403 非 404）；审计库 130 行 0 次 429。详见 `docs/06` r82 条目。
 - **生产部署（r85，D48 共享 DB 计数）**：commit `24738e7` 打包 2,826,240 B / 95 文件 / assets=6（v45，tar 内无 `.tmp-e2e` 缓存）→ Hub build `f7b1b0b0-9aae-4e66-b152-6cd4e6229bdf`（`BUILD_REF=r85`、`BUILD_COMMIT=24738e7`，imageId `sha256:68f14a31…ecef706`）→ deploy baseline rev 187（r84）→ declared 189 → **running desired 190**（`nas-agent-d3`）；`/healthz` `r85/24738e7`（commit MATCH）；`/api/settings` 三项保持 `none`/`false`/`3600`；DB 直读 `schema_migrations` 末位含 `028_rate_limit_events`，`rate_limit_events` 表 0 行、索引 `idx_rate_limit_events_bucket_ts` 在线；容器启动日志 startup complete 无报错。详见 `docs/06` r85 条目。
 
+### D48 共享限流多实例/并发补强验证（2026-12-23；仅测试 + 文档，未部署生产）
+
+> 对应 `docs/17` §E5、`docs/13` §18/§20。本轮**未改运行时代码**：仅新增并发/多进程夹具单测并回填文档；生产保持 r90/`3b7c5c2`（rev 200），未重部署、未操作/重启/关机 Switch，未删正式游戏、未触碰 Boomerang，未改 automation 三项。
+
+- **验证方法**：
+  - 两个独立子进程（独立 Python 解释器/独立内存空间，仅通过同一个临时 SQLite DB 文件共享窗口），各自 `configure(db_path)` 后调用同一限流动作；
+  - 进程内 16 线程并发 + 两进程各 8 线程并发冲击同一桶（`device.danger`，阈值 10 次/60s）；
+  - 真实 HTTP 路由：TestClient 起 FastAPI 应用（lifespan 挂共享 DB），`POST /api/devices/{id}/dispatch`（install → `device.install` 桶）压到 429，直读 `audit_logs` 核对审计口径。
+- **跨进程共享与互斥拒绝**：进程 A 计入 3 次后，进程 B 与父进程读到的剩余额度均为 `max-3`；达阈值后进程 A、B 的后续调用均 429 `TSB_RATE_LIMITED`，子进程回传错误列表为空。
+- **并发放行上限（实测）**：
+  - 进程内：16 线程 × 40 次 = 640 次调用，放行 **10**（= 阈值）、拒绝 **630**，无 `sqlite3.OperationalError`/busy/locked；
+  - 两进程：2 × 8 线程 × 20 次 = 320 次调用，放行 **10**、拒绝 **310**，两子进程 `errors=[]`；共享表该桶行数 = 10；
+  - 连接 pragma：`journal_mode=wal`、`busy_timeout=5000`（跨进程写等待/重试底座）；`configure` 切换到第二个 DB 后旧窗口不串库，切回旧库额度仍在。
+- **端到端路由 + 审计**：dispatch install 第 13 次返回 429 `TSB_RATE_LIMITED`；`audit_logs` 落 1 条 `path=/api/devices/{id}/dispatch`、`status_code=429`、`result=error`、`actor_email=adep@foxmail.com`。
+- **门禁证据**：`cd service && .venv/bin/python -m pytest` **463 passed**（基线 456 + 新增 7 例 `tests/test_security_ratelimit_concurrency.py`）；`.venv/bin/ruff check app tests` 全过；`cd service/web && bun run build` 成功；`TMPDIR=$PWD/../.tmp-e2e bun run e2e:readonly` 全部通过。
+- **生产只读复核（2026-12-23，SSH→容器 `adep-torrentseedbox` sqlite3 ro，未写库、未操作设备）**：`/healthz` 200 `r90/3b7c5c2`（commit MATCH）；settings 三项保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；迁移 `028_rate_limit_events` 在线；`rate_limit_events` 2 行（`device.token_rotate|adep@foxmail.com|sw-qodznsrvkt`，2026-12-23 12:02:57 / 12:04:43 UTC）；审计 429 = 0，状态分布 200×59、201×70、400×3、401×2、403×3。
+- **留债（如实标注）**：生产仍单副本部署（placement `nas-agent-d3`），本轮补强为**子进程 + 线程夹具**验证，不等同生产多副本实机采样；未在真实多实例/多副本并发下观测 429 分布与计数一致性；长周期阈值按真实频率校准、未来水平扩容到多副本时的 SQLite 共享写入口径复核（必要时再迁 Redis 等外部存储）仍待扩缩容/会话复核。
+
 ### D49 真机轮换 / 回滚闭环（2026-12-23 17:29–17:33 CST）
 
 > 设备 `sw-qodznsrvkt`（10.0.99.229:8099）在线窗口受控执行；本轮无应用代码改动、未出新 release，生产保持 r87/`d377d09`（rev 194）。全程未重启/关机设备，未删用户正式游戏，未触碰 Boomerang。
@@ -1457,7 +1475,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 未闭环项（见 docs/13 §十八）
 
-- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 平台侧轮换/回滚链路与真机回滚恢复已闭环（closed）；设备侧 v45 启动期缓存 token 的配置热生效留债**已随 v46 热重载收口**（见本章 §22）。
+- D48 共享 SQLite 计数 + 单测已闭环（closed；2026-12-23 补强轮子进程/线程并发夹具 7 例，见本章 §18 末「D48 补强验证」）；生产仍单副本，多副本实机并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 平台侧轮换/回滚链路与真机回滚恢复已闭环（closed）；设备侧 v45 启动期缓存 token 的配置热生效留债**已随 v46 热重载收口**（见本章 §22）。
 - 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。
 
 ## 十九、2026-12-23 E6 阶段 C 设备端流式解压/边下边装 R&D 评估（评估 done；未实施）

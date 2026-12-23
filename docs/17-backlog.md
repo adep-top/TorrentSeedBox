@@ -223,11 +223,11 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 ### E5 权限与安全加固（2026-12-23 done：r78/r79/r82 已部署；D48 closed、D49 closed，设备侧缓存留债已由 v46 热重载收口）
 
-> 2026-12-23 落地并上线（基线 HEAD `2b98ae8`，E4/r77 上线、设备 v44）；后端 ACL/限流/确认门禁/审计脱敏 + 前端权限 UI + 单测完成；**已部署 r78（E5 `6b45860`）、r79（含告警抖动冷却修复 `3288327`）与 r82（D49 回滚安全网）**，D48 限流于收口轮改为共享 SQLite 计数（迁移 028，随 r85 上线），pytest 438 passed、ruff 过、前端 build + readonly e2e 全过。D47（ACL 分级写放行）/D50（平台记录删除确认收口）closed；D48 共享 DB 计数 + 单测闭环（closed；生产仍单实例，多实例实机采样与长周期阈值校准待扩缩容/会话复核）；D49 经真机轮换/回滚闭环验证（closed）：rotate 旧 token 401/新 token 200、revert 恢复旧 token 200/新版 401、设备回滚后心跳 200 控制通道可用，最终恢复原始 provisioned token。**设备侧留债收口（v46/r89）**：sysmodule v46 轮询内重读 `remote.conf`（size/mtime/sha256 变更检测 + 401 强制重读 + 锁内原子切换，失败保留旧配置），真机 rotate/revert 免重启热重载验证通过（boot `489e` 不变、up_s 单调、心跳回 200）。
+> 2026-12-23 落地并上线（基线 HEAD `2b98ae8`，E4/r77 上线、设备 v44）；后端 ACL/限流/确认门禁/审计脱敏 + 前端权限 UI + 单测完成；**已部署 r78（E5 `6b45860`）、r79（含告警抖动冷却修复 `3288327`）与 r82（D49 回滚安全网）**，D48 限流于收口轮改为共享 SQLite 计数（迁移 028，随 r85 上线），pytest 438 passed、ruff 过、前端 build + readonly e2e 全过。D47（ACL 分级写放行）/D50（平台记录删除确认收口）closed；D48 共享 DB 计数 + 单测闭环（closed；2026-12-23 补强轮新增子进程/线程并发夹具 7 例；生产仍单实例，多副本实机采样与长周期阈值校准待扩缩容/会话复核）；D49 经真机轮换/回滚闭环验证（closed）：rotate 旧 token 401/新 token 200、revert 恢复旧 token 200/新版 401、设备回滚后心跳 200 控制通道可用，最终恢复原始 provisioned token。**设备侧留债收口（v46/r89）**：sysmodule v46 轮询内重读 `remote.conf`（size/mtime/sha256 变更检测 + 401 强制重读 + 锁内原子切换，失败保留旧配置），真机 rotate/revert 免重启热重载验证通过（boot `489e` 不变、up_s 单调、心跳回 200）。
 
 - [x] **设备 token 轮换/重置**：管理员接口 + 前端入口可轮换/重置设备 token（旧 token 立即失效、库内仅存哈希/提示串、审计留痕、新 token 一次性显示且不回显旧值/日志不落明文）；上一版 token 密文/哈希单级保留到 `prev_token_*`，`POST …/token/rotate/revert` 可在闭环确认前回滚（admin/danger/确认门禁/限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`）；设备端重连/配置流程见 `docs/15` §13.36；二次确认（API `confirmed=true` 门禁，服务端强制）。D49 真机闭环（2026-12-23）：rotate/revert 链路与设备回滚恢复已验证，最终恢复原始 provisioned token；v46 起设备侧轮询内重读 `remote.conf`，轮换/回滚免重启热生效。
 - [x] **单设备 ACL**：按身份 + 设备限定可访问/可下发动作（view/transfer/install/danger 分级），后端统一强制校验（防跨设备 IDOR），前端按权限隐藏/禁用；管理员全权 bypass；被授分级权限的非 admin 可调用对应设备级写接口，未授权设备 404、缺动作权限 403；未配置 ACL 的只读账号语义与现状一致，配置后最小权限；迁移 025 兼容不回填。
-- [x] **高风险接口限流**：dispatch/install/删除/重启/关机/token 重置/登录/传输/合集等按设备+用户+动作限流/并发上限，超限 429 `TSB_RATE_LIMITED` 并写审计；与既有重试/并发协同，心跳/轮询/普通读不受影响。计数落共享 SQLite（迁移 028 `rate_limit_events`，同一 Volume `app.db` 多进程/多实例共享窗口；`BEGIN IMMEDIATE` 事务清理过期/计数/插入；未 configure 时进程内存兜底）；阈值常量见 `app/ratelimit.py`。
+- [x] **高风险接口限流**：dispatch/install/删除/重启/关机/token 重置/登录/传输/合集等按设备+用户+动作限流/并发上限，超限 429 `TSB_RATE_LIMITED` 并写审计；与既有重试/并发协同，心跳/轮询/普通读不受影响。计数落共享 SQLite（迁移 028 `rate_limit_events`，同一 Volume `app.db` 多进程/多实例共享窗口；`BEGIN IMMEDIATE` 事务清理过期/计数/插入；连接 WAL + `busy_timeout=5000`；未 configure 时进程内存兜底）；阈值常量见 `app/ratelimit.py`。**并发/多实例夹具补强（2026-12-23，仅测试+文档）**：两独立子进程共享同一临时 DB 计数互读、达阈值双进程均 429；进程内 16×40=640 次、两进程 2×8×20=320 次并发放行恰为阈值 10、拒绝 630/310，无 busy/locked；`configure` 切库不串窗；dispatch install 路由 429 落审计 `status_code=429/result=error`。夹具为子进程+线程，非生产多副本实机采样。
 - [x] **危险操作二次确认+审计**：全量复核删除/卸载/关机/重启/覆盖/受保护路径/文件删除移动/卸载应用/退出游戏/合集中止等动作，服务端强制 `confirmed=true` 门禁并写审计；补单测；前端确认弹窗与错误提示明确；审计脱敏不落 token/密码/URL 凭据。
 - [x] **验证**：安全单测（ACL 越权/IDOR、限流 429/恢复/读不受影响、token 失效/一次性明文/审计脱敏、确认门禁、管理员兼容）；凭据不入库/不写日志/不进响应明文；前端 build + readonly e2e 通过；`on_install_done_action=none` 未改，未关机/重启/安装 Switch。
 
@@ -262,7 +262,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
    - [x] D45：长周期存储趋势（快照日聚合归档/保留口径落地）。
    - [x] D46：管理员重试链路 e2e（二次确认→重试→刷新；危险动作禁止）。
 4. **E5 遗留**
-   - [x] D48：限流共享 SQLite 计数 + 单测（2026-12-23 closed；迁移 028 `rate_limit_events`，同 Volume app.db 多进程/多实例共享窗口；生产仍单实例，多实例实机采样与长周期阈值校准待扩缩容/会话复核；生产审计 130 行 0 次 429）。
+   - [x] D48：限流共享 SQLite 计数 + 单测（2026-12-23 closed；迁移 028 `rate_limit_events`，同 Volume app.db 多进程/多实例共享窗口；2026-12-23 补强轮新增子进程/线程并发夹具 7 例：双进程共享互读/互斥 429、640/320 次并发放行恰为阈值、WAL+busy_timeout、路由 429 落审计；生产仍单实例，多副本实机采样与长周期阈值校准待扩缩容/会话复核；生产审计 0 次 429）。
    - [x] D49：生产设备 Token 轮换真机闭环（重置→旧 token 401→新配置上线→控制恢复；保留恢复手段，不锁死设备）。**closed（2026-12-23，设备侧 v46 热重载收口）**：受控 rotate（旧 token 401/新 token 200）→ revert（恢复旧 token 200/新版 401，备份配置写回 SD，设备心跳 200、控制通道可用），最终恢复原始 provisioned token。设备侧留债已随 v46 闭环：sysmodule 轮询内重读 `remote.conf`（变更检测 + 401 强制重读 + 锁内原子切换，失败保留旧配置），真机 rotate/revert 免重启热重载（boot `489e` 不变、up_s 单调、心跳回 200）；v46 部署本身 1 次 sysmodule REBOOT，热重载两方向 0 次重启。详见 `docs/12` §22、`docs/13` §18。
 
 ## 推进顺序建议
