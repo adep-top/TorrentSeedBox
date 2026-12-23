@@ -154,7 +154,7 @@
 | --- | --- | --- | --- |
 | F1 设备一键诊断包 | P1 | 管理员导出脱敏 ZIP/JSON：PING/能力、APP LIST 快照、`sys25.log` 安全尾部、最近任务/事件/告警/审计摘要；前端设备工作台按钮；限制大小/超时、只读不改设备 | **done（2026-12-24，r93/`9a0208d`）**：`GET /api/devices/{id}/diagnostic-pack` 七分区脱敏聚合；16 例单测 + readonly e2e；生产 `/healthz` MATCH、settings 三项不变；只读身份生产 403 实测；管理员导出实拉留待 admin 会话复核（见 `docs/13` §21、`docs/12` §28） |
 | F2 已安装应用库增强 | P1 | 基于完整 APP LIST 快照的搜索/排序/类型筛选、目录/任务元数据匹配名称与封面、来源/版本标记、JSON/CSV 导出、可更新/缺补丁提示（缺版本字段如实说明） | **done（2026-12-24，r94/`187bd40`）**：`/apps/library` + `/apps/export`（JSON/CSV BOM），目录 TitleID 精确匹配、未命中留空不造假；来源 task/bundle/unknown、更新恒 unknown、补丁配对标注；11 例单测 + readonly e2e；生产 698 条快照容器内只读复核通过；管理员视角 UI/导出实拉留待 admin 会话（见 `docs/13` §22、`docs/12` §29） |
-| F3 定时维护与存储巡检 | P1 | 复用调度/设置框架定期清理终态临时产物/推送残留（dry-run、白名单、审计）、设备存储阈值与离线巡检告警（默认关闭或保守阈值、二次确认+审计）；不删用户游戏/数据 | open（待 F2 完成后派发） |
+| F3 定时维护与存储巡检 | P1 | 复用调度/设置框架定期清理终态临时产物/推送残留（dry-run、白名单、审计）、设备存储阈值与离线巡检告警（默认关闭或保守阈值、二次确认+审计）；不删用户游戏/数据 | **done（2026-12-24，r95/`6005176`）**：`/api/maintenance/status` 只读 + preview/run/inspect 三 admin 接口；白名单 `convert_products`/`cache_temp`，终态/过期/越界/符号链接/非白名单拒绝；10 键默认关闭或保守；12 例单测 + readonly e2e；生产 `/healthz` MATCH、settings 三项不变；生产 dry-run 0 候选 0 删除、巡检 active 0；管理员执行清理实拉留待 admin 会话（见 `docs/13` §23、`docs/12` §30） |
 
 ## 文档与决策跟踪
 
