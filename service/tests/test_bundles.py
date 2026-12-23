@@ -124,6 +124,15 @@ def test_plan_orders_base_patch_dlc(tmp_path: Path) -> None:
     assert plan.summary["needs_review"] == 4
 
 
+def test_plan_patch_highest_version_sorted_first(tmp_path: Path) -> None:
+    """同一本体存在多个补丁时，计划按补丁版本降序，最高版本补丁排在最前。"""
+    low = _write_game_file(tmp_path, "patch-low.nsp", PATCH_TID, 100, 1)
+    high = _write_game_file(tmp_path, "patch-high.nsp", PATCH_TID, 1507328, 1)
+    plan = build_plan([parse_container(low), parse_container(high)], installed={})
+    patches = [item for item in plan.items if item.content_type == "patch"]
+    assert [patch.version for patch in patches] == [1507328, 100]
+
+
 def test_plan_skips_same_or_newer_installed(tmp_path: Path) -> None:
     files = _make_collection(tmp_path)
     installed = {BASE_TID: [{"version": 0, "type": "0"}]}
@@ -281,6 +290,81 @@ def test_bundle_item_nsz_converts_through_existing_pipeline(
     assert patch_item["state"] == "done"
     assert patch_item["product_sha256"]
     assert patch_item["device_task_id"]
+    # NSZ 补丁安装完成后，其 job 唯一临时推送文件同样由自动清理 fs_delete 下发。
+    all_tasks = client.app.state.devices.device_tasks(reg["device_id"])
+    nsz_cleanups = [t for t in all_tasks if t["action"] == "fs_delete"]
+    assert len(nsz_cleanups) == 2  # 本体 + NSZ 补丁各一条
+
+
+def _pending(client: TestClient, token: str) -> list[dict[str, Any]]:
+    return client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+
+
+def test_bundle_install_per_item_cleanup_and_no_shutdown(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    """D33 收口：合集逐项安装闭环——
+
+    - 每项安装完成后，对应 job 的 `tsb_push_job_<id>.nsp` 临时推送文件由自动清理
+      `fs_delete` 下发（路径与 job 一一对应）；
+    - 全链路不下发 `reboot`/`shutdown`（`on_install_done_action=none` 保持）；
+    - 逐项终态 `done`、`result_code=0`、源/产物哈希与设备任务 ID 落库。
+    """
+    reg = _register(client, "switch-bundle-cleanup")
+    token = reg["token"]
+    bundle = _create_bundle(client, settings, engine, "switch-bundle-cleanup")
+    assert [item["content_type"] for item in bundle["items"]] == ["base", "patch", "dlc", "dlc"]
+
+    cleaned_paths: list[str] = []
+    for expected in ("base", "patch", "dlc", "dlc"):
+        client.app.state.bundles.sync_bundles()
+        client.app.state.devices.sync_download_jobs()
+        fresh = client.app.state.bundles.get_bundle(bundle["id"])
+        active = [item for item in fresh["items"] if item["state"] in ("planned", "installing")]
+        assert active, "合集应始终存在未完成项"
+        assert active[0]["content_type"] == expected
+        active_item = active[0]
+
+        pending = _pending(client, token)
+        install = next(item for item in pending if item["action"] == "install")
+        push_path = str(install["params"]["path"])
+        assert push_path.startswith("/switch/agent/tsb_push_job_")
+        assert push_path.endswith(".nsp")
+        # 推送路径与该合集项绑定的下载 job 一一对应。
+        assert f"tsb_push_job_{active_item['device_download_job_id']}.nsp" in push_path
+        cleaned_paths.append(push_path)
+
+        # 回写安装完成；自动清理在终态收口时同步下发。
+        rep = client.post(
+            f"/api/devices/me/tasks/{install['id']}/report",
+            json={"state": "done", "result_code": 0, "result_msg": "PUSH dl=1200 1200 install rc=0 ok"},
+            headers={"X-Device-Token": token},
+        )
+        assert rep.status_code == 200, rep.text
+        client.app.state.devices.sync_download_jobs()
+        client.app.state.bundles.sync_bundles()
+
+        pending = _pending(client, token)
+        fs_items = [item for item in pending if item["action"] == "fs_delete"]
+        assert any(str(item["params"]["path"]) == push_path for item in fs_items), pending
+
+    final = client.app.state.bundles.get_bundle(bundle["id"])
+    assert final["state"] == "done"
+    assert all(item["state"] == "done" for item in final["items"])
+    for item in final["items"]:
+        assert item["result_code"] == 0
+        assert item["source_sha256"]
+        assert item["product_sha256"]
+        assert item["device_task_id"]
+
+    # 每条临时推送路径唯一，清理任务与各 job 一一对应。
+    assert len(set(cleaned_paths)) == 4
+    all_tasks = client.app.state.devices.device_tasks(reg["device_id"])
+    cleanups = [t for t in all_tasks if t["action"] == "fs_delete"]
+    assert len(cleanups) == 4
+    assert sorted(str(t["params"]["path"]) for t in cleanups) == sorted(cleaned_paths)
+    # 全链路未下发任何 reboot/shutdown 任务（不自动关机/重启）。
+    assert not any(t["action"] in ("reboot", "shutdown") for t in all_tasks)
 
 
 def test_bundle_failure_isolated_and_retryable(
