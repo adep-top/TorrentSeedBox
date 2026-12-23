@@ -1371,10 +1371,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### D48/D49 收口轮（2026-12-23，r82）
 
-- **D48 限流口径与生产采样**：`app/ratelimit.py` 注释写明多副本/多实例计数不汇总、不互通，水平扩容前须改共享存储计数；补单测 `test_unknown_action_is_unlimited`（未登记动作不限）、`test_window_clears_on_restart`（重启/新进程窗口清空）、`test_buckets_are_process_local_memory`（状态仅进程内存字典，无 DB/Redis 句柄）。生产采样（Bearer 管理员会话只读）：审计库最近 128 行无 429 / `TSB_RATE_LIMITED`，状态分布 200×52、201×70、400×3、401×2、403×1；r81 容器启动后 stdout 104 行访问记录无 429；当前单副本部署（placement `nas-agent-d3`），无多实例条件。留债：共享存储全局计数、长周期 429 分布与阈值按真实频率校准待扩缩容/会话复核。
+- **D48 限流口径与生产采样**：`app/ratelimit.py` 注释写明多副本/多实例计数不汇总、不互通，水平扩容前须改共享存储计数；补单测 `test_unknown_action_is_unlimited`（未登记动作不限）、`test_window_clears_on_restart`（重启/新进程窗口清空）、`test_buckets_are_process_local_memory`（状态仅进程内存字典，无 DB/Redis 句柄）。生产采样（Bearer 管理员会话只读）：审计库最近 130 行无 429 / `TSB_RATE_LIMITED`，状态分布 200×52、201×70、400×3、401×2、403×3；r81 容器启动后 stdout 104 行访问记录无 429；当前单副本部署（placement `nas-agent-d3`），无多实例条件。留债：共享存储全局计数、长周期 429 分布与阈值按真实频率校准待扩缩容/会话复核。
 - **D49 回滚安全网与本地演练**：迁移 `027_device_token_revert.sql` 新增 `prev_token_enc/prev_token_hash/prev_token_hint/prev_token_rotated_at`；`rotate_token` 把旧一版迁入 `prev_*`（仅最近一版）；新增 `revert_token`（admin/danger/`confirmed=true` 门禁/`device.token_rotate` 限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`），revert 后被换下新版立即失效、`prev_*` 清空。本地 TestClient 演练用例：回滚恢复旧 token 且新版 401、revert 确认门禁 400、无 prev 409、轮换响应配置与 `GET /config` 一致、审计不落旧/新明文。
-- **真机状态**：本轮 `switch_ctl.py ping` 只读探测 3 次全部不可达（connect timeout / `Network is unreachable` / timeout）；`/api/devices/stats` 在线 0/离线 1、`heartbeat_timeout=81`。不具备受控轮换条件，**未替换生产设备当前 token**，未操作/重启/关机 Switch，未删用户正式游戏，未触碰 Boomerang。真机闭环待设备可达窗口：轮换前先备份既有 `remote.conf`，异常时平台 revert + 备份配置写回 SD。
+- **真机状态**：本轮 `switch_ctl.py ping` 只读探测 5 次全部不可达（connect timeout / `Network is unreachable`）；`/api/devices/stats` 在线 0/离线 1、`heartbeat_timeout=81`。不具备受控轮换条件，**未替换生产设备当前 token**，未操作/重启/关机 Switch，未删用户正式游戏，未触碰 Boomerang。真机闭环待设备可达窗口：轮换前先备份既有 `remote.conf`，异常时平台 revert + 备份配置写回 SD。
 - **门禁证据**：`cd service && .venv/bin/python -m pytest` **422 passed**；`.venv/bin/ruff check app tests` 全过；`cd service/web && npm run build` 成功；`TMPDIR=$PWD/../.tmp-e2e npm run e2e:readonly` 全部通过。
+- **生产部署（r82）**：commit `e24493b` 打包 2,816,000 B / 94 文件 / assets=6（v44，未跑 `package_device_assets.sh`）→ Hub build `e5efe523-ef55-42ad-993c-417de12b9ab7`（imageId `sha256:9b0e30d9…efa871`）→ deploy **rev 183 running**（desired 184，`nas-agent-d3`）；`/healthz` `r82/e24493b`（commit MATCH）；settings 三项约束保持 `none`/`false`/`3600`；迁移 027 随启动应用，revert 路由在线（只读身份 403 非 404）；审计库 130 行 0 次 429。详见 `docs/06` r82 条目。
 
 ### 未闭环项（见 docs/13 §十八）
 
