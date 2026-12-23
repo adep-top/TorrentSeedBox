@@ -255,9 +255,9 @@
 
 **当前基线**：生产 r95/`6005176`（rev 211，commit MATCH）；D41 标记持久化/清单去重 + 平台窗口内重复不落 deduped 行保持有效；审计 action `device.events_prune`（「清理设备历史事件」）、`device.auto_cleanup`（「自动清理临时推送文件」）、`device.diagnostic_pack`（「导出设备诊断包」，r93）、`device.app_library_export`（「导出已安装应用清单」，r94）、`maintenance.cleanup_preview`/`maintenance.cleanup_run`/`maintenance.inspect_check`（r95）已登记进 `ACTION_LABELS`（r91/r93/r94/r95，见 `docs/12` §24/§28/§29/§30），审计页不再回退显示动作键本身。设备运行 **v47**（531,673 B / `a35dd84a…f8461`），心跳 200 建链、online、`sd_mounted=1`、`boot=4cdd`；v47 修复 `APP LIST` 截断（D51）已真机闭环：raw 全量 26,841 B/703 行、`count=698`、`01179e9b38a60000` 命中、无截断/污染；平台任务 #57 端到端 done/rc=0，`result_msg` 26,840 字符/703 行/698 条，`/apps` 快照 698 条含 2048、无污染（详见 `docs/12` §26）。历史 v46（531,801 B / `64fdd50e…36087`）为回滚保留版本；`remote.conf` 热重载已真机验证（rotate/revert 免重启）。`device_crash` 识别口径不变（critical/`2168-0002`/`0x4a8`/bda2），mark 131 B 含 4 份转储名，稳态无新增事件行。历史 deduped 行已于 2026-12-23 20:23 CST 经 `tools/prune_device_events.py` 清理：删 264、留 5 deduped + 11 sent，备份 `app.db.prune-20261223-122315.bak`、审计 id 137（证据 `docs/evidence/d41-prune/`）。设置 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 
-## 二十一、F1 诊断包管理员线上复核（2026-12-24，r93 已上线，复核收口）
+## 二十一、F1 诊断包管理员线上复核（2026-12-24，r93 已上线；G1 实时抓取 r97 复核收口）
 
-> F1「设备一键诊断包」后端/前端/单测/e2e 已收口并部署 r93；2026-12-24 通过生产容器内管理员签名会话（`adep@foxmail.com`）直连 FastAPI，完成管理员侧真实 HTTP 拉取核对，原「管理员导出实拉」留债关闭。
+> F1「设备一键诊断包」后端/前端/单测/e2e 已收口并部署 r93；2026-12-24 通过生产容器内管理员签名会话（`adep@foxmail.com`）直连 FastAPI，完成管理员侧真实 HTTP 拉取核对，原「管理员导出实拉」留债关闭。同日 G1（r97/`bc2898b`）在同一接口叠加设备日志实时抓取，线上复核见本节末「G1 复核」。
 
 - **管理员 HTTP 实测（生产容器 → `http://127.0.0.1:8080`，真实路由/鉴权/审计，未打印凭据）**：
   - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack` → **200**，`Content-Type: application/zip`，`Content-Disposition: attachment; filename="tsb-diag-sw-qodznsrvkt.zip"`，响应 **18,236 B**（两次拉取 18,236–18,238 B，随 `generated_at` 变化）；`zipfile.testzip()` 无坏条目，8 个条目：`device.json`(564 B)、`apps_list.json`(273,842 B)、`tasks.json`(84,055 B)、`events.json`(31 B)、`alerts.json`(18,101 B)、`audit.json`(14,754 B)、`sys25_log.json`(220 B)、`manifest.json`(729 B)，解压总计 392,296 B（远低于总包 4 MiB / 单文件 512 KiB 上限）。
@@ -265,7 +265,18 @@
   - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack?format=json` → **200**，`Content-Type: application/json`，**538,420 B**；`manifest.limits` 为 `max_pack_bytes=4,194,304`、`max_section_bytes=524,288`、`log_tail_bytes=16,384`、`log_tail_lines=200`、`read_timeout_sec=3`、四类摘要各 30 条、`max_app_items=698`；`manifest.redaction` 明确声明 token / URL 查询串 / 下载票据 / 密钥 / 密码已脱敏且设备 token 密文/哈希未纳入。
   - 脱敏扫描（ZIP 全部分区解压文本）：`tsbd_` token、`Bearer` 令牌、`ticket/token/secret/password/api_key=` 赋值、带查询串 URL 四类模式命中均为 **0**。
   - 审计：`audit_logs` 新增 `device.diagnostic_pack` 管理员 200 行（id 157–159），与两次 ZIP/一次 JSON 拉取对应。
-- **保留边界（如实记录）**：平台侧当前无既有 `diagnostic-logs/sw-qodznsrvkt/sys25.log` 缓存文件，`sys25_log` 分区以 `available=false`/`file_not_found` warning 降级（不向设备发起读取）；后续若平台落盘该缓存，再复核尾部读取与截断口径。`read_timeout_sec=3` 仍为本地既有文件读取预留上限，本地文件读取未强制超时；若后续接入慢/远端日志源需补超时强制与降级断言。
+- **F1 保留边界（如实记录）**：平台侧当前无既有 `diagnostic-logs/sw-qodznsrvkt/sys25.log` 缓存文件，`sys25_log` 分区以 `available=false`/`file_not_found` warning 降级（F1 不向设备发起读取）；后续若平台落盘该缓存，再复核尾部读取与截断口径。`read_timeout_sec=3` 仍为本地既有文件读取预留上限，本地文件读取未强制超时；若后续接入慢/远端日志源需补超时强制与降级断言。
+
+### G1 复核（2026-12-24，r97/`bc2898b`，生产容器内管理员签名会话）
+
+- **实现口径**：G1 在 F1 诊断包上叠加设备日志实时抓取，复用 v47 既有只读协议——内部动作 `fs_list`（`LS /switch/agent`）取 `sys25.log` 大小，再 `fs_read`（`GET /switch/agent/sys25.log <off> <16KiB>`）读尾部；**未新增设备端命令/二进制、未改 sysmodule、未写/删设备文件、未重启设备（0 次）**。硬限制：尾部 16 KiB / 200 行，总超时 10s（LS 预算 3.5s，轮询 0.5s），离线阈值 90s。离线/超时/权限失败/文件不存在/回包异常/非 UTF-8 一律 `available=false` + reason 降级 warning，不阻塞其他分区；日志文本走与 F1 同一脱敏流程，内部任务回包读取后即脱敏覆盖，平台库不留存日志原文；不新增缓存（沿用 F1 本地日志兜底，不影响实时失败降级）。`fs_read` 为内部动作，公开 dispatch 路由直接 400，不向只读身份暴露日志读取路径；导出仍审计 `device.diagnostic_pack`。
+- **管理员 HTTP 实测（生产容器 → `http://127.0.0.1:8080`，真实路由/鉴权/审计，未打印凭据与日志原文）**：
+  - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack`（ZIP）→ **200**，**18,932 B**，8 个条目（device/apps_list/tasks/events/alerts/audit/sys25_log/manifest），ZIP 可解无坏条目。
+  - `GET /api/devices/sw-qodznsrvkt/diagnostic-pack?format=json` → **200**，**540,010 B**；七分区齐全：device/apps_list/tasks/events/alerts/audit 均 `available=true`，仅 `sys25_log` 降级。
+  - **`sys25_log` 实测**：`available=false`、`reason=timeout`、`message=目录列举任务超时，未读取日志。`；`tail_lines=0`、`tail_bytes=0`、`source=None`、`elapsed_ms=None`、`truncated=None`；ZIP 内 `sys25_log.json` 同口径。脱敏扫描（JSON + ZIP 全部分区）：`tsbd_` token / `Bearer` / `ticket/token/secret/password/api_key=` 赋值 / 带查询串 URL 四类模式命中均为 **0**。
+  - 审计：`audit_logs` 新增 `device.diagnostic_pack` 管理员 200 记录，与本轮 ZIP/JSON 拉取对应。
+- **降级根因（如实记录，未伪造日志尾部）**：当前唯一既有只读通道是异步任务链路——设备每若干秒轮询 `/me/tasks`、取回执行后回写 `/me/tasks/{id}/report`。生产实测本轮三条内部 `fs_list` 任务（DB #66/#67/#68）从派发至回写 done 间隔 **13–32s**（设备 `/me/tasks` 拾取/上报周期随 WLAN flap 波动，服务日志见 GET `/me/tasks` 间隔 4–32s），超过 G1 10s 实时预算；LS 任务在 3.5s 预算内未到终态，抓取按 `timeout` 降级，未进入 GET 阶段（生产 DB `fs_read` 动作计数 0）。平台侧又无既有 `diagnostic-logs/sw-qodznsrvkt/sys25.log` 本地缓存兜底，故 `sys25_log` 分区不含设备日志尾部。**未在任何分区落入设备日志原文**；内部任务 DB 回包读取后即脱敏覆盖。
+- **保留边界**：① 实时成功依赖设备任务通道在 10s 预算内回包；当前 WLAN 拾取/上报周期偏长，实时尾部抓取在本设备仍会降级为 `timeout` warning，此为既有异步通道能力边界，非 G1 代码缺陷。② 若后续设备任务轮询/上报提速，或平台落盘 `sys25.log` 本地缓存，再复验尾部字节/行数/16 KiB/200 行截断与脱敏命中口径。③ 离线/超时/权限失败/文件不存在/回包异常降级路径由单测覆盖（见 `service/tests/test_device_log_fetch.py`、`test_diagnostic_pack.py`），线上离线降级未在真机人为制造。
 
 ## 二十二、F2 应用库管理员线上复核（2026-12-24，r94 已上线，复核收口）
 
