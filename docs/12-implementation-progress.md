@@ -1290,9 +1290,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **已知局限（待下一受控窗口处理）**
 
-- 首次上设备的 build #1 读取口径为尾部、且标记写入缺 `fsFileFlush`（去重标记未落盘）；源码已修正为头部读取 + flush 落盘，本地重建 build #2：**530,519 B** / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`，**尚未部署**（受 v45 单重启预算约束），留待 Organizer 验收后下一受控窗口按 `deploy --want v45` 升级；回滚保留 v44/v43/v41 产物。
+- 首次上设备的 build #1 读取口径为尾部、且标记写入缺 `fsFileFlush`（去重标记未落盘）；源码已修正为头部读取 + flush 落盘，本地重建 build #2：**530,519 B** / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`。**该 build#2 后已于 r83 轮（2026-12-23 13:21 CST）随平台资产上线并单次切上设备，重启后未回包**，见本节末「build#2 部署与平台上线」记录；回滚保留 v44/v43/v41 产物。
 - 平台侧解析已用真机历史转储（非新造崩溃）头部喂入本地 `parse_crash` 复核：recognized、`error_code=2168-0002`、`hex=0x4a8`、`program_id=010000000000bda2`、severity `critical`。
 - 未做：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话）；修正版 build #2 未上设备、未在真机验证补报不刷屏。
+
+**build#2 部署与平台上线（2026-12-23 r83 轮；设备端未回包，open）**
+
+- 打包脚本既有缺陷修正：`tools/package_device_assets.sh` 第 33 行 `SYS_VERSION` 由硬编码 `v43` 改为 `v45`（头部注释同步）；用 build#2 `tseed-sys-v45.nsp`（530,519 B / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`）重建 `device-agent/dist/`，旧 v44 zip 清理；manifest 三项版本 v45、大小/哈希与 `SHA256SUMS.txt` 一致，`shasum -c` 全 OK。
+- 平台门禁：`pytest -q` **422 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、`e2e/readonly-audit.mjs`（`TMPDIR=service/.tmp-e2e`）全过；宿主 C 边界 `test_sysmodule_crash.py`（签名/本 PID 边界）、`test_sysmodule_rmdir.py`、`test_sysmodule_treewalk.py` 全部 PASS。
+- 打包 `package_service_tar.py -o /tmp/tsb-r83.tar`：2,816,000 B、94 文件、assets=6（sysmodule/bridge/install/SHA256SUMS/manifest/v45 zip）；Hub build `aa3e7207-efab-4947-a31b-0c4f47078367`（`BUILD_REF=r83`、`BUILD_COMMIT=24fa64b`）成功，imageId `sha256:da3c35f1141d4df3f52409bbe6d4a35fd0125753505306e8071adc7294a551c2`；deploy → rev 185 running（desiredRevision 186，FEVM1 `adep-torrentseedbox` r83）。
+- 线上复核：`/healthz` 200 `r83/24fa64b` commit MATCH；容器内管理员签名 `GET /api/device-assets`：sysmodule v45 530,519 B / `65bb36e4…d789a3`、bridge v2 221,184 B / `5582bfb9…216`、zip `tseed-sdcard-v45.zip` 508,983 B / `93e55b05…a6cf2`；`/api/settings` 三项 automation 保持 `none`/`false`/`3600`。
+- 设备探测与部署（B，open）：13:19–13:21 只读 `ping` 可达 `PONG v45 sd=1 tls=on hbcode=200`（fg=0、dl=0/0、jobs=9、peer=192.168.2.1、up_s=18336、boot=35d3）；`backup` 基线记录 build#1 v45 530,429 B / `6ca74f4296cbf5f9a7b890d824a5c93d95cb81783d161fb723bd4b58adebd6a5`（存 `backups/10-0-99-229-v45-6ca74f4296cb.nsp`）。单次 `deploy tseed-sys-v45.nsp --want v45`：上传/暂存校验 OK、安装 530,519 B 校验 OK、备份旧版/切换新版/切换校验 OK，发出 `REBOOTING`；150s 内未回包，审计 `deploy unrecovered reason=timeout_wait_version`。
+- 重启后 13:22:30–13:32:08 多轮只读 ping：ICMP `100% packet loss`、8099 `TimeoutError: timed out`（Mac 经 bridge100→192.168.2.2、FEVM1 经 OVS 10.0.0.1 两路均不可达）；平台 stats online 0/offline 1、`heartbeat_timeout=96`，设备行 uptime_s=18341/last_seen 13:21:21 仍为重启前快照，`device_events` crash 事件 **0 条**。未二次重启、未关机、未删正式游戏、未触碰 Boomerang、未替换生产设备 token。
+- 遗留（待设备可达窗口）：核对 `PONG v45`/心跳 `firmware=v45`/`hbcode=200`/`sd_mounted=1`；只读验证头部读取识别历史转储 PID `010000000000bda2`、`/switch/agent/crash_reported.mark` 非 0 字节、心跳 crash 对象被平台接收、重复上报不刷屏、`device_crash` 事件级别 critical/错误码 `2168-0002`/`0x4a8`/摘要与去重正确；若 build#2 开机不起，再按 E3 纪律受控回滚（v44/v43/v41 产物保留）。
+
 
 ## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77/r81 已部署；D42–D46 本轮收口）
 
