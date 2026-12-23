@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上稳定版本 v45**（2026-12-23 08:15:16 CST 单次重启部署；`PONG v45 sd=1 tls=on`、`hbcode=200`；v45 起含本 PID 崩溃转储主动上报；v44/v43/v41 回滚产物保留在 `tseed-sys-v44.nsp`/`tseed-sys-v43.nsp`/`tseed-sys-v41.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上稳定版本 v45 build#4**（2026-12-23 18:25:39 CST 单次重启部署；`PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=5760`；v45 起含本 PID 崩溃转储主动上报；v44/v43/v41 与 build#3 回滚产物保留在 `tseed-sys-v44.nsp`/`tseed-sys-v43.nsp`/`tseed-sys-v41.nsp`/`backups/…60c706a2b5c1c.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -371,16 +371,16 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **本产物（线上 `/api/device-assets` v44）**：`device-agent/sysmodule/tseed-sys-v44.nsp` **528,843 B**，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb65…a781e`）。回滚产物：v43 `tseed-sys-v43.nsp`（527,990 B / `00fda357…4208`，首选）、v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`，兜底）；哈希清单 `backups/artifact-manifest.json`。
 - **测试**：宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py`（空目录删除 / 非空 / 文件 / 越界 / `..` / `.` / 超长 / 缺参）通过；静态回归 `service/tests/test_sysmodule_v44_static.py` 通过；崩溃上报平台单测 `service/tests/test_crash_reports.py` 通过；服务全量 `pytest 395 passed`。
 
-## v45：本 PID 崩溃转储主动上报（D41，2026-12-23，**受控部署一次；修正版 build #2 待上设备**）
+## v45：本 PID 崩溃转储主动上报（D41，2026-12-23，**build#4 已上机闭环**）
 
 - **实现（`source/main.c`）**：复用既有心跳/设备 token 出站通道，待上报现场以心跳可选 `crash` 对象附带（`{"source":"sysmodule_dump","text":"…"}`）；扫描范围限定本 PID `010000000000bda2` `/atmosphere/crash_reports/`，文件名大小写不敏感匹配自己的转储，其他 TitleID 不读；读头部 ≤16KiB，`crashSignature()` 识别 `2168-0002`/`0x4a8`/`abort`/`panic`/`fatal`/`crash`，无信号不附带（避免误报刷屏）；SD 标记 `/switch/agent/crash_reported.mark` 去重，心跳 200 后写标记并清待上报，网络失败保留待上报下轮重试；待上报缓冲静态全局、转义缓冲走堆，不在栈上放大数组；心跳 body/esc 堆缓冲在送达后释放。
 - **版本串**：`PONG v45`、心跳 `firmware=v45`、User-Agent `tseed-sys/v45`、boot log `tseed-sys v45 boot` 同步。
-- **测试/构建**：宿主 C 边界 `tools/test_sysmodule_crash.py`（签名命中/普通日志/空文本、本 PID 文件名大小写匹配/其他 PID/空名）通过；静态 v45 断言 + 埋点存在性/缓冲不进栈检查通过；服务全量 `pytest` **396 passed**；容器 `build_in_docker.sh sysmodule` 构建成功，版本串核对无 v44 功能串残留。
-- **真机（2026-12-23 08:15:16 CST，v45 唯一一次重启）**：`preflight --expect v44` OK → `deploy tseed-sys-v45.nsp --want v45` → `PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=35d3`、心跳 `firmware=v45`、`sd_mounted=1`；后续 PING 稳定（`hb=15/18`、`up_s=293`），无前台游戏、无活动下载。
-- **产物/待办**：在设备 build #1 **530,429 B** / sha256 `6ca74f4296cbf5f9a7b890d824a5c93d95cb81783d161fb723bd4b58adebd6a5`（口径为尾部读取、标记缺 `fsFileFlush`）；源码已修正为头部读取 + flush 落盘，本地重建 build #2 **530,519 B** / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`，**尚未部署**（受 v45 单重启预算约束），待 Organizer 验收后下一受控窗口 `deploy --want v45` 升级；v44/v43/v41 回滚产物保留。平台解析已用真机历史转储头部本地复核为 critical（`2168-0002`/`0x4a8`/`bda2`）；生产 `device_crash` 行待有管理员会话复核。
+- **测试/构建**：宿主 C 边界 `tools/test_sysmodule_crash.py`（签名命中/普通日志/空文本、本 PID 文件名大小写匹配/其他 PID/空名、mark 清单匹配 CRLF/空白/空清单、追加空清单/已存在/双名）通过；静态 v45 断言 + 埋点存在性/缓冲不进栈检查通过；服务全量 `pytest` **437 passed**；容器 `build_in_docker.sh sysmodule` 构建成功，版本串核对无 v44 功能串残留。
+- **真机（2026-12-23 18:25:39 CST，build#4 上机重启）**：18:24:55 UTC 备份基线 build#3（530,519 B / `60c706a2…b5c1c`），单次 `deploy tseed-sys-v45.nsp --want v45` 上传/暂存/安装/备份/切换/切换校验全 OK，`REBOOTING` 后回包 `PONG v45 sd=1 tls=on`、`hbcode=200`、boot `3567→5760`、心跳 `firmware=v45`、`sd_mounted=1`；`crash_reported.mark` **131 B 非 0**，含全部 4 份本 PID 转储名；`sys25.log` 16,171 行、v45 boot 标记 4 条，无 mark open/write/flush 错误，writer `wrc=0x00000000`。
+- **产物/留债**：build#4 **530,805 B** / sha256 `3d722d5e6b884aba276678dbdccf725b8190098767a0b00153c50cc6dc195916`；平台 r88 `notify` 对 `device_crash` 窗口内重复项不再插 `device_events` deduped 行（首次 sent、窗口过后可重发；其他事件类型语义不变）。生产只读复核：基线 263 行（7 sent + 256 deduped）→ 稳态 280 行（11 sent + 269 deduped），4 份转储各 1 条 sent，10:26:32 后 7 分钟无新增，0 条 parse_failed；历史 269 条 deduped 为修复前累积保留未清理。v44/v43/v41 与 build#3 回滚产物保留。
 
 ### E3 遗留债收口（2026-12-23，D39/D40/D41）
 
 - **D39 失败/回滚真机演练（2 次重启）**：失败注入不重启——`preflight --expect v43` 基线不符 rc=1 无写入；不可达主机 `deploy` 备份阶段中止，审计 `backup failed`+`deploy aborted reason=backup_failed`，exefs 未破坏、坏候选未上机。`rollback v43 --want v43`（重启 #1，07:35:30 CST）→ `PONG v43 sd=1 tls=on`，exefs `00fda357…4208`；`deploy tseed-sys-v44.nsp --want v44`（重启 #2，07:40:56 CST）→ `PONG v44 sd=1 tls=on`，exefs `e8620665…bcfd6f`，心跳 `hbcode=200`。未关机、未二次重试重启。
 - **D40 崩溃路径联调（本地受控闭环）**：真机只读核对 `sys25.log` 12,948 行/765,852 B、`/atmosphere/crash_reports/` 本 PID `010000000000bda2` 四个转储可读；夹具经 `/api/devices/me/crash`（本地 TestClient 临时 DB）落 `device_crash` critical（`2168-0002`/`0x4a8`/PID/摘要）进 metrics 时间线，无信号文本 `no_signal` 隔离、心跳 200 不阻塞；去重由单测覆盖（重复 `deduped`、仅 1 `sent`）。生产 `device_crash` 行待有管理员会话时复核。
-- **D41 设备端主动崩溃上报（partial，v45 受控部署一次；修正版 build #2 待上设备）**：v45 复用心跳通道扫描本 PID 转储、头部 ≤16KiB、签名识别、SD 标记去重、失败下轮重试、不阻塞主循环；宿主/静态测试 + 服务 396 passed。在设备 build #1 为尾部口径、标记缺 `fsFileFlush`；源码修正版 build #2 本地重建待下一受控窗口部署。详见 `docs/13` §16 D41 与上节 v45。
+- **D41 设备端主动崩溃上报（done，build#4 已上机闭环）**：v45 复用心跳通道扫描本 PID 转储、头部 ≤16KiB、签名识别、SD 标记清单去重、失败下轮重试、不阻塞主循环；宿主/静态测试 + 服务 437 passed。build#4 修复标记 0 字节/单名覆盖：先 `SetSize(清单长度)` 再 Write/Flush 并记录返回码，清单按行匹配追加；平台 r88 窗口内重复崩溃不落 deduped 行。详见 `docs/13` §16 D41 与上节 v45。

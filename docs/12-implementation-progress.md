@@ -1242,7 +1242,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **稳定性/D31**：`TREE /switch 4` 输出 `TREE END lines=73`（3101 字节），随后连续 PING 正常、不蓝屏；创建只读任务 #53 `TREE /switch 4`，任务执行期间并发 60 次普通 PING 全部单行 `PONG v44`、无 `TREE END`/任务 `result_msg` 混入；任务终态 `id=53 state=done result_code=0 result_msg=完整 TREE 输出`，随后仅删除该测试任务行。
 - **平台部署**：先构建部署 r74/rev 167（commit `b667e66`，崩溃上报/备份回滚工具；assets 暂 v43），再更新 `device-agent/dist` 为 v44（sysmodule 528,843 B / `e8620665…bcfd6f`，`tseed-sdcard-v44.zip` 507,687 B / `f2097743…76fe`）构建 r75/rev 169（image `sha256:6a381f33…ba8c`）；`/healthz` `r75/b667e66`；`/api/device-assets` sysmodule **v44**、bridge v2、`tseed-sdcard-v44.zip`；迁移保持 023；`device_tasks` 测试任务 #53 已清理，job 仅 #1–#14；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 - **回滚保留**：v43 备份 `backups/10-0-99-229-v43-00fda357d2fd.nsp`（527,990 B / `00fda357…4208`）与 `tseed-sys-v43.nsp`；v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`）；回滚命令 `rollback v43 --want v43` / `rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。未触发失败回滚演练；未关机、仅重启一次。
-- **收口复核（2026-12-23，见 §十八）**：D39 失败/回滚真机演练完成（2 次重启后恢复 v44）；D40 崩溃路径受控夹具端到端联调 + 生产 `device_crash` 行只读复核闭环（见 §十六·续 D40）；D41 设备端主动崩溃上报仍 open（评估后未实施）。
+- **收口复核（2026-12-23，见 §十八）**：D39 失败/回滚真机演练完成（2 次重启后恢复 v44）；D40 崩溃路径受控夹具端到端联调 + 生产 `device_crash` 行只读复核闭环（见 §十六·续 D40）；D41 设备端主动崩溃上报 **done**（build#4 标记持久化/清单去重 + 平台 r88 窗口内重复不落 deduped 行，见 §十六·续 D41 build#4 续记）。
 
 ## 十六·续、2026-12-23 E3 遗留验证债收口（D39/D40/D41；本地受控；未 commit/push、未部署生产、未操作正式游戏）
 
@@ -1334,6 +1334,19 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **去重未闭环（open）**：设备 `/switch/agent/crash_reported.mark` 未落盘（`LS` 返回 `0x202` 不存在；`GET` 空），每个心跳周期重新扫描并发送同一历史转储；平台外发按 dedup_key 去重（首条 `sent`，后续 `deduped`），但 `device_events` 行随心跳持续累积（最新快照 **34 行**（1 sent + 33 deduped），同 dedup_key `device_crash:sw-qodznsrvkt:2168-0002:010000000000bda2:f14fe3ef76ad`）。根因初判：① 设备 `crashSaveMark` 未持久化标记文件（`fsFsCreateFile`/写盘未生效，需上机排查返回码）；② mark 只存单条转储名、未累积已上报清单，多份历史转储互相不记为已上报。平台侧按既有设计保留 deduped 行（`test_notifications.py` 锁定该行为，本轮未改）。
 - **重启记账**：本轮有效重启 1 次（17:08 deploy 自带重启）；v45 累计 3 次（08:15:16 build#1、13:38:24 build#2、17:08 build#3）；13:23 deploy 的 `REBOOT` 未真正重启（flap，不计）。本轮未关机、未二次 reboot、未删正式游戏、未触碰 Boomerang、未替换生产设备 token。
 - **剩余**：设备侧标记持久化 + 已上报清单累积修复（build#4，需下一次受控重启）；复验 mark 非 0 字节、同崩溃只落 1 条、后续心跳不刷屏；回滚路径保留 v44/v43/v41 产物 + 设备 `exefs.old.nsp`（build#2）。
+
+**build#4 上机与 r88 部署（2026-12-23 18:25 CST；标记持久化/清单去重 + 平台窗口内重复不落 deduped 行，闭环）**
+
+- **设备侧修复**（`device-agent/sysmodule/source/main.c`）：`crashSaveMark` 先读旧清单，`crashMarkAppend` 合并（已存在不重复、不存在换行追加）；写盘前 `fsFileSetSize(清单长度)` 再 `fsFileWrite`/`fsFileFlush`，open/write/flush 返回码经 `logf_` 记 `sys25.log`，修复旧版 `SetSize(0)` 直写落成 0 字节。新增纯字符串函数 `crashMarkContains`（清单按行匹配，容忍 `\r`/空白）、`crashMarkAppend`（追加/去重/长度兜底）；`crashScanNext` 跳过清单内任意本 PID 转储名，替代旧版单名 `strcmp` 覆盖。
+- **平台侧修复**（`service/app/notifications.py`、`crash_reports.py`）：`notify` 新增可选参数 `persist_deduped=True`；仅 `device_crash` 传 `False`——冷却窗口内命中去重的重复项不再向 `device_events` 插 `deduped` 行（返回结果仍标明 `delivery=deduped`、`id=None`），首次仍 `sent`、窗口过后仍可重新 `sent`；其他事件类型（install_done 等）与 `test_notifications.py` 既有 deduped 落库语义保持兼容。
+- **测试**：`test_ingest_records_event_and_dedups` 改为窗口内重复只落 1 行 sent；新增 `test_ingest_resends_after_dedup_window`（时钟前进越过 600s 窗口后重发 sent）；宿主 C `test_sysmodule_crash.py` 补清单匹配（CRLF/空白/空清单/空名）与追加（空清单/已存在/双名）边界。
+- **门禁**：pytest **437 passed**、ruff app+tests 全过、前端 `vite build` 成功、readonly e2e（TMPDIR 仓库内 `.tmp-e2e`）全过；宿主 C 三测（crash/rmdir/treewalk）PASS。容器重建 **build#4**：530,805 B / sha256 `3d722d5e6b884aba276678dbdccf725b8190098767a0b00153c50cc6dc195916`；`package_device_assets.sh` 重建 dist：bridge v2 221,184 B / `5582bfb9…216`、`tseed-sdcard-v45.zip` 509,289 B / `1b137d87163f4378b4dbffdb702e8e8adcc323a85ca4bc9f110679df701ef346`，manifest/SHA256SUMS 核对一致、`shasum -c` 全 OK。
+- **平台 r88**：Hub build `c7b0abc9-2bfd-4958-8887-05172988030e`（`BUILD_REF=r88`、`BUILD_COMMIT=7ecf6d2`），imageId `sha256:d02bb8f0eed9daa523064f6bf1f59b64c5abc6ee42022a9b878d20a566f4b991`；tar 2,826,240 B / 95 文件 / assets=6；deploy → rev 195 declared / 196 running，`/healthz` 200 `r88/7ecf6d2` commit MATCH；管理员签名读 `/api/device-assets`：sysmodule 530,805 B / `3d722d5e…195916`、bridge 221,184 B / `5582bfb9…216`；settings 三项 automation 保持 `none`/`false`/`3600` 不变。
+- **设备上机**：18:24:55 UTC 备份基线 build#3（530,519 B / `60c706a2…b5c1c`）；18:25:39 UTC 单次 `deploy device-agent/sysmodule/tseed-sys-v45.nsp --want v45`，上传/暂存/安装/备份/切换/切换校验全 OK，`REBOOTING` 后回包 `PONG v45 sd=1 tls=on`，复测 `hbcode=200`、boot `3567→5760`、`firmware=v45`、`sd_mounted=1`、`busy=0`/`dl=0/0`/`fg=0`。
+- **真机复核（只读）**：`/switch/agent/crash_reported.mark` **131 B 非 0**，含全部 4 份本 PID 转储名（`01797958879_…bda2.log`、`01797958706_…bda2.log`、`01797788273_…bda2.log`、`01797788020_…bda2.log`）；`sys25.log` 16,171 行、v45 boot 标记 4 条（line 13206/13894/15790/16077），无 mark open/write/flush 错误，writer `wrc=0x00000000` 日志 flush 可见。
+- **平台事件行数前后（SSH→容器 sqlite3 ro 直读，未写库）**：基线 18:19:45 CST **263 行**（7 sent + 256 deduped，最新 id 529 @10:19:41 UTC，单 dedup_key `f14fe3ef76ad`）；稳态 10:33:36 UTC **280 行**（11 sent + 269 deduped，最新 id 546 @10:26:32 UTC）。r88 上线后窗口内重复不再落 deduped 行；4 份转储各 1 条 sent（id 543 `f14fe`@10:23:14、544 `e7790`@10:26:01、545 `8dd53`@10:26:17、546 `7eef`@10:26:32），均 critical/`2168-0002`/`0x4a8`/`010000000000bda2`；10:26:32 后 7 分钟无新增事件行；`device_crash_parse_failed` 0 条；历史 269 条 deduped 为修复前累积，保留未回填清理。
+- **重启记账**：本轮有效重启 1 次（18:25:39 deploy 自带重启）；v45 累计 **4 次**（08:15:16 build#1、13:38:24 build#2、17:08 build#3、18:25:39 build#4）；13:23 flap 未重启不计。本轮未关机、未二次 reboot、未删正式游戏、未触碰 Boomerang、未替换生产设备 token。
+- **剩余**：历史 269 条 deduped 行是否归档清理留待后续评估；8099 间歇 flap（errno 113/Network unreachable）为既有 WLAN/网桥现象，只读探测等待、不二次重启；回滚路径保留 v44/v43/v41 产物 + build#3 备份 `backups/…60c706a2b5c1c.nsp`。
 
 
 

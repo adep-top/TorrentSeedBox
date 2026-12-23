@@ -391,7 +391,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **事件类型与分类开关**：`install_done`/`install_failed`（`notify.on_install`）、`device_online`/`device_offline`（`notify.on_device_state`）、`transfer_done`/`transfer_failed`（`notify.on_transfer`）、`screenshot_failed`（`notify.on_screenshot_fail`）；另有 `auto_action`（自动化动作已下发）、`notify_test`（测试通知）。
 
-**投递结果 `delivery`**：`sent` 已推送；`unconfigured` 未配置 Webhook；`disabled` 通知总开关关闭；`skipped` 分类未订阅；`deduped` 去重窗口内重复；`rate_limited` 触达每分钟上限；`failed` 发送异常（文案脱敏）。
+**投递结果 `delivery`**：`sent` 已推送；`unconfigured` 未配置 Webhook；`disabled` 通知总开关关闭；`skipped` 分类未订阅；`deduped` 去重窗口内重复；`rate_limited` 触达每分钟上限；`failed` 发送异常（文案脱敏）。**落库口径（D41/r88）**：除 `device_crash` 外，窗口内 `deduped` 事件仍写一行 `device_events`；`device_crash` 窗口内重复项不再落 deduped 行（`notify(persist_deduped=False)`，返回仍标 `delivery=deduped`、`id=None`），首次 `sent`、窗口过后可重新 `sent`，避免设备按心跳重发导致事件表无限膨胀。
 
 **自动化规则设置键（经 `PUT /api/settings` 写入）**：
 
