@@ -1656,6 +1656,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         )
         identity = getattr(request.state, "identity", None)
         summary = report["summary"]
+        deletion = report.get("deletion") or {}
         record_event(
             resolved.db_path,
             action="maintenance.cleanup_run",
@@ -1666,8 +1667,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             actor_email=str(getattr(identity, "email", "") or ""),
             actor_user_id=str(getattr(identity, "user_id", "") or ""),
             actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
-            detail=f"模式 {report['last_run']['mode']}；删除 {summary.get('deleted', 0)} 项 / "
-            f"{summary.get('bytes_freed', 0)} B，候选 {summary['eligible']} 项",
+            detail=f"模式 {report['last_run']['mode']}；删除 {deletion.get('deleted', 0)} 项 / "
+            f"{deletion.get('bytes_freed', 0)} B，候选 {summary['eligible']} 项",
         )
         return report
 

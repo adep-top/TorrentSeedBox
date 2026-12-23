@@ -392,3 +392,31 @@ def test_maintenance_permission_gate(client: TestClient) -> None:
     resp = client.post("/api/maintenance/cleanup/preview", headers=admin)
     assert resp.status_code == 200
     assert resp.json()["mode"] == "dry_run"
+
+def test_cleanup_run_audit_detail_reports_actual_deletion(
+    client: TestClient, settings: Settings
+) -> None:
+    """执行模式审计摘要必须记录实际删除数量/字节数（不能只读预演 summary）。"""
+    _seed_jobs(settings)
+    paths = _lay_out(settings)
+    size = paths["eligible"].stat().st_size
+    headers = sign_headers(method="POST", path="/api/maintenance/cleanup/run")
+    resp = client.post(
+        "/api/maintenance/cleanup/run",
+        json={"dry_run": False, "confirmed": True},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["deletion"]["deleted"] == 1
+    assert body["deletion"]["bytes_freed"] == size
+    assert not paths["eligible"].exists()
+    conn = connect(settings.db_path)
+    row = conn.execute(
+        "SELECT detail FROM audit_logs WHERE action = 'maintenance.cleanup_run'"
+        " AND detail LIKE '模式 %' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert "删除 1 项" in row["detail"]
+    assert "候选 1 项" in row["detail"]
