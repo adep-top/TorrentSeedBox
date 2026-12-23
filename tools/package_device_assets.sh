@@ -7,9 +7,10 @@
 # 用法：
 #   bash tools/package_device_assets.sh
 #
-# 可通过环境变量覆盖默认源产物（发新版、换产物时改这里）：
+# 可通过环境变量覆盖默认源产物与版本标注（发新版、换产物时改这里）：
 #   SYS_SRC=device-agent/sysmodule/tseed-sys.nsp \
 #   BRIDGE_SRC=device-agent/bridge/tseed-bridge.nro \
+#   SYS_VERSION=v46 BRIDGE_VERSION=v2 \
 #     bash tools/package_device_assets.sh
 #
 # 输出（device-agent/dist/）：
@@ -29,9 +30,11 @@ SYS_SRC="${SYS_SRC:-device-agent/sysmodule/tseed-sys.nsp}"
 BRIDGE_SRC="${BRIDGE_SRC:-device-agent/bridge/tseed-bridge.nro}"
 DIST="device-agent/dist"
 
-# 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）
-SYS_VERSION="v46"
-BRIDGE_VERSION="v2"
+# 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）。
+# 也可用环境变量覆盖：自动发版流水线会从上一个 Release 的 manifest.json 读出实际版本再传入，
+# 避免每次发版都要改脚本里的硬编码。
+SYS_VERSION="${SYS_VERSION:-v46}"
+BRIDGE_VERSION="${BRIDGE_VERSION:-v2}"
 
 fail() { echo "package_device_assets: $*" >&2; exit 1; }
 

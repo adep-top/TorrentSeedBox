@@ -9,7 +9,7 @@
 | 工作流 | 文件 | 触发 | 作用 |
 | --- | --- | --- | --- |
 | **CI** | `.github/workflows/ci.yml` | 推送到 `main`、向 `main` 提 PR | 后端 pytest 把关 + 前端生产构建 |
-| **Release** | `.github/workflows/release.yml` | 推送 `v*` tag；或 `workflow_dispatch` 手动指定 tag | 后端测试把关 → 创建 GitHub Release → 挂载设备端资产（若存在） |
+| **Release** | `.github/workflows/release.yml` | 推送到 `main`（按提交自动定版）；推送 `v*` tag；`workflow_dispatch` 手动触发 | 门禁（后端 pytest + ruff + 前端构建）→ 自动提交版本号并打 tag → 创建 GitHub Release → 挂载设备端资产（沿用上一版二进制重新打包） |
 
 ### 1.1 CI 作业
 
@@ -31,10 +31,24 @@
 
 ### 1.2 Release 作业
 
-1. 拉取全量历史，装后端依赖并跑 `pytest -q`（发版前把关）。
-2. 调 `tools/package_device_assets.sh` 打包设备端资产（含 `tseed-sdcard-vXX.zip` 一键安装包）；**CI 环境没有设备端二进制时该步跳过**（`continue-on-error`），不阻断发版。
-3. `softprops/action-gh-release@v2` 创建/更新 Release：自动生成变更说明，
-   挂载 `device-agent/dist/*`；`fail_on_unmatched_files: false`，资产缺失不报错。
+两个 job：`plan`（判定要不要发、发哪个版本）→ `release`（门禁 + 发版，`plan` 判 `skip` 时跳过）。
+
+1. **`plan`**（`tools/release_next.py plan`）：
+   - 推 `v*` tag（或 `workflow_dispatch` 指定 tag）→ `mode=tag`；该 tag 的 Release 已存在则 `skip`。
+   - 推 `main` → `mode=auto`：按 Conventional Commits 定版（`feat`→minor、`fix`/`perf`→patch、
+     破坏性变更 1.0+→major / 0.x→minor；仅 `docs`/`test`/`chore` → `skip`）；HEAD 是 `chore(release):`
+     版本提交时跳过。
+2. **门禁**：后端 `ruff check app` + `pytest -q`，前端 `bun install && bun run build`；任一失败即阻断发版。
+3. **自动定版（仅 `mode=auto`）**：`tools/release_next.py bump` 改写三处版本号 → 提交
+   `chore(release): vX.Y.Z` → 打 annotated tag `vX.Y.Z` → 推送 `main` 与 tag。推送用工作流自带
+   `GITHUB_TOKEN`，这类推送不会再触发新的 workflow，不会自我循环。
+4. **设备端资产**：从上一个 Release 下载 `tseed-sysmodule.nsp`、`tseed-bridge.nro` 与 `manifest.json`
+   （读出实际版本号），用 `SYS_SRC/BRIDGE_SRC/SYS_VERSION/BRIDGE_VERSION` 覆盖后调
+   `tools/package_device_assets.sh` 重新打包（含 `tseed-sdcard-vXX.zip` 一键安装包）；
+   下载/打包失败不阻断发版（`continue-on-error`，此时仅发源码归档）。
+5. **创建 Release**：`mode=auto` 时用 `tools/release_next.py notes` 按类型分组生成变更说明（顶部标出推荐下载的一键安装包），
+   `gh release create` 挂载 `device-agent/dist/*`；`mode=tag` 时用 `--generate-notes` 创建空白 Release
+   （资产事后 `gh release upload --clobber` 补传）。Release 已存在时跳过创建。
 
 ## 2. Release 资产清单
 
@@ -59,10 +73,11 @@
 ### 3.1 版本号
 
 遵循 SemVer：`vMAJOR.MINOR.PATCH`（如 `v0.2.0`）。0.x 阶段环境变量、API 字段与数据库结构仍可能调整，
-破坏性变更要在 Release 说明里标注。版本号当前散落在 `service/pyproject.toml` 与 `service/web/package.json`，
-发版时两处一并对齐。
+破坏性变更要在 Release 说明里标注。版本号当前散落在 `service/pyproject.toml`、`service/web/package.json`
+与 `service/app/__init__.py`（`__version__`，由 `/healthz` 回显）三处，发版时一并对齐；
+自动发版由 `tools/release_next.py bump` 统一改写，本地发版时也可直接调该脚本。
 
-### 3.2 方式一：本地脚本发版（推荐，可挂设备端资产）
+### 3.2 方式一：本地脚本发版（设备端有新二进制时用，可挂设备端资产）
 
 前置：`gh auth login`（账号有 contents 写权限）；设备端产物已放到打包脚本默认源路径。
 
@@ -92,15 +107,38 @@ git push origin v0.2.0
 git push github v0.2.0
 ```
 
-tag 推送触发 `release.yml`：跑测试 → 建 Release。此路径 CI 环境无设备端二进制，
-**设备端资产需事后补传**：
+tag 推送触发 `release.yml`：跑门禁 → 建 Release；若该 tag 的 Release 已由本地脚本建好（§3.2 的路径），
+工作流检测到已存在会直接跳过。此路径 CI 环境无设备端二进制，**设备端资产需事后补传**：
 
 ```bash
 bash tools/package_device_assets.sh
 gh release upload v0.2.0 device-agent/dist/* --clobber
 ```
 
-### 3.4 核对资产完整性
+### 3.4 自动发版（CI/CD，默认路径）
+
+推送到 `main` 后 `release.yml` 自动完成定版、改版本号、提交、打 tag、建 Release（规则实现见 `tools/release_next.py`）：
+
+| 自上个 tag 以来的提交 | 下一版本 |
+| --- | --- |
+| 含破坏性变更 `type!:` / `type(scope)!:` | 1.0+ 升 major；0.x 升 minor |
+| 含 `feat:` | 升 minor（如 0.3.0 → 0.4.0） |
+| 含 `fix:` / `perf:`（无 feat） | 升 patch（如 0.3.0 → 0.3.1） |
+| 仅 `docs` / `test` / `chore` / `ci` / `refactor` / `style` | 不发版（`plan` 判 `skip`） |
+| `chore(release):` 版本提交自身 | 忽略 |
+
+- **设备端资产**：自动发版沿用上一个 Release 的 `tseed-sysmodule.nsp` / `tseed-bridge.nro` 重新打包
+  （版本号取上一版 `manifest.json`），适用于只改平台 / 前端 / 文档 / 测试的版本。
+- **设备端有新二进制时**（如 sysmodule 升版）：在本地构建并真机验证后，按 §3.2 用 `publish_release.sh vX.Y.Z`
+  建好带新资产的 Release 再推 tag；该 tag 触发 `release.yml` 时会发现 Release 已存在而跳过。
+  也可等自动发版完成后执行 `gh release upload vX.Y.Z device-agent/dist/* --clobber` 替换资产。
+- **手动触发**：Actions → Release → Run workflow；`tag` 留空 = 按 `main` 自动定版，填已有 tag = 只补建该 tag 的 Release。
+- **本地预演**：`python3 tools/release_next.py plan --repo .` 查看下一版本；`python3 tools/test_release_next.py` 跑定版脚本自测。
+- **权限与循环**：`main` 无分支保护，工作流用自带 `GITHUB_TOKEN`（`permissions.contents: write`）推送版本提交与 tag；
+  这类推送不会再触发新的 workflow，`plan` 也会忽略 `chore(release):` 提交，不会自我循环。
+  门禁已在该次 `release` job 内跑过（pytest + ruff + 前端构建）。
+
+### 3.5 核对资产完整性
 
 ```bash
 cd device-agent/dist
@@ -144,12 +182,12 @@ shasum -a 256 -c SHA256SUMS.txt
 
 | 资产 | 产物版本 | 说明 |
 | --- | --- | --- |
-| `tseed-sysmodule.nsp` | v28 | 在 v27 回填（AWAKE 保活、TREE 目录树、PING `fg=` 前台 TitleID、awake.flag 开机自愈）基础上新增 `APP EXIT` 退出应用命令；2026-12-21 容器构建 + 真机闭环，产物 `tseed-sys.nsp`（202,971B，sha1 `47ff52eb1b45c67a0bbc47ee994ad0d5284600b8`），真机回 `PONG v28`（boot=`57d8`）；前台 PICO PARK 实测 `pgl_pid=0x86 pgl_term=0x0` 强杀成功、`fg=0` 回桌面（带「软件已关闭」错误框，OK 后回桌面），pmshell 取不到 pid 不可用；npdm 预置基线 964B（`preset.npdm.bin`，tseed-hF/handle 128），后缀刻意避开 libnx `%.npdm` 模式规则被 npdmtool 覆盖 |
+| `tseed-sysmodule.nsp` | v46 | `remote.conf` 热重载（轮询内重读配置，token 轮换 / 回滚免重启生效）；在此基础上已含 v41 长任务调度与 Range 续传、v42/v43 treeWalk 栈溢出修复（D32）、v44 RMDIR / 升级备份回滚 / 主动崩溃上报（D41）、v45 崩溃标记持久化与清单去重（build#4）。产物 `tseed-sys-v46.nsp` 531,801 B，sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`；2026-12-23 真机回 `PONG v46 sd=1 tls=on hbcode=200`（部署 1 次重启，boot `489e`），rotate / revert 两次热重载 0 重启闭环（见 `docs/12` §二十二）；源码在 `device-agent/sysmodule/source/main.c` 对齐 v46 |
 | `tseed-bridge.nro` | v2 | 含 `last_launch.txt` 启动结果回写；旧版无该文件，发布时以 v2 为准；源码对齐 v2。2026-12-21 真机链路闭环：队列写 `01004ea00df70000 PICO PARK` → bridge 消费 → `appletRequestLaunchApplication rc=0x0` → 前台进入游戏，`last_launch.txt` 回写 `01004ea00df70000 PICO PARK rc=0x0 ok`，心跳 `bridge.beat=0 1`；容器构建 nro 221184B，与真机在位版同大小同界面串（sha1 差异属构建环境） |
 
-> **已知分叉**：`docs/15` 与控制台文档记录的 v28（bridge 伴生启动、一键成片）能力，其设备端源码尚未回填到本仓库 `device-agent/source`，
-> 磁盘上对应产物为真机验证版。把这部分源码补齐并重新真机验证属单独任务，不在 CI/CD 改动范围内。
-> 发版前请以 `manifest.json` 的实际版本为准，勿按文档最新能力推断随附产物版本。
+> **自动发版的口径**：`release.yml` 自动发版时沿用上一个 Release 的 `tseed-sysmodule.nsp` / `tseed-bridge.nro` 重新打包，
+> 不构建新二进制；设备端有新产物时须按 §3.2 本地脚本发版或 `gh release upload --clobber` 替换资产。
+> 发版前请以 Release 内 `manifest.json` 的实际版本为准，勿按文档最新能力推断随附产物版本。
 
 ## 6. 与 adep Hub 部署链路的关系
 
