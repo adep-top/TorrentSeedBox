@@ -1,4 +1,4 @@
-"""E3/v44 静态回归：安全 RMDIR 边界、版本串、D31/D32 不回归；本地产物哈希核对（存在时）。
+"""E3 静态回归：安全 RMDIR 边界、v45 版本串与崩溃上报埋点、D31/D32 不回归；本地产物哈希核对（存在时）。
 
 真机 RMDIR 与升级回滚需主代理授权后部署验证；本文件只做源码级静态断言。
 """
@@ -49,15 +49,29 @@ def test_rmdir_scope_and_escape_guards_present() -> None:
     assert "Recursively" not in text
 
 
-def test_sysmodule_version_bumped_to_v44() -> None:
+def test_sysmodule_version_bumped_to_v45() -> None:
     text = MAIN.read_text()
-    assert "PONG v44 sd=" in text
-    assert '\\"firmware\\":\\"v44\\"' in text
-    assert "tseed-sys/v44" in text
-    assert "==== tseed-sys v44 boot ====" in text
-    # 功能串不得残留 v43（历史注释里的 v43 描述除外）
+    assert "PONG v45 sd=" in text
+    assert '\\"firmware\\":\\"v45\\"' in text
+    assert "tseed-sys/v45" in text
+    assert "==== tseed-sys v45 boot ====" in text
+    # 功能串不得残留旧版（历史注释里的 v43/v44 描述除外）
+    assert "PONG v44" not in text
+    assert '\\"firmware\\":\\"v44\\"' not in text
     assert "PONG v43" not in text
     assert '\\"firmware\\":\\"v43\\"' not in text
+
+
+def test_v45_crash_report_instrumentation_present() -> None:
+    text = MAIN.read_text()
+    # v45：本 PID 崩溃转储扫描、限长头部、SD 标记去重、心跳附带、送达后清待上报
+    for needle in ("CRASH_DUMP_DIR", "crashScanNext", "crashSignature", "crashNameOwn",
+                   "crashSaveMark", "g_crash_have", "sysmodule_dump",
+                   "CRASH_MAX_BYTES"):
+        assert needle in text
+    # 崩溃上报不得在主循环/心跳里放大栈：待上报缓冲为静态全局，不在栈上申请大数组
+    assert "char g_crash_text[CRASH_MAX_BYTES + 1];" in text
+    assert "char crash_text[CRASH_MAX_BYTES" not in text
 
 
 def test_d31_d32_non_regression() -> None:

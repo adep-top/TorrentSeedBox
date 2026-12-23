@@ -1229,7 +1229,61 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **稳定性/D31**：`TREE /switch 4` 输出 `TREE END lines=73`（3101 字节），随后连续 PING 正常、不蓝屏；创建只读任务 #53 `TREE /switch 4`，任务执行期间并发 60 次普通 PING 全部单行 `PONG v44`、无 `TREE END`/任务 `result_msg` 混入；任务终态 `id=53 state=done result_code=0 result_msg=完整 TREE 输出`，随后仅删除该测试任务行。
 - **平台部署**：先构建部署 r74/rev 167（commit `b667e66`，崩溃上报/备份回滚工具；assets 暂 v43），再更新 `device-agent/dist` 为 v44（sysmodule 528,843 B / `e8620665…bcfd6f`，`tseed-sdcard-v44.zip` 507,687 B / `f2097743…76fe`）构建 r75/rev 169（image `sha256:6a381f33…ba8c`）；`/healthz` `r75/b667e66`；`/api/device-assets` sysmodule **v44**、bridge v2、`tseed-sdcard-v44.zip`；迁移保持 023；`device_tasks` 测试任务 #53 已清理，job 仅 #1–#14；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 - **回滚保留**：v43 备份 `backups/10-0-99-229-v43-00fda357d2fd.nsp`（527,990 B / `00fda357…4208`）与 `tseed-sys-v43.nsp`；v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`）；回滚命令 `rollback v43 --want v43` / `rollback device-agent/sysmodule/tseed-sys-v41.nsp --want v41`。未触发失败回滚演练；未关机、仅重启一次。
-- **未闭环（D40/D41）**：v44 尚未主动上传 `crash_reports`/`sys25.log`；平台解析/心跳 crash 字段/`/api/devices/me/crash`/通知去重已通过 10 例单测，但设备端缓冲→上报链路与真机崩溃路径未联调；E3 记 partial，详见 docs/13 §十六。
+- **收口复核（2026-12-23，见 §十八）**：D39 失败/回滚真机演练完成（2 次重启后恢复 v44）；D40 崩溃路径与受控夹具端到端联调在本地 TestClient 临时 DB 闭环；D41 设备端主动崩溃上报仍 open（评估后未实施）。
+
+## 十六·续、2026-12-23 E3 遗留验证债收口（D39/D40/D41；本地受控；未 commit/push、未部署生产、未操作正式游戏）
+
+> 基线 HEAD `9d00a78`、平台 r79/`3288327`、设备 v44。本轮未改平台运行代码、未部署生产；`tools/switch_ctl.py` 仅做部署/回滚守护加固。设备约束：`on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600` 未改；未删用户正式游戏；未触碰 Boomerang/其他正式游戏；未关机。
+
+### 宿主机守护加固（`tools/switch_ctl.py`）
+
+- `ping_firmware()` 捕获 `OSError`（连接拒绝/超时/不可达）返回 `None`，不再未捕获抛穿；`backup_current()` 据此记 `offline_or_unreachable` 并写审计，`_post_action` 在切换/重启前中止。修复前离线场景会直接抛异常、不落 `aborted` 审计。
+- `backup_current()` 审计记录去掉重复 `result` 关键字参数（原先 `_audit("backup","failed",**rec)` 与 `status` 形参冲突）。
+- 回归：`preflight --expect v44` 对当前 v44 基线 rc=0；宿主 C 边界测试 `tools/test_sysmodule_rmdir.py`、`tools/test_sysmodule_treewalk.py` 与静态测试 `service/tests/test_sysmodule_v44_static.py` 全部通过；服务全量 `pytest` **395 passed**。
+
+### D39 失败/回滚真机演练（2 次重启）
+
+- **演练前基线**：`backup`/`preflight` 核对产物哈希——v44 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`（528,843 B）、v43 `00fda357…4208`（527,990 B）、v41 `98d2c259…3e5c`（527,412 B）；设备 exefs 拉回哈希与 v44 一致。
+- **失败注入（不重启）**：① `preflight --expect v43 --nsp tseed-sys-v43.nsp` → 基线 v44、期望 v43，rc=1，无设备写入；② 不可达主机 `deploy /tmp/tsb-corrupt-probe.nsp --want v99` → 备份阶段中止，审计 `backup failed` + `deploy aborted reason=backup_failed`，未切换 exefs、未重启；坏候选未写入真机，设备 exefs 仍 v44。
+- **回滚 v43（重启 #1，07:35:30 CST）**：`rollback v43 --want v43` → `PONG v43 sd=1 tls=on`；设备 exefs 哈希 `00fda357…4208` 与保留回滚包一致。
+- **恢复 v44（重启 #2，07:40:56 CST）**：`deploy device-agent/sysmodule/tseed-sys-v44.nsp --want v44` → `PONG v44 sd=1 tls=on`；exefs `e8620665…bcfd6f`；心跳 `hbcode=200`。期间一次恢复尝试因 8099 瞬断在备份阶段中止（未切换/未重启），网络恢复后一次成功。
+- **重启总账（D39）**：2 次（回滚 v43 1 + 恢复 v44 1）；两次均为单次、未额外重试；未关机。审计 `device-agent/sysmodule/backups/audit.jsonl`（v43/v41 回滚包与 v44 备份保留，`backups/` 不入库）。
+
+### D40 崩溃路径与受控夹具端到端联调（本地 TestClient + 临时 DB）
+
+- **真机只读核对**：`/switch/agent/sys25.log` 12,948 行 / 765,852 B 可读；`/atmosphere/crash_reports/` 下本 sysmodule PID `010000000000bda2` 四个 `.log` 转储（26,631 / 43,145 / 43,144 B），Result `0x4A8` / `2168-0002`、Data Abort；其他 PID 正式游戏转储未触碰。`sys25.log` 内无明文 token/密钥（仅记 `token_len`），IP/URL 由平台 `redact` 脱敏。
+- **受控夹具上报**（`POST /api/devices/me/crash`，临时 DB）：`switch_crash_report.txt` → 事件 #2 `device_crash` critical，错误码 `2168-0002`、hex `0x4a8`、PID `010000000000dba2`、摘要落库；重复夹具 → 事件 #3；`sys25_tail.txt` → 事件 #4（`0x4a8`）；心跳 `crash` 字段 → 事件 #5；普通日志无信号 → `no_signal` 隔离、不落崩溃事件；心跳 POST 200 未被阻塞；崩溃事件进入 `/api/devices/metrics` 时间线。
+- **去重/隔离**：单测 `test_ingest_records_event_and_dedups` 重复条目 `delivery=deduped`、仅 1 次 `sent`、两条均落库；解析失败隔离为 `device_crash_parse_failed`（info），不抛异常、不阻塞心跳。本地演练无 Webhook 配置，重复条目记 `unconfigured`（不外发、不刷屏）。
+- **未做**：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话/SSH 到库）；生产解析/端点/去重已 r74/r75 上线并由单测覆盖。
+
+### D41 设备端主动崩溃上报（v45 已受控部署一次；修正版待下一受控窗口上设备）
+
+> 本轮（2026-12-23 续）在严格限制下实现并部署 v45：未 commit/push、未部署平台生产、未改 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`、未删正式游戏、未触碰 Boomerang、未关机。v45 重启预算 1 次，已用 1 次。
+
+**实现（`device-agent/sysmodule/source/main.c`）**
+
+- 复用既有心跳/设备 token 出站通道：待上报现场以心跳可选 `crash` 对象附带（`{"source":"sysmodule_dump","text":"…"}`），不新增端点、不新增 curl 句柄。
+- 扫描范围限定本 PID（`010000000000bda2`）转储目录 `/atmosphere/crash_reports/`；按文件名大小写不敏感匹配自己的转储，其他 TitleID 不读。
+- 读头部 ≤16KiB（致命结果码/Program ID 在转储头部）；`crashSignature()` 识别 `2168-0002`/`0x4a8`/`abort`/`panic`/`fatal`/`crash` 关键字；无信号不附带到心跳（避免误报刷屏）。
+- SD 标记 `/switch/agent/crash_reported.mark` 去重：心跳 200 后写标记并清待上报；网络失败保留待上报、下轮重试；扫描/读取在 poll 线程内一次性完成，待上报缓冲为静态全局、转义缓冲走堆，不在栈上放大数组。
+- 版本串同步四处：`PONG v45`、心跳 `firmware=v45`、User-Agent `tseed-sys/v45`、boot 日志 `tseed-sys v45 boot`。
+
+**测试与构建**
+
+- 宿主 C 边界测试 `tools/test_sysmodule_crash.py`：崩溃签名命中/普通日志/空文本、本 PID 文件名大小写匹配/其他 PID/空名，全部 PASS；回归 `tools/test_sysmodule_rmdir.py`、`tools/test_sysmodule_treewalk.py` PASS。
+- 静态回归 `service/tests/test_sysmodule_v44_static.py` 升级为 v45 断言 + v45 崩溃上报埋点存在性/缓冲不进栈检查；服务全量 `pytest` **396 passed**。
+- 容器构建 `bash device-agent/tools/build_in_docker.sh sysmodule` 成功；产物版本串核对均为 v45，无 v44 功能串残留。
+
+**真机部署（本轮唯一一次 v45 重启，08:15:16 CST）**
+
+- `preflight --expect v44 --nsp tseed-sys-v45.nsp`：基线 v44、候选 530,429 B / sha256 `6ca74f4296cbf5f9a7b890d824a5c93d95cb81783d161fb723bd4b58adebd6a5`，preflight OK。
+- `deploy tseed-sys-v45.nsp --want v45`：备份基线 → 暂存/校验 → 原子切换 → 重启一次；回来后 `PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=35d3`、心跳 `firmware=v45`、`sd_mounted=1`；后续多次 PING 稳定（`hb=15/18`、`up_s=293`），无前台游戏、无活动下载。
+
+**已知局限（待下一受控窗口处理）**
+
+- 首次上设备的 build #1 读取口径为尾部、且标记写入缺 `fsFileFlush`（去重标记未落盘）；源码已修正为头部读取 + flush 落盘，本地重建 build #2：**530,519 B** / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`，**尚未部署**（受 v45 单重启预算约束），留待 Organizer 验收后下一受控窗口按 `deploy --want v45` 升级；回滚保留 v44/v43/v41 产物。
+- 平台侧解析已用真机历史转储（非新造崩溃）头部喂入本地 `parse_crash` 复核：recognized、`error_code=2168-0002`、`hex=0x4a8`、`program_id=010000000000bda2`、severity `critical`。
+- 未做：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话）；修正版 build #2 未上设备、未在真机验证补报不刷屏。
 
 ## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77 已部署，D42–D46 open）
 

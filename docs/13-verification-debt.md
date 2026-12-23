@@ -175,16 +175,16 @@
 | D36 | 合集生产部署与线上复核 | **done（r73/rev 165，commit `536cb4e`）**：image `sha256:25b88c69…1ee77`；`/healthz` `r73/536cb4e`；迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、合集表 0 行；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch | 已闭环；线上真实合集安装数据出现后再补实测 | done |
 | D37 | `needs_review` 人工复核/放行 UX | 设备应用列表未同步时条目进 `needs_review`，聚合时阻止自动安装（无其他可执行项则合集 failed）；当前没有前端「人工确认已装版本/放行安装」的操作入口，也未提供单条复核后重排计划的后端路径。待复核项会一直阻塞合集，直到 APP LIST 回传快照 | 明确复核闭环：要么 APP LIST 同步后自动解除复核，要么提供受控的人工放行/标记已装操作（二次确认 + 审计），并在前端展示阻塞原因 | open |
 
-## 十六、2026-12-23 E3 设备升级与崩溃防护（v44/RMDIR/升级/D31 真机闭环；崩溃自动上报 D40/D41 open）
+## 十六、2026-12-23 E3 设备升级与崩溃防护（v44/RMDIR/升级/D31 真机闭环；D39 回滚演练已闭环；D40 本地/受控联调闭环；D41 v45 受控部署一次、修正版待上设备）
 
-> 对应 `docs/17` §E3。v44 已部署 r75/rev 169，真机 RMDIR/TREE/D31/升级与平台 r74/r75 部署已验证；E3 记 **partial**——设备端崩溃日志主动上报（D41）与真机崩溃路径联调（D40）未闭环，升级失败回滚演练（D39）未触发。
+> 对应 `docs/17` §E3。v44 已部署 r75/rev 169；2026-12-23 收口本轮：D38 真机部署/RMDIR 边界已闭环，**D39 失败/回滚演练真机完成（2 次重启后恢复 v44）**，**D40 崩溃路径与受控夹具端到端联调在本地 TestClient 临时 DB 闭环**（生产 `device_crash` 行本轮未直读：无管理员会话/DB 访问）；**D41 设备端主动崩溃上报 partial**：v45 已受控部署一次，头部读取 + flush 修正版待下一受控窗口上设备（见下）。
 
 | ID | 债项 | 现状 / 证据 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- |
 | D38 | v44 真机部署 + RMDIR 边界 | **done（2026-12-23）**：`switch_ctl.py deploy tseed-sys-v44.nsp --want v44` 一次重启成功 → `PONG v44 sd=1 tls=on`、心跳 `firmware=v44`、`sd_mounted=1`；`RMDIR /switch/agent/tsb_v43_probe` → `RMDIR rc=0x00000000` 且目录消失；`RMDIR /switch/agent`→`path_scope`、`../`→`path_escape`；`TREE /switch 4`→`TREE END lines=73` 不蓝屏；任务 #53 只读 TREE 运行中并发 60 次 PING 全部单行 `PONG v44` 无任务回包污染、终态 done/rc=0/result_msg 干净（测试行已清理） | 已闭环 | done |
-| D39 | 升级失败回滚演练 | 升级前 `backup` 已拉回 v43 备份（527,990 B / `00fda357…4208`，记录 manifest/audit）；`rollback v43|v41` 脚本实现但未真实触发失败回滚。升级路径一次成功，未出现 8099 未恢复场景 | 在非生产/可控失败或未来升级失败时实际演练 `rollback v43 --want v43`，核对 PONG/sd/tls 与审计；v43 不可用兜底 v41；不自动关机/不二次重启 | open（未触发） |
-| D40 | 崩溃上报真机联调 | 平台 `crash_reports.py` 解析/脱敏/限长/去重/失败隔离与 10 例单测通过；心跳 crash 字段与 `/api/devices/me/crash` 端点已上线 r74/r75；但**未在真机确认** `crash_reports`/`sys25.log` 实际路径/可读性，未用可控真机错误码联调落 `device_crash` 事件与通知去重限流（线上 `device_crash` 事件 0 条） | 确认设备实际崩溃现场路径/读取口径（尾部上限/脱敏）；可控夹具上报后落 `device_crash`（级别/错误码/Program ID/摘要），重复不刷屏，解析失败隔离不阻塞心跳 | open |
-| D41 | 设备端主动崩溃上报接入 | 当前 sysmodule v44 尚未在崩溃/重启前主动上报现场；平台仅支持心跳附带与预留自上报端点。设备端崩溃前落盘→下次心跳随附或直连端点的通道未实现 | 后续 sysmodule 增加最小可靠上报（如崩溃前写现场到 SD → 下次心跳/轮询随附或直连端点）；平台按 D40 口径解析入库；真机验证离线/崩溃恢复后补报不丢事件；不得故意制造蓝屏 | open |
+| D39 | 升级失败回滚演练 | **done（2026-12-23，2 次重启）**。演练前 `preflight`/`backup` 记录基线：v44 `e8620665…bcfd6f`、v43 `00fda357…4208`、v41 `98d2c259…3e5c` 哈希一致。失败注入（不重启）：① `preflight --expect v43` 基线不符 rc=1、无设备写入；② 不可达主机 `deploy` 在备份阶段即中止，审计记 `backup failed` + `deploy aborted reason=backup_failed`，未切换 exefs、未重启；坏候选未写入真机。真机回滚（重启 #1，07:35:30 CST）：`rollback v43 --want v43` → `PONG v43 sd=1 tls=on`，设备 exefs 哈希 `00fda357…4208`。恢复 v44（重启 #2，07:40:56 CST）：`deploy tseed-sys-v44.nsp --want v44` → `PONG v44 sd=1 tls=on`，exefs `e8620665…bcfd6f`，心跳 `hbcode=200`。期间一次恢复尝试因 8099 瞬断在备份阶段中止（未切换/未重启），网络恢复后一次成功；未关机、未二次重启。宿主机加固：`ping_firmware` 捕获 OSError 返回 None（离线不再未捕获崩溃），备份审计记录不再重复 `result` 字段 | 非生产/可控失败演练 `rollback v43 --want v43` 并恢复 v44；核对 PONG/sd/tls 与审计；v43 不可用兜底 v41；不自动关机/不二次重启 | done |
+| D40 | 崩溃上报真机联调 | **done（受控本地/端到端演练，2026-12-23）**。真机只读核对：`/switch/agent/sys25.log` 12,948 行 / 765,852 B 可读；`/atmosphere/crash_reports/` 下本 sysmodule PID `010000000000bda2` 四个 `.log` 转储（26,631 / 43,145 / 43,144 B），Result `0x4A8` / `2168-0002`、Data Abort；其他 PID 正式游戏转储未触碰。受控夹具经 `POST /api/devices/me/crash`（本地 TestClient + 临时 DB）：`switch_crash_report.txt` → 事件 #2 `device_crash` critical，错误码 `2168-0002`、hex `0x4a8`、PID `010000000000dba2`、摘要落库；重复夹具 #3；`sys25_tail.txt` → 事件 #4（`0x4a8`）；心跳 `crash` 字段 → 事件 #5；普通日志无信号 → `no_signal` 隔离、不落崩溃事件；心跳 POST 200 未被阻塞；崩溃事件进入 `/api/devices/metrics` 时间线。去重：单测 `test_ingest_records_event_and_dedups` 重复条目 `delivery=deduped`、仅 1 次 `sent`、两条均落库；本地演练无 Webhook 配置，重复条目记 `unconfigured`（不外发、不刷屏）。**未做**：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话/SSH 到库）；生产解析/端点/去重已 r74/r75 上线并由单测覆盖 | 确认真机崩溃现场路径/读取口径（尾部上限/脱敏）；可控夹具上报落 `device_crash`（级别/错误码/Program ID/摘要），重复不刷屏，解析失败隔离不阻塞心跳 | done（本地受控；生产事件直读留待有会话时复核） |
+| D41 | 设备端主动崩溃上报接入 | **partial（v45 受控部署一次；修正版待下一受控窗口上设备，2026-12-23）**。已实现：复用心跳/设备 token 通道，扫描本 PID（`010000000000bda2`）`/atmosphere/crash_reports/` 转储，读头部 ≤16KiB，`crashSignature()` 识别 `2168-0002`/`0x4a8`/`abort`/`panic`/`fatal`/`crash`；SD 标记 `crash_reported.mark` 去重，心跳 200 后落盘清待上报，网络失败下轮重试；待上报缓冲静态全局、转义缓冲走堆，不阻塞主循环/心跳。宿主 C 边界 `tools/test_sysmodule_crash.py` + 静态 v45 断言通过；服务 `pytest` 396 passed。真机：08:15:16 CST 一次重启 `deploy --want v45` → `PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=35d3`、心跳 `firmware=v45`。**已知局限**：在设备上的 build #1（530,429 B / `6ca74f42…bd6a5`）口径为尾部、标记缺 `fsFileFlush`；源码已修正为头部读取 + flush，本地重建 build #2（530,519 B / `65bb36e4…d789a3`）**尚未部署**（受 v45 单重启预算约束），待 Organizer 验收后下一受控窗口升级。平台解析已用真机历史转储头部本地复核为 critical（`2168-0002`/`0x4a8`/`bda2`）。未做：生产 `device_crash` 行未直读；修正版未真机验证补报不刷屏 | 后续 sysmodule 最小可靠上报（崩溃前写现场到 SD → 下次心跳随附或直连端点）；平台按 D40 口径解析入库；真机验证离线/崩溃恢复后补报不丢事件；不得故意制造蓝屏 | partial（修正版待上设备；生产事件待有会话复核） |
 
 ## 十七、2026-12-23 E4 可观测性与告警面板（已部署 r76/r77；持续验证债开放）
 
@@ -237,9 +237,9 @@
 
 | 分组 | 债项 | 初始状态 | 收口口径 |
 | --- | --- | --- | --- |
-| E3 | 遗留目录清理 + D39 | open | `RMDIR /switch/agent/tsb_v43_probe`；升级失败/回滚演练真机验证并恢复 v44，记录重启次数 |
-| E3 | D40 崩溃路径联调 | open | 真机核对 crash_reports/sys25.log 路径与可读性；可控夹具上报→device_crash→告警展示 |
-| E3 | D41 主动上报 | open | 若 v45 实现：静态/单测 + 容器构建 + 保留 v44 回滚 + 一次 deploy 重启验证 PONG v45 |
+| E3 | 遗留目录清理 + D39 | done（2026-12-23） | `RMDIR /switch/agent/tsb_v43_probe` rc=0 目录消失；失败注入不重启中止；回滚 v43 一次重启、恢复 v44 一次重启，共 2 次重启；审计见 `backups/audit.jsonl`；未关机、未二次重试 |
+| E3 | D40 崩溃路径联调 | done（本地受控；生产事件待复核） | 真机核对 `sys25.log`/`/atmosphere/crash_reports/` 路径与可读性；夹具经 `/me/crash` 落 `device_crash` critical 进 metrics 时间线；无信号隔离、心跳 200 不阻塞；去重单测覆盖；生产 `device_crash` 行待有管理员会话复核 |
+| E3 | D41 主动上报 | partial（v45 受控部署一次；修正版待上设备） | v45 已复用心跳通道扫描本 PID 转储、头部 ≤16KiB、SD 标记去重、失败重试、不阻塞主循环；宿主/静态测试 + 服务 396 passed；真机一次重启 `PONG v45`/`hbcode=200`。在设备 build #1 为尾部口径且标记缺 flush；源码修正版 build #2 本地重建待下一受控窗口部署；生产 `device_crash` 行待有会话复核。详见 §16 D41 |
 | E2 | D33 真机合集端到端 | open | 安全样本走 base→patch→DLC 逐项终态/清理/失败隔离 |
 | E2 | D34 只读合集/下载超时 | open | 只读视图无写请求；下载超时口径固化 |
 | E2 | D37 needs_review 人工放行 | open | 受控放行/标记已装后端+前端+审计+确认 |

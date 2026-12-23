@@ -168,8 +168,11 @@ def _audit(action, result, **detail):
 
 
 def ping_firmware():
-    """解析 PING 回包里的固件版本串（v43/v44/…）；离线/格式不符返回 None。"""
-    p = ping()
+    """解析 PING 回包里的固件版本串（v43/v44/…）；离线/不可达/格式不符返回 None。"""
+    try:
+        p = ping()
+    except OSError:
+        return None
     m = re.search(r"PONG\s+(v\d+)", p)
     return m.group(1) if m else None
 
@@ -183,13 +186,14 @@ def backup_current():
     firmware = ping_firmware()
     if firmware is None:
         rec = {"host": HOST, "firmware": None, "result": "offline_or_unreachable"}
-        _audit("backup", "failed", **rec)
+        _audit("backup", "failed", host=HOST, firmware=None)
         return rec
     data, hdr = get(DEVICE_EXEFS, 120)
     if data is None:
         rec = {"host": HOST, "firmware": firmware, "result": "read_failed",
                "header": hdr.decode(errors="replace") if hdr else ""}
-        _audit("backup", "failed", **rec)
+        _audit("backup", "failed", host=HOST, firmware=firmware,
+               header=rec["header"])
         return rec
     sha256 = hashlib.sha256(data).hexdigest()
     sha1 = hashlib.sha1(data).hexdigest()

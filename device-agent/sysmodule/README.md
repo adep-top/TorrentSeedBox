@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上稳定版本 v43**（2026-12-23 真机验证 D32/D31 闭环；v41 回滚产物保留在 `tseed-sys-v41.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末 v41 段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上稳定版本 v45**（2026-12-23 08:15:16 CST 单次重启部署；`PONG v45 sd=1 tls=on`、`hbcode=200`；v45 起含本 PID 崩溃转储主动上报；v44/v43/v41 回滚产物保留在 `tseed-sys-v44.nsp`/`tseed-sys-v43.nsp`/`tseed-sys-v41.nsp`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段）。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -364,10 +364,23 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
   - 容器构建 `bash device-agent/tools/build_in_docker.sh sysmodule` 成功无编译 warning；产物保留为 `device-agent/sysmodule/tseed-sys-v43.nsp`：**527,990 B**，sha256 `00fda357d2fd4558771be17929ea3ffcec23029e5fb2627926023e8cda714208`。
 - **已部署与真机验证（2026-12-23）**：经用户授权，r70/rev 159 部署后资产为 v43（`device-agent/dist`/manifest/平台 `/api/device-assets` 均 v43）；设备执行一次 `tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v43.nsp` 后重启，核验 `PONG v43 sd=1 tls=on boot=3919`、心跳 `firmware=v43`。直接 `TREE /switch 4` 0.57s/74 行成功无蓝屏；平台任务 #48 运行期间 84 次并发 PING 全为单行 `PONG v43` 无污染，#48 done/result_code=0/result_msg 含 `TREE END lines=73` 无 PONG；#49/#50 终态与设备 rc 一致，#47 未复活。回滚产物保留 `device-agent/sysmodule/tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`；若需回滚，覆盖 SD `/atmosphere/contents/010000000000bda2/exefs.nsp` 后重启）。
 
-## v44：安全 `RMDIR` + 崩溃防护配套（E3，2026-12-23，**本地候选；未部署、未真机验证**）
+## v44：安全 `RMDIR` + 崩溃防护配套（E3，2026-12-23，**已部署 r75/rev 169；D39 回滚演练复核完成**）
 
 - **新增命令 `RMDIR <path>`**：仅允许删除 `/switch/agent/` 下空目录（可清理探针残留 `/switch/agent/tsb_v43_probe`）。先 `fsFsGetEntryType` 判类型（文件回 `RMDIR ERR notdir`），再枚举条目确认非空（非空回 `RMDIR ERR nonempty`），最后 `fsFsDeleteDirectory`；**不递归删除**。拒绝 `/`、`/switch`、agent 根、系统路径、`..`/`.` 穿越、反斜杠、空段、超长路径，分别回 `RMDIR ERR path_scope / path_escape / path_empty / path_long`；成功 `RMDIR rc=0x00000000`。
 - **版本串**：`PONG`、心跳 `firmware`、User-Agent、boot log 由 v43 升至 v44；D31 回包捕获校验、D32 `treeWalk` 栈问题静态确认不回归。
-- **本地产物（未上传/未部署，线上 `/api/device-assets` 仍 v43）**：`device-agent/sysmodule/tseed-sys-v44.nsp` **528,843 B**，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb65…a781e`）。回滚产物：v43 `tseed-sys-v43.nsp`（527,990 B / `00fda357…4208`，首选）、v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`，兜底）；哈希清单 `backups/artifact-manifest.json`。
-- **测试**：宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py`（空目录删除 / 非空 / 文件 / 越界 / `..` / `.` / 超长 / 缺参）通过；静态回归 `service/tests/test_sysmodule_v44_static.py` 通过；崩溃上报平台单测 `service/tests/test_crash_reports.py` 通过。
-- **待真机验证（主代理报备后）**：部署 v44 一次并核对 `PONG v44 sd=1 tls=on`；`RMDIR` 空目录成功、越界拒绝；`TREE /switch 4` 不蓝屏；并发 PING 无污染；崩溃现场经心跳/`/api/devices/me/crash` 落 `device_crash` 事件；失败按 `docs/06` E3 回滚到 v43（v41 兜底）。
+- **本产物（线上 `/api/device-assets` v44）**：`device-agent/sysmodule/tseed-sys-v44.nsp` **528,843 B**，sha256 `e8620665ce8176d65db8f6f572d11e8e8002bc21831dc82c4fcc391732bcfd6f`；npdm 与 v43 基线一致（964 B，sha256 `0174fb65…a781e`）。回滚产物：v43 `tseed-sys-v43.nsp`（527,990 B / `00fda357…4208`，首选）、v41 `tseed-sys-v41.nsp`（527,412 B / `98d2c259…3e5c`，兜底）；哈希清单 `backups/artifact-manifest.json`。
+- **测试**：宿主机 C 边界测试 `tools/test_sysmodule_rmdir.py`（空目录删除 / 非空 / 文件 / 越界 / `..` / `.` / 超长 / 缺参）通过；静态回归 `service/tests/test_sysmodule_v44_static.py` 通过；崩溃上报平台单测 `service/tests/test_crash_reports.py` 通过；服务全量 `pytest 395 passed`。
+
+## v45：本 PID 崩溃转储主动上报（D41，2026-12-23，**受控部署一次；修正版 build #2 待上设备**）
+
+- **实现（`source/main.c`）**：复用既有心跳/设备 token 出站通道，待上报现场以心跳可选 `crash` 对象附带（`{"source":"sysmodule_dump","text":"…"}`）；扫描范围限定本 PID `010000000000bda2` `/atmosphere/crash_reports/`，文件名大小写不敏感匹配自己的转储，其他 TitleID 不读；读头部 ≤16KiB，`crashSignature()` 识别 `2168-0002`/`0x4a8`/`abort`/`panic`/`fatal`/`crash`，无信号不附带（避免误报刷屏）；SD 标记 `/switch/agent/crash_reported.mark` 去重，心跳 200 后写标记并清待上报，网络失败保留待上报下轮重试；待上报缓冲静态全局、转义缓冲走堆，不在栈上放大数组；心跳 body/esc 堆缓冲在送达后释放。
+- **版本串**：`PONG v45`、心跳 `firmware=v45`、User-Agent `tseed-sys/v45`、boot log `tseed-sys v45 boot` 同步。
+- **测试/构建**：宿主 C 边界 `tools/test_sysmodule_crash.py`（签名命中/普通日志/空文本、本 PID 文件名大小写匹配/其他 PID/空名）通过；静态 v45 断言 + 埋点存在性/缓冲不进栈检查通过；服务全量 `pytest` **396 passed**；容器 `build_in_docker.sh sysmodule` 构建成功，版本串核对无 v44 功能串残留。
+- **真机（2026-12-23 08:15:16 CST，v45 唯一一次重启）**：`preflight --expect v44` OK → `deploy tseed-sys-v45.nsp --want v45` → `PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=35d3`、心跳 `firmware=v45`、`sd_mounted=1`；后续 PING 稳定（`hb=15/18`、`up_s=293`），无前台游戏、无活动下载。
+- **产物/待办**：在设备 build #1 **530,429 B** / sha256 `6ca74f4296cbf5f9a7b890d824a5c93d95cb81783d161fb723bd4b58adebd6a5`（口径为尾部读取、标记缺 `fsFileFlush`）；源码已修正为头部读取 + flush 落盘，本地重建 build #2 **530,519 B** / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`，**尚未部署**（受 v45 单重启预算约束），待 Organizer 验收后下一受控窗口 `deploy --want v45` 升级；v44/v43/v41 回滚产物保留。平台解析已用真机历史转储头部本地复核为 critical（`2168-0002`/`0x4a8`/`bda2`）；生产 `device_crash` 行待有管理员会话复核。
+
+### E3 遗留债收口（2026-12-23，D39/D40/D41）
+
+- **D39 失败/回滚真机演练（2 次重启）**：失败注入不重启——`preflight --expect v43` 基线不符 rc=1 无写入；不可达主机 `deploy` 备份阶段中止，审计 `backup failed`+`deploy aborted reason=backup_failed`，exefs 未破坏、坏候选未上机。`rollback v43 --want v43`（重启 #1，07:35:30 CST）→ `PONG v43 sd=1 tls=on`，exefs `00fda357…4208`；`deploy tseed-sys-v44.nsp --want v44`（重启 #2，07:40:56 CST）→ `PONG v44 sd=1 tls=on`，exefs `e8620665…bcfd6f`，心跳 `hbcode=200`。未关机、未二次重试重启。
+- **D40 崩溃路径联调（本地受控闭环）**：真机只读核对 `sys25.log` 12,948 行/765,852 B、`/atmosphere/crash_reports/` 本 PID `010000000000bda2` 四个转储可读；夹具经 `/api/devices/me/crash`（本地 TestClient 临时 DB）落 `device_crash` critical（`2168-0002`/`0x4a8`/PID/摘要）进 metrics 时间线，无信号文本 `no_signal` 隔离、心跳 200 不阻塞；去重由单测覆盖（重复 `deduped`、仅 1 `sent`）。生产 `device_crash` 行待有管理员会话时复核。
+- **D41 设备端主动崩溃上报（partial，v45 受控部署一次；修正版 build #2 待上设备）**：v45 复用心跳通道扫描本 PID 转储、头部 ≤16KiB、签名识别、SD 标记去重、失败下轮重试、不阻塞主循环；宿主/静态测试 + 服务 396 passed。在设备 build #1 为尾部口径、标记缺 `fsFileFlush`；源码修正版 build #2 本地重建待下一受控窗口部署。详见 `docs/13` §16 D41 与上节 v45。
