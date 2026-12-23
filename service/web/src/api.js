@@ -61,6 +61,12 @@ export const apiPut = (path, body) => api(path, { method: 'PUT', body: body === 
 export const apiPatch = (path, body) => api(path, { method: 'PATCH', body: body === undefined ? {} : body })
 export const apiDelete = (path, body) => api(path, { method: 'DELETE', body: body === undefined ? undefined : body })
 
+// F3 定时维护与巡检（docs/17 §F F3）
+export const getMaintenanceStatus = () => apiGet('/api/maintenance/status')
+export const previewMaintenanceCleanup = () => apiPost('/api/maintenance/cleanup/preview')
+export const runMaintenanceCleanup = (body) => apiPost('/api/maintenance/cleanup/run', body)
+export const checkMaintenanceInspection = () => apiPost('/api/maintenance/inspect/check', {})
+
 function _throwHttp(resp, data) {
   if (resp.ok) return
   if (resp.status === 401) window.dispatchEvent(new CustomEvent('tsb-auth-required'))

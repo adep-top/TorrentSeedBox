@@ -146,6 +146,12 @@ async function main() {
   assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
   assert.ok(distJs.includes('导出 JSON'), '前端缺少应用清单 JSON 导出按钮')
   assert.ok(distJs.includes('导出 CSV'), '前端缺少应用清单 CSV 导出按钮')
+  // F3 定时维护与巡检：状态只读接口进 bundle；预览/执行/巡检写接口仅管理员可见
+  assert.ok(distJs.includes('定时维护与存储巡检'), '前端缺少 F3 维护巡检面板')
+  assert.ok(distJs.includes('/api/maintenance/status'), '前端缺少维护巡检状态接口调用')
+  assert.ok(distJs.includes('/api/maintenance/cleanup/preview'), '前端缺少清理 dry-run 预览接口调用')
+  assert.ok(distJs.includes('/api/maintenance/cleanup/run'), '前端缺少清理执行接口调用')
+  assert.ok(distJs.includes('/api/maintenance/inspect/check'), '前端缺少巡检评估接口调用')
   // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
   assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
@@ -434,7 +440,7 @@ async function main() {
       controls.filter((item) => item.tag === 'input' || item.tag === 'textarea').every((item) => item.disabled),
       '/settings 存在未禁用输入框'
     )
-    assertNoWriteButtons(controls, ['保存设置', '立即检查并通知'], '/settings')
+    assertNoWriteButtons(controls, ['保存设置', '立即检查并通知', 'dry-run 预览清理', '执行清理', '立即巡检'], '/settings')
     // 强制点击禁用开关，状态不能变化
     const switchBefore = await page.locator('.panel .n-switch').first().getAttribute('aria-checked')
     await page.locator('.panel .n-switch').first().click({ force: true })
@@ -588,6 +594,12 @@ async function main() {
       '管理员 /settings 输入框未启用'
     )
     assert.ok(await page.getByRole('button', { name: '保存设置' }).isVisible(), '管理员 /settings 缺少保存按钮')
+    for (const label of ['dry-run 预览清理', '执行清理', '立即巡检']) {
+      assert.ok(
+        (await page.getByRole('button', { name: label }).count()) > 0,
+        `管理员 /settings 缺少 F3 维护按钮：${label}`
+      )
+    }
 
     await gotoPage('/publish', '/api/publish/releases')
     assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /publish 不应出现只读横幅')

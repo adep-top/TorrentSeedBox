@@ -262,6 +262,10 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | `GET` | `/api/devices/{device_id}/diagnostic-pack` | 管理员/写权限导出设备诊断包（默认脱敏 ZIP，`?format=json` 返回 JSON）；汇总状态/APP LIST 快照/任务/事件/告警/审计/日志尾部，脱敏 token/票据/密钥/密码；只读、不下发设备命令；详见 `docs/12` §28 |
 | `GET` | `/api/devices/{device_id}/apps/library` | 已安装应用库：搜索/排序/类型筛选（本体/补丁/DLC/未知）/分页；目录 TitleID 精确匹配回填名称/封面，未命中 `matched=false` 保留 TitleID；附来源/版本/补丁标记与数据限制提示；只读；详见 `docs/12` §29 |
 | `GET` | `/api/devices/{device_id}/apps/export` | 导出应用清单（`format=json|csv`，CSV 带 UTF-8 BOM）；可按当前搜索/类型筛选；只读身份可导出；审计 `device.app_library_export`；详见 `docs/12` §29 |
+| `GET` | `/api/maintenance/status` | 维护面板只读状态：清理摘要、巡检状态/活跃问题/阈值；不触发扫描/评估；详见 `docs/12` §30 |
+| `POST` | `/api/maintenance/cleanup/preview` | 管理员 dry-run 预演（只读，不删文件），返回候选/跳过条目与摘要；审计 `maintenance.cleanup_preview` |
+| `POST` | `/api/maintenance/cleanup/run` | 管理员执行清理，`{dry_run?, confirmed}`；执行模式须 `confirmed=true`（缺则 400 `TSB_CONFIRM_REQUIRED`）；仅白名单终态过期临时产物；审计 `maintenance.cleanup_run` |
+| `POST` | `/api/maintenance/inspect/check` | 管理员立即评估一轮存储水位/离线巡检；审计 `maintenance.inspect_check` |
 
 鉴权规则：`/api/*` 中除公开只读目录接口（`/api/catalog/games*`、`/api/catalog/collections`、`/api/media/image`）与登录接口外均需登录；公开路由 `/s/*`、`/catalog/*`、`/c/*`、`/assets/*`、`/healthz` 免登录。完整接口说明见 [service/README.md](service/README.md)。
 

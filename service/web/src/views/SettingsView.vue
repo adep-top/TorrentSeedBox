@@ -253,12 +253,109 @@
         <n-button v-if="canWrite" size="small" secondary :loading="testingNotify" @click="testNotify">测试发送</n-button>
       </div>
     </div>
+
+    <div class="panel">
+      <h2 class="panel-title">定时维护与存储巡检</h2>
+      <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+        维护清理仅作用于平台白名单暂存目录中的终态 / 过期临时产物；种子源、用户正式游戏、在途任务与发布产物不在清理范围。默认 dry-run 预演，真实删除须管理员二次确认。
+      </n-alert>
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">启用定期清理</span>
+          <n-switch v-model:value="form.mCleanupEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">dry-run 预演模式（只出报告，不删除）</span>
+          <n-switch v-model:value="form.mDryRun" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">产物保留天数（超过才进入候选）</span>
+          <n-input-number v-model:value="form.mRetentionDays" :min="1" :max="3650" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">清理范围白名单</span>
+          <n-select
+            v-model:value="form.mCleanupScopes"
+            multiple
+            :disabled="!canWrite"
+            :options="cleanupScopeOptions"
+            placeholder="选择可清理范围"
+          />
+        </div>
+        <div class="form-row">
+          <span class="form-label">启用存储水位巡检</span>
+          <n-switch v-model:value="form.mStorageEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">SD 剩余阈值（MiB，0 = 关闭）</span>
+          <n-input-number v-model:value="form.mStorageFreeMb" :min="0" :max="1000000" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">SD 剩余百分比阈值（%，0 = 关闭）</span>
+          <n-input-number v-model:value="form.mStorageFreePct" :min="0" :max="100" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">启用离线巡检</span>
+          <n-switch v-model:value="form.mOfflineEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">离线判定阈值（秒）</span>
+          <n-input-number v-model:value="form.mOfflineAfterSec" :min="30" :max="3600" :show-button="false" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">同类巡检告警冷却（分钟）</span>
+          <n-input-number v-model:value="form.mAlertCooldownMinutes" :min="1" :max="1440" :show-button="false" :disabled="!canWrite" />
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px">
+        <span v-if="maintenanceStatus.last_cleanup">
+          最近清理：{{ fmtTime(maintenanceStatus.last_cleanup.finished_at) }} ·
+          {{ maintenanceStatus.last_cleanup.mode === 'dry_run' ? 'dry-run' : 'execute' }} ·
+          候选 {{ maintenanceStatus.last_cleanup.summary.eligible }} 项 ·
+          删除 {{ maintenanceStatus.last_cleanup.summary.deleted || 0 }} 项 /
+          {{ maintenanceStatus.last_cleanup.summary.bytes_freed || 0 }} B
+        </span>
+        <span v-else>最近清理：暂无记录</span>
+        <span v-if="maintenanceStatus.inspection && maintenanceStatus.inspection.last_check">
+          最近巡检：{{ fmtTime(maintenanceStatus.inspection.last_check) }} · 活跃 {{ maintenanceStatus.inspection.active_count || 0 }}
+        </span>
+      </div>
+      <div v-if="maintenanceStatus.inspection && maintenanceStatus.inspection.active && Object.keys(maintenanceStatus.inspection.active).length" class="error-text" style="margin-top: 8px">
+        <div v-for="(issue, key) in maintenanceStatus.inspection.active" :key="key">· [{{ issue.level }}] {{ issue.message }}</div>
+      </div>
+
+      <div v-if="maintenanceReport" class="meta-row" style="margin-top: 10px; flex-direction: column; align-items: flex-start; gap: 4px">
+        <span class="muted">
+          预演报告（{{ maintenanceReport.mode }}）：候选 {{ maintenanceReport.summary.eligible }} 项 /
+          {{ maintenanceReport.summary.bytes_eligible }} B，跳过 {{ maintenanceReport.summary.skipped }} 项
+        </span>
+        <div v-for="item in (maintenanceReport.items || []).slice(0, 20)" :key="item.rel_path" class="muted">
+          · {{ item.status === 'eligible' ? '候选' : '跳过' }} · {{ item.rel_path }} · {{ item.size_bytes }} B · {{ item.reason }}
+        </div>
+      </div>
+
+      <div class="actions-row" style="margin-top: 12px">
+        <n-button v-if="canWrite" size="small" secondary :loading="previewingCleanup" @click="previewCleanup">dry-run 预览清理</n-button>
+        <n-button v-if="canWrite" size="small" :loading="runningCleanup" @click="runCleanup">执行清理</n-button>
+        <n-button v-if="canWrite" size="small" secondary :loading="checkingInspection" @click="refreshInspection">立即巡检</n-button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
-import { apiGet, apiPost, apiPut, fmtTime } from '../api'
+import {
+  apiGet,
+  apiPost,
+  apiPut,
+  fmtTime,
+  getMaintenanceStatus,
+  previewMaintenanceCleanup,
+  runMaintenanceCleanup,
+  checkMaintenanceInspection,
+} from '../api'
 import { message, dialog } from '../ui'
 import { canWrite } from '../auth'
 import ReadonlyBanner from '../components/ReadonlyBanner.vue'
@@ -270,6 +367,15 @@ const testingNotify = ref(false)
 const alertsStatus = ref({})
 const notifyConfig = ref({})
 const loadedSettings = ref({})
+const maintenanceStatus = ref({})
+const maintenanceReport = ref(null)
+const previewingCleanup = ref(false)
+const runningCleanup = ref(false)
+const checkingInspection = ref(false)
+const cleanupScopeOptions = [
+  { label: '转换产物目录（data/convert 终态过期产物）', value: 'convert_products' },
+  { label: '缓存临时残留（cache 残留 .tmp/.part 文件）', value: 'cache_temp' },
+]
 const retryActionOptions = [
   { label: '电量查询 power_info', value: 'power_info' },
   { label: '应用列表 app_list', value: 'app_list' },
@@ -321,6 +427,16 @@ const form = reactive({
   autoRetryWindowSec: 0,
   autoRetryActions: [],
   autoRetryDevicesText: '',
+  mCleanupEnabled: false,
+  mDryRun: true,
+  mRetentionDays: 14,
+  mCleanupScopes: ['convert_products'],
+  mStorageEnabled: false,
+  mStorageFreeMb: 2048,
+  mStorageFreePct: 10,
+  mOfflineEnabled: false,
+  mOfflineAfterSec: 90,
+  mAlertCooldownMinutes: 30,
 })
 
 function apply(settings) {
@@ -364,6 +480,18 @@ function apply(settings) {
   form.autoRetryDevicesText = Array.isArray(settings['automation.retry_devices'])
     ? settings['automation.retry_devices'].join(', ')
     : ''
+  form.mCleanupEnabled = Boolean(settings['maintenance.cleanup_enabled'])
+  form.mDryRun = settings['maintenance.dry_run'] !== false
+  form.mRetentionDays = Number(settings['maintenance.retention_days'] ?? 14)
+  form.mCleanupScopes = Array.isArray(settings['maintenance.cleanup_scopes'])
+    ? settings['maintenance.cleanup_scopes']
+    : ['convert_products']
+  form.mStorageEnabled = Boolean(settings['maintenance.storage_enabled'])
+  form.mStorageFreeMb = Number(settings['maintenance.storage_free_mb'] ?? 2048)
+  form.mStorageFreePct = Number(settings['maintenance.storage_free_pct'] ?? 10)
+  form.mOfflineEnabled = Boolean(settings['maintenance.offline_enabled'])
+  form.mOfflineAfterSec = Number(settings['maintenance.offline_after_sec'] ?? 90)
+  form.mAlertCooldownMinutes = Number(settings['maintenance.alert_cooldown_minutes'] ?? 30)
   loadedSettings.value = settings
 }
 
@@ -388,11 +516,19 @@ async function load() {
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadNotify()])
+    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance()])
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function loadMaintenance() {
+  try {
+    maintenanceStatus.value = await getMaintenanceStatus()
+  } catch (cause) {
+    if (cause.status !== 401) message.error(cause.message || '加载维护巡检状态失败')
   }
 }
 
@@ -473,11 +609,21 @@ async function save() {
         'automation.retry_actions': form.autoRetryActions || [],
         'automation.retry_window_sec': Math.min(86400, Math.max(0, Math.round(Number(form.autoRetryWindowSec || 0)))),
         'automation.retry_max_concurrent': Math.min(20, Math.max(1, Math.round(Number(form.autoRetryMaxConcurrent || 2)))),
+        'maintenance.cleanup_enabled': Boolean(form.mCleanupEnabled),
+        'maintenance.dry_run': Boolean(form.mDryRun),
+        'maintenance.retention_days': Math.min(3650, Math.max(1, Math.round(Number(form.mRetentionDays || 14)))),
+        'maintenance.cleanup_scopes': form.mCleanupScopes || [],
+        'maintenance.storage_enabled': Boolean(form.mStorageEnabled),
+        'maintenance.storage_free_mb': Math.min(10**6, Math.max(0, Math.round(Number(form.mStorageFreeMb || 0)))),
+        'maintenance.storage_free_pct': Math.min(100, Math.max(0, Math.round(Number(form.mStorageFreePct || 0)))),
+        'maintenance.offline_enabled': Boolean(form.mOfflineEnabled),
+        'maintenance.offline_after_sec': Math.min(3600, Math.max(30, Math.round(Number(form.mOfflineAfterSec || 90)))),
+        'maintenance.alert_cooldown_minutes': Math.min(1440, Math.max(1, Math.round(Number(form.mAlertCooldownMinutes || 30)))),
       },
     }
     const data = await apiPut('/api/settings', payload)
     apply(data.settings || {})
-    await loadAlerts()
+    await Promise.all([loadAlerts(), loadMaintenance()])
     message.success('设置已保存并应用')
   } catch (cause) {
     message.error(cause.message || '保存设置失败')
@@ -511,6 +657,61 @@ async function testNotify() {
     message.error(cause.message || '测试通知失败')
   } finally {
     testingNotify.value = false
+  }
+}
+
+async function previewCleanup() {
+  if (!canWrite.value) return
+  previewingCleanup.value = true
+  try {
+    maintenanceReport.value = await previewMaintenanceCleanup()
+    message.success('dry-run 预演完成（未删除任何文件）')
+  } catch (cause) {
+    message.error(cause.message || '清理预演失败')
+  } finally {
+    previewingCleanup.value = false
+  }
+}
+
+async function runCleanup() {
+  if (!canWrite.value) return
+  const approved = await new Promise((resolve) => {
+    dialog.warning({
+      title: '确认执行临时产物清理',
+      content: '仅清理白名单内、已终态且超过保留期的临时产物；种子源、用户正式游戏与在途任务文件不会被删除。确认执行？',
+      positiveText: '确认执行',
+      negativeText: '取消',
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+    })
+  })
+  if (!approved) return
+  runningCleanup.value = true
+  try {
+    const data = await runMaintenanceCleanup({ confirmed: true, dry_run: false })
+    maintenanceReport.value = data
+    await loadMaintenance()
+    const summary = (data.last_run && data.last_run.summary) || {}
+    message.success(`清理完成：删除 ${summary.deleted || 0} 项 / ${summary.bytes_freed || 0} B`)
+  } catch (cause) {
+    message.error(cause.message || '清理执行失败')
+  } finally {
+    runningCleanup.value = false
+  }
+}
+
+async function refreshInspection() {
+  if (!canWrite.value) return
+  checkingInspection.value = true
+  try {
+    await checkMaintenanceInspection()
+    await loadMaintenance()
+    message.success('巡检完成')
+  } catch (cause) {
+    message.error(cause.message || '巡检失败')
+  } finally {
+    checkingInspection.value = false
   }
 }
 

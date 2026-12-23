@@ -217,6 +217,18 @@
 | automation.retry_window_sec | `0` | 重试时间窗（秒）；0 = 仅策略快照后新失败任务 |
 | automation.retry_max_concurrent | `2` | 在途重试并发上限（1–20） |
 | automation.retry_snapshot_at | 时间戳 | 策略生效快照（服务端写入，非 API 可编辑键）；早于该时间的失败任务不自动重派 |
+| maintenance.cleanup_enabled | `false` | 定期自动清理开关（F3）；关闭时后台 tick 不跑清理 |
+| maintenance.dry_run | `true` | 清理默认 dry-run 预演模式；执行模式须二次确认 + `confirmed=true` |
+| maintenance.retention_days | `14` | 临时产物保留天数（1–3650） |
+| maintenance.cleanup_scopes | `["convert_products"]` | 清理白名单范围：`convert_products` / `cache_temp` |
+| maintenance.storage_enabled | `false` | 存储水位巡检开关；默认关闭 |
+| maintenance.storage_free_mb | `2048` | SD 剩余字节阈值（MiB）；0 = 关闭 |
+| maintenance.storage_free_pct | `10` | SD 剩余占比阈值（%）；0 = 关闭 |
+| maintenance.offline_enabled | `false` | 离线巡检开关；默认关闭 |
+| maintenance.offline_after_sec | `90` | 心跳超时判离线阈值（30–3600s） |
+| maintenance.alert_cooldown_minutes | `30` | 巡检告警冷却/提醒窗口（1–1440 分钟） |
+| maintenance.last_run | JSON | 最近一轮清理摘要（服务端写入，非 API 可编辑键）：模式/actor/候选/删除/释放字节/时间戳 |
+| maintenance.inspect.state | JSON | 巡检状态（服务端写入，非 API 可编辑键）：`active` 活跃问题 / `sent` 已发送时间 / `last_check` |
 
 - Service 的网关共享密钥（`ADEP_GATEWAY_SECRET`）与 `TSB_*` 敏感项通过 Agent 注入的环境变量/secret 文件提供，不写进 SQLite 明文，不入仓库。管理端不能再直接登录 Service，所有 `/api/*` 请求必须带有效 Hub 网关签名头。Phase 1a 的签名密钥即共享密钥，无按 Service 轮换（清债 D1 验收项之一）。
 

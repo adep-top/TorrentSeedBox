@@ -66,6 +66,17 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "alert.device_consecutive_failures": ("int", 1, 50),
     "alert.device_cooldown_minutes": ("int", 1, 1440),
     "alert.device_silenced": ("plain_list", None, None),
+    # F3 定时维护与存储巡检（默认关闭 / 保守阈值；清理默认 dry-run）
+    "maintenance.cleanup_enabled": ("bool", None, None),
+    "maintenance.dry_run": ("bool", None, None),
+    "maintenance.retention_days": ("int", 1, 3650),
+    "maintenance.cleanup_scopes": ("plain_list", None, None),
+    "maintenance.storage_enabled": ("bool", None, None),
+    "maintenance.storage_free_mb": ("int", 0, 10**6),
+    "maintenance.storage_free_pct": ("int", 0, 100),
+    "maintenance.offline_enabled": ("bool", None, None),
+    "maintenance.offline_after_sec": ("int", 30, 3600),
+    "maintenance.alert_cooldown_minutes": ("int", 1, 1440),
 }
 
 # 重试范围限定键：开关开启期间调整这些键同样视为扩大/变更重试范围，须二次确认。
@@ -122,6 +133,16 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "alert.device_consecutive_failures": 3,
     "alert.device_cooldown_minutes": 30,
     "alert.device_silenced": [],
+    "maintenance.cleanup_enabled": False,
+    "maintenance.dry_run": True,
+    "maintenance.retention_days": 14,
+    "maintenance.cleanup_scopes": ["convert_products"],
+    "maintenance.storage_enabled": False,
+    "maintenance.storage_free_mb": 2048,
+    "maintenance.storage_free_pct": 10,
+    "maintenance.offline_enabled": False,
+    "maintenance.offline_after_sec": 90,
+    "maintenance.alert_cooldown_minutes": 30,
 }
 
 
@@ -203,6 +224,18 @@ class SettingsService:
                         updates[key] = validate_retry_actions(list(value))
                     except ValueError as cause:
                         raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 非法：{cause}") from cause
+                elif key == "maintenance.cleanup_scopes":
+                    from .maintenance import CLEANUP_SCOPES
+
+                    cleaned = [str(i).strip() for i in value if str(i).strip()]
+                    bad = [item for item in cleaned if item not in CLEANUP_SCOPES]
+                    if bad:
+                        raise ApiError(
+                            400,
+                            "TSB_INVALID_REQUEST",
+                            f"{key} 含非法清理范围：{', '.join(bad)}；可选：{', '.join(CLEANUP_SCOPES)}",
+                        )
+                    updates[key] = list(dict.fromkeys(cleaned))
                 else:
                     cleaned = [str(i).strip() for i in value if str(i).strip()]
                     bad = [item for item in cleaned if not _DEVICE_ID_RE.fullmatch(item)]

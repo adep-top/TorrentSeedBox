@@ -1685,3 +1685,26 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **生产实测（容器内只读复核，设备未被触达）**：生产设备 `sw-qodznsrvkt` 真实快照 698 条，服务层调用新接口：library 总数 698、单页 698；目录命中 461、未命中 237；类型分布本体 180 / 更新补丁 144 / DLC 374（与原始快照 raw 解析一致）；来源 unknown 695 / 平台任务 3（合集 0）；更新状态 698 全 unknown；补丁状态 missing_patch 180（本体）/ not_base 518。2048 homebrew `01179e9b38a60000`：`matched=false`、name/cover/catalog_version 留空、来源 task（任务 #54 install done）、update unknown「目录未收录…无法判断是否可更新」、补丁 `missing_patch 01179e9b38a60800`，条目保留可见。导出 JSON 698 行、CSV 698 行（UTF-8 BOM 在位、12 列表头：TitleID/名称/类型/版本/存储/目录收录/来源/来源依据/大小(字节)/目录版本/补丁状态/更新说明）；搜索 `01179e` 命中 1；类型筛选 base 180 / patch 144 / dlc 374 / unknown 0；名称降序、TitleID 升序排序正常。旧 `device_apps`（旧 `/apps`）返回 698 条、字段兼容。
 - **剩余风险/边界**：本机无 admin 会话，生产网关签名身份未端到端拉取应用库页面与导出文件下载（单测覆盖只读查看/导出 200、e2e 覆盖只读按钮可见与 2048 保留；管理员/写权限视角 UI 与导出实拉留待下次 admin 会话顺带复核，见 `docs/13` §22）。目录匹配仅 TitleID 精确命中，未用 titles_json 子串匹配以避免前缀误命中；部分目录条目无版本字段，更新判定一律不做自动结论。
 - **约束遵守**：未关机、未重启设备、未删正式游戏、未碰 Boomerang、未改 automation 三项；未向设备下发任何写命令；设备本轮有效重启 **0 次**。
+
+## 三十、2026-12-24 F3 定时维护与存储巡检（r95 上线；平台侧白名单清理 + 巡检告警，未改设备端）
+
+> 收口项：docs/17 §F F3。复用既有调度 tick / 设置框架 / 通知去重冷却 / 审计 / 鉴权模型，新增平台侧安全临时产物白名单清理（dry-run 优先、终态/过期判定、二次确认门禁、审计）与设备存储水位/离线巡检告警（默认关闭或保守阈值）；pytest 512 passed、ruff/build/e2e 全过；生产 r95 部署并核对 `/healthz` commit MATCH、settings 既有三项不变；设备重启 0 次、未关机、未删正式游戏、未碰 Boomerang。
+
+- **实现文件**：
+  - 后端核心 `service/app/maintenance.py`：`MaintenanceService`；白名单常量 `CLEANUP_SCOPES = ("convert_products", "cache_temp")`，白名单根 `data/convert/<job_id:010d>/`（转换产物）与 `cache/`（仅残留临时文件 `.tmp-*` / `*.tmp` / `*.part`）；扫描器 `scan` / `_scan_scope`（符号链接不跟随、按链接本身记 `symlink`；越界 `out_of_root`；非普通文件 `not_regular_file`；Job 记录缺失 `job_record_missing`、在途 `job_in_progress`；非临时文件 `not_temp_file`；未过保留期 `within_retention`；候选 `eligible`）；`run_cleanup`（dry-run 只出报告；执行模式缺 `confirmed=true` 抛 400 `TSB_CONFIRM_REQUIRED`；删除前二次复核白名单前缀/普通文件/非符号链接；删完仅移除 convert 下变空目录；摘要落 settings `maintenance.last_run`）；`evaluate_inspection`（按开关评估 storage_low / storage_unmounted / offline；transition triggered/changed/reminder/resolved；冷却窗口内不重复 notify；状态落 settings `maintenance.inspect.state`）；`status` / `inspection_status` 只读聚合；`run_scheduled` 后台 tick 入口（清理受 `maintenance.cleanup_enabled` 控制，巡检每轮常驻）。
+  - 路由 `service/app/main.py`：`GET /api/maintenance/status`（只读）、`POST /api/maintenance/cleanup/preview`（admin，强制 dry-run，审计 `maintenance.cleanup_preview`）、`POST /api/maintenance/cleanup/run`（admin，body `{dry_run?, confirmed}`，审计 `maintenance.cleanup_run`）、`POST /api/maintenance/inspect/check`（admin，审计 `maintenance.inspect_check`）；`_device_jobs_loop` 末尾接入 `maintenance.run_scheduled`。
+  - 设置 `service/app/settings.py` + `app/db.py`：10 个可编辑键（默认见下），`maintenance.cleanup_scopes` plain_list 白名单校验（非法 scope 400）；`default_settings` 同步默认值，启动 `INSERT OR IGNORE` 补键，**无新增 SQL 迁移**。
+  - 审计 `service/app/audit.py`：3 条路由规则 + 3 条中文标签（`maintenance.cleanup_preview` / `maintenance.cleanup_run` / `maintenance.inspect_check`）。
+  - 前端 `service/web/src/api.js`（4 个 helper）、`service/web/src/views/SettingsView.vue`（「定时维护与存储巡检」面板：开关/阈值/范围多选、dry-run 预览报告列表、最近清理与巡检状态、预览/执行/立即巡检三按钮；执行前 `dialog.warning` 二次确认；`canWrite` 门控，只读隐藏写按钮且控件 disabled）。
+  - 测试 `service/tests/test_maintenance.py`（12 例）：默认值保守/旧配置兼容/范围阈值校验；dry-run 不删文件；缺确认 400；白名单/终态/过期/越界/符号链接/非白名单拒绝、种子源与用户数据保留；cache_temp 仅匹配临时文件；存储阈值判定；离线巡检冷却与去重（同 dedup_key 仅 1 条事件）；状态接口边界；权限门控（readonly GET 200、三 POST 403，admin preview 200）。
+  - e2e `service/web/e2e/readonly-audit.mjs`：bundle 断言面板文案与 4 个接口路径；只读设置禁用按钮清单含三个新按钮；管理员设置断言三按钮可见。
+- **口径与限制**：
+  - 清理范围**绝不扫描**：种子源 `data/<btih>/`、`state/transfers/` 中转、`exports/` 发布产物、`state/*.fastresume`、`config/`、用户正式游戏与在途任务文件；符号链接一律不跟随不删除；路径越界/非白名单拒绝并记录原因。
+  - 清理候选：convert_products 须 Job 记录存在且终态（`done`/`failed`）且 mtime 早于保留期 cutoff；cache_temp 须为临时文件后缀且过期。报告条目上限 200 条。
+  - 巡检基于 `device_storage_snapshots` 最近一条心跳快照（`sd_free/sd_total/sd_mounted`）与设备心跳年龄；告警键 `maintenance:storage:{device_id}` / `maintenance:offline:{device_id}`，复用 `NotificationService.notify` 去重键/限流/脱敏，状态持久化在 settings，不与既有观测告警双发。
+  - 全部开关默认关闭：`maintenance.cleanup_enabled=false`、`maintenance.storage_enabled=false`、`maintenance.offline_enabled=false`；`maintenance.dry_run=true`；阈值保守（2048 MiB / 10% / 90s / 30min 冷却）。
+- **门禁**：`pytest` **512 passed**（基线 500 + 新增 12）、`ruff check app tests` All checks passed、前端 `bun run build`（vite）成功、readonly e2e 全部通过。
+- **生产部署（r95）**：（上线后回填：commit / tar 大小 / Hub build imageId / desiredRevision / `/healthz` ref·commit MATCH / settings 三项复核）
+- **生产实测**：（上线后回填：只读 `/api/maintenance/status` 与 dry-run 预览结果、活跃问题/阈值、未真实删除、设备心跳未中断）
+- **剩余风险/边界**：（上线后回填：admin 视角真实执行清理留债、线上巡检阈值观察等）
+- **约束遵守**：未关机、未重启设备、未删正式游戏、未碰 Boomerang、未改 automation 三项（`on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`）；未向设备下发任何写命令；设备本轮有效重启 **0 次**。

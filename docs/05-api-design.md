@@ -451,6 +451,36 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **一键重试（复用既有路由，不新增重试入口）**：任务重试沿用 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（`{confirmed:true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非失败 400 `TSB_INVALID_REQUEST`；达上限 400 `TSB_RETRY_LIMIT_REACHED`；确定性失败 400 `TSB_TASK_NOT_RETRYABLE`）；下载 Job 重试沿用 `POST /api/device-download-jobs/{job_id}/retry`。仅可重试失败项可触发；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 等危险动作不在自动/一键重试白名单内，服务端强制校验，不信任前端。
 
+### 定时维护与存储巡检（F3，2026-12-24；实现见 `docs/17` §F F3）
+
+> 平台侧安全临时产物的定期清理（白名单 + 终态/过期判定 + dry-run 优先 + 二次确认门禁 + 审计），以及设备存储水位/离线巡检告警（复用既有通知/去重/冷却/审计框架，默认关闭或保守阈值）。**绝不扫描/删除**：种子源 `data/<btih>/`、`state/transfers/` 中转、`exports/` 发布产物、`state/*.fastresume`、`config/`、用户正式游戏与在途任务文件；符号链接不跟随、越界/非白名单路径拒绝并记录。全部状态落 settings（`maintenance.last_run` / `maintenance.inspect.state`），不新增 SQL 迁移（启动 `INSERT OR IGNORE` 补默认键）。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/maintenance/status` | admin/只读 | 维护面板只读状态：`config`（当前回显设置）、`last_cleanup`（最近一轮清理摘要/模式/actor/时间戳）、`inspection`（最近巡检时间、活跃问题、设备快照列表、阈值）；不触发扫描/评估 |
+| POST | `/api/maintenance/cleanup/preview` | admin | dry-run 预演（强制只读，不删任何文件）；返回候选/跳过条目（路径/范围/字节/mtime/原因）与摘要；写审计 `maintenance.cleanup_preview` |
+| POST | `/api/maintenance/cleanup/run` | admin | 执行一轮清理，body `{dry_run?: bool, confirmed: bool}`；dry-run 只出报告；执行模式须 `confirmed=true`，否则 400 `TSB_CONFIRM_REQUIRED`；删除前二次复核白名单前缀/普通文件/非符号链接；写审计 `maintenance.cleanup_run` |
+| POST | `/api/maintenance/inspect/check` | admin | 立即评估一轮存储水位/离线巡检；返回活跃问题、通知投递摘要与阈值；写审计 `maintenance.inspect_check` |
+
+**清理白名单范围**：`convert_products`（`data/convert/<job_id:010d>/` 转换产物；Job 记录缺失/在途跳过，仅终态且超过保留期候选）；`cache_temp`（`cache/` 下残留临时文件 `.tmp-*` / `*.tmp` / `*.part`，非临时文件跳过）。条目报告上限 200 条；跳过原因含 `job_record_missing` / `job_in_progress` / `not_temp_file` / `within_retention` / `symlink` / `out_of_root` / `not_regular_file` 等。后台调度 tick 复用既有 `_device_jobs_loop`，仅当 `maintenance.cleanup_enabled` 才跑清理，巡检评估每轮常驻。
+
+**维护设置键（经 `PUT /api/settings` 写入；默认关闭或保守，旧配置兼容）**：
+
+| 键 | 类型 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- | --- |
+| `maintenance.cleanup_enabled` | bool | false | — | 定期自动清理开关；关闭时后台 tick 不跑清理 |
+| `maintenance.dry_run` | bool | true | — | 清理默认 dry-run 预演模式；执行模式需前端二次确认 + 后端 `confirmed=true` |
+| `maintenance.retention_days` | int | 14 | 1–3650 | 临时产物保留天数；mtime 晚于 cutoff 跳过 |
+| `maintenance.cleanup_scopes` | str[] | `["convert_products"]` | `convert_products`/`cache_temp` | 清理范围白名单；非法值 400 `TSB_INVALID_REQUEST` |
+| `maintenance.storage_enabled` | bool | false | — | 存储水位巡检开关；默认关闭 |
+| `maintenance.storage_free_mb` | int | 2048 | 0–10^6 | SD 剩余空间低于阈值告警；0 = 关闭字节阈值 |
+| `maintenance.storage_free_pct` | int | 10 | 0–100 | SD 剩余占比低于阈值告警；0 = 关闭百分比阈值 |
+| `maintenance.offline_enabled` | bool | false | — | 离线巡检开关；默认关闭，复用既有离线判定/通知/冷却 |
+| `maintenance.offline_after_sec` | int | 90 | 30–3600 | 心跳超时判离线阈值（巡检口径） |
+| `maintenance.alert_cooldown_minutes` | int | 30 | 1–1440 | 同巡检告警冷却/提醒窗口；窗口内不重复落库/外发 |
+
+**巡检语义**：存储水位基于 `device_storage_snapshots` 最近一条心跳快照（`sd_free/sd_total/sd_mounted`）；未挂载单列 `maintenance_storage_unmounted`；离线问题按设备心跳年龄判定。告警键 `maintenance:storage:{device_id}` / `maintenance:offline:{device_id}`，复用 `NotificationService.notify` 去重键与限流/脱敏；状态持久化在 settings `maintenance.inspect.state`（`active/sent/last_check`），触发/变更/到期提醒/恢复按既有 transition 口径，不与既有观测告警双发。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |

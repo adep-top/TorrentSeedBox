@@ -72,6 +72,7 @@ from .library import (
     MAX_CUSTOM_SIZE_BYTES,
     LibraryService,
 )
+from .maintenance import MaintenanceService
 from .media import MediaError, MediaProxy
 from .notifications import NotificationService
 from .observability import ObservabilityService
@@ -161,7 +162,10 @@ async def _catalog_scheduler_loop(
 
 
 async def _device_jobs_loop(
-    devices: DeviceService, bundles: BundleService, observability: ObservabilityService
+    devices: DeviceService,
+    bundles: BundleService,
+    observability: ObservabilityService,
+    maintenance: MaintenanceService,
 ) -> None:
     """设备远程任务循环：推进磁力下载 -> 生成安装任务，同步设备任务终态，并评估设备告警。"""
     while True:
@@ -170,6 +174,7 @@ async def _device_jobs_loop(
             await asyncio.to_thread(bundles.sync_bundles)
             await asyncio.to_thread(devices.automation_maintenance)
             await asyncio.to_thread(observability.evaluate_alerts)
+            await asyncio.to_thread(maintenance.run_scheduled)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -431,6 +436,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.devices = DeviceService(resolved, tasks=task_service, notifier=notify_service)
         app.state.acl = AclService(resolved)
         app.state.observability = ObservabilityService(resolved, notifier=notify_service)
+        app.state.maintenance = MaintenanceService(resolved, notifier=notify_service)
         app.state.bundles = BundleService(
             resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
         )
@@ -446,7 +452,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             )
             ops_task = asyncio.create_task(_ops_scheduler_loop(task_service, alert_service))
             device_jobs_task = asyncio.create_task(
-                _device_jobs_loop(app.state.devices, app.state.bundles, app.state.observability)
+                _device_jobs_loop(
+                    app.state.devices,
+                    app.state.bundles,
+                    app.state.observability,
+                    app.state.maintenance,
+                )
             )
         try:
             yield
@@ -1601,6 +1612,69 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_alerts_check(request: Request) -> dict[str, Any]:
         # E4 立即执行一轮告警评估（规则同后台巡检）；写方法由网关/会话鉴权收口
         return request.app.state.observability.evaluate_alerts()
+
+    # —— F3 定时维护与存储巡检（docs/17 §F F3）——
+
+    @app.get("/api/maintenance/status")
+    def api_maintenance_status(request: Request) -> dict[str, Any]:
+        # 只读：最近清理执行摘要、巡检状态与阈值；不触发扫描/评估
+        return request.app.state.maintenance.status()
+
+    @app.post("/api/maintenance/cleanup/preview")
+    async def api_maintenance_cleanup_preview(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: MaintenanceService = request.app.state.maintenance
+        await _optional_json_body(request)
+        report = svc.run_cleanup(dry_run=True, confirmed=True, actor=_actor_key(request))
+        identity = getattr(request.state, "identity", None)
+        record_event(
+            resolved.db_path,
+            action="maintenance.cleanup_preview",
+            method=request.method,
+            path=request.url.path,
+            target="",
+            status_code=200,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
+            detail=f"dry-run 预演：候选 {report['summary']['eligible']} 项 / "
+            f"{report['summary']['bytes_eligible']} B，跳过 {report['summary']['skipped']} 项",
+        )
+        return report
+
+    @app.post("/api/maintenance/cleanup/run")
+    async def api_maintenance_cleanup_run(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: MaintenanceService = request.app.state.maintenance
+        payload = await _optional_json_body(request)
+        dry_run = payload.get("dry_run")
+        confirmed = bool(payload.get("confirmed", False))
+        report = svc.run_cleanup(
+            dry_run=None if dry_run is None else bool(dry_run),
+            confirmed=confirmed,
+            actor=_actor_key(request),
+        )
+        identity = getattr(request.state, "identity", None)
+        summary = report["summary"]
+        record_event(
+            resolved.db_path,
+            action="maintenance.cleanup_run",
+            method=request.method,
+            path=request.url.path,
+            target="",
+            status_code=200,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
+            detail=f"模式 {report['last_run']['mode']}；删除 {summary.get('deleted', 0)} 项 / "
+            f"{summary.get('bytes_freed', 0)} B，候选 {summary['eligible']} 项",
+        )
+        return report
+
+    @app.post("/api/maintenance/inspect/check")
+    def api_maintenance_inspect_check(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return request.app.state.maintenance.evaluate_inspection()
 
     @app.post("/api/devices", status_code=201)
     async def api_device_create(request: Request) -> JSONResponse:
