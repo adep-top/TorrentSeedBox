@@ -9,7 +9,8 @@
 - **保守限流**：单文件大小、单同步文件数、总字节、枚举超时都有上限常量；同步运行中拒绝重复触发。
 
 状态机（``device_media_sync.state``）：``idle → running → done / failed``；清理后为 ``cleared``。
-后台 tick 由 ``_device_jobs_loop`` 驱动（``advance_all``），HTTP 接口不阻塞在设备等待上。
+触发接口只落库 `running` 并起后台守护线程驱动，HTTP 立即返回（202），不阻塞在设备等待上；
+后台线程随终态退出；``advance_all`` 作为进程重启/线程异常后的兜底恢复路径。
 """
 
 from __future__ import annotations
@@ -42,14 +43,19 @@ _MAX_ENUM_DIRS = 20  # 相册根下最多逐层列举的子目录数
 _MAX_FILES_PER_SYNC = 50
 _MAX_FILE_BYTES = 64 * 1024 * 1024  # 单文件 64 MiB
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 单同步总字节 512 MiB
-_ENUM_TIMEOUT_SEC = 12.0
-_ENUM_POLL_SEC = 0.5
+_MAX_LIMIT = 50  # 请求 limit 参数硬上限（与单轮文件数上限同口径）
+_ENUM_TIMEOUT_SEC = 50.0  # 枚举总预算（45–60s 区间）；按候选目录分摊，单目录不超出总预算
+_ENUM_POLL_SEC = 1.0
+_DRIVER_POLL_SEC = 2.0  # 后台驱动线程两轮推进之间的间隔
 
 _ITEM_STATES = ("pending", "synced", "skipped", "failed")
 
 _NAME_RE = re.compile(r"^[^/\\\x00-\x1f]+$")
 # LS 回包条目：`D <name>` 目录 / `F <name> <size>` 文件；END 收尾（与前端 parseListing 同口径）。
 _ENTRY_RE = re.compile(r"^([DF])\s+(.*?)(?:\s+(-?\d+))?$")
+# 设备侧目录不存在/权限拒绝的回包特征（ERR 行 / 常见 errno 十六进制）。
+_NOT_FOUND_RE = re.compile(r"\b(0x202|ENOENT|NOT FOUND|NOENT)\b", re.I)
+_DENIED_RE = re.compile(r"\b(0x203|EACCES|PERMISSION|DENIED)\b", re.I)
 
 
 def _now() -> int:
@@ -77,6 +83,39 @@ def parse_listing(msg: str) -> list[dict[str, Any]]:
     return items
 
 
+def _validate_subdir(subdir: str) -> str | None:
+    """规范化相册子目录（相对任一相册根）；非法/穿越/绝对路径返回 None。
+
+    返回空串表示未指定子目录（枚举相册根）。分隔符统一为 ``/``，拒绝 ``..``、
+    `.`、空段与非法字符；不接受绝对路径。
+    """
+    s = str(subdir or "").strip()
+    if not s:
+        return ""
+    if s.startswith("/") or s.startswith("\\"):
+        return None
+    segs = [seg for seg in s.replace("\\", "/").split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in segs):
+        return None
+    for seg in segs:
+        if not _NAME_RE.fullmatch(seg):
+            return None
+    return "/".join(segs)
+
+
+def _normalize_limit(raw: Any) -> int:
+    """校验并夹紧请求 limit；未给默认单轮上限，越界/非法抛 400。"""
+    if raw is None or raw == "":
+        return _MAX_FILES_PER_SYNC
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        raise ApiError(400, "TSB_INVALID_REQUEST", "limit 须为 1–50 的整数") from None
+    if limit < 1 or limit > _MAX_LIMIT:
+        raise ApiError(400, "TSB_INVALID_REQUEST", f"limit 须在 1–{_MAX_LIMIT} 之间")
+    return limit
+
+
 def _safe_rel_path(source_path: str, root: str) -> str | None:
     """把设备绝对路径折算为归档相对路径；越界/非法条目返回 None（平台侧再校验，不信任设备回包）。"""
     if not source_path.startswith(root.rstrip("/") + "/"):
@@ -98,6 +137,9 @@ class MediaSyncService:
         self.devices = devices
         self.notifier = notifier
         self._lock = threading.RLock()
+        self._driver_lock = threading.Lock()
+        self._driver_threads: dict[str, threading.Thread] = {}
+        self._auto_driver = True  # 单测可置 False 关闭后台驱动线程，保持推进步骤确定
 
     # —— 基础工具 ——
 
@@ -111,6 +153,31 @@ class MediaSyncService:
         return conn.execute(
             "SELECT * FROM device_media_sync WHERE device_id = ?", (device_id,)
         ).fetchone()
+
+    def _params(self, row: Any) -> dict[str, Any]:
+        if row is None:
+            return {"subdir": "", "limit": _MAX_FILES_PER_SYNC}
+        try:
+            summary = dict(json.loads(str(row["last_summary"] or "{}")))
+        except ValueError:
+            summary = {}
+        return {
+            "subdir": str(summary.get("subdir") or ""),
+            "limit": int(summary.get("limit") or _MAX_FILES_PER_SYNC),
+        }
+
+    def _is_running(self, device_id: str) -> bool:
+        conn = self._connect()
+        try:
+            row = self._row(conn, device_id)
+        finally:
+            conn.close()
+        return row is not None and str(row["state"]) == "running"
+
+    def _has_live_driver(self, device_id: str) -> bool:
+        with self._driver_lock:
+            existing = self._driver_threads.get(device_id)
+            return existing is not None and existing.is_alive()
 
     # —— HTTP 接口：状态查询 ——
 
@@ -144,10 +211,13 @@ class MediaSyncService:
         return {
             "device_id": "" if row is None else row["device_id"],
             "state": "idle" if row is None else row["state"],
+            "queued": row is not None and str(row["state"]) == "running",
             "last_cursor": 0 if row is None else int(row["last_cursor"] or 0),
             "last_sync_at": 0 if row is None else int(row["last_sync_at"] or 0),
             "pending_count": 0 if row is None else int(row["pending_count"] or 0),
             "error": "" if row is None else str(row["error"] or ""),
+            "subdir": self._params(row)["subdir"],
+            "limit": self._params(row)["limit"],
             "summary": summary,
             "total_bytes": total_bytes,
             "items": view_items,
@@ -172,7 +242,17 @@ class MediaSyncService:
 
     # —— HTTP 接口：触发同步（写权限） ——
 
-    def start_sync(self, device_id: str, actor: str = "") -> dict[str, Any]:
+    def start_sync(
+        self,
+        device_id: str,
+        actor: str = "",
+        subdir: str = "",
+        limit: Any = None,
+    ) -> dict[str, Any]:
+        subdir_norm = _validate_subdir(subdir)
+        if subdir_norm is None:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "subdir 含非法字符或路径穿越段")
+        limit_norm = _normalize_limit(limit)
         with self._lock:
             try:
                 dev_row = self.devices.get_device(device_id)
@@ -192,23 +272,56 @@ class MediaSyncService:
                     " error = '', transfer_id = 0 WHERE device_id = ? AND state != 'synced'",
                     (device_id,),
                 )
+                summary = {"subdir": subdir_norm, "limit": limit_norm, "started_at": now}
+                summary_json = json.dumps(summary, ensure_ascii=False)
                 conn.execute(
                     "INSERT INTO device_media_sync (device_id, state, last_cursor, last_sync_at, last_summary,"
-                    " pending_count, error, updated_at) VALUES (?, 'running', ?, ?, '{}', 0, '', ?)"
+                    " pending_count, error, updated_at) VALUES (?, 'running', ?, ?, ?, 0, '', ?)"
                     " ON CONFLICT(device_id) DO UPDATE SET state = 'running', error = '',"
-                    " last_summary = '{}', pending_count = 0, updated_at = ?",
-                    (device_id, now, now, now, now),
+                    " last_summary = ?, pending_count = 0, updated_at = ?",
+                    (device_id, now, now, summary_json, now, summary_json, now),
                 )
                 conn.commit()
             finally:
                 conn.close()
-        _logger.info("媒体同步已触发：device=%s actor=%s", device_id, actor)
+        self._kick_driver(device_id)
+        _logger.info("媒体同步已触发：device=%s actor=%s subdir=%s limit=%d",
+                     device_id, actor, subdir_norm, limit_norm)
         return self.get_status(device_id)
 
-    # —— 后台 tick：推进一轮同步 ——
+    # —— 后台驱动线程 ——
+
+    def _kick_driver(self, device_id: str) -> None:
+        """起后台守护线程驱动一轮同步；同设备已有在途线程则不重复起。"""
+        if not self._auto_driver:
+            return
+        with self._driver_lock:
+            existing = self._driver_threads.get(device_id)
+            if existing is not None and existing.is_alive():
+                return
+
+            def _run() -> None:
+                try:
+                    while self._is_running(device_id):
+                        self.advance_device(device_id)
+                        if self._is_running(device_id):
+                            time.sleep(_DRIVER_POLL_SEC)
+                except Exception:  # noqa: BLE001 —— 后台驱动异常不得拖垮进程
+                    _logger.exception("media sync driver failed: device=%s", device_id)
+                finally:
+                    with self._driver_lock:
+                        self._driver_threads.pop(device_id, None)
+
+            thread = threading.Thread(
+                target=_run, name=f"tsb-media-sync-{device_id}", daemon=True
+            )
+            self._driver_threads[device_id] = thread
+            thread.start()
+
+    # —— 后台 tick：推进一轮同步（兜底恢复路径） ——
 
     def advance_all(self) -> None:
-        """后台循环调用：对所有 running 状态的设备各推进一轮（幂等、可中断恢复）。"""
+        """后台循环调用：对所有 running 且无在途驱动线程的设备各推进一轮（幂等、可中断恢复）。"""
         conn = self._connect()
         try:
             rows = conn.execute(
@@ -217,6 +330,8 @@ class MediaSyncService:
         finally:
             conn.close()
         for row in rows:
+            if self._has_live_driver(row["device_id"]):
+                continue  # 已有后台线程驱动，兜底路径不重复抢锁推进
             try:
                 self.advance_device(row["device_id"])
             except Exception:  # noqa: BLE001 —— 单轮异常不拖垮后台循环
@@ -229,13 +344,18 @@ class MediaSyncService:
                 row = self._row(conn, device_id)
                 if row is None or row["state"] != "running":
                     return
+                params = self._params(row)
                 # 阶段 A：枚举（尚未在本轮列出过）。
-                listing, reason = self._enumerate(conn, device_id)
+                listing, reason = self._enumerate(conn, device_id, params)
+                if reason == "empty_album":
+                    # 目录真实存在但无素材：正常完成（0 归档），不算失败。
+                    self._complete(conn, device_id, {"pending": 0, "skipped": 0}, {"active": 0, "failed": 0})
+                    return
                 if reason is not None:
                     self._fail(conn, device_id, reason)
                     return
                 # 阶段 B：增量规划（去重 / 超限跳过）。
-                plan = self._plan(conn, device_id, listing)
+                plan = self._plan(conn, device_id, listing, int(params["limit"]))
                 # 阶段 C：为待拉取项创建上传传输（受上限保护）。
                 self._dispatch_pending(conn, device_id)
                 # 阶段 D：在途传输终态归档 / 失败收口。
@@ -254,7 +374,12 @@ class MediaSyncService:
 
     # —— 阶段 A：枚举（只读 LS，内部任务） ——
 
-    def _enumerate(self, conn: sqlite3.Connection, device_id: str) -> tuple[list[dict[str, Any]], str | None]:
+    def _enumerate(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        params: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], str | None]:
         # 已在本轮持久化过清单（重启恢复后不重复枚举）——由 summary 中 enumerated 标记判定。
         row = self._row(conn, device_id)
         if row is not None and bool(json.loads(str(row["last_summary"] or "{}")).get("enumerated")):
@@ -263,34 +388,57 @@ class MediaSyncService:
             ).fetchall()
             return [{"source_path": r["source_path"], "size": int(r["size"] or 0)} for r in stored], None
 
+        subdir = str(params.get("subdir") or "")
+        candidates = [f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS]
         listing: list[dict[str, Any]] = []
         last_reason: str | None = None
-        for root in _ALBUM_ROOTS:
-            entries, root_reason = self._ls_dir(conn, device_id, root)
+        for base in candidates:
+            entries, root_reason = self._ls_dir(conn, device_id, base, len(candidates))
             if root_reason is not None:
                 last_reason = root_reason
                 continue
-            files = [(f"{root}/{e['name']}", e["size"]) for e in entries if e["kind"] == "file"]
+            collected: list[tuple[str, int]] = []
+            collected += [(f"{base}/{e['name']}", e["size"]) for e in entries if e["kind"] == "file"]
             dirs = [e for e in entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
             for d in dirs:
-                sub_entries, sub_reason = self._ls_dir(conn, device_id, f"{root}/{d['name']}")
+                sub_entries, sub_reason = self._ls_dir(conn, device_id, f"{base}/{d['name']}", len(candidates))
                 if sub_reason is not None:
                     continue
-                files.extend(
-                    (f"{root}/{d['name']}/{e['name']}", e["size"])
+                collected += [
+                    (f"{base}/{d['name']}/{e['name']}", e["size"])
                     for e in sub_entries if e["kind"] == "file"
-                )
-            if files or dirs:
-                listing = [{"source_path": source, "size": size} for source, size in files]
+                ]
+                if subdir:
+                    # pinned：再下钻一级（年/月/日），仅取当前子目录一层内的素材。
+                    sub_dirs = [e for e in sub_entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
+                    for sd in sub_dirs:
+                        deep_entries, deep_reason = self._ls_dir(
+                            conn, device_id, f"{base}/{d['name']}/{sd['name']}", len(candidates)
+                        )
+                        if deep_reason is not None:
+                            continue
+                        collected += [
+                            (f"{base}/{d['name']}/{sd['name']}/{e['name']}", e["size"])
+                            for e in deep_entries if e["kind"] == "file"
+                        ]
+            if collected or dirs:
+                listing = [{"source_path": source, "size": size} for source, size in collected]
                 break
         if not listing:
-            # 枚举不到条目：如实降级（超时/离线/目录不存在/空目录），不伪造文件。
-            return [], last_reason or "album_not_found"
+            # 枚举不到条目：如实降级。只有真实超时/离线/权限/目录不存在才记 failed；
+            # 目录真实存在但为空视为正常完成（0 素材），不伪造文件。
+            if last_reason is not None:
+                return [], last_reason
+            return [], "empty_album"
         self._mark_enumerated(conn, device_id)
         return listing, None
 
     def _ls_dir(
-        self, conn: sqlite3.Connection, device_id: str, path: str
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        path: str,
+        candidate_count: int,
     ) -> tuple[list[dict[str, Any]], str | None]:
         try:
             dev_row = self.devices.get_device(device_id)
@@ -301,21 +449,35 @@ class MediaSyncService:
         task_id = self.devices._insert_internal_task(
             device_id, "fs_list", {"path": path}, "媒体同步目录列举", internal="media_sync"
         )
-        deadline = time.monotonic() + _ENUM_TIMEOUT_SEC / len(_ALBUM_ROOTS)
+        per_dir = _ENUM_TIMEOUT_SEC / max(1, candidate_count)
+        deadline = time.monotonic() + per_dir
         task_row = self.devices._wait_task_terminal(task_id, deadline, _ENUM_POLL_SEC)
         if task_row is None:
             return [], "timeout"
         msg = str(task_row["result_msg"] or "")
         if msg.startswith("[platform] invalid"):
             return [], "response_rejected"
+        if str(task_row["state"]) == "failed":
+            return [], "device_error"
+        if _DENIED_RE.search(msg):
+            return [], "permission_denied"
         entries = parse_listing(msg)
         if not entries:
-            return [], "directory_not_found"
+            # 无条目：先区分目录不存在/权限拒绝（ERR 特征）与真实空目录。
+            if _NOT_FOUND_RE.search(msg) or msg.lstrip().startswith("ERR"):
+                return [], "directory_not_found"
+            return [], None  # 空目录：不算失败，交给上层汇总
         return entries, None
 
     # —— 阶段 B：增量规划 ——
 
-    def _plan(self, conn: sqlite3.Connection, device_id: str, listing: list[dict[str, Any]]) -> dict[str, int]:
+    def _plan(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        listing: list[dict[str, Any]],
+        limit: int,
+    ) -> dict[str, int]:
         existing = {
             r["source_path"]: r for r in conn.execute(
                 "SELECT * FROM device_media_items WHERE device_id = ?", (device_id,)
@@ -323,6 +485,7 @@ class MediaSyncService:
         }
         pending = skipped = 0
         total_bytes = 0
+        effective_limit = min(limit, _MAX_FILES_PER_SYNC)
         for entry in listing:
             source = entry["source_path"]
             size = int(entry["size"])
@@ -339,7 +502,7 @@ class MediaSyncService:
                 self._upsert_item(conn, device_id, source, rel, size, state="skipped", error="budget_exceeded")
                 skipped += 1
                 continue
-            if pending + skipped >= _MAX_FILES_PER_SYNC:
+            if pending >= effective_limit:
                 self._upsert_item(conn, device_id, source, rel, size, state="skipped", error="file_limit")
                 skipped += 1
                 continue
@@ -492,7 +655,9 @@ class MediaSyncService:
         ).fetchall()
         synced = sum(1 for i in items if i["state"] == "synced")
         bytes_total = sum(int(i["size"] or 0) for i in items if i["state"] == "synced")
-        summary = {
+        prev = self._row(conn, device_id)
+        summary = self._params(prev)
+        summary.update({
             "enumerated": True,
             "synced": synced,
             "pending": plan["pending"],
@@ -500,7 +665,7 @@ class MediaSyncService:
             "failed": settled["failed"],
             "total_bytes": bytes_total,
             "finished_at": now,
-        }
+        })
         conn.execute(
             "UPDATE device_media_sync SET state = 'done', last_cursor = ?, last_sync_at = ?,"
             " last_summary = ?, pending_count = 0, error = '', updated_at = ? WHERE device_id = ?",

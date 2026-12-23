@@ -943,6 +943,15 @@
     style="width: 960px; max-width: 96vw"
   >
     <div class="rc-modal">
+      <div v-if="canTransfer" class="rc-toolbar rc-toolbar-stack">
+        <n-input
+          v-model:value="mediaSubdir"
+          size="small"
+          placeholder="子目录（可选，如 2026/12；留空枚举相册根）"
+          class="media-param"
+        />
+        <n-input-number v-model:value="mediaLimit" :min="1" :max="50" size="small" placeholder="单轮上限" class="media-param" />
+      </div>
       <div class="rc-toolbar rc-toolbar-stack">
         <div class="rc-toolbar-info">
           <span class="rc-snapshot">{{ mediaStateText }}</span>
@@ -2333,6 +2342,8 @@ const mediaLoading = ref(false)
 const mediaBusy = ref(false)
 const mediaCleaning = ref(false)
 const mediaError = ref('')
+const mediaSubdir = ref('')
+const mediaLimit = ref(50)
 const mediaStatus = ref({
   state: 'idle',
   last_cursor: 0,
@@ -2390,7 +2401,11 @@ async function runMediaSync() {
   mediaBusy.value = true
   mediaError.value = ''
   try {
-    await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/media-sync`, {})
+    const limit = Number(mediaLimit.value) || 50
+    await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/media-sync`, {
+      subdir: (mediaSubdir.value || '').trim(),
+      limit: Math.min(Math.max(1, Math.floor(limit)), 50),
+    })
     await loadMediaSync()
     message.success('已发起增量同步，后台继续归档')
   } catch (cause) {
@@ -3512,6 +3527,12 @@ function openTile(id) {
 }
 
 /* ---- G3 素材同步清单 ---- */
+.media-param {
+  max-width: 260px;
+}
+.media-param:nth-child(2) {
+  max-width: 120px;
+}
 .media-list {
   display: flex;
   flex-direction: column;

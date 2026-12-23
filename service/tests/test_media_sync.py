@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,13 @@ def _media_status(client: TestClient, device_id: str) -> dict[str, Any]:
     return resp.json()
 
 
+def _media(client: TestClient) -> Any:
+    """取媒体同步服务并关闭后台驱动线程，让测试推进步骤确定（生产由 _kick_driver 驱动）。"""
+    svc = client.app.state.media_sync
+    svc._auto_driver = False
+    return svc
+
+
 # —— 首次同步：归档新文件、推进游标、落清单与哈希 ——
 
 
@@ -95,7 +103,7 @@ def test_first_sync_archives_new_files_and_advances_cursor(
 ) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
 
     replies = {
         _ALBUM_ROOT: "D 2026\nEND",
@@ -107,7 +115,12 @@ def test_first_sync_archives_new_files_and_advances_cursor(
         f"/api/devices/{device_id}/media-sync",
         headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
     )
-    assert run.status_code == 201, run.text
+    assert run.status_code == 202, run.text
+    started = run.json()
+    assert started["state"] == "running"
+    assert started["queued"] is True
+    assert started["subdir"] == ""
+    assert started["limit"] == 50
 
     # 第一轮：枚举 + 规划 + 创建上传传输（在途），状态保持 running。
     media.advance_device(device_id)
@@ -139,6 +152,16 @@ def test_first_sync_archives_new_files_and_advances_cursor(
     files = [p for p in archive.rglob("*") if p.is_file()]
     assert len(files) == 2
 
+    # 下载接口回归：字节与清单大小/SHA-256 一致（不依赖设备源文件）。
+    for item in archived:
+        dl = client.get(
+            f"/api/devices/{device_id}/media-sync/items/{item['id']}/download",
+            headers=_signed("GET", f"/api/devices/{device_id}/media-sync/items/{item['id']}/download"),
+        )
+        assert dl.status_code == 200, dl.text
+        assert len(dl.content) == item["size"]
+        assert hashlib.sha256(dl.content).hexdigest() == item["sha256"]
+
 
 # —— 增量：已归档且大小一致幂等跳过；仅新增文件被拉取 ——
 
@@ -146,7 +169,7 @@ def test_first_sync_archives_new_files_and_advances_cursor(
 def test_incremental_dedup_and_only_pulls_new(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
 
     _patch_ls(monkeypatch, svc, {
         _ALBUM_ROOT: "F old.jpg 100\nEND",
@@ -189,7 +212,7 @@ def test_incremental_dedup_and_only_pulls_new(client: TestClient, monkeypatch: A
 def test_restart_resumes_without_re_enumeration(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
 
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F a.jpg 80\nF b.jpg 80\nEND"})
     client.post(
@@ -238,7 +261,7 @@ def test_offline_start_rejected(client: TestClient) -> None:
 def test_timeout_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
 
     def _none(_tid: int, _deadline: float, _poll: float) -> None:
         return None
@@ -255,10 +278,11 @@ def test_timeout_degrades_to_failed(client: TestClient, monkeypatch: Any) -> Non
     assert status["items"] == []
 
 
-def test_empty_album_degrades(client: TestClient, monkeypatch: Any) -> None:
+def test_empty_album_completes_with_zero(client: TestClient, monkeypatch: Any) -> None:
+    """真实空目录（END 无条目）按正常完成处理，0 归档，不误报失败。"""
     device_id, _ = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "END"})
     client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -266,8 +290,27 @@ def test_empty_album_degrades(client: TestClient, monkeypatch: Any) -> None:
     )
     media.advance_device(device_id)
     status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["error"] == ""
+    assert status["summary"]["synced"] == 0
+    assert status["items"] == []
+
+
+def test_missing_directory_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
+    """目录不存在（ERR 0x202）才落 failed 并记录原因。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "ERR 0x202 NOT FOUND"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
     assert status["state"] == "failed"
-    assert status["error"] in ("album_not_found", "directory_not_found")
+    assert status["error"] == "directory_not_found"
+    assert status["items"] == []
 
 
 # —— 超限文件跳过（不占用传输额度） ——
@@ -276,7 +319,7 @@ def test_empty_album_degrades(client: TestClient, monkeypatch: Any) -> None:
 def test_oversize_file_skipped(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     huge = 64 * 1024 * 1024 + 1
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: f"F huge.jpg {huge}\nEND"})
     client.post(
@@ -303,8 +346,8 @@ def test_repeated_trigger_conflict(client: TestClient, monkeypatch: Any) -> None
         f"/api/devices/{device_id}/media-sync",
         headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
     )
-    assert first.status_code == 201
-    media = client.app.state.media_sync
+    assert first.status_code == 202
+    media = _media(client)
     media.advance_device(device_id)
     second = client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -314,13 +357,139 @@ def test_repeated_trigger_conflict(client: TestClient, monkeypatch: Any) -> None
     assert second.json()["error"]["code"] == "TSB_SYNC_ALREADY_RUNNING"
 
 
+# —— subdir / limit：小范围枚举与单轮上限，路径穿越与越界 limit 拒绝 ——
+
+
+def test_subdir_and_limit_restrict_plan(client: TestClient, monkeypatch: Any) -> None:
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    pinned = f"{_ALBUM_ROOT}/2026/12"
+    _patch_ls(monkeypatch, svc, {pinned: "F a.jpg 100\nF b.jpg 120\nF c.jpg 140\nEND"})
+
+    run = client.post(
+        f"/api/devices/{device_id}/media-sync",
+        json={"subdir": "2026/12", "limit": 2},
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    assert run.status_code == 202, run.text
+    body = run.json()
+    assert body["subdir"] == "2026/12"
+    assert body["limit"] == 2
+
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    pending = [i for i in status["items"] if i["state"] == "pending"]
+    skipped = [i for i in status["items"] if i["state"] == "skipped"]
+    assert len(pending) == 2
+    assert len(skipped) == 1
+    assert skipped[0]["error"] == "file_limit"
+    # 枚举只打过 pinned 子目录，未扫相册根。
+    conn = connect(svc.settings.db_path)
+    try:
+        paths = [
+            r["params"] for r in conn.execute(
+                "SELECT params FROM device_tasks WHERE device_id = ? AND action = 'fs_list'",
+                (device_id,),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    assert paths, "应有只读 fs_list 内部任务"
+    for raw in paths:
+        assert json.loads(raw)["path"] == pinned
+
+
+def test_subdir_traversal_and_limit_rejected(client: TestClient, monkeypatch: Any) -> None:
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F a.jpg 100\nEND"})
+
+    bad_subdirs = ["../secret", "/emuMMC/SD00/Nintendo/Album", "a/../../b", "a\\..\\b"]
+    for bad in bad_subdirs:
+        resp = client.post(
+            f"/api/devices/{device_id}/media-sync",
+            json={"subdir": bad},
+            headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+        )
+        assert resp.status_code == 400, f"subdir={bad} -> {resp.text}"
+        assert resp.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+    for bad_limit in (60, 0, -1, "abc"):
+        resp = client.post(
+            f"/api/devices/{device_id}/media-sync",
+            json={"limit": bad_limit},
+            headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+        )
+        assert resp.status_code == 400, f"limit={bad_limit} -> {resp.text}"
+
+    # 非法参数不产生任何内部任务。
+    conn = connect(svc.settings.db_path)
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) AS n FROM device_tasks WHERE device_id = ?", (device_id,)
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert n == 0
+
+
+def test_slow_enumeration_within_budget_completes(client: TestClient, monkeypatch: Any) -> None:
+    """回包慢但落在放宽后的枚举预算内：正常完成，不得误报超时失败。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+
+    def _slow_wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        time.sleep(0.3)
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute("SELECT params FROM device_tasks WHERE id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        path = json.loads(row["params"] or "{}").get("path") if row else ""
+        msg = "F slow.jpg 80\nEND" if path == _ALBUM_ROOT else "END"
+        return {"id": tid, "state": "done", "result_msg": msg, "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _slow_wait)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "running"  # 传输在途
+    item = status["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"s" * 80)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["error"] == ""
+    assert status["summary"]["synced"] == 1
+
+
+def test_permission_denied_classified(client: TestClient, monkeypatch: Any) -> None:
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "ERR 0x203 EACCES DENIED"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "failed"
+    assert status["error"] == "permission_denied"
+
+
 # —— 清理：confirmed 门禁；仅删平台归档副本与清单，不产生任何设备侧写动作 ——
 
 
 def test_cleanup_requires_confirmed_and_only_platform(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F keep.jpg 90\nEND"})
     client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -375,7 +544,7 @@ def test_cleanup_requires_confirmed_and_only_platform(client: TestClient, monkey
 def test_readonly_permission_boundary(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F perm.jpg 70\nEND"})
     client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -421,7 +590,7 @@ def test_readonly_permission_boundary(client: TestClient, monkeypatch: Any) -> N
 def test_path_traversal_and_symlink_rejected(client: TestClient, monkeypatch: Any, tmp_path: Path) -> None:
     device_id, _ = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F locked.jpg 40\nEND"})
     client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -477,7 +646,7 @@ def test_path_traversal_and_symlink_rejected(client: TestClient, monkeypatch: An
 def test_audit_labels_recorded(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
-    media = client.app.state.media_sync
+    media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F aud.jpg 60\nEND"})
     client.post(
         f"/api/devices/{device_id}/media-sync",

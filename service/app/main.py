@@ -2138,14 +2138,20 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         media: MediaSyncService = request.app.state.media_sync
         return media.get_status(device_id)
 
-    @app.post("/api/devices/{device_id}/media-sync", status_code=201)
+    @app.post("/api/devices/{device_id}/media-sync", status_code=202)
     async def api_device_media_sync_run(device_id: str, request: Request) -> dict[str, Any]:
         _require_device_perm(request, device_id, TRANSFER)
         _rate_limit("device.transfer_write", request, device_id)
+        payload = await _optional_json_body(request)
         identity = getattr(request.state, "identity", None)
         actor = str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
         media: MediaSyncService = request.app.state.media_sync
-        return media.start_sync(device_id, actor=actor)
+        return media.start_sync(
+            device_id,
+            actor=actor,
+            subdir=str(payload.get("subdir") or ""),
+            limit=payload.get("limit"),
+        )
 
     @app.post("/api/devices/{device_id}/media-sync/cleanup")
     async def api_device_media_sync_cleanup(device_id: str, request: Request) -> dict[str, Any]:
