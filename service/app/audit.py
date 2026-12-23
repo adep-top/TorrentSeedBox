@@ -84,6 +84,7 @@ ACTION_LABELS: dict[str, str] = {
     "device.acl.revoke": "撤销设备 ACL 授权",
     "device.events_prune": "清理设备历史事件",
     "device.diagnostic_pack": "导出设备诊断包",
+    "device.diagnostic_log_refresh": "刷新设备诊断日志缓存",
     "device.app_library_export": "导出已安装应用清单",
     "settings.retry_failed_enabled": "开启失败任务自动重试",
     "settings.retry_failed_disabled": "关闭失败任务自动重试",
@@ -186,6 +187,12 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/clear-finished$"), "device.transfer.clear_finished", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/cancel$"), "device.transfer.cancel", 2),
     ("GET", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/download$"), "device.transfer.download", 2),
+    (
+        "POST",
+        re.compile(r"^/api/devices/([^/]+)/diagnostic-pack/log-refresh$"),
+        "device.diagnostic_log_refresh",
+        1,
+    ),
     ("POST", re.compile(r"^/api/devices/([^/]+)/media-sync/cleanup$"), "device.media_sync.cleanup", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/media-sync$"), "device.media_sync.run", 1),
     (

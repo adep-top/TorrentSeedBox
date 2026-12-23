@@ -57,8 +57,11 @@ def _seed_device(client: TestClient, name: str = "诊断设备") -> tuple[str, s
     return device_id, token
 
 
-def _pack_json(client: TestClient, device_id: str, email: str = _ADMIN) -> dict[str, Any]:
-    path = f"/api/devices/{device_id}/diagnostic-pack?format=json"
+def _pack_json(
+    client: TestClient, device_id: str, email: str = _ADMIN, await_log: bool = False
+) -> dict[str, Any]:
+    query = "format=json" + ("&await_log=true" if await_log else "")
+    path = f"/api/devices/{device_id}/diagnostic-pack?{query}"
     resp = client.get(path, headers=_headers("GET", path, email))
     assert resp.status_code == 200, resp.text
     return resp.json()
@@ -232,7 +235,8 @@ def test_syslog_missing_file_degrades_to_warning(client: TestClient, monkeypatch
             "message": "设备离线（心跳超时），未发起读取。",
         },
     )
-    pack = _pack_json(client, device_id)
+    path = f"/api/devices/{device_id}/diagnostic-pack?format=json&await_log=true"
+    pack = client.get(path, headers=_headers("GET", path, _ADMIN)).json()
     syslog = pack["sections"]["sys25_log"]
     assert syslog["available"] is False
     assert syslog["reason"] == "offline"
@@ -317,7 +321,7 @@ def test_real_time_tail_included_in_pack(client: TestClient, monkeypatch: pytest
             "elapsed_ms": 420,
         },
     )
-    pack = _pack_json(client, device_id)
+    pack = _pack_json(client, device_id, await_log=True)
     syslog = pack["sections"]["sys25_log"]
     assert syslog["available"] is True
     assert syslog["source"] == "device_real_time"
@@ -339,7 +343,7 @@ def test_real_time_fetch_degrades_without_blocking(
         monkeypatch,
         {"available": False, "reason": reason, "message": f"降级：{reason}"},
     )
-    pack = _pack_json(client, device_id)
+    pack = _pack_json(client, device_id, await_log=True)
     syslog = pack["sections"]["sys25_log"]
     assert syslog["available"] is False
     assert syslog["reason"] == reason
@@ -354,7 +358,7 @@ def test_real_time_fetch_exception_degrades_to_warning(
 ) -> None:
     device_id, _ = _seed_device(client)
     _patch_fetcher(client, monkeypatch, RuntimeError("boom"))
-    pack = _pack_json(client, device_id)
+    pack = _pack_json(client, device_id, await_log=True)
     syslog = pack["sections"]["sys25_log"]
     assert syslog["available"] is False
     assert syslog["reason"] == "fetch_error"
@@ -378,14 +382,15 @@ def test_pack_redacts_fetched_log_secret(
     )
     secrets = ["secretABC1234567890", "secret789", "hunter2password"]
 
-    pack = _pack_json(client, device_id)
+    pack = _pack_json(client, device_id, await_log=True)
     json_text = json.dumps(pack["sections"]["sys25_log"], ensure_ascii=False)
     for secret in secrets:
         assert secret not in json_text
 
+    zip_path = f"/api/devices/{device_id}/diagnostic-pack?await_log=true"
     resp = client.get(
-        f"/api/devices/{device_id}/diagnostic-pack",
-        headers=_headers("GET", f"/api/devices/{device_id}/diagnostic-pack", _ADMIN),
+        zip_path,
+        headers=_headers("GET", zip_path, _ADMIN),
     )
     assert resp.status_code == 200, resp.text
     archive = zipfile.ZipFile(io.BytesIO(resp.content))

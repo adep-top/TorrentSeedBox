@@ -35,7 +35,7 @@ from fastapi.responses import (
 )
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__, ratelimit
+from . import __version__, diag_log_cache, ratelimit
 from .acl import (
     ACTION_PERMISSION,
     DANGER,
@@ -121,6 +121,32 @@ def _install_access_log_redactor() -> None:
 
 _collections_refresh_lock = threading.Lock()
 _collections_refresh_thread: threading.Thread | None = None
+
+# G1：诊断包日志后台刷新线程注册表（device_id -> Thread）；守护线程，异常不拖垮进程。
+_diag_log_refresh_lock = threading.Lock()
+_diag_log_refresh_threads: dict[str, threading.Thread] = {}
+
+
+def _kick_diag_log_refresh(svc: DeviceService, device_id: str) -> None:
+    """后台守护线程跑只读 LS→GET 抓取并沉淀脱敏缓存；同设备已有在途线程则不重复起。"""
+    with _diag_log_refresh_lock:
+        existing = _diag_log_refresh_threads.get(device_id)
+        if existing is not None and existing.is_alive():
+            return
+
+        def _run() -> None:
+            try:
+                svc.refresh_diag_log_cache(device_id)
+            except Exception:  # noqa: BLE001 - 后台刷新异常不得影响主流程
+                _catalog_scheduler_logger.exception("diag log refresh failed")
+                diag_log_cache.store_failure(device_id, "refresh_error", "后台日志刷新异常。")
+            finally:
+                with _diag_log_refresh_lock:
+                    _diag_log_refresh_threads.pop(device_id, None)
+
+        thread = threading.Thread(target=_run, name=f"tsb-diag-log-{device_id}", daemon=True)
+        _diag_log_refresh_threads[device_id] = thread
+        thread.start()
 
 
 def _kick_collections_refresh(catalog_service: CatalogService) -> None:
@@ -1847,10 +1873,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_device_diagnostic_pack(device_id: str, request: Request) -> Response:
         # F1/G1 设备一键诊断包：只读汇总平台侧数据；G1 经既有只读任务协议实时抓取 sys25.log 尾部，
         # 离线/超时/失败降级 warning，脱敏 ZIP（或 ?format=json）；不下发写命令、不写/删设备、不重启设备。
+        # ?await_log=true 时实时抓取放宽到 60s 预算；普通导出优先携带后台刷新沉淀的脱敏缓存。
         _require_device_diagnostic(request, device_id)
         svc: DeviceService = request.app.state.devices
         svc.get_device(device_id)  # 不存在 → 404
         _audit_device_download(request, "device.diagnostic_pack", device_id)
+        await_log = request.query_params.get("await_log", "").lower() in ("1", "true", "on")
         pack = build_pack(
             devices=svc,
             observability=request.app.state.observability,
@@ -1859,6 +1887,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             now=int(time.time()),
             log_dir=resolved.data_root / "diagnostic-logs",
             log_fetcher=lambda **kwargs: svc.read_device_log_tail(device_id, **kwargs),
+            await_log=await_log,
+            log_cache=diag_log_cache.status(device_id),
         )
         if (request.query_params.get("format") or "zip").lower() == "json":
             return JSONResponse(pack)
@@ -1871,6 +1901,26 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 "Cache-Control": "no-store",
             },
         )
+
+    @app.post("/api/devices/{device_id}/diagnostic-pack/log-refresh", status_code=202)
+    def api_device_log_refresh(device_id: str, request: Request) -> JSONResponse:
+        # G1 收口：后台异步刷新设备 sys25.log 脱敏缓存；只读身份不可访问。后台线程只读 LS→GET，
+        # 不下发写命令、不写/删设备、不重启设备；成功结果脱敏后入进程内缓存。
+        _require_device_diagnostic(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        svc.get_device(device_id)  # 不存在 → 404
+        if diag_log_cache.is_pending(device_id):
+            return JSONResponse({"status": "pending", "message": "日志刷新任务在途。"}, status_code=409)
+        diag_log_cache.mark_pending(device_id)
+        _kick_diag_log_refresh(svc, device_id)
+        return JSONResponse({"status": "pending", "message": "后台开始抓取诊断日志。"}, status_code=202)
+
+    @app.get("/api/devices/{device_id}/diagnostic-pack/log-refresh")
+    def api_device_log_refresh_status(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_diagnostic(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        svc.get_device(device_id)  # 不存在 → 404
+        return diag_log_cache.status(device_id)
 
     @app.post("/api/devices/{device_id}/dispatch", status_code=201)
     async def api_device_dispatch(device_id: str, request: Request) -> dict[str, Any]:

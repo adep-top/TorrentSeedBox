@@ -336,6 +336,14 @@
         <n-button
           size="small"
           secondary
+          :loading="diagLogRefreshId === dev.device_id"
+          @click="refreshDiagnosticLog(dev)"
+        >
+          刷新日志
+        </n-button>
+        <n-button
+          size="small"
+          secondary
           :loading="diagPackId === dev.device_id"
           @click="downloadDiagnosticPack(dev)"
         >
@@ -561,6 +569,7 @@ const expandedActivity = ref(new Set())
 const loading = ref(false)
 const rotatingId = ref(null)
 const diagPackId = ref(null)
+const diagLogRefreshId = ref(null)
 const guideOpen = ref(false)
 
 // 管理员全权；ACL 分级身份按设备授权。设备级写入口（传输/安装/危险）按权限显隐，
@@ -1067,6 +1076,36 @@ async function downloadDiagnosticPack(dev) {
     message.error(cause.message || '导出诊断包失败')
   } finally {
     diagPackId.value = null
+  }
+}
+
+// G1 收口：后台异步刷新设备 sys25.log 脱敏缓存；完成后导出诊断包即可携带最新日志尾部。
+async function refreshDiagnosticLog(dev) {
+  diagLogRefreshId.value = dev.device_id
+  try {
+    const base = `/api/devices/${encodeURIComponent(dev.device_id)}/diagnostic-pack/log-refresh`
+    await apiPost(base, {})
+    const deadline = Date.now() + 70_000
+    let status = { status: 'pending' }
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      status = await apiGet(base)
+      if (status.status === 'success' || status.status === 'failed') break
+    }
+    if (status.status === 'success') {
+      const result = status.result || {}
+      const lines = Array.isArray(result.tail_lines) ? result.tail_lines.length : 0
+      message.success(`日志已刷新：${lines} 行 / ${result.tail_bytes || 0} B`)
+    } else if (status.status === 'failed') {
+      const reason = (status.result && status.result.reason) || '未知原因'
+      message.warning(`日志刷新失败：${reason}`)
+    } else {
+      message.warning('日志刷新仍在后台进行，稍后可导出诊断包查看')
+    }
+  } catch (cause) {
+    message.error(cause.message || '刷新诊断日志失败')
+  } finally {
+    diagLogRefreshId.value = null
   }
 }
 

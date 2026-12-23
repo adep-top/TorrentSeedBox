@@ -33,7 +33,9 @@ LIMITS: dict[str, int] = {
     "max_section_bytes": 512 * 1024,  # 单文件 512 KiB
     "log_tail_bytes": 16 * 1024,  # sys25.log 尾部 16 KiB
     "log_tail_lines": 200,  # sys25.log 尾部 200 行
-    "log_fetch_timeout_sec": 10,  # G1 实时抓取总超时 8–10s（可配常量，默认遵守）
+    "log_fetch_timeout_sec": 10,  # G1 实时抓取总超时 8–10s（默认快速路径）
+    "log_fetch_await_timeout_sec": 60,  # G1 收口：await_log / 后台刷新放宽总预算到 60s
+    "log_fetch_await_ls_budget_sec": 30,  # 放宽预算下 LS 阶段预留 30s
     "read_timeout_sec": 3,  # 平台侧既有文件读取超时（本地文件，兜底用）
     "max_tasks": 30,
     "max_events": 30,
@@ -246,25 +248,48 @@ def _syslog_section(
     device_id: str,
     *,
     fetcher: Any = None,
+    await_log: bool = False,
+    log_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # G1：优先经既有只读任务协议实时抓取设备日志尾部；失败降级到平台既有本地缓存。
+    # G1：仅 await_log 才在请求内做实时抓取（放宽 60s 预算）；默认快速 export 不阻塞在
+    # 设备异步任务链路上，直接回落后台刷新脱敏缓存 → 平台既有本地日志缓存 → 降级 warning。
     fetched: dict[str, Any] | None = None
-    if fetcher is not None:
+    if fetcher is not None and await_log:
+        kwargs: dict[str, Any] = {
+            "max_bytes": LIMITS["log_tail_bytes"],
+            "max_lines": LIMITS["log_tail_lines"],
+            "timeout_sec": LIMITS["log_fetch_await_timeout_sec"],
+            "ls_budget_sec": LIMITS["log_fetch_await_ls_budget_sec"],
+        }
         try:
-            fetched = fetcher(
-                max_bytes=LIMITS["log_tail_bytes"],
-                max_lines=LIMITS["log_tail_lines"],
-                timeout_sec=LIMITS["log_fetch_timeout_sec"],
-            )
+            fetched = fetcher(**kwargs)
         except Exception as exc:  # noqa: BLE001 - 分区失败不得拖垮整包
             fetched = {"available": False, "reason": "fetch_error", "message": f"{type(exc).__name__}: {exc}"}
     if fetched is not None and fetched.get("available"):
         return fetched
+
+    cached_result: dict[str, Any] | None = None
+    if log_cache is not None and log_cache.get("status") == "success":
+        cached_result = log_cache.get("result")
+    if cached_result:
+        result = dict(cached_result)
+        result["cached"] = True
+        result["fetched_at"] = log_cache.get("fetched_at")
+        result["stale"] = bool(log_cache.get("stale", False))
+        return result
+
     local_path = Path(log_dir) / device_id / "sys25.log" if log_dir is not None else None
     if local_path is not None and local_path.exists():
         return _read_log_tail(local_path, LIMITS["log_tail_bytes"], LIMITS["log_tail_lines"])
     if fetched is not None:
         return fetched
+    if log_cache is not None and log_cache.get("status") == "failed":
+        cached_fail = log_cache.get("result") or {}
+        return {
+            "available": False,
+            "reason": cached_fail.get("reason") or "unavailable",
+            "message": cached_fail.get("message") or "后台日志刷新失败。",
+        }
     if local_path is None:
         return {
             "available": False,
@@ -295,8 +320,14 @@ def build_pack(
     now: int,
     log_dir: Path | None = None,
     log_fetcher: Any = None,
+    await_log: bool = False,
+    log_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """汇总单台设备诊断包；各分区独立降级，失败记入 ``manifest.warnings``。"""
+    """汇总单台设备诊断包；各分区独立降级，失败记入 ``manifest.warnings``。
+
+    ``await_log=True`` 时实时抓取放宽到 60s 预算；``log_cache`` 为后台刷新接口沉淀的
+    脱敏缓存快照（无缓存时传 None）。
+    """
     row = devices.get_device(device_id)  # 不存在 → 404（ApiError 由路由层抛出）
     warnings: list[str] = []
 
@@ -314,6 +345,8 @@ def build_pack(
             log_dir=log_dir,
             device_id=device_id,
             fetcher=log_fetcher,
+            await_log=await_log,
+            log_cache=log_cache,
         ),
     }
 
@@ -323,6 +356,7 @@ def build_pack(
         "service_version": __version__,
         "device_id": str(row["device_id"]),
         "sections": list(sections.keys()),
+        "await_log": await_log,
         "limits": dict(LIMITS),
         "redaction": "token / URL 查询串 / 下载票据 / 密钥 / 密码已脱敏；设备 token 密文与哈希未纳入。",
         "warnings": warnings,

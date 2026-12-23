@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from . import app_library
+from . import app_library, diag_log_cache
 from .audit import record_event
 from .config import Settings
 from .crash_reports import CrashReportService
@@ -53,9 +53,13 @@ _OFFLINE_AFTER_SEC = 90
 # G1：诊断包实时抓取设备 sys25.log 尾部（只读；复用 v47 既有 LS/GET 协议，不新增设备端命令/二进制）。
 _DIAG_LOG_PATH = "/switch/agent/sys25.log"
 _DIAG_LOG_DIR = "/switch/agent"
-_LOG_FETCH_TIMEOUT_SEC = 10  # 总超时 8–10s（可配常量，默认遵守）
+_LOG_FETCH_TIMEOUT_SEC = 10  # 默认快速导出总超时 8–10s（可配常量，默认遵守）
 _LOG_FETCH_POLL_SEC = 0.5
 _LOG_FETCH_LS_BUDGET_SEC = 3.5
+# G1 收口：异步任务链路在空闲退避下拾取/回包需 13–32s，await_log / 后台刷新放宽预算到 60s，
+# LS 阶段预留 30s，GET 阶段用剩余预算；普通快速导出仍走 10s 预算，不拖慢整包。
+_LOG_FETCH_AWAIT_TIMEOUT_SEC = 60
+_LOG_FETCH_AWAIT_LS_BUDGET_SEC = 30
 _LOG_FETCH_MAX_BYTES = 16 * 1024  # 与诊断包 log_tail_bytes 对齐
 _LOG_FETCH_MAX_LINES = 200
 # 存储原始心跳快照保留期：超过后按天聚合进 device_storage_daily 并清理原始点（D45 归档口径）。
@@ -3319,6 +3323,7 @@ class DeviceService:
         max_bytes: int = _LOG_FETCH_MAX_BYTES,
         max_lines: int = _LOG_FETCH_MAX_LINES,
         timeout_sec: float = _LOG_FETCH_TIMEOUT_SEC,
+        ls_budget_sec: float | None = None,
         poll_sec: float = _LOG_FETCH_POLL_SEC,
     ) -> dict[str, Any]:
         """经既有只读任务协议（v47 `LS`/`GET`）实时抓取设备 sys25.log 尾部。
@@ -3326,8 +3331,14 @@ class DeviceService:
         全程只读：不下发写命令、不写/删设备文件、不重启设备。任何失败都降级为
         ``available=False`` + 原因，不抛异常（诊断包分区独立降级，不阻塞整包）。
         内部任务回包在读取后即脱敏覆盖，平台库不留存日志原文。
+
+        ``timeout_sec`` 为总预算；``ls_budget_sec`` 为 LS 阶段预算（默认按总预算的三分之一、
+        且不超过默认快速 LS 上限）。异步链路较慢的 await_log / 后台刷新调用方传入放宽预算。
         """
         started = time.monotonic()
+        total_timeout = float(timeout_sec)
+        if ls_budget_sec is None:
+            ls_budget_sec = min(_LOG_FETCH_LS_BUDGET_SEC, total_timeout, max(0.0, total_timeout / 3))
         try:
             row = self.get_device(device_id)
         except ApiError as exc:
@@ -3338,7 +3349,7 @@ class DeviceService:
         ls_id = self._insert_internal_task(
             device_id, "fs_list", {"path": _DIAG_LOG_DIR}, "诊断包日志目录读取"
         )
-        ls_row = self._wait_task_terminal(ls_id, started + min(_LOG_FETCH_LS_BUDGET_SEC, float(timeout_sec)), float(poll_sec))
+        ls_row = self._wait_task_terminal(ls_id, started + min(float(ls_budget_sec), total_timeout), float(poll_sec))
         if ls_row is None:
             self._scrub_internal_tasks([ls_id])
             return {"available": False, "reason": "timeout", "message": "目录列举任务超时，未读取日志。"}
@@ -3370,6 +3381,27 @@ class DeviceService:
         parsed["source"] = "device_real_time"
         parsed["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         return parsed
+
+    def refresh_diag_log_cache(self, device_id: str) -> dict[str, Any]:
+        """后台线程入口：放宽预算跑只读 LS→GET 抓取，成功结果脱敏后写入进程内缓存。
+
+        返回对外状态快照（不含未脱敏原文）。失败原因 / 消息仅落缓存状态，不进设备写任务。
+        """
+        result = self.read_device_log_tail(
+            device_id,
+            timeout_sec=_LOG_FETCH_AWAIT_TIMEOUT_SEC,
+            ls_budget_sec=_LOG_FETCH_AWAIT_LS_BUDGET_SEC,
+        )
+        if result.get("available"):
+            diag_log_cache.store_success(device_id, result)
+        else:
+            diag_log_cache.store_failure(
+                device_id,
+                str(result.get("reason") or "unavailable"),
+                str(result.get("message") or ""),
+                elapsed_ms=result.get("elapsed_ms"),
+            )
+        return diag_log_cache.status(device_id)
 
     def _latest_app_snapshot(self, conn: sqlite3.Connection, device_id: str) -> tuple[list[dict[str, Any]], Any]:
         """读取最近一次 `app_list` 任务回传并解析为快照条目。"""
