@@ -243,7 +243,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 ### Phase 5 开放债收口清单（2026-12-23 继续，按顺序串行）
 
-> 设备在线 v45（2026-12-23 受控部署一次）；约束：`on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；禁止自动关机、不删用户正式游戏；重启仅限 sysmodule 升级/回滚演练必要次数并如实记账。
+> 设备运行 v45 build#2（2026-12-23 13:38 真实重启生效；build#3 修复版待打包/r84/上机复验）；约束：`on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；禁止自动关机、不删用户正式游戏；重启仅限 sysmodule 升级/回滚演练必要次数并如实记账。
 
 1. **E3 遗留（最高优先级）**
    - [x] 用 v44 `RMDIR` 清理 `/switch/agent/tsb_v43_probe`（只删该空目录，核对目录消失）。**done（2026-12-23）**：先 `MKDIR` 重建空目录 → `RMDIR rc=0x00000000` → `LS` 目录消失（0x202），前后 `PONG v44`，未触碰其他路径。
