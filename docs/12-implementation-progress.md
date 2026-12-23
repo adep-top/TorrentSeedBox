@@ -1808,7 +1808,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **清理验证**：生产无平台归档副本（`data/media-sync/` 目录不存在），未对真机触发清理；「仅删平台副本、不碰设备、confirmed 门禁 + 审计」由本地夹具单测覆盖。
 - **约束**：设备重启 **0 次**、未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项、未为验证打开任何 maintenance 开关；未打印/落库 token/secret/密钥；生产容器内临时排查脚本已清理，保留既有 `tsb_*.py` 辅助脚本。
 
-## 三十五、2026-12-24 G1 收口：诊断包日志后台刷新（async refresh）+ await_log 长预算（commit `3d3db2f`，r100 待部署）
+## 三十五、2026-12-24 G1 收口：诊断包日志后台刷新（async refresh）+ await_log 长预算（commit `3d3db2f`，r100 已上线真机闭环）
 
 > 承接 §32（G1 r97/`bc2898b`）：内部只读 `fs_read` 复用既有异步任务链路，而设备 `/me/tasks` 拾取/回包在空闲退避下需 13–32s，超过 G1 10s 实时预算，生产 `sys25_log` 恒 `available=false / reason=timeout`。本轮收口：① 导出接口支持显式 `await_log=true`，实时抓取放宽到 60s 预算（LS 30s）；② 新增管理员异步刷新接口，后台守护线程跑只读 LS→GET，成功后把**已脱敏**尾部 + 元数据沉淀进进程内缓存，普通导出携带最近缓存；默认快速导出不在请求内阻塞设备异步链路。全程只读、0 重启、不改 sysmodule、不新增写命令。
 
@@ -1829,8 +1829,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - pytest **563 passed**（基线 551 + 新增 12：缓存成功脱敏 / 失败仅存原因、服务级成功沉淀脱敏 / 失败存原因、POST 202 + 缓存入包脱敏、在途 409、只读 403（POST/GET）、审计落库、await_log 60s 预算参数、默认路径不访问设备、缓存优先命中、失败缓存降级）；`ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过（只读隐藏「刷新日志」「导出诊断包」，管理员可见两按钮）。
 
-### 35.3 生产部署与真机实测（状态如实记录）
+### 35.3 生产部署与真机实测（已闭环，2026-12-24）
 
-- **基线复核（生产容器内只读）**：`/healthz` 200 `r99/6732e07`（version 0.9.0）；`automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。
-- **本轮 r100 部署与真机闭环：待在线窗口 / Hub 会话完成后回填。** 本轮编写时公网网关 `box.adep.top/healthz` 返回 `BOX_GATEWAY_NO_NODE`（无在线节点），且当前子代理环境无 Hub 已登录会话，未能在本轮触发 Hub build → services deploy；平台库内设备 `sw-qodznsrvkt` 标记离线（心跳约 24–35min 前，`hbcode=503`）。`await_log` / 后台刷新真机 `available=true`（尾部字节 / 行数 / 截断 / 耗时 / 脱敏命中 0 / 审计落库）闭环待部署 r100 后设备在线窗口复验；离线 / 超时 / 权限失败 / 文件不存在降级路径由单测覆盖，线上离线降级未在真机人为制造。
-- **补充只读直连观察（不经平台任务通道，8099 直连）**：设备在 LAN 可达，`PONG v47 sd=1 up_s=19339 boot=4cdd`（未重启、boot 未变）；`LS /switch/agent` 见 `sys25.log` 在位 **1,261,291 B**（约 1.2 MiB），即真实日志尾部存在、平台抓取只取尾部 16 KiB/200 行并脱敏；未直连读取 / 转储日志原文（避免敏感内容落盘），平台侧 13–32s 回包延迟来自设备轮询平台的异步任务链路，与 8099 直连同步通道不是一回事。
+- **基线复核（生产容器内只读）**：上线前 `/healthz` 200 `r99/6732e07`（version 0.9.0）；`automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。
+- **r100 构建与部署**：源码归档 `/tmp/tsb-r100.tar`（3,000,320 B，102 文件，6 个 device-assets，sysmodule v47 未改）；Hub 构建 job `b05a5123-19fa-4416-b651-94f6b3217212` 成功，镜像 `adep/torrentseedbox:r100`，digest `sha256:d4662198…a71f934`；`services deploy` 声明 Release **rev 221**，Service `running`（等待 3081ms）。`/healthz`（公网网关与容器内一致）返回 **version 0.10.0 / ref r100 / commit `e483b7f`**，commit MATCH。部署后只读复核：automation 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 均未变。
+- **真机闭环（设备 `sw-qodznsrvkt` v47，在线，`boot=4cdd` 未变、本轮 0 重启）**：
+  - 后台刷新：`POST .../log-refresh` → **202**；轮询 `GET .../log-refresh` 约 **24s** 内转 **success**。缓存结果元数据：`source=device_real_time`、`file_bytes=1,275,503`、`tail_bytes=16,380`（≤16 KiB）、`lines=149`（≤200）、`truncated=true`、`elapsed_ms=24,117`、`stale=false`；脱敏模式扫描（`tsbd_*` / Bearer / secret= / password= / token=）**命中 0**。
+  - 普通导出（携带后台缓存）：`GET .../diagnostic-pack?format=json` 200，`sections.sys25_log` `available=true`、`cached=true`、`source=device_real_time`、`tail_bytes=16,380`、`lines=149`、`truncated=true`、`elapsed_ms=24,117`、脱敏命中 0。
+  - ZIP 导出：`GET .../diagnostic-pack` 200，19,446 B，归档 8 个条目（`device/apps_list/tasks/events/alerts/audit/sys25_log/manifest.json`），`sys25_log.json` 18,817 B，脱敏命中 0。
+  - `await_log=true` 实时抓取：`GET .../diagnostic-pack?await_log=true&format=json` 200，`available=true`、`source=device_real_time`、`elapsed_ms=9,533`（60s 预算内）、`tail_bytes=16,380`、`lines=175`、`truncated=true`、脱敏命中 0（日志在两次读取间增长，`file_bytes` 1,275,503→1,276,819）。
+  - 审计落库：`device.diagnostic_log_refresh`（POST 202）与 `device.diagnostic_pack`（GET 200）均记录 actor `adep@foxmail.com` / role admin。
+  - 只读身份：ops 会话（role readonly / can_write=false）经网关访问 `POST .../log-refresh`、`GET .../diagnostic-pack`、`GET .../log-refresh` 均 **403** `TSB_FORBIDDEN_READONLY`。
+  - 设备侧只读：本轮近期内部任务仅 `LS /switch/agent` 与 `GET /switch/agent/sys25.log <off> 16384`，全部 done；无 install / 上传 / 删除 / 写命令，未改 sysmodule，未关机。
+- **降级路径**：离线 / 超时 / 权限失败 / 文件不存在降级由单测覆盖（§35.2 12 例）；线上离线降级本轮设备在线，未人为制造可控失败。容器内临时诊断 JSON / ZIP 已清理，缓存与库内不存未脱敏原文。

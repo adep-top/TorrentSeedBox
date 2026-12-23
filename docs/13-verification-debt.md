@@ -278,10 +278,11 @@
 - **降级根因（如实记录，未伪造日志尾部）**：当前唯一既有只读通道是异步任务链路——设备每若干秒轮询 `/me/tasks`、取回执行后回写 `/me/tasks/{id}/report`。生产实测本轮三条内部 `fs_list` 任务（DB #66/#67/#68）从派发至回写 done 间隔 **13–32s**（设备 `/me/tasks` 拾取/上报周期随 WLAN flap 波动，服务日志见 GET `/me/tasks` 间隔 4–32s），超过 G1 10s 实时预算；LS 任务在 3.5s 预算内未到终态，抓取按 `timeout` 降级，未进入 GET 阶段（生产 DB `fs_read` 动作计数 0）。平台侧又无既有 `diagnostic-logs/sw-qodznsrvkt/sys25.log` 本地缓存兜底，故 `sys25_log` 分区不含设备日志尾部。**未在任何分区落入设备日志原文**；内部任务 DB 回包读取后即脱敏覆盖。
 - **保留边界**：① 实时成功依赖设备任务通道在 10s 预算内回包；当前 WLAN 拾取/上报周期偏长，实时尾部抓取在本设备仍会降级为 `timeout` warning，此为既有异步通道能力边界，非 G1 代码缺陷。② 若后续设备任务轮询/上报提速，或平台落盘 `sys25.log` 本地缓存，再复验尾部字节/行数/16 KiB/200 行截断与脱敏命中口径。③ 离线/超时/权限失败/文件不存在/回包异常降级路径由单测覆盖（见 `service/tests/test_device_log_fetch.py`、`test_diagnostic_pack.py`），线上离线降级未在真机人为制造。
 
-### G1 收口（2026-12-24，r100 部署 / 在线窗口待回填）
+### G1 收口（2026-12-24，r100 已上线，真机闭环 ✅）
 
 - **收口方案（见 docs/12 §35）**：显式 `await_log=true` 把实时抓取预算放宽到 60s（LS 30s）；新增管理员异步刷新 `POST /api/devices/{id}/diagnostic-pack/log-refresh`（202，后台守护线程只读 LS→GET，成功结果脱敏入进程内缓存，在途 409，只读 403，审计 `device.diagnostic_log_refresh`）与 `GET .../log-refresh` 状态查询；普通导出携带最近缓存，默认路径不阻塞设备异步链路。
-- **未闭环项（如实留债）**：① 本轮编写时网关 `BOX_GATEWAY_NO_NODE` 且子代理环境无 Hub 已登录会话，r100 尚未经 Hub build → services deploy 上线；② 平台库内设备 `sw-qodznsrvkt` 标记离线（`hbcode=503`，心跳约 24–35min 前），后台刷新 / await_log 真机 `available=true`、尾部字节/行数/截断/耗时/脱敏命中 0/审计落库的闭环证据待 r100 上线后在线窗口补采；③ 进程内缓存在服务重启后清空，重启后需重新触发刷新；④ 离线/超时/权限失败/文件不存在降级单测已覆盖，真机离线降级仍未人为制造。补充只读直连观察：8099 直连设备可达（`PONG v47 up_s=19339 boot=4cdd`，未重启），`sys25.log` 在位 1,261,291 B，真实尾部存在；未转储日志原文。
+- **真机闭环证据（r100 / rev 221，commit `e483b7f`，设备 `sw-qodznsrvkt` v47 在线、`boot=4cdd` 未变、0 重启）**：后台刷新 202 后约 24s 转 success；JSON 与 ZIP 诊断包 `sys25_log` `available=true`、`cached=true`、`source=device_real_time`、`tail_bytes=16,380`（≤16 KiB）、`lines=149/175`（≤200）、`truncated=true`、`elapsed_ms=24,117 / 9,533`、脱敏模式命中 0；审计 `device.diagnostic_log_refresh`(POST 202) 与 `device.diagnostic_pack`(GET 200) 均落库 actor `adep@foxmail.com`；只读 ops 会话三个新端点均 403。设备侧仅 LS/GET 只读任务，无写命令。
+- **剩余边界（非阻塞）**：① 进程内缓存在服务重启后清空，重启后需重新触发刷新；② 离线/超时/权限失败/文件不存在/回包异常降级由单测覆盖，真机离线降级本轮设备在线，未人为制造可控失败；③ 后台刷新成功耗时随设备任务通道负载波动（本轮 9.5–24.1s，均在 60s 预算内）。
 
 ## 二十二、F2 应用库管理员线上复核（2026-12-24，r94 已上线，复核收口）
 
