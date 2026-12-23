@@ -44,7 +44,8 @@ _MAX_FILES_PER_SYNC = 50
 _MAX_FILE_BYTES = 64 * 1024 * 1024  # 单文件 64 MiB
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 单同步总字节 512 MiB
 _MAX_LIMIT = 50  # 请求 limit 参数硬上限（与单轮文件数上限同口径）
-_ENUM_TIMEOUT_SEC = 50.0  # 枚举总预算（45–60s 区间）；按候选目录分摊，单目录不超出总预算
+_ENUM_TIMEOUT_SEC = 60.0  # 枚举总预算（45–60s 区间）；墙钟共享，单次 LS 不再各自重置预算
+_ENUM_PER_CALL_SEC = 20.0  # 单次 LS 等待上限；总预算优先
 _ENUM_POLL_SEC = 1.0
 _DRIVER_POLL_SEC = 2.0  # 后台驱动线程两轮推进之间的间隔
 
@@ -390,10 +391,11 @@ class MediaSyncService:
 
         subdir = str(params.get("subdir") or "")
         candidates = [f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS]
+        enum_deadline = time.monotonic() + _ENUM_TIMEOUT_SEC
         listing: list[dict[str, Any]] = []
         last_reason: str | None = None
         for base in candidates:
-            entries, root_reason = self._ls_dir(conn, device_id, base, len(candidates))
+            entries, root_reason = self._ls_dir(conn, device_id, base, enum_deadline)
             if root_reason is not None:
                 last_reason = root_reason
                 continue
@@ -401,7 +403,7 @@ class MediaSyncService:
             collected += [(f"{base}/{e['name']}", e["size"]) for e in entries if e["kind"] == "file"]
             dirs = [e for e in entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
             for d in dirs:
-                sub_entries, sub_reason = self._ls_dir(conn, device_id, f"{base}/{d['name']}", len(candidates))
+                sub_entries, sub_reason = self._ls_dir(conn, device_id, f"{base}/{d['name']}", enum_deadline)
                 if sub_reason is not None:
                     continue
                 collected += [
@@ -413,7 +415,7 @@ class MediaSyncService:
                     sub_dirs = [e for e in sub_entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
                     for sd in sub_dirs:
                         deep_entries, deep_reason = self._ls_dir(
-                            conn, device_id, f"{base}/{d['name']}/{sd['name']}", len(candidates)
+                            conn, device_id, f"{base}/{d['name']}/{sd['name']}", enum_deadline
                         )
                         if deep_reason is not None:
                             continue
@@ -438,7 +440,7 @@ class MediaSyncService:
         conn: sqlite3.Connection,
         device_id: str,
         path: str,
-        candidate_count: int,
+        enum_deadline: float,
     ) -> tuple[list[dict[str, Any]], str | None]:
         try:
             dev_row = self.devices.get_device(device_id)
@@ -449,18 +451,29 @@ class MediaSyncService:
         task_id = self.devices._insert_internal_task(
             device_id, "fs_list", {"path": path}, "媒体同步目录列举", internal="media_sync"
         )
-        per_dir = _ENUM_TIMEOUT_SEC / max(1, candidate_count)
-        deadline = time.monotonic() + per_dir
-        task_row = self.devices._wait_task_terminal(task_id, deadline, _ENUM_POLL_SEC)
+        per_call = min(enum_deadline, time.monotonic() + _ENUM_PER_CALL_SEC)
+        task_row = self.devices._wait_task_terminal(task_id, per_call, _ENUM_POLL_SEC)
         if task_row is None:
-            return [], "timeout"
+            # 截止后回查：任务可能刚进入终态失败（目录不存在/权限），不要一律记 timeout。
+            task_row = conn.execute(
+                "SELECT * FROM device_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if task_row is None or str(task_row["state"]) not in ("done", "failed"):
+                return [], "timeout"
+        return self._classify_ls(task_row)
+
+    @staticmethod
+    def _classify_ls(task_row: sqlite3.Row) -> tuple[list[dict[str, Any]], str | None]:
         msg = str(task_row["result_msg"] or "")
+        state = str(task_row["state"])
         if msg.startswith("[platform] invalid"):
             return [], "response_rejected"
-        if str(task_row["state"]) == "failed":
-            return [], "device_error"
         if _DENIED_RE.search(msg):
             return [], "permission_denied"
+        if state == "failed":
+            if _NOT_FOUND_RE.search(msg) or msg.lstrip().startswith("ERR"):
+                return [], "directory_not_found"
+            return [], "device_error"
         entries = parse_listing(msg)
         if not entries:
             # 无条目：先区分目录不存在/权限拒绝（ERR 特征）与真实空目录。

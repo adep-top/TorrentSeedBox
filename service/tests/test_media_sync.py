@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from app import media_sync as media_sync_mod
 from app.db import connect
 from tests.conftest import sign_headers
 from tests.test_devices import _admin_post
@@ -294,6 +295,41 @@ def test_empty_album_completes_with_zero(client: TestClient, monkeypatch: Any) -
     assert status["error"] == ""
     assert status["summary"]["synced"] == 0
     assert status["items"] == []
+
+
+def test_timeout_then_failed_task_classifies_not_found(client: TestClient, monkeypatch: Any) -> None:
+    """等待超时后回查：任务已终态失败（ERR 0x202）按目录不存在收口，不误记 timeout。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        # 截止时仍未终态；回查前把任务落为 failed（设备侧回包迟到）。
+        conn = connect(svc.settings.db_path)
+        try:
+            conn.execute(
+                "UPDATE device_tasks SET state = 'failed', result_msg = 'ERR open 0x00000202' WHERE id = ?",
+                (tid,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return None
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "failed"
+    assert status["error"] == "directory_not_found"
+
+
+def test_enumeration_budget_in_safe_range() -> None:
+    assert 45 <= media_sync_mod._ENUM_TIMEOUT_SEC <= 60
+    assert media_sync_mod._ENUM_PER_CALL_SEC <= media_sync_mod._ENUM_TIMEOUT_SEC
 
 
 def test_missing_directory_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
