@@ -1807,3 +1807,29 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **降级根因（如实记录）**：与 G1 同一既有异步任务通道——设备 `/me/tasks` 拾取/回包受 WLAN flap 影响存在数秒到数十秒延迟；本轮首根 LS 9s 超出 6s/根枚举预算。设备相册确有真实照片（历史 `album_list` 样本 #64 已见 jpg），当前未归档是通道延迟 vs 保守预算的结果，非 G3 代码缺陷；**未伪造任何文件/哈希/清单**。
 - **清理验证**：生产无平台归档副本（`data/media-sync/` 目录不存在），未对真机触发清理；「仅删平台副本、不碰设备、confirmed 门禁 + 审计」由本地夹具单测覆盖。
 - **约束**：设备重启 **0 次**、未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项、未为验证打开任何 maintenance 开关；未打印/落库 token/secret/密钥；生产容器内临时排查脚本已清理，保留既有 `tsb_*.py` 辅助脚本。
+
+## 三十五、2026-12-24 G1 收口：诊断包日志后台刷新（async refresh）+ await_log 长预算（commit `3d3db2f`，r100 待部署）
+
+> 承接 §32（G1 r97/`bc2898b`）：内部只读 `fs_read` 复用既有异步任务链路，而设备 `/me/tasks` 拾取/回包在空闲退避下需 13–32s，超过 G1 10s 实时预算，生产 `sys25_log` 恒 `available=false / reason=timeout`。本轮收口：① 导出接口支持显式 `await_log=true`，实时抓取放宽到 60s 预算（LS 30s）；② 新增管理员异步刷新接口，后台守护线程跑只读 LS→GET，成功后把**已脱敏**尾部 + 元数据沉淀进进程内缓存，普通导出携带最近缓存；默认快速导出不在请求内阻塞设备异步链路。全程只读、0 重启、不改 sysmodule、不新增写命令。
+
+### 35.1 实现
+
+- **新增 `service/app/diag_log_cache.py`**：进程内单设备缓存（`RLock` 保护），状态机 `idle / pending / success / failed`，成功结果入库前整体走 `redact_value`（token / Bearer / URL 查询串 / 票据 / 密钥 / 密码），仅存脱敏尾部与元数据（`fetched_at / source / file_bytes / tail_bytes / lines / truncated / elapsed_ms / cached / stale`）；TTL 30min，超期标注 `stale`；不落盘到临时文件、不写平台库、不保存未脱敏原文。
+- **`DeviceService.refresh_diag_log_cache(device_id)`**：后台线程入口，以 60s 总预算 / LS 30s 调 `read_device_log_tail`；成功 `store_success`，失败 `store_failure`（仅 `reason / message / elapsed_ms`，不含日志原文）；返回对外状态快照。
+- **`read_device_log_tail` 预算参数化**：新增 `ls_budget_sec`；默认 LS 预算取总预算的 1/3 且不超过 3.5s；异步链路较慢的 await_log / 后台刷新由调用方传入 30s LS 预算。路径仍硬限定 `/switch/agent/sys25.log`，尾部仍 16 KiB / 200 行截断。
+- **诊断包回落顺序（`_syslog_section`）**：`await_log=true` 实时长预算抓取 → 后台脱敏缓存 → 平台既有本地日志缓存 → 降级 warning；非 `await_log` 的默认导出不在请求内访问设备异步链路，避免整包被 13–32s 通道回包拖慢。离线 / 超时 / 权限失败 / 文件不存在 / 回包异常仍独立降级，不阻塞其他分区。
+- **接口（admin / 写权限，只读 403）**：
+  - `GET /api/devices/{device_id}/diagnostic-pack?await_log=true`：实时抓取放宽到 60s；`?format=json` 返回 JSON，否则脱敏 ZIP。
+  - `POST /api/devices/{device_id}/diagnostic-pack/log-refresh`：202 受理后台刷新；已有在途线程返回 409；审计 `device.diagnostic_log_refresh`（中文标签「刷新设备诊断日志缓存」）。
+  - `GET /api/devices/{device_id}/diagnostic-pack/log-refresh`：查询刷新状态（`idle/pending/success/failed` + 脱敏结果与元数据）。
+- **前端**：设备工作台在「导出诊断包」旁新增「刷新日志」按钮（`isAdmin || canWrite` 可见，只读隐藏）；POST 后每 1.5s 轮询状态直到 `success/failed`（最长 70s），成功提示行数 / 字节，失败提示原因；只读身份不可触发刷新或状态查询。
+- **约束保持**：未新增 sysmodule 命令 / 二进制，未写 / 删设备文件，未重启设备（0 次）；脱敏沿用 F1 同一流程；库内与缓存不留未脱敏原文；内部任务终态仍跳过通知 / 重试 / 自动清理，回包读取后即脱敏覆盖。
+
+### 35.2 门禁
+
+- pytest **563 passed**（基线 551 + 新增 12：缓存成功脱敏 / 失败仅存原因、服务级成功沉淀脱敏 / 失败存原因、POST 202 + 缓存入包脱敏、在途 409、只读 403（POST/GET）、审计落库、await_log 60s 预算参数、默认路径不访问设备、缓存优先命中、失败缓存降级）；`ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过（只读隐藏「刷新日志」「导出诊断包」，管理员可见两按钮）。
+
+### 35.3 生产部署与真机实测（状态如实记录）
+
+- **基线复核（生产容器内只读）**：`/healthz` 200 `r99/6732e07`（version 0.9.0）；`automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。
+- **本轮 r100 部署与真机闭环：待在线窗口 / Hub 会话完成后回填。** 本轮编写时公网网关 `box.adep.top/healthz` 返回 `BOX_GATEWAY_NO_NODE`（无在线节点），且当前子代理环境无 Hub 已登录会话，未能在本轮触发 Hub build → services deploy；设备 `sw-qodznsrvkt` 本轮查询时离线（心跳约 24min 前）。`await_log` / 后台刷新真机 `available=true`（尾部字节 / 行数 / 截断 / 耗时 / 脱敏命中 0 / 审计落库）闭环待部署 r100 后设备在线窗口复验；离线 / 超时 / 权限失败 / 文件不存在降级路径由单测覆盖，线上离线降级未在真机人为制造。
