@@ -1208,6 +1208,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **D35 加密 NCA 回退样本（open，合成夹具已验）**：新增合成夹具模拟加密/不可读 CNMT NCA（NCA3 魔数在位、段记录指向 0xAA 填充密文体）：二进制解析判定不可读后回退文件名/后缀口径，`source=filename` 并带低置信度 warning；文件名亦无 TitleID 时 `source=guess`、计划项进 `needs_review`，不静默跳过。外部真实加密样本本轮不可达（仓库无真实加密 NCA/NSZ 样本，未从外网拉取游戏镜像），真实样本上不误判 base/patch/DLC 仍待复核。
 - **D33 真机合集端到端（open）**：收口轮 `ping` 只读可达（`PONG v45 sd=1 tls=on`，心跳 `hbcode=200`），但仓库/平台侧无授权安全测试样本（仅 sysmodule 构建产物，非可安装游戏），8099/网桥间歇不可达；未在 Switch 上跑合集安装，未观测真实 base→patch→DLC 逐项 PUSH/install/回写终态与自动清理。未重启/关机、未删正式游戏。
 - **门禁证据（本轮）**：`service/.venv/bin/python -m pytest -q` **404 passed**；`.venv/bin/ruff check app tests` 全过；前端 `cd service/web && npm run build` 成功；`TMPDIR=<repo>/.tmp-e2e node e2e/readonly-audit.mjs` 全部通过（只读身份无写请求、写按钮隐藏；管理员身份控件可用）。
+- **r80 生产部署与线上复核（2026-12-23）**：commit `99d59cb`；`/tmp/tsb-r80.tar` 2,785,280 B（91 文件，assets=6 仍 v44，未执行 `package_device_assets.sh`）；Hub build `fdd6720a-4afa-42a3-8305-6e99e63af681`（imageId `sha256:a0faf9c0…07865`）→ deploy **rev 179 running**（desired 180，placement `nas-agent-d3`）；`/healthz` `r80/99d59cb`（commit MATCH）；`GET /api/devices/sw-qodznsrvkt/bundles` 200 空列表；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；assets 仍 v44。未操作/重启/关机/安装 Switch、未删正式游戏、未替换生产 token。
 
 ## 十六、2026-12-23 E3 设备升级与崩溃防护（本地候选；未 commit/push、未部署生产、未操作 Switch）
 
