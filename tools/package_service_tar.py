@@ -37,6 +37,7 @@ SKIP_DIRS = {
     ".vite",
     "dist",
     "node_modules",
+    ".tmp-e2e",
 }
 SKIP_SUFFIXES = (".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db")
 SKIP_NAMES = {"bun.lock", "package-lock.json", ".DS_Store", "device-assets"}

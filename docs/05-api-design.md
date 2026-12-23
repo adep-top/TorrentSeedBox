@@ -268,7 +268,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | --- | --- | --- | --- |
 | POST | `/api/devices` | admin | 预配设备 `{name}`，返回 `{device, token, config}`，初始 `link_state=pending` |
 | PATCH | `/api/devices/{device_id}` | admin | 改显示名 `{name}` |
-| POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token；请求体须 `{"confirmed": true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；返回新 `{token, config}`，**新 token 明文仅本次响应返回一次**，库内只存哈希/提示串，旧 token 立即失效；响应与审计日志不回显旧/新明文；写审计 `device.token.rotate` |
+| POST | `/api/devices/{device_id}/token/rotate` | admin | 重置 token；请求体须 `{"confirmed": true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；返回新 `{token, config}`，**新 token 明文仅本次响应返回一次**，库内只存哈希/提示串，旧 token 立即失效；上一版 token 哈希/密文保留到 `prev_*` 列供闭环前回滚（仅最近一版）；响应与审计日志不回显旧/新明文；写审计 `device.token.rotate` |
+| POST | `/api/devices/{device_id}/token/rotate/revert` | admin | 回滚到上一版 token（D49 安全网）；请求体须 `{"confirmed": true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；无保留上一版时 409 `TSB_NO_PREV_TOKEN`；回滚后上一版恢复为当前 token、`prev_*` 清空，被换下的新版立即失效；返回 `{token, config}`，明文仅本次响应；审计 `device.token.revert`，不落明文 |
 | GET | `/api/devices/{device_id}/config` | admin | 下载 `remote.conf`（`no-store`，写审计）；自注册设备未保存 token 时 409 `TSB_DEVICE_CONFIG_UNAVAILABLE`，需先重置 Token |
 | GET | `/api/devices/{device_id}/bundle` | admin | 下载部署包 ZIP（**包内即为 SD 卡最终目录结构**：`atmosphere/contents/010000000000bda2/exefs.nsp`、`flags/boot2.flag`、`switch/tseed-bridge.nro`、`switch/agent/{awake.flag,remote.conf}`、`安装说明.txt`、`SHA256SUMS.txt`；解压后整目录拖到卡根目录即可；`no-store`，写审计） |
 | DELETE | `/api/devices/{device_id}` | admin | 删除/吊销设备，请求体需 `{"confirm": "<device_id>"}` |

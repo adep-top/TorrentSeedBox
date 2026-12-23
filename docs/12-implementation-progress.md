@@ -1339,9 +1339,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - 告警规则生产真实样本校准待复核；转换峰值内存/秒级速率/长周期趋势已按真实采样口径落地，历史空窗与缺采样点保持空态，不伪造；管理员 e2e 任务链路已浏览器闭环，Job 重试由后端单测覆盖。
 
-## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79 已部署，D48/D49 open）
+## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79/r82 已部署，D48 closed、D49 open）
 
-> 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）与 r79（告警冷却修复 `3288327`），未操作/重启/关机 Switch，未替换生产设备 token。
+> 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）、r79（告警冷却修复 `3288327`）与 r82（D48 口径/采样收口 + D49 回滚安全网），未操作/重启/关机 Switch，未替换生产设备 token。
 
 ### 后端实现（`app/acl.py`、`app/ratelimit.py`、`app/main.py`、`app/devices.py`、`app/audit.py` + 迁移 025）
 
@@ -1369,9 +1369,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **r78**：代码 commit `6b45860`；`tools/package_service_tar.py -o /tmp/tsb-r78.tar` 2,775,040 B / 91 文件 / assets=6（v44）；Hub build `04440cb1-9cb2-4538-8ef8-d7f4cb48f686` 成功，image `sha256:af807ceafb91d405156a0abee5f937c35d1741f3dff4c933927ca8346dc4d091`；部署后 `/healthz` `r78/6b45860`（declared rev 175 / desired 176）。线上核对：迁移 `025_device_acl` 已应用、`device_acl` 表存在且 0 行；`GET /api/devices/sw-qodznsrvkt/acl` 200 空列表；`GET /api/me` 为 admin 全权（`can_write=true/all_devices=true`）；`POST …/token/rotate {}` 返回 400 `TSB_CONFIRM_REQUIRED`（未替换生产 token）；`/api/device-assets` 仍 v44（528,843 B / `e8620665…bcfd6f`）；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；历史 job 仍 #1–#14。
 - **r79（告警抖动冷却修复）**：主代理检查发现 E4 告警在设备心跳间歇（offline/online 抖动）时一小时产生 18 条 `device_alert`（含 5 次 sent），原因是冷却只约束同状态 reminder，未约束触发/恢复反复切换。commit `3288327`：同一告警键在冷却窗口内对 triggered/changed/resolved 一律不重复落事件/外发，冷却到期后恢复 reminder/resolved；新增 `test_alert_flapping_suppressed_within_cooldown`，`pytest 395 passed`。打包 2,775,040 B / 91 文件 → build `6efe98d7-4682-436f-9b02-017401623e44`，image `sha256:b75ecbbc02f5944176b032b003ce8df38eae43909ef6e8ec238140072736b990` → **r79**（declared rev 177 / desired 178，`/healthz` `r79/3288327`）。部署后观察 15s 无新增 `device_alert`（保持 18 条/最大 id 183，待冷却到期后才可能提醒）。
 
+### D48/D49 收口轮（2026-12-23，r82）
+
+- **D48 限流口径与生产采样**：`app/ratelimit.py` 注释写明多副本/多实例计数不汇总、不互通，水平扩容前须改共享存储计数；补单测 `test_unknown_action_is_unlimited`（未登记动作不限）、`test_window_clears_on_restart`（重启/新进程窗口清空）、`test_buckets_are_process_local_memory`（状态仅进程内存字典，无 DB/Redis 句柄）。生产采样（Bearer 管理员会话只读）：审计库最近 128 行无 429 / `TSB_RATE_LIMITED`，状态分布 200×52、201×70、400×3、401×2、403×1；r81 容器启动后 stdout 104 行访问记录无 429；当前单副本部署（placement `nas-agent-d3`），无多实例条件。留债：共享存储全局计数、长周期 429 分布与阈值按真实频率校准待扩缩容/会话复核。
+- **D49 回滚安全网与本地演练**：迁移 `027_device_token_revert.sql` 新增 `prev_token_enc/prev_token_hash/prev_token_hint/prev_token_rotated_at`；`rotate_token` 把旧一版迁入 `prev_*`（仅最近一版）；新增 `revert_token`（admin/danger/`confirmed=true` 门禁/`device.token_rotate` 限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`），revert 后被换下新版立即失效、`prev_*` 清空。本地 TestClient 演练用例：回滚恢复旧 token 且新版 401、revert 确认门禁 400、无 prev 409、轮换响应配置与 `GET /config` 一致、审计不落旧/新明文。
+- **真机状态**：本轮 `switch_ctl.py ping` 只读探测 3 次全部不可达（connect timeout / `Network is unreachable` / timeout）；`/api/devices/stats` 在线 0/离线 1、`heartbeat_timeout=81`。不具备受控轮换条件，**未替换生产设备当前 token**，未操作/重启/关机 Switch，未删用户正式游戏，未触碰 Boomerang。真机闭环待设备可达窗口：轮换前先备份既有 `remote.conf`，异常时平台 revert + 备份配置写回 SD。
+- **门禁证据**：`cd service && .venv/bin/python -m pytest` **422 passed**；`.venv/bin/ruff check app tests` 全过；`cd service/web && npm run build` 成功；`TMPDIR=$PWD/../.tmp-e2e npm run e2e:readonly` 全部通过。
+
 ### 未闭环项（见 docs/13 §十八）
 
-- 限流为进程内存态，多实例部署不共享窗口；未在生产/真机采样（D48）。Token 轮换能力已提供，但本轮与测试中**未替换生产设备当前 token**，既有设备继续正常工作，真机闭环待授权窗口（D49）。
+- D48 单实例口径/单测/生产采样已闭环（closed）；多实例共享存储全局计数与长周期样本待扩缩容/会话复核。D49 回滚安全网与本地演练闭环，真机轮换闭环待设备可达窗口（open）。
 - 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。
 
 ## 十九、2026-12-23 E6 阶段 C 设备端流式解压/边下边装 R&D 评估（评估 done；未实施）

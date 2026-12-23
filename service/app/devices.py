@@ -580,15 +580,22 @@ class DeviceService:
             )
         conn = self._connect()
         try:
-            self._get_row(conn, device_id)
+            old = self._get_row(conn, device_id)
             token = self._new_token()
             now = _now()
+            # 上一版 token 哈希/密文/提示串保留到 prev_*，供闭环确认前回滚（仅保留最近一版）。
             conn.execute(
-                "UPDATE devices SET token_hash = ?, token_enc = ?, token_hint = ?, token_rotated_at = ?,"
+                "UPDATE devices SET"
+                " prev_token_enc = ?, prev_token_hash = ?, prev_token_hint = ?, prev_token_rotated_at = ?,"
+                " token_hash = ?, token_enc = ?, token_hint = ?, token_rotated_at = ?,"
                 " last_seen_at = NULL, status = 'offline', machine_state = 'unknown',"
                 " foreground_title_id = '', foreground_title = '', state_updated_at = NULL"
                 " WHERE device_id = ?",
                 (
+                    str(old["token_enc"] or ""),
+                    str(old["token_hash"] or ""),
+                    str(old["token_hint"] or ""),
+                    old["token_rotated_at"],
                     _hash_token(token),
                     encrypt_device_token(self.settings.app_secret, token),
                     _token_hint(token),
@@ -602,6 +609,48 @@ class DeviceService:
                 "device": self._device_view(row, now=now),
                 "token": token,
                 "config": self._build_config(row, token),
+            }
+        finally:
+            conn.close()
+
+    def revert_token(self, device_id: str, confirmed: Any = False) -> dict[str, Any]:
+        """回滚到上一版 token（D49 安全网）：仅保留最近一版，revert 后 prev 槽清空。"""
+        if not bool(confirmed):
+            raise ApiError(
+                400, "TSB_CONFIRM_REQUIRED", "回滚 Token 为危险操作，须二次确认（confirmed=true）"
+            )
+        conn = self._connect()
+        try:
+            row = self._get_row(conn, device_id)
+            prev_enc = str(row["prev_token_enc"] or "")
+            if not prev_enc:
+                raise ApiError(
+                    409,
+                    "TSB_NO_PREV_TOKEN",
+                    "无可回滚的上一版 Token；请在设备侧重新下发当前配置",
+                )
+            restored = decrypt_device_token(self.settings.app_secret, prev_enc)
+            conn.execute(
+                "UPDATE devices SET"
+                " token_hash = ?, token_enc = ?, token_hint = ?, token_rotated_at = ?,"
+                " prev_token_enc = '', prev_token_hash = '', prev_token_hint = '', prev_token_rotated_at = NULL,"
+                " last_seen_at = NULL, status = 'offline', machine_state = 'unknown',"
+                " foreground_title_id = '', foreground_title = '', state_updated_at = NULL"
+                " WHERE device_id = ?",
+                (
+                    str(row["prev_token_hash"] or ""),
+                    prev_enc,
+                    str(row["prev_token_hint"] or ""),
+                    row["prev_token_rotated_at"],
+                    device_id,
+                ),
+            )
+            conn.commit()
+            new_row = self._get_row(conn, device_id)
+            return {
+                "device": self._device_view(new_row),
+                "token": restored,
+                "config": self._build_config(new_row, restored),
             }
         finally:
             conn.close()

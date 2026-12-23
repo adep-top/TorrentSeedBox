@@ -1526,9 +1526,16 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 **平台侧流程**
 
 1. 管理员在设备卡片点「重置 Token」，前端二次确认弹窗；请求 `POST /api/devices/{device_id}/token/rotate`，体 `{"confirmed": true}`。缺确认服务端 400 `TSB_CONFIRM_REQUIRED`。
-2. 平台生成新 token：`tsbd_` + `secrets.token_urlsafe(32)`；覆盖 `token_hash` / `token_enc` / `token_hint` / `token_rotated_at`，清空 `last_seen_at`，`link_state` 回 `pending`。**旧 token 所有请求立即 401**（无宽限窗口）。
+2. 平台生成新 token：`tsbd_` + `secrets.token_urlsafe(32)`；覆盖 `token_hash` / `token_enc` / `token_hint` / `token_rotated_at`，旧一版哈希/密文/提示串迁入 `prev_token_*` 列（仅保留最近一版），清空 `last_seen_at`，`link_state` 回 `pending`。**旧 token 所有请求立即 401**（无宽限窗口）。
 3. 新 token 明文仅在本次响应与对应配置（`remote.conf` / 部署包）中返回一次；库内只存哈希/掩码提示串；审计日志不记录旧/新明文。
 4. 审计动作 `device.token.rotate`，记录操作者、设备、时间，不落凭据。
+
+**回滚（D49 安全网，闭环确认前可用）**
+
+- 接口 `POST /api/devices/{device_id}/token/rotate/revert`，体 `{"confirmed": true}`；admin + danger 权限，走 `device.token_rotate` 限流；无保留上一版返回 409 `TSB_NO_PREV_TOKEN`。
+- 回滚把 `prev_token_*` 恢复为当前 token 并清空 `prev_*`；被换下的新版立即失效。审计动作 `device.token.revert`，不落明文。
+- 回滚层级：仅最近一版；回滚后再轮换，更早一版不再可恢复。
+- 设备侧兜底：轮换前先下载/备份 SD 上既有 `remote.conf`（`GET /api/devices/{id}/config`）；若新配置上线失败，平台 revert 恢复旧 token 后，把备份配置写回 SD 对应路径即可按旧身份重连。
 
 **设备侧重连（sysmodule 既有行为，无协议变更）**
 
@@ -1539,5 +1546,5 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 
 **降级与边界**
 
-- 未配置「短宽限」：本轮口径为旧 token 立即失效；如需宽限窗口（如 5 分钟双 token 并行），后续在 `device_token` 增加 `previous_hash` + 过期时间并补设备端/单测。
+- 未配置「短宽限」：口径为旧 token 立即失效；上一版仅以密文/哈希保留单级回滚位（迁移 027 `prev_token_*`），不做双 token 并行宽限；如需宽限窗口（如 5 分钟双 token 并行），后续加 `previous_hash` + 过期时间并补设备端/单测。
 - ACL 分级与限流为平台侧能力，不涉及设备端协议；设备自服务端点仍只认设备 token。

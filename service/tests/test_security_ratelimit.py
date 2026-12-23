@@ -78,6 +78,33 @@ def test_route_dispatch_rate_limited_but_reads_unaffected(client: TestClient) ->
         assert ok.status_code == 200, f"{read_path}: {ok.text}"
 
 
+def test_unknown_action_is_unlimited() -> None:
+    # 未登记动作键不设限：反复调用不抛 429，剩余次数口径为 0。
+    for _ in range(50):
+        ratelimit.enforce("device.not_registered_action", "actor-x", "dev-x")
+    assert ratelimit.remaining("device.not_registered_action", "actor-x", "dev-x") == 0
+
+
+def test_window_clears_on_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    # D48 口径：窗口为进程内存态。模拟新进程/重启 = 清空后的全新状态，计数不归零延续。
+    max_events, _ = ratelimit.LIMITS["auth.login"]
+    for _ in range(max_events):
+        ratelimit.enforce("auth.login", "restart-actor")
+    assert ratelimit.remaining("auth.login", "restart-actor") == 0
+    # 进程重启后内存窗口清空（reset 代表新进程起始状态），额度恢复
+    ratelimit.reset()
+    assert ratelimit.remaining("auth.login", "restart-actor") == max_events
+
+
+def test_buckets_are_process_local_memory() -> None:
+    # D48 口径：限流状态只存在本进程内存字典，无 DB/Redis 等外部共享存储句柄。
+    assert isinstance(ratelimit._buckets, dict)
+    assert not hasattr(ratelimit, "redis")
+    assert not hasattr(ratelimit, "_db")
+    ratelimit.enforce("device.danger", "local-actor", "local-dev")
+    assert "device.danger|local-actor|local-dev" in ratelimit._buckets
+
+
 def test_token_rotate_rate_limited(client: TestClient) -> None:
     created = client.post(
         "/api/devices", json={"name": "限流 Token 设备"}, headers=sign_headers(method="POST", path="/api/devices")

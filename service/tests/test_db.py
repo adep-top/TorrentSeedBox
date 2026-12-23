@@ -51,6 +51,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "024_device_storage_snapshots",
         "025_device_acl",
         "026_device_observability_samples",
+        "027_device_token_revert",
     ]
     for directory in (
         settings.config_dir,
@@ -94,6 +95,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "024_device_storage_snapshots",
             "025_device_acl",
             "026_device_observability_samples",
+            "027_device_token_revert",
         ]
         names = table_names(settings.db_path)
         assert {

@@ -1613,6 +1613,15 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc: DeviceService = request.app.state.devices
         return svc.rotate_token(device_id, confirmed=payload.get("confirmed", False))
 
+    @app.post("/api/devices/{device_id}/token/rotate/revert")
+    async def api_device_revert_token(device_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        _require_device_perm(request, device_id, DANGER)
+        _rate_limit("device.token_rotate", request, device_id)
+        payload = await _json_body(request)
+        svc: DeviceService = request.app.state.devices
+        return svc.revert_token(device_id, confirmed=payload.get("confirmed", False))
+
     @app.get("/api/devices/{device_id}/config")
     def api_device_config(device_id: str, request: Request) -> Response:
         _require_admin(request)
