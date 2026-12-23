@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from app import audit
 from tests.conftest import sign_headers
 
 _ADMIN = "adep@foxmail.com"
@@ -141,3 +142,54 @@ def test_logout_is_audited(client: TestClient) -> None:
     assert rows and rows[0]["actor_email"] == _GUEST
     assert rows[0]["actor_role"] == "readonly"
     assert rows[0]["result"] == "ok"
+
+
+def test_events_prune_action_label_is_registered() -> None:
+    """CLI 清理工具写入的 device.events_prune 必须在标签表内登记中文名称。"""
+    assert audit.ACTION_LABELS["device.events_prune"] == "清理设备历史事件"
+
+
+def test_action_labels_are_nonempty_and_distinct() -> None:
+    """每个登记动作都有非空中文标签，且不会回退成动作键本身。"""
+    for action, label in audit.ACTION_LABELS.items():
+        assert label.strip(), f"{action} 标签为空"
+        assert label != action, f"{action} 未配置中文标签，回退为动作键本身"
+
+
+def test_unknown_action_falls_back_to_action_key_without_breaking() -> None:
+    """未登记动作回退为动作键本身：不抛错、不套用“写操作”兜底名。"""
+    unknown = "cli.nonexistent.action"
+    assert audit.ACTION_LABELS.get(unknown, unknown) == unknown
+    row = {
+        "id": 1,
+        "created_at": 1,
+        "actor_email": "",
+        "actor_user_id": "",
+        "actor_role": "admin",
+        "action": unknown,
+        "method": "CLI",
+        "path": "tools/prune_device_events.py",
+        "target": "",
+        "status_code": 200,
+        "result": "ok",
+        "detail": "",
+    }
+    item = audit._row_to_item(row)
+    assert item["action"] == unknown
+    assert item["action_label"] == unknown
+
+
+def test_resolve_unknown_path_falls_back_to_api_write() -> None:
+    """未匹配规则的写路径回退为 api.write，标签取兜底中文名。"""
+    action, label, target = audit.resolve_action("DELETE", "/api/nonexistent/xyz")
+    assert action == "api.write"
+    assert label == audit.ACTION_LABELS["api.write"]
+    assert target == ""
+
+
+def test_audit_actions_list_matches_label_map(client: TestClient) -> None:
+    """审计筛选下拉的动作列表与 ACTION_LABELS 标签表完全一致。"""
+    logs = client.get("/api/audit-logs", headers=_headers("GET", "/api/audit-logs"))
+    assert logs.status_code == 200
+    data = logs.json()
+    assert {item["value"]: item["label"] for item in data["actions"]} == audit.ACTION_LABELS
