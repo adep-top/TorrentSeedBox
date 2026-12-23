@@ -1373,7 +1373,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - 告警规则生产真实样本校准待复核；转换峰值内存/秒级速率/长周期趋势已按真实采样口径落地，历史空窗与缺采样点保持空态，不伪造；管理员 e2e 任务链路已浏览器闭环，Job 重试由后端单测覆盖。
 
-## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79/r82/r85 已部署，D48 closed、D49 open）
+## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79/r82/r85 已部署，D48 closed、D49 closed 附设备侧重连留债）
 
 > 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）、r79（告警冷却修复 `3288327`）、r82（D49 回滚安全网）与 r85（D48 限流改共享 SQLite 计数，迁移 028），未操作/重启/关机 Switch，未替换生产设备 token。
 
@@ -1412,9 +1412,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **生产部署（r82）**：commit `e24493b` 打包 2,816,000 B / 94 文件 / assets=6（v44，未跑 `package_device_assets.sh`）→ Hub build `e5efe523-ef55-42ad-993c-417de12b9ab7`（imageId `sha256:9b0e30d9…efa871`）→ deploy **rev 183 running**（desired 184，`nas-agent-d3`）；`/healthz` `r82/e24493b`（commit MATCH）；settings 三项约束保持 `none`/`false`/`3600`；迁移 027 随启动应用，revert 路由在线（只读身份 403 非 404）；审计库 130 行 0 次 429。详见 `docs/06` r82 条目。
 - **生产部署（r85，D48 共享 DB 计数）**：commit `24738e7` 打包 2,826,240 B / 95 文件 / assets=6（v45，tar 内无 `.tmp-e2e` 缓存）→ Hub build `f7b1b0b0-9aae-4e66-b152-6cd4e6229bdf`（`BUILD_REF=r85`、`BUILD_COMMIT=24738e7`，imageId `sha256:68f14a31…ecef706`）→ deploy baseline rev 187（r84）→ declared 189 → **running desired 190**（`nas-agent-d3`）；`/healthz` `r85/24738e7`（commit MATCH）；`/api/settings` 三项保持 `none`/`false`/`3600`；DB 直读 `schema_migrations` 末位含 `028_rate_limit_events`，`rate_limit_events` 表 0 行、索引 `idx_rate_limit_events_bucket_ts` 在线；容器启动日志 startup complete 无报错。详见 `docs/06` r85 条目。
 
+### D49 真机轮换 / 回滚闭环（2026-12-23 17:29–17:33 CST）
+
+> 设备 `sw-qodznsrvkt`（10.0.99.229:8099）在线窗口受控执行；本轮无应用代码改动、未出新 release，生产保持 r87/`d377d09`（rev 194）。全程未重启/关机设备，未删用户正式游戏，未触碰 Boomerang。
+
+- **前置只读确认**：`PONG v45 … hbcode=200`、`fg=0`、`dl=0/0`、`busy=0`；平台 stats 在线 1/离线 0，无 `dispatched/downloading/installing` 任务、无在途传输；设备行 `token_hint=tsbd_CDdS…2yrM`、`prev_token_*` 空、`token_rotated_at=NULL`、`source=provisioned`、`has_config=true`。设备 `/switch/agent/remote.conf` 备份到本机仓库外 0600 临时文件（294 B / sha1 `b39ba9ef…`）；恢复路径走 8099 通道 `switch_ctl.py put`，不依赖平台新 token。轮换前旧 token 直连验证：`GET /api/devices/me/tasks` 200 `{"items":[]}`；伪造 token 401 `TSB_DEVICE_UNAUTHORIZED` 基线成立。
+- **正向轮换（审计 #133，17:29:00 CST，admin `adep@foxmail.com`，`confirmed=true`）**：平台签发新 token（明文仅本次响应，落容器内 0600 临时文件、事后清理）；轮换后旧 token `tasks`/`heartbeat` 均 401，新 token `tasks` 200。SD 配置替换为平台下发配置（合并保留 `tls_verify`/`ca_bundle_path` 两行），读回 294 B / sha1 `1efc43ca…` 与暂存一致，设备上 token 提示串 `tsbd_m_Sn…8oIc`。
+- **真机边界发现（v45 身份缓存）**：配置写入 SD 后设备心跳持续 `hbcode=401`（成功计数冻结、失败计数爬升），复测 30 s+ 未恢复。核对 sysmodule v45 源码：`pollThread` 仅启动时 `loadRemoteConf()` 一次，token 缓存在 `g_device_token`，主循环不重读 `remote.conf`——现版本设备身份在模块启动期固化，换配置后须模块/设备重启才生效（本轮禁止重启设备，未重启）。`docs/15` §13.36 早先「每次请求读文件、未缓存 token」的假设由本次真机复核纠正。
+- **回滚（审计 #134，17:32:24 CST，revert `confirmed=true`）**：平台把 `prev_*` 恢复为当前 token 并清空 `prev_*`；响应恢复 token 与备份逐字一致；恢复 token `tasks` 200、heartbeat 200 `{"ok":true,…}`，被换下的轮换 token 401。备份 `remote.conf` 写回 SD（读回 sha1 `b39ba9ef…` 一致）；设备下一轮心跳即 `hbcode=200`（成功计数 79→87，失败计数稳定 78），平台 online/online、idle，只读 `LS /switch/agent` 控制通道可用。
+- **最终状态**：保持回滚恢复的原始 provisioned token（提示串 `tsbd_CDdS…2yrM`），**未做第二次正向轮换**——现版本缓存身份下二次轮换会再次 401 直到重启，违反「不锁死设备/不重启」约束。平台 `prev_token_*` 已清空、`token_rotated_at=NULL`；审计 #133/#134 仅记动作/目标/路径，不落旧/新明文。
+- **留债（设备侧）**：sysmodule 需支持轮询周期内重读 `remote.conf`（或提供 8099 软重载命令），使平台轮换后设备无需重启即可用新身份重连；在该能力落地前，真机轮换的设备侧重连仍需一次受控重启（计入重启预算）。
+
 ### 未闭环项（见 docs/13 §十八）
 
-- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 回滚安全网与本地演练闭环，真机轮换闭环待设备可达窗口（open）。
+- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 平台侧轮换/回滚链路与真机回滚恢复已闭环（closed）；残留设备侧留债：v45 启动期缓存 token，配置热生效/软重载待 sysmodule 跟进。
 - 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。
 
 ## 十九、2026-12-23 E6 阶段 C 设备端流式解压/边下边装 R&D 评估（评估 done；未实施）

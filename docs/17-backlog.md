@@ -221,11 +221,11 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 - [x] **生产部署与线上初验（r76 → r77）**：代码 commit `318dd96` 部署 r76（迁移 024 已应用、指标/告警接口 200）；主代理线上巡检发现告警每 5s 重复落库刷屏（`NotificationService.notify` 已落库本模块又插一次 + 离线文案带动态秒数触发 changed），commit `7a6e431` 修复并部署 r77；清理测试期重复 `device_alert` 仅留 1 条 sent 事件，连续观察无新增刷屏；`/healthz` `r77/7a6e431`、`/api/device-assets` 仍 v44、`on_install_done_action=none` 等设置未变。未操作/重启 Switch。
 - [x] **D42–D46 收口（2026-12-23，迁移 026；r81 已部署）**：D42 规则触发/恢复/静默夹具单测 + 阈值/样本概览入 `alerts_status`；D43 转换开始/进度/结束 RSS 采样落库（进程级上界，历史空窗不回填）；D44 传输进度 ≥2s 轻量快照点落库、相邻点瞬时速率、未采样不插值；D45 超 30 天原始快照按日聚合归档后清理、趋势回退日聚合；D46 夹具瞬时/确定性/危险任务浏览器 e2e（重派 200、确定性 400、危险动作 `TSB_ACTION_NOT_RETRYABLE`）。commit `47d52c4` 部署 r81（rev 181 running，`/healthz` MATCH，settings 三项约束不变）；线上告警 25 事件 13 deduped/12 sent、active 0，迁移 026 新列/新表 200。遗留：生产真实触发样本与阈值最终校准待有管理员会话复核；convert-failed Job 重试由后端单测覆盖。
 
-### E5 权限与安全加固（2026-12-23 done：r78/r79/r82 已部署；D48 closed、D49 open 待真机窗口）
+### E5 权限与安全加固（2026-12-23 done：r78/r79/r82 已部署；D48 closed、D49 closed 附设备侧缓存留债）
 
-> 2026-12-23 落地并上线（基线 HEAD `2b98ae8`，E4/r77 上线、设备 v44）；后端 ACL/限流/确认门禁/审计脱敏 + 前端权限 UI + 单测完成；**已部署 r78（E5 `6b45860`）、r79（含告警抖动冷却修复 `3288327`）与 r82（D49 回滚安全网）**，D48 限流于收口轮改为共享 SQLite 计数（迁移 028，随 r85 上线），pytest 428 passed、ruff 过、前端 build + readonly e2e 全过。D47（ACL 分级写放行）/D50（平台记录删除确认收口）closed；D48 共享 DB 计数 + 单测闭环（closed；生产仍单实例，多实例实机采样与长周期阈值校准待扩缩容/会话复核）；D49 回滚安全网（迁移 027 `prev_token_*` + revert 接口）与本地演练就绪，真机轮换闭环待设备可达窗口（open）。未替换生产设备 token、未操作/重启/关机 Switch。
+> 2026-12-23 落地并上线（基线 HEAD `2b98ae8`，E4/r77 上线、设备 v44）；后端 ACL/限流/确认门禁/审计脱敏 + 前端权限 UI + 单测完成；**已部署 r78（E5 `6b45860`）、r79（含告警抖动冷却修复 `3288327`）与 r82（D49 回滚安全网）**，D48 限流于收口轮改为共享 SQLite 计数（迁移 028，随 r85 上线），pytest 428 passed、ruff 过、前端 build + readonly e2e 全过。D47（ACL 分级写放行）/D50（平台记录删除确认收口）closed；D48 共享 DB 计数 + 单测闭环（closed；生产仍单实例，多实例实机采样与长周期阈值校准待扩缩容/会话复核）；D49 经真机轮换/回滚闭环验证（closed）：rotate 旧 token 401/新 token 200、revert 恢复旧 token 200/新版 401、设备回滚后心跳 200 控制通道可用，最终恢复原始 provisioned token。残留设备侧留债：v45 启动期缓存 token，sysmodule 轮询内重读 `remote.conf`（或 8099 软重载命令）待跟进；落地前真机轮换的设备侧重连仍需一次受控重启。
 
-- [x] **设备 token 轮换/重置**：管理员接口 + 前端入口可轮换/重置设备 token（旧 token 立即失效、库内仅存哈希/提示串、审计留痕、新 token 一次性显示且不回显旧值/日志不落明文）；上一版 token 密文/哈希单级保留到 `prev_token_*`，`POST …/token/rotate/revert` 可在闭环确认前回滚（admin/danger/确认门禁/限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`）；设备端重连/配置流程见 `docs/15` §13.36；二次确认（API `confirmed=true` 门禁，服务端强制）。本轮/测试未替换生产设备当前 token。
+- [x] **设备 token 轮换/重置**：管理员接口 + 前端入口可轮换/重置设备 token（旧 token 立即失效、库内仅存哈希/提示串、审计留痕、新 token 一次性显示且不回显旧值/日志不落明文）；上一版 token 密文/哈希单级保留到 `prev_token_*`，`POST …/token/rotate/revert` 可在闭环确认前回滚（admin/danger/确认门禁/限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`）；设备端重连/配置流程见 `docs/15` §13.36；二次确认（API `confirmed=true` 门禁，服务端强制）。D49 真机闭环（2026-12-23）：rotate/revert 链路与设备回滚恢复已验证，最终恢复原始 provisioned token；设备侧 v45 启动期缓存 token，配置热生效待 sysmodule 跟进。
 - [x] **单设备 ACL**：按身份 + 设备限定可访问/可下发动作（view/transfer/install/danger 分级），后端统一强制校验（防跨设备 IDOR），前端按权限隐藏/禁用；管理员全权 bypass；被授分级权限的非 admin 可调用对应设备级写接口，未授权设备 404、缺动作权限 403；未配置 ACL 的只读账号语义与现状一致，配置后最小权限；迁移 025 兼容不回填。
 - [x] **高风险接口限流**：dispatch/install/删除/重启/关机/token 重置/登录/传输/合集等按设备+用户+动作限流/并发上限，超限 429 `TSB_RATE_LIMITED` 并写审计；与既有重试/并发协同，心跳/轮询/普通读不受影响。计数落共享 SQLite（迁移 028 `rate_limit_events`，同一 Volume `app.db` 多进程/多实例共享窗口；`BEGIN IMMEDIATE` 事务清理过期/计数/插入；未 configure 时进程内存兜底）；阈值常量见 `app/ratelimit.py`。
 - [x] **危险操作二次确认+审计**：全量复核删除/卸载/关机/重启/覆盖/受保护路径/文件删除移动/卸载应用/退出游戏/合集中止等动作，服务端强制 `confirmed=true` 门禁并写审计；补单测；前端确认弹窗与错误提示明确；审计脱敏不落 token/密码/URL 凭据。
@@ -263,7 +263,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
    - [x] D46：管理员重试链路 e2e（二次确认→重试→刷新；危险动作禁止）。
 4. **E5 遗留**
    - [x] D48：限流共享 SQLite 计数 + 单测（2026-12-23 closed；迁移 028 `rate_limit_events`，同 Volume app.db 多进程/多实例共享窗口；生产仍单实例，多实例实机采样与长周期阈值校准待扩缩容/会话复核；生产审计 130 行 0 次 429）。
-   - [ ] D49：生产设备 Token 轮换真机闭环（重置→旧 token 401→新配置上线→控制恢复；保留恢复手段，不锁死设备）。**open**：回滚安全网（迁移 027 `prev_token_*` + revert 接口）与本地 TestClient 演练已闭环；设备 8099 本轮不可达，真机轮换待可达窗口。
+   - [x] D49：生产设备 Token 轮换真机闭环（重置→旧 token 401→新配置上线→控制恢复；保留恢复手段，不锁死设备）。**closed（2026-12-23）**：受控 rotate（旧 token 401/新 token 200）→ revert（恢复旧 token 200/新版 401，备份配置写回 SD，设备心跳 200、控制通道可用），最终恢复原始 provisioned token；未重启/关机设备。**遗留（设备侧）**：v45 启动期缓存 token，sysmodule 轮询内重读 `remote.conf` 或 8099 软重载命令待落地；此前真机轮换的设备侧重连仍需一次受控重启。
 
 ## 推进顺序建议
 
