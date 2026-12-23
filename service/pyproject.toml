@@ -1,6 +1,6 @@
 [project]
 name = "torrentseedbox"
-version = "0.9.0"
+version = "0.10.0"
 description = "TorrentSeedBox：自托管 BitTorrent 下载/做种盒子（FastAPI + libtorrent + Vue 3）"
 readme = "README.md"
 license = { text = "MIT" }
