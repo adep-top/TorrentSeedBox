@@ -1,7 +1,7 @@
 {
   "name": "torrentseedbox-web",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "TorrentSeedBox Web 管理端（Vue 3 + Vite + Naive UI）",
   "license": "MIT",
   "type": "module",
