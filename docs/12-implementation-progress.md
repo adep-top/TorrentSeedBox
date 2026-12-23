@@ -1832,4 +1832,5 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 ### 35.3 生产部署与真机实测（状态如实记录）
 
 - **基线复核（生产容器内只读）**：`/healthz` 200 `r99/6732e07`（version 0.9.0）；`automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。
-- **本轮 r100 部署与真机闭环：待在线窗口 / Hub 会话完成后回填。** 本轮编写时公网网关 `box.adep.top/healthz` 返回 `BOX_GATEWAY_NO_NODE`（无在线节点），且当前子代理环境无 Hub 已登录会话，未能在本轮触发 Hub build → services deploy；设备 `sw-qodznsrvkt` 本轮查询时离线（心跳约 24min 前）。`await_log` / 后台刷新真机 `available=true`（尾部字节 / 行数 / 截断 / 耗时 / 脱敏命中 0 / 审计落库）闭环待部署 r100 后设备在线窗口复验；离线 / 超时 / 权限失败 / 文件不存在降级路径由单测覆盖，线上离线降级未在真机人为制造。
+- **本轮 r100 部署与真机闭环：待在线窗口 / Hub 会话完成后回填。** 本轮编写时公网网关 `box.adep.top/healthz` 返回 `BOX_GATEWAY_NO_NODE`（无在线节点），且当前子代理环境无 Hub 已登录会话，未能在本轮触发 Hub build → services deploy；平台库内设备 `sw-qodznsrvkt` 标记离线（心跳约 24–35min 前，`hbcode=503`）。`await_log` / 后台刷新真机 `available=true`（尾部字节 / 行数 / 截断 / 耗时 / 脱敏命中 0 / 审计落库）闭环待部署 r100 后设备在线窗口复验；离线 / 超时 / 权限失败 / 文件不存在降级路径由单测覆盖，线上离线降级未在真机人为制造。
+- **补充只读直连观察（不经平台任务通道，8099 直连）**：设备在 LAN 可达，`PONG v47 sd=1 up_s=19339 boot=4cdd`（未重启、boot 未变）；`LS /switch/agent` 见 `sys25.log` 在位 **1,261,291 B**（约 1.2 MiB），即真实日志尾部存在、平台抓取只取尾部 16 KiB/200 行并脱敏；未直连读取 / 转储日志原文（避免敏感内容落盘），平台侧 13–32s 回包延迟来自设备轮询平台的异步任务链路，与 8099 直连同步通道不是一回事。
