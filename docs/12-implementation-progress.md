@@ -1294,7 +1294,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 平台侧解析已用真机历史转储（非新造崩溃）头部喂入本地 `parse_crash` 复核：recognized、`error_code=2168-0002`、`hex=0x4a8`、`program_id=010000000000bda2`、severity `critical`。
 - 未做：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话）；修正版 build #2 未上设备、未在真机验证补报不刷屏。
 
-**build#2 部署与平台上线（2026-12-23 r83 轮；设备端未回包，open）**
+**build#2 部署与平台上线（2026-12-23 r83 轮；首轮「未回包」结论，13:38 复测修正见本节末续记）**
 
 - 打包脚本既有缺陷修正：`tools/package_device_assets.sh` 第 33 行 `SYS_VERSION` 由硬编码 `v43` 改为 `v45`（头部注释同步）；用 build#2 `tseed-sys-v45.nsp`（530,519 B / sha256 `65bb36e495c083668012d355718b8255cae397fe97f3b0781249166136d789a3`）重建 `device-agent/dist/`，旧 v44 zip 清理；manifest 三项版本 v45、大小/哈希与 `SHA256SUMS.txt` 一致，`shasum -c` 全 OK。
 - 平台门禁：`pytest -q` **422 passed**、`ruff check app tests` 全过、前端 `vite build` 成功、`e2e/readonly-audit.mjs`（`TMPDIR=service/.tmp-e2e`）全过；宿主 C 边界 `test_sysmodule_crash.py`（签名/本 PID 边界）、`test_sysmodule_rmdir.py`、`test_sysmodule_treewalk.py` 全部 PASS。
@@ -1303,6 +1303,17 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 设备探测与部署（B，open）：13:19–13:21 只读 `ping` 可达 `PONG v45 sd=1 tls=on hbcode=200`（fg=0、dl=0/0、jobs=9、peer=192.168.2.1、up_s=18336、boot=35d3）；`backup` 基线记录 build#1 v45 530,429 B / `6ca74f4296cbf5f9a7b890d824a5c93d95cb81783d161fb723bd4b58adebd6a5`（存 `backups/10-0-99-229-v45-6ca74f4296cb.nsp`）。单次 `deploy tseed-sys-v45.nsp --want v45`：上传/暂存校验 OK、安装 530,519 B 校验 OK、备份旧版/切换新版/切换校验 OK，发出 `REBOOTING`；150s 内未回包，审计 `deploy unrecovered reason=timeout_wait_version`。
 - 重启后 13:22:30–13:32:08 多轮只读 ping：ICMP `100% packet loss`、8099 `TimeoutError: timed out`（Mac 经 bridge100→192.168.2.2、FEVM1 经 OVS 10.0.0.1 两路均不可达）；平台 stats online 0/offline 1、`heartbeat_timeout=96`，设备行 uptime_s=18341/last_seen 13:21:21 仍为重启前快照，`device_events` crash 事件 **0 条**。未二次重启、未关机、未删正式游戏、未触碰 Boomerang、未替换生产设备 token。
 - 遗留（待设备可达窗口）：核对 `PONG v45`/心跳 `firmware=v45`/`hbcode=200`/`sd_mounted=1`；只读验证头部读取识别历史转储 PID `010000000000bda2`、`/switch/agent/crash_reported.mark` 非 0 字节、心跳 crash 对象被平台接收、重复上报不刷屏、`device_crash` 事件级别 critical/错误码 `2168-0002`/`0x4a8`/摘要与去重正确；若 build#2 开机不起，再按 E3 纪律受控回滚（v44/v43/v41 产物保留）。
+
+**build#2 真机复测与 build#3 修复（2026-12-23 续；build#3 本地构建过门禁，未部署生产/未上机/未二次重启）**
+
+- 首轮「离线 unrecovered」判断复核修正：13:23 deploy 发出的 `REBOOT` 并未真正重启——复测 `ping` 仍 `boot=35d3`、`up_s≈19309`（≈5.3h），`sys25.log` 仅 3 条 v45 boot 标记（末条 line 13206 为 08:15 build#1 那次）；期间 11 分钟不可达是 WLAN/网桥 flap（日志大量 `accept err errno=113` + `tcp: listen 8099 ok`），不是 build#2 开机失败。盘上 `exefs.nsp` 530,519 B（build#2）、`exefs.old.nsp` 530,429 B（build#1）。
+- 重启前只读确认：`fg=0`（无前台游戏）、`dl=0/0`（无活动下载）、`busy=0`；平台 9 条传输 0 活动（done/canceled/failed/expired）、10 条任务 0 活动（pending/running/retrying 无）。
+- 13:38:24 执行本轮唯一一次真实重启 `switch_ctl.py reboot`（即完成原 deploy 意图；本轮有效重启记 1 次，13:23 那次不计有效重启），13:39:07 回包 `PONG v45`：boot `35d3→3f63`、`up_s` 归零、`sd=1`/`tls=on`/`fg=0`/`dl=0/0`/`busy=0`；`sys25.log` 新增第 4 条 v45 boot 标记（line 13894）。
+- 复测定位缺陷：`sendHeartbeat` 装配心跳时，把 `,"crash":{…}` 拼到 base JSON 闭合 `}` **之后**，产生根对象外的多余字段；平台 `/me/heartbeat` 按非法 JSON 拒绝，400 `TSB_INVALID_REQUEST`「请求体须为合法 JSON」。稳定快照 13:54:41 `hb=0/147 hbcode=400`：心跳未建链、设备状态未持久化（平台 `uptime_s` 停在 19362 快照、`state_updated_at` 13:38:22 未推进）、崩溃未上报、`crash_reported.mark` 未落盘（GET open 0x202）、生产 `device_crash` 事件 **0 条**；离线事件 240–242 因心跳未建链触发。
+- 本地复现：取真机历史转储头 `01797958706_010000000000bda2.log`（43,145 B，Result `0x4A8`/`2168-0002`、Program ID `010000000000bda2`、进程名 `tseed-hF`），按旧装配拼 `json.loads` → Extra data（根花括号处）；按修复后装配解析 OK，提取 `2168-0002`/`0x4a8`/`010000000000bda2`。
+- 源码修复（`device-agent/sysmodule/source/main.c`）：crash 字段插入根 `}` 之前（`%.*s` 去末位 `}` 再补 `,"crash":{…}}`）；心跳堆缓冲 24KiB→40KiB（转义最坏 2×16KiB，避免截断）。devkita64 容器 `build_in_docker.sh sysmodule` 重建 **build#3**：530,521 B / sha256 `00fb7b4ace0e02f8dd4d82e00c9a3734fbab1d9098dc7bf74b3e17dec49cb08c`；build#2 产物备份 `backups/10-0-99-229-v45-65bb36e495cb.nsp`（530,519 B / `65bb36e4…d789a3`）。
+- 门禁：pytest **422 passed**、ruff app+tests 全过、前端 `vite build` 成功、readonly e2e 全过；宿主 C `test_sysmodule_crash.py`/`test_sysmodule_rmdir.py`/`test_sysmodule_treewalk.py` 全部 PASS。
+- **未做/剩余**：build#3 未重新打包 `device-agent/dist`、未部署平台（无 r84）、未上机、未二次重启、未关机；后续一步：重跑 `package_device_assets.sh` 出 build#3 资产 → 平台 r84 部署 → 设备 `deploy --want v45` + 一次重启 → 复验 `PONG v45`/`hbcode=200`/`sd_mounted=1`/`firmware=v45`、头部识别历史转储、标记非 0 字节、`device_crash` critical/`2168-0002`/`0x4a8`/摘要与去重不刷屏；回滚路径保留 v44/v43/v41 产物 + 设备 `exefs.old.nsp`（build#1）。settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600` 未改。
 
 
 ## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77/r81 已部署；D42–D46 本轮收口）

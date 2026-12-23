@@ -1593,11 +1593,17 @@ static bool sendHeartbeat(CURL* curl) {
     char* body = NULL;
     char* esc = NULL;
     if (g_crash_have) {
-        body = (char*)malloc(24 * 1024);
+        body = (char*)malloc(40 * 1024);
         esc = (char*)malloc(CRASH_MAX_BYTES * 2 + 8);
         if (body && esc) {
             jsonEscape(g_crash_text, esc, CRASH_MAX_BYTES * 2 + 8);
-            snprintf(body, 24 * 1024, "%s,\"crash\":{\"source\":\"sysmodule_dump\",\"text\":\"%s\"}", base, esc);
+            /* base 是闭合的完整 JSON 对象（末尾 '}'）：crash 字段必须插到根对象
+               闭合花括号之前；拼在 '}' 之后会产生根外多余字段，平台按非法 JSON
+               拒绝（400 TSB_INVALID_REQUEST「请求体须为合法 JSON」）。 */
+            size_t blen = strlen(base);
+            snprintf(body, 40 * 1024,
+                     "%.*s,\"crash\":{\"source\":\"sysmodule_dump\",\"text\":\"%s\"}}",
+                     (int)(blen - 1), base, esc);
         }
     }
     free(esc);
