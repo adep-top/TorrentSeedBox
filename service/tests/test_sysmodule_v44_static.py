@@ -1,4 +1,4 @@
-"""E3 静态回归：安全 RMDIR 边界、v45 版本串与崩溃上报埋点、D31/D32 不回归；本地产物哈希核对（存在时）。
+"""E3 静态回归：安全 RMDIR 边界、v46 版本串与热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
 
 真机 RMDIR 与升级回滚需主代理授权后部署验证；本文件只做源码级静态断言。
 """
@@ -49,17 +49,42 @@ def test_rmdir_scope_and_escape_guards_present() -> None:
     assert "Recursively" not in text
 
 
-def test_sysmodule_version_bumped_to_v45() -> None:
+def test_sysmodule_version_bumped_to_v46() -> None:
     text = MAIN.read_text()
-    assert "PONG v45 sd=" in text
-    assert '\\"firmware\\":\\"v45\\"' in text
-    assert "tseed-sys/v45" in text
-    assert "==== tseed-sys v45 boot ====" in text
-    # 功能串不得残留旧版（历史注释里的 v43/v44 描述除外）
+    assert "PONG v46 sd=" in text
+    assert '\\"firmware\\":\\"v46\\"' in text
+    assert "tseed-sys/v46" in text
+    assert "==== tseed-sys v46 boot ====" in text
+    # 功能串不得残留旧版（历史注释里的 v43/v44/v45 描述除外）
+    assert "PONG v45" not in text
+    assert '\\"firmware\\":\\"v45\\"' not in text
+    assert "tseed-sys/v45" not in text
     assert "PONG v44" not in text
     assert '\\"firmware\\":\\"v44\\"' not in text
     assert "PONG v43" not in text
     assert '\\"firmware\\":\\"v43\\"' not in text
+
+
+def test_v46_hot_reload_instrumentation_present() -> None:
+    """D49：remote.conf 热重载——暂存解析、锁内原子切换、401 触发重读、周期变更检测。"""
+    text = MAIN.read_text()
+    # 配置结构体 + 锁 + 快照/切换/重读纯函数
+    for needle in ("typedef struct", "RemoteConf", "g_conf_mtx", "confParseText",
+                   "confMaybeReload", "confSnapshot", "confApplyStaged", "confNoteUnauthorized",
+                   "g_conf_reload_req", "REMOTE_CONF_PATH"):
+        assert needle in text, f"缺少热重载埋点：{needle}"
+    # 变更检测：大小 / mtime / sha256 缓存；401 强制重读
+    for needle in ("g_conf_file_size", "g_conf_file_mtime", "g_conf_file_hash",
+                   "fsFsGetFileTimeStampRaw", "sha256Hex"):
+        assert needle in text, f"缺少变更检测：{needle}"
+    # 解析/读取失败必须保留旧配置：重读路径不得直接覆盖全局 token/url
+    assert "confParseText(buf, &staged)" in text
+    # 旧的启动期一次性缓存全局变量已移除，不得再出现直写 g_device_token/g_platform_url
+    assert "g_platform_url" not in text
+    assert "g_device_token" not in text
+    # 心跳/任务/传输四类出站请求都走快照与 401 标记
+    assert text.count("confSnapshot(&c)") >= 4
+    assert text.count("confNoteUnauthorized(code)") >= 4
 
 
 def test_v45_crash_report_instrumentation_present() -> None:

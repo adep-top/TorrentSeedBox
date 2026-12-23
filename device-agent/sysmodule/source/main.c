@@ -76,9 +76,23 @@ static volatile int g_tr_busy = 0;
 #define TASK_POLL_CAP 60u
 #define TR_POLL_BASE 5u
 #define TR_POLL_CAP 60u
-static char g_ca_bundle_path[160] = "/switch/agent/ca-bundle.crt";
-static int  g_tls_mode = -1;          /* -1 auto, 0 off, 1 on（remote.conf tls_verify） */
-static bool g_tls_verify_on = false;
+/* v46：remote.conf 热重载配置（结构体 + 锁）。解析结果先填暂存结构，完整有效才锁内整体切换；
+ * 读取线程发请求前锁内快照到本地，不在锁内发 HTTP。 */
+typedef struct {
+    char platform_url[160];
+    char device_token[160];
+    char device_id[64];
+    int  poll_interval;
+    int  tls_mode;            /* -1 auto, 0 off, 1 on（remote.conf tls_verify） */
+    char ca_bundle_path[160];
+    bool tls_verify_on;
+} RemoteConf;
+static RemoteConf g_conf;
+static Mutex g_conf_mtx;
+static volatile bool g_conf_reload_req = false;    /* 401：下一轮强制重读 */
+static s64  g_conf_file_size = -1;
+static u64  g_conf_file_mtime = 0;
+static char g_conf_file_hash[65] = "";
 static volatile u32 g_task_interval_s = TASK_POLL_BASE;
 static volatile u32 g_tr_interval_s = TR_POLL_BASE;
 static volatile bool g_wake_pending = false;
@@ -283,7 +297,8 @@ static bool sdReadyForWrite(s64 need, char* msg, size_t msgl) {
     return true;
 }
 
-static void applyTlsOpts(CURL* curl);
+static void applyTlsOpts(CURL* curl, const RemoteConf* c);
+static void confSnapshot(RemoteConf* out);
 static void jsonEscape(const char* in, char* out, size_t outsz);
 
 static int  g_job_fd[QDEPTH]; static char* g_job_cmd[QDEPTH];
@@ -857,6 +872,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
     fsFsCreateFile(&sd, path, 0, 0);
     CURL* curl = curl_easy_init();
     if (!curl) { fsFsClose(&sd); snprintf(msg, msgl, "curl init"); return false; }
+    RemoteConf dlc; confSnapshot(&dlc);
     /* v39：设备自鉴权端点（/api/devices/me/...）下载需带 X-Device-Token */
     struct curl_slist* headers = NULL;
     if (token && *token) {
@@ -892,9 +908,9 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        applyTlsOpts(curl);
+        applyTlsOpts(curl, &dlc);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -1225,15 +1241,16 @@ static void dispatch(int c, const char* cmd) {
     if (!strncmp(cmd, "PING", 4)) {
         char fg[17]; fgTitleId(fg, sizeof(fg));
         sdRefreshStatus();
+        RemoteConf pc; confSnapshot(&pc);
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v45 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v46 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
             (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
             (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last,
-            (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, g_tls_verify_on ? "on" : "off");
+            (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, pc.tls_verify_on ? "on" : "off");
         dispSend(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -1491,14 +1508,9 @@ static void tcpThread(void* arg) {
     }
 }
 
-/* ---------------- v29：平台远程接入（remote.conf 出站心跳，libcurl + mbedtls） ---------------- */
+/* ---------------- v29/v46：平台远程接入（remote.conf 出站心跳；v46 热重载） ---------------- */
 
 #define REMOTE_CONF_PATH "/switch/agent/remote.conf"
-
-static char g_platform_url[160] = "";
-static char g_device_token[160] = "";
-static char g_device_id[64] = "";
-static int  g_poll_interval = 15;
 
 static void trimValue(char* s) {
     size_t n = strlen(s);
@@ -1508,20 +1520,161 @@ static void trimValue(char* s) {
     if (p != s) memmove(s, p, strlen(p) + 1);
 }
 
-static bool sdFileExists(const char* path) {
-    FsFileSystem sd; FsFile f;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;
-    if (R_FAILED(fsFsOpenFile(&sd, path, FsOpenMode_Read, &f))) { fsFsClose(&sd); return false; }
-    fsFileClose(&f); fsFsClose(&sd); return true;
+/* 纯函数：解析 remote.conf 文本到 staged。注释/空行/CRLF 容忍、字段裁剪；
+ * 只有 platform_url 与 token 均非空才返回 true（完整有效）。不碰 SD/网络/全局状态，
+ * 便于宿主机 C 测试直接覆盖；返回 false 时调用方必须保留旧配置。 */
+static bool confParseText(const char* text, RemoteConf* staged) {
+    if (!text) return false;
+    char buf[2048];
+    if (strlen(text) >= sizeof(buf) - 1) return false;
+    memset(staged, 0, sizeof(*staged));
+    snprintf(staged->ca_bundle_path, sizeof(staged->ca_bundle_path), "/switch/agent/ca-bundle.crt");
+    staged->poll_interval = 15;
+    staged->tls_mode = -1;
+    snprintf(buf, sizeof(buf), "%s", text);
+    char* line = buf;
+    while (line && *line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        trimValue(line);
+        if (*line && *line != '#' && *line != ';') {
+            char* eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char* k = line; char* v = eq + 1;
+                trimValue(k); trimValue(v);
+                if (!strcmp(k, "platform_url")) {
+                    snprintf(staged->platform_url, sizeof(staged->platform_url), "%s", v);
+                } else if (!strcmp(k, "token")) {
+                    snprintf(staged->device_token, sizeof(staged->device_token), "%s", v);
+                } else if (!strcmp(k, "device_id")) {
+                    snprintf(staged->device_id, sizeof(staged->device_id), "%s", v);
+                } else if (!strcmp(k, "poll_interval_s")) {
+                    int iv = atoi(v); if (iv < 5) iv = 5; if (iv > 300) iv = 300;
+                    staged->poll_interval = iv;
+                } else if (!strcmp(k, "tls_verify")) {
+                    if (!strcmp(v, "on")) staged->tls_mode = 1;
+                    else if (!strcmp(v, "off")) staged->tls_mode = 0;
+                    else staged->tls_mode = -1;
+                } else if (!strcmp(k, "ca_bundle_path")) {
+                    snprintf(staged->ca_bundle_path, sizeof(staged->ca_bundle_path), "%s", v);
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    /* 去掉 platform_url 末尾斜杠 */
+    size_t ul = strlen(staged->platform_url);
+    while (ul > 0 && staged->platform_url[ul-1] == '/') staged->platform_url[--ul] = 0;
+    return staged->platform_url[0] && staged->device_token[0];
+}
+
+static bool caBundleExists(FsFileSystem* sd, const char* path) {
+    if (!path[0]) return false;
+    FsDirEntryType t;
+    return R_SUCCEEDED(fsFsGetEntryType(sd, path, &t)) && t == FsDirEntryType_File;
+}
+
+static void confSnapshot(RemoteConf* out) {
+    mutexLock(&g_conf_mtx);
+    *out = g_conf;
+    mutexUnlock(&g_conf_mtx);
+}
+
+/* 锁内整体切换生效配置；size/mtime/hash 一并记录，供下一轮变更比对。 */
+static void confApplyStaged(const RemoteConf* staged, s64 size, u64 mtime, const char* hash) {
+    mutexLock(&g_conf_mtx);
+    g_conf = *staged;
+    g_conf_file_size = size;
+    g_conf_file_mtime = mtime;
+    if (hash) snprintf(g_conf_file_hash, sizeof(g_conf_file_hash), "%s", hash);
+    mutexUnlock(&g_conf_mtx);
+}
+
+static void sha256Hex(const char* data, size_t len, char* hex, size_t hexsz) {
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    mbedtls_sha256_update(&ctx, (const unsigned char*)data, len);
+    unsigned char digest[32];
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    for (int i = 0; i < 32 && (size_t)(i * 2 + 2) < hexsz; i++)
+        snprintf(hex + i * 2, hexsz - i * 2, "%02x", digest[i]);
+}
+
+/* v46：周期（5–10s）检测 remote.conf 变更；SD 未挂载/文件缺失/读取失败/解析不全
+ * 一律保留旧配置，不崩、不回退到内网裸奔。force=true 时跳过 mtime/大小预判直接比对内容哈希。 */
+static bool confMaybeReload(bool force) {
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;  /* SD flap：保留旧配置 */
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(&sd, REMOTE_CONF_PATH, FsOpenMode_Read, &f))) {
+        fsFsClose(&sd);
+        return false;  /* 文件缺失：保留旧配置 */
+    }
+    s64 sz = 0;
+    bool stat_ok = R_SUCCEEDED(fsFileGetSize(&f, &sz)) && sz > 0 && sz <= 2047;
+    FsTimeStampRaw ts; memset(&ts, 0, sizeof(ts));
+    u64 mtime = 0;
+    if (stat_ok) {
+        if (R_SUCCEEDED(fsFsGetFileTimeStampRaw(&sd, REMOTE_CONF_PATH, &ts))) mtime = ts.modified;
+    }
+
+    RemoteConf live; confSnapshot(&live);
+    bool unchanged = false;
+    if (!force && live.platform_url[0] && stat_ok
+        && sz == g_conf_file_size && mtime == g_conf_file_mtime) {
+        unchanged = true;  /* 大小 + mtime 未变，跳过内容读取 */
+    }
+
+    char buf[2048]; size_t got = 0; char hash[65] = "";
+    if (!unchanged && stat_ok) {
+        Result rc = fsFileRead(&f, 0, buf, (u64)sz, FsReadOption_None, &got);
+        if (R_SUCCEEDED(rc) && got > 0) {
+            buf[got] = 0;
+            sha256Hex(buf, got, hash, sizeof(hash));
+            if (live.platform_url[0] && !strcmp(hash, g_conf_file_hash)) unchanged = true;
+        } else {
+            stat_ok = false;
+        }
+    }
+    fsFileClose(&f);
+
+    bool applied = false;
+    if (stat_ok && !unchanged) {
+        RemoteConf staged;
+        if (confParseText(buf, &staged)) {
+            /* TLS 校验：on 强制开启；auto 仅在 SD 上存在 CA bundle 时开启（缺 bundle 兜底不校验）。 */
+            staged.tls_verify_on = (staged.tls_mode == 1) ||
+                (staged.tls_mode < 0 && caBundleExists(&sd, staged.ca_bundle_path));
+            confApplyStaged(&staged, sz, mtime, hash);
+            applied = true;
+            /* 只记版本/时间/长度/开关，不落 token 明文。 */
+            logf_("remote: conf reloaded id=%s url=%s token_len=%u interval=%d tls=%s ca=%s",
+                  staged.device_id, staged.platform_url, (unsigned)strlen(staged.device_token),
+                  staged.poll_interval, staged.tls_verify_on ? "on" : "off", staged.ca_bundle_path);
+            flushQ();
+        } else {
+            logf_("remote: conf parse incomplete/invalid, keep previous"); flushQ();
+        }
+    }
+    fsFsClose(&sd);
+    return applied;
+}
+
+/* 收到 401（token 失效/轮换）：标记下一轮强制重读 remote.conf，不立即重试坏身份。 */
+static void confNoteUnauthorized(long http_code) {
+    if (http_code == 401) g_conf_reload_req = true;
 }
 
 /* 统一设置 curl TLS 选项：校验开启时带 CA bundle（CURLOPT_CAINFO）；未开启沿用旧的
  * 不校验（内网调试/缺 bundle 兜底，见 remote.conf `tls_verify` 说明）。 */
-static void applyTlsOpts(CURL* curl) {
-    if (g_tls_verify_on) {
+static void applyTlsOpts(CURL* curl, const RemoteConf* c) {
+    if (c->tls_verify_on) {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-        if (g_ca_bundle_path[0]) curl_easy_setopt(curl, CURLOPT_CAINFO, g_ca_bundle_path);
+        if (c->ca_bundle_path[0]) curl_easy_setopt(curl, CURLOPT_CAINFO, c->ca_bundle_path);
     } else {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -1535,49 +1688,6 @@ static void pollWakeCheck(void) {
         g_tr_interval_s = TR_POLL_BASE;
         g_wake_pending = false;
     }
-}
-
-static bool loadRemoteConf(void) {
-    FsFileSystem sd; FsFile f;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return false;
-    if (R_FAILED(fsFsOpenFile(&sd, REMOTE_CONF_PATH, FsOpenMode_Read, &f))) { fsFsClose(&sd); return false; }
-    s64 sz = 0; if (R_FAILED(fsFileGetSize(&f, &sz)) || sz <= 0 || sz > 2047) { fsFileClose(&f); fsFsClose(&sd); return false; }
-    char buf[2048]; size_t got = 0;
-    Result rc = fsFileRead(&f, 0, buf, (u64)sz, FsReadOption_None, &got);
-    fsFileClose(&f); fsFsClose(&sd);
-    if (R_FAILED(rc) || got == 0) return false;
-    buf[got] = 0;
-    char* line = buf;
-    while (line && *line) {
-        char* nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        trimValue(line);
-        if (*line && *line != '#' && *line != ';') {
-            char* eq = strchr(line, '=');
-            if (eq) {
-                *eq = 0;
-                char* k = line; char* v = eq + 1;
-                trimValue(k); trimValue(v);
-                if (!strcmp(k, "platform_url")) { snprintf(g_platform_url, sizeof(g_platform_url), "%s", v); }
-                else if (!strcmp(k, "token")) { snprintf(g_device_token, sizeof(g_device_token), "%s", v); }
-                else if (!strcmp(k, "device_id")) { snprintf(g_device_id, sizeof(g_device_id), "%s", v); }
-                else if (!strcmp(k, "poll_interval_s")) { int iv = atoi(v); if (iv < 5) iv = 5; if (iv > 300) iv = 300; g_poll_interval = iv; }
-                else if (!strcmp(k, "tls_verify")) {
-                    if (!strcmp(v, "on")) g_tls_mode = 1;
-                    else if (!strcmp(v, "off")) g_tls_mode = 0;
-                    else g_tls_mode = -1;
-                }
-                else if (!strcmp(k, "ca_bundle_path")) { snprintf(g_ca_bundle_path, sizeof(g_ca_bundle_path), "%s", v); }
-            }
-        }
-        line = nl ? nl + 1 : NULL;
-    }
-    /* TLS 校验：on 强制开启；auto 仅在 SD 上存在 CA bundle 时开启（缺 bundle 兜底不校验）。 */
-    g_tls_verify_on = (g_tls_mode == 1) || (g_tls_mode < 0 && sdFileExists(g_ca_bundle_path));
-    /* 去掉 platform_url 末尾斜杠 */
-    size_t ul = strlen(g_platform_url);
-    while (ul > 0 && g_platform_url[ul-1] == '/') g_platform_url[--ul] = 0;
-    return g_platform_url[0] && g_device_token[0];
 }
 
 typedef struct { char body[256]; size_t len; } HbResp;
@@ -1607,6 +1717,7 @@ static void getPowerBrief(int* out_battery, int* out_charging) {
 }
 
 static bool sendHeartbeat(CURL* curl) {
+    RemoteConf c; confSnapshot(&c);
     u64 pid = 0, tid = 0;
     if (R_SUCCEEDED(pmdmntInitialize())) {
         if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid)
@@ -1631,18 +1742,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v45\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v46\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v45\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v46\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v45\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v46\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     /* v45：有待上报现场时，把 ≤16KiB 头部 JSON 转义后附带进心跳；缓冲走堆，不在 poll 栈放大数组。 */
@@ -1668,9 +1779,9 @@ static bool sendHeartbeat(CURL* curl) {
     free(esc);
     if (!body) body = base;
     char url[256];
-    snprintf(url, sizeof(url), "%s/api/devices/me/heartbeat", g_platform_url);
+    snprintf(url, sizeof(url), "%s/api/devices/me/heartbeat", c.platform_url);
     char hdr_token[220];
-    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, hdr_token);
@@ -1685,12 +1796,13 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(curl);
+    applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
+    confNoteUnauthorized(code);
     bool ok = (rc == CURLE_OK && code == 200);
     if (ok) {
         /* 平台在心跳响应里带唤醒/指令时重置空闲退避周期 */
@@ -1713,19 +1825,31 @@ static bool sendHeartbeat(CURL* curl) {
 static void pollThread(void* arg) {
     (void)arg;
     svcSleepThread(5ULL * 1000000000ULL);
-    if (!loadRemoteConf()) {
+    /* v46：启动先读一份配置；缺失/不全不退出，后续周期重载仍可能捡到后补的 remote.conf。 */
+    confMaybeReload(true);
+    RemoteConf boot; confSnapshot(&boot);
+    if (!boot.platform_url[0] || !boot.device_token[0]) {
         logf_("remote: 无 remote.conf 或缺少 platform_url/token，保持内网模式");
         flushQ();
-        return;
+    } else {
+        logf_("remote: conf ok device_id=%s url=%s token_len=%u interval=%d tls=%s ca=%s",
+              boot.device_id, boot.platform_url, (unsigned)strlen(boot.device_token),
+              boot.poll_interval, boot.tls_verify_on ? "on" : "off", boot.ca_bundle_path);
+        flushQ();
     }
-    logf_("remote: conf ok device_id=%s url=%s token_len=%u interval=%d tls=%s ca=%s",
-          g_device_id, g_platform_url, (unsigned)strlen(g_device_token), g_poll_interval,
-          g_tls_verify_on ? "on" : "off", g_ca_bundle_path);
-    flushQ();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { logf_("remote: curl_global_init failed"); flushQ(); return; }
     CURL* curl = curl_easy_init();
     if (!curl) { logf_("remote: curl_easy_init failed"); flushQ(); return; }
     while (true) {
+        /* v46：401 标记 / 周期检测配置变更；解析失败或 SD flap 时保留旧配置。 */
+        bool force = g_conf_reload_req;
+        g_conf_reload_req = false;
+        confMaybeReload(force);
+        RemoteConf c; confSnapshot(&c);
+        if (!c.platform_url[0] || !c.device_token[0]) {
+            svcSleepThread(5ULL * 1000000000ULL);
+            continue;
+        }
         /* v45：本轮心跳前检查有无未上报的本 PID 崩溃现场；已有待上报则保留、不重复扫描。 */
         if (!g_crash_have) crashScanNext();
         bool ok = sendHeartbeat(curl);
@@ -1734,8 +1858,17 @@ static void pollThread(void* arg) {
                   g_hb_code == 200 ? "posted" : "?", (unsigned)g_hb_code);
             flushQ();
         }
-        /* 失败后 3 秒快速重试，避免一次网络抖动叠加 15 秒周期后越过 45 秒离线判定 */
-        svcSleepThread(ok ? (u64)g_poll_interval * 1000000000ULL : 3000000000ULL);
+        /* 失败后 3 秒快速重试；成功按配置周期。睡眠切成 5s 片，片间重读配置，保证 5–10s 内生效。 */
+        u64 period = ok ? (u64)c.poll_interval : 3;
+        u64 slept = 0;
+        while (slept < period) {
+            u64 step = period - slept < 5 ? period - slept : 5;
+            svcSleepThread(step * 1000000000ULL);
+            slept += step;
+            bool f2 = g_conf_reload_req;
+            g_conf_reload_req = false;
+            confMaybeReload(f2);
+        }
     }
 }
 
@@ -1847,10 +1980,11 @@ static size_t bigWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
+    RemoteConf c; confSnapshot(&c);
     char url[256];
-    snprintf(url, sizeof(url), "%s/api/devices/me/tasks/%d/report", g_platform_url, id);
+    snprintf(url, sizeof(url), "%s/api/devices/me/tasks/%d/report", c.platform_url, id);
     char hdr_token[220];
-    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
     size_t need = strlen(msg) * 2 + 256;
     char* body = (char*)malloc(need);
     if (!body) return false;
@@ -1874,11 +2008,12 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(curl);
+    applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    confNoteUnauthorized(code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_slist_free_all(headers);
     free(body);
@@ -1890,10 +2025,11 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
 }
 
 static bool taskFetch(CURL* curl, char** out_body) {
+    RemoteConf c; confSnapshot(&c);
     char url[256];
-    snprintf(url, sizeof(url), "%s/api/devices/me/tasks", g_platform_url);
+    snprintf(url, sizeof(url), "%s/api/devices/me/tasks", c.platform_url);
     char hdr_token[220];
-    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, hdr_token);
     BigResp br; memset(&br, 0, sizeof(br));
@@ -1905,11 +2041,12 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(curl);
+    applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    confNoteUnauthorized(code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_slist_free_all(headers);
     g_task_polls++;
@@ -1931,16 +2068,17 @@ static void taskThread(void* arg) {
     (void)arg;
     /* 等 pollThread 初始化 curl global、tcpThread 起 8099 监听 */
     svcSleepThread(8ULL * 1000000000ULL);
-    if (!g_platform_url[0] || !g_device_token[0]) {
-        logf_("task: remote.conf 未就绪，任务线程退出");
-        flushQ();
-        return;
-    }
     CURL* curl = curl_easy_init();
     if (!curl) { logf_("task: curl init failed"); flushQ(); return; }
     logf_("task: thread start poll=%ds", TASK_POLL_BASE);
     flushQ();
     while (true) {
+        RemoteConf c; confSnapshot(&c);
+        if (!c.platform_url[0] || !c.device_token[0]) {
+            /* v46：配置后补/热重载未就绪时挂起等待，不退出线程（旧版直接退出）。 */
+            svcSleepThread(5ULL * 1000000000ULL);
+            continue;
+        }
         pollWakeCheck();
         bool activity = false;
         /* 1) 先重试上次未成功的回写，避免重复执行设备动作 */
@@ -2109,6 +2247,7 @@ static bool trSha256File(FsFileSystem* sd, const char* path, char* hex, size_t h
 static bool trDownloadFile(CURL* curl, int id, const char* target, const char* expect_sha,
                            long long expect_size, char* msg, size_t msgl) {
     (void)curl;
+    RemoteConf c; confSnapshot(&c);
     if (!sdReadyForWrite((s64)expect_size, msg, msgl)) return false;
     FsFileSystem sd;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
@@ -2120,10 +2259,10 @@ static bool trDownloadFile(CURL* curl, int id, const char* target, const char* e
     if (have < 0) have = 0;
 
     char url[300];
-    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/file", g_platform_url, id);
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/file", c.platform_url, id);
 
     char dlmsg[160];
-    bool ok = httpDownload(url, temp, (s64)have, g_device_token, dlmsg, sizeof(dlmsg));
+    bool ok = httpDownload(url, temp, (s64)have, c.device_token, dlmsg, sizeof(dlmsg));
     if (!ok) {
         snprintf(msg, msgl, "下载失败: %.80s", dlmsg);
         trRemoveFile(&sd, temp); fsFsClose(&sd); return false;
@@ -2163,6 +2302,7 @@ static bool trDownloadFile(CURL* curl, int id, const char* target, const char* e
 /* 设备→平台：分块 POST 到 /upload?offset=，409 按平台期望偏移回退重试。 */
 static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_sha, size_t shasz,
                          s64* out_size, char* msg, size_t msgl) {
+    RemoteConf c; confSnapshot(&c);
     if (!sdReadyForWrite(0, msg, msgl)) return false;
     FsFileSystem sd;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) { snprintf(msg, msgl, "sd open fail"); return false; }
@@ -2190,9 +2330,9 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         }
         char url[300];
         snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/upload?offset=%lld",
-                 g_platform_url, id, (long long)offset);
+                 c.platform_url, id, (long long)offset);
         char hdr_token[220];
-        snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+        snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
         struct curl_slist* headers = NULL;
         headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
         headers = curl_slist_append(headers, hdr_token);
@@ -2207,11 +2347,12 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        applyTlsOpts(curl);
+        applyTlsOpts(curl, &c);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        confNoteUnauthorized(code);
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
         curl_slist_free_all(headers);
 
@@ -2242,10 +2383,11 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
 }
 
 static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s64 size, const char* msg) {
+    RemoteConf c; confSnapshot(&c);
     char url[300];
-    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/report", g_platform_url, t->id);
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers/%d/report", c.platform_url, t->id);
     char hdr_token[220];
-    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
     char* esc = (char*)malloc(strlen(msg) * 2 + 8);
     if (!esc) return false;
     jsonEscape(msg, esc, strlen(msg) * 2 + 8);
@@ -2268,11 +2410,12 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(curl);
+    applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    confNoteUnauthorized(code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_slist_free_all(headers);
     bool rok = (rc == CURLE_OK && code == 200);
@@ -2282,10 +2425,11 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
 }
 
 static bool trFetch(CURL* curl, char** out_body) {
+    RemoteConf c; confSnapshot(&c);
     char url[280];
-    snprintf(url, sizeof(url), "%s/api/devices/me/transfers", g_platform_url);
+    snprintf(url, sizeof(url), "%s/api/devices/me/transfers", c.platform_url);
     char hdr_token[220];
-    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", g_device_token);
+    snprintf(hdr_token, sizeof(hdr_token), "X-Device-Token: %s", c.device_token);
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, hdr_token);
     BigResp br; memset(&br, 0, sizeof(br));
@@ -2297,11 +2441,12 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(curl);
+    applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v45");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v46");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    confNoteUnauthorized(code);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_slist_free_all(headers);
     if (rc != CURLE_OK || code != 200) { free(br.data); return false; }
@@ -2313,13 +2458,16 @@ static bool trFetch(CURL* curl, char** out_body) {
 static void transferThread(void* arg) {
     (void)arg;
     svcSleepThread(10ULL * 1000000000ULL);
-    if (!g_platform_url[0] || !g_device_token[0]) {
-        logf_("tr: remote.conf 未就绪，传输线程退出"); flushQ(); return;
-    }
     CURL* curl = curl_easy_init();
     if (!curl) { logf_("tr: curl init failed"); flushQ(); return; }
     logf_("tr: thread start"); flushQ();
     while (true) {
+        RemoteConf c; confSnapshot(&c);
+        if (!c.platform_url[0] || !c.device_token[0]) {
+            /* v46：配置未就绪时挂起等待，不退出线程（旧版直接退出）。 */
+            svcSleepThread(5ULL * 1000000000ULL);
+            continue;
+        }
         pollWakeCheck();
         char* body = NULL;
         bool had_task = false;
@@ -2386,7 +2534,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v45 boot ====");
+    logf_("==== tseed-sys v46 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();
