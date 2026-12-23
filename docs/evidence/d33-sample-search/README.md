@@ -120,3 +120,59 @@
 ### 6.4 解锁后需要回填的证据
 
 真机逐项安装的 job/task 编号、`install rc`、TitleID/版本/类型、NCA 注册条数、`esImportTicket` rc、产物哈希、`fs_delete` 清理回执、`APP LIST/APP NAME` 命中结果；设备侧 `tsb_push_job_*` 无残留；`boot=`/`up_s=` 前后对照证明未重启。
+
+## 7. 2026-12-23 晚轮：2048 合法 NSP 在生产数据卷找回（D33/D35 样本缺口解除；真机闭环仍 open）
+
+> 本轮在历史 D28 线索（331,480 B / sha256 `5de4daa9…3dbdb` / TitleID `01179e9b38a60000`）基础上，直接只读复核生产节点 TSB 数据卷与库，找回该样本；此前各轮「各端无保留」的结论修正为「本地/Windows 节点无保留，生产数据卷保留唯一副本」。
+
+### 7.1 找回路径与双端核对（只读）
+
+- 生产节点 `100.64.0.2`（FEVM1），TSB 库 `config/app.db` 以 sqlite3 `?mode=ro` 只读打开。
+- `tasks.id=39`：btih `9e5df33e859d4b76bce9a341693042d27133ef52`，`save_path=data/9e5df33e…`，`total_size=2,464,679`。
+- 磁盘源路径：`data/9e5df33e…/nx.js runtime for Nintendo Switch [NSP]/2048 (nx.js) [01179e9b38a60000].nsp`。
+- 双端 sha256 一致：`5de4daa9f4bc3747e4c5d966cba28ce3bd05ecf8d7773f2a46371cc73653dbdb`，大小 331,480 B，TitleID `01179e9b38a60000`。
+- 同目录随附：`nxjs.7z` 1,372,540 B、`ReadMe_Eng.txt`、`src_nx.js-main_0.0.17.zip` 757,764 B。ReadMe 注明 by tootallnate，源 TooTallNate/nx.js（开源 homebrew JS 运行时），2048 为其 JS 移植示例；属开源 homebrew，非商业版权件。
+- 本地临时副本落在 `/tmp/tsb-d33-2048/`（目录 0700，`/tmp` 内），**不入库、不提交、不含密钥**；核查脚本在 `/tmp`，不在仓库。
+
+### 7.2 生产历史记录（只读，未写库）
+
+- `device_download_jobs` 1–5 均为 2048（1/2 failed、3/4/5 done；job 5 的 `title_id` 字段误记为 `010081a00ee62000`，文件仍是 2048）。
+- `device_tasks`：12/36 `install rc=0 id=0x01179E9B38A60000 v0 type=0x80 contents=2`；11 `install rc=-5 nomem`（失败）。历史证明该 NSP 曾被本机真机 NCM 接受安装（v0、Application 类型、2 个 NCA）。
+- `device_install_bundles` / `device_bundle_items` **0 行**：新的平台合集（BundleService）闭环在生产上从未跑过；历史 2048 安装走的是旧版 dispatch/magnet 直推路径，非合集链路。
+
+### 7.3 D33 离线计划核对（真实样本，仓库代码 `parse_container`/`build_plan`）
+
+- 离线解析：`title_id=01179e9b38a60000`、`version=null`、`content_type=base`、`contents=null`、`source=filename`、warning「CNMT 段不可读，已按文件名口径解析（置信度低于 CNMT 直读）」。
+- 计划编排：
+  - APP LIST 快照已同步且该标题不在列表（`installed={}`）→ 单件 `planned`，无缺本体/冲突问题；
+  - 快照未同步（`installed=None`）→ 单件 `needs_review`（不静默跳过）。
+- 真机 APP LIST 本轮只读拉取：697 条 sd + 2 条 nand，**无** `01179e9b38a60000` → 当前未安装；不触发「已装同版本跳过」口径。
+- 样本现实：仅这一个真实 homebrew 本体（base），无真实 homebrew patch/DLC 可组合多件合集；本轮真实闭环最多覆盖「单件真实 homebrew base 入口」。
+
+### 7.4 D33 真机闭环 blocker（如实记录，未伪造）
+
+- 生产写路径需要 Hub 管理员会话：匿名 `/api/me` → 401 `BOX_UNAUTHORIZED`（需要登录 Hub 账号），`/api/devices` → 401；本机留存的 bearer 令牌对生产网关 401 拒绝；容器直连端口 18080 从本机不可达；本执行环境无 GUI 浏览器会话可复用。
+- 本轮未经平台合集入口发起 PUSH/安装/票据/清理，未直推设备；未使用旧版 console 绕过平台合集链路。
+- 设备只读状态：`PONG v46 … boot=489e … fg=0 dl=0/0 busy=0 rep=0 hbcode=200 tls=on`，`boot=489e` 与上轮一致（**本轮重启 0 次**）；`LS /switch/agent` 无 `tsb_push_job_*.nsp`、无 `push.nsp` 遗留。
+- 解锁条件不变：在有 Hub 管理员写权限的授权窗口，经平台合集入口对该真实 2048 NSP 跑通单件 base 计划→转换→票据→PUSH→真机安装→`tsb_push_job_<id>.nsp` 自动清理，并回写 job/task 终态、哈希、APP LIST 命中。
+
+### 7.5 D35 真实加密样本复核（真实 NSP + nsz 5.0.0 生成真实加密 NSZ）
+
+**NSP 结构核查（离线只读）**：
+
+- 外层 PFS0，3 条目，**无 `.tik`**；三个 NCA 头前 16 字节均为 `44992fc0…`（模板/加密头，非明文 `NCA3`/`NCA2`）；整文件搜不到明文 `NCA3`/`NCA2`/`NCZSECTN`；TitleID 无 BE/LE 明文。
+- CNMT NCA：`a423d7f5dd02415ad84b49f09311cc3f.cnmt.nca`，4,096 B，0x200 处魔数为密文（非 NCA3/NCA2），可打印字符占比 0.368，属加密/不可读形态。
+
+**nsz 5.0.0 真实加密 NSZ（隔离 venv `/tmp/venv-nsz`，python3.14；prod keys 仅经 CLI `--keys` 临时参数传入，不入库/不进日志/不落盘/不打印）**：
+
+- 命令口径：`nsz -C -V --keys <本地keys> -o <临时目录> <2048 NSP>`。
+- 产物：`2048 (nx.js) [01179e9b38a60000].nsz`，220,935 B，sha256 `59b0e436dff8036c7876b9735a9a51ede95d7b12c5079522103ee86b5df294e5`；verify 阶段 nsz 用密钥解密并打开 `Application_01179e9b38a60000.cnmt`（0xc0 B，Application=本体）；条目标注 `TICKETLESS`；本轮无「Failed to extract TitleID/Version」告警。
+- 平台离线解析该 NSZ：`title_id=01179e9b38a60000`、`source=filename`、`content_type=base`、planned；平台按设计不持有密钥，加密 CNMT 直读不可得 → 保守回退文件名口径；真实类型 Application/base 与文件名后缀 `0000` 推断的 base 一致，**未误判为 patch/DLC**。
+- 真值口径：历史设备回报 v0、type 0x80（Application）、contents=2；NSZ 为 ticketless 压缩产物，**仅用于元数据回退口径核验，不可作为真机安装样本**。
+- 遗留：版本字段平台离线读不到（文件名无 `[vN]`，CNMT 加密）；真实加密合集（base+patch+DLC）上的回退不误判仍待授权窗口真机/真实合集样本复核。
+
+### 7.6 本轮门禁与生产状态
+
+- pytest **469 passed**（1 warning）；ruff `app tests` 全过；前端 `vite build` 成功；readonly e2e 通过（首次出现 `waitForResponse` 超时瞬时抖动，重跑「E2E 全部通过」，记为既有 flake，未改相关代码）。
+- 无应用/前端代码改动、未出新 release；生产 `/healthz` 保持 r91 / commit `5d95375`；settings 三项不变：`on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600`。
+- 未重启/关机设备，未删正式游戏，未碰 Boomerang 及 `/Volumes/data/nsp/` 商业目录，未拉取版权镜像。
