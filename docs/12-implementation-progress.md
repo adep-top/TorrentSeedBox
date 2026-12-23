@@ -1641,3 +1641,24 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：`pytest` **473 passed**（1 warning）、`ruff check service/app service/tests` All checks passed、前端 `npm run build` 成功（2696 modules，chunk>500 kB 既有告警）、readonly e2e 全部通过（`TMPDIR` 仓库内 `.tmp-e2e/`）。
 - **生产复核**：`/healthz` `r92/3d10c69` commit MATCH；容器内 admin `GET /api/me` 200 `authenticated=true/role=admin/can_write=true`；settings 三项不变 `automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`、`automation.on_install_done_action=none`。无新 release，生产镜像保持 r92。
 - **剩余缺口（如实）**：缺合法可安装的真实 homebrew patch/DLC 或多件合集样本；缺 NCA/CNMT 打包与合法签名/票据环境；D33 多件真机闭环、D35 真实多件加密样本核验仍 open，待授权窗口取得合法多件样本后经平台 admin API 走预览→创建→编排→逐项安装→自动清理闭环。证据 `docs/evidence/d33-sample-search/` §7.8。
+
+## 二十八、2026-12-24 F1 设备一键诊断包（r93 上线；只读脱敏 ZIP/JSON，未改设备端）
+
+> 收口项：docs/17 §F F1。后端新增管理员/写权限只读诊断包接口，前端设备工作台「导出诊断包」按钮；七分区聚合、脱敏、大小/条数上限、分区独立降级；pytest 489 passed、ruff/build/e2e 全过；生产 r93 部署并核对 `/healthz` commit MATCH、settings 三项不变；设备重启 0 次、未关机、未删正式游戏、未碰 Boomerang。
+
+- **实现文件**：
+  - 后端核心 `service/app/diagnostic_pack.py`：`build_pack` / `build_zip` / `redact_str` / `redact_value` / `_read_log_tail` / `LogReadError` / `LIMITS`。
+  - 路由 `service/app/main.py`：`GET /api/devices/{device_id}/diagnostic-pack`（`?format=json` 返回 JSON，默认 ZIP）；权限辅助 `_require_device_diagnostic`（管理员 bypass；非管理员须可见设备且持 TRANSFER/INSTALL/DANGER 任一写权限；无 ACL 只读身份 403 `TSB_FORBIDDEN_READONLY`，已授权缺权 403 `TSB_FORBIDDEN_DEVICE`；设备不存在 404）；审计动作 `device.diagnostic_pack`。
+  - `service/app/audit.py`：`ACTION_LABELS` 登记「导出设备诊断包」。
+  - 前端 `service/web/src/views/DevicesView.vue`：`downloadDiagnosticPack(dev)` + 独立按钮行，`v-if="isAdmin || canWrite"`，loading/失败态。
+  - 测试 `service/tests/test_diagnostic_pack.py`（16 例）；e2e `service/web/e2e/readonly-audit.mjs` 按钮可见/隐藏断言；夹具 `serve_fixture.py` 关闭磁盘预留阈值种子。
+- **口径与限制**：
+  - 数据全部来自平台已落库状态/心跳/任务/事件/告警/审计；**不新增 sysmodule 命令、不下发实时 PING、不写设备文件**；`sys25.log` 仅读平台侧既有缓存 `<data_root>/diagnostic-logs/<device_id>/sys25.log`，缺失/IO 失败降级 warning，不向设备拉取。
+  - 分区：`device`（心跳/在线/固件/能力/电池/存储/SD 白名单列）、`apps_list`（最新 APP LIST 快照元数据 + 条目，698 条口径）、`tasks`/`events`/`alerts`/`audit`（各 30 条）、`sys25_log`（尾部 16 KiB / 200 行）。
+  - 上限：总包 4 MiB、单文件 512 KiB、日志尾部 16 KiB/200 行、任务/事件/告警/审计各 30 条、APP 698 条；`read_timeout_sec=3` 为本地既有文件读取预留上限。
+  - 脱敏：`tsbd_` 设备 token、下载票据 URL、URL 查询串 token/secret/key/ticket/password、自由文本赋值密钥、`Bearer` 令牌；字段名整体置空（token/secret/password/ticket/api_key 等）；设备 token 密文/哈希列不进包。
+- **门禁**：`pytest` **489 passed**（基线 473 + 新增 16）、`ruff check app tests` All checks passed、前端 `npm run build`（vite）成功、readonly e2e 全部通过。
+- **生产部署（r93）**：commit `9a0208d`；`tools/package_service_tar.py -o /tmp/tsb-r93.tar` 打包 2,856,960 B / 96 文件 / assets=6；Hub build 成功（imageId `sha256:5ecf960add3e0a49a531918d4cb9f5b1ad0d63faa6bc9c1fe5dd3964e1d4e788`，`BUILD_REF=r93`、`BUILD_COMMIT=9a0208d`、`BUILD_TIME=2026-12-24T01:55:41+0800`）；`services deploy` baseline rev 206/r92 → declared rev 207 → **running desiredRevision 208**（placement `nas-agent-d3`）。`/healthz` 200 `r93/9a0208d`（commit MATCH）；settings 只读复核 `automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变。
+- **生产实测**：生产只读身份会话 `GET /api/devices/sw-qodznsrvkt/diagnostic-pack?format=json` → 403 `TSB_FORBIDDEN_READONLY`（权限拦截生效，非 404）；设备 `sw-qodznsrvkt` online、firmware v47、idle、uptime 4477s、sd_free 35,689,529,344，本轮心跳未中断。管理员/写权限身份导出诊断包的端到端下载，因本机无 admin 会话未在生产实拉（单测已覆盖管理员 bypass 与授 INSTALL 200、e2e 覆盖管理员按钮可见），留作下次 admin 会话顺带复核。
+- **剩余风险/边界**：sys25.log 平台侧当前无既有缓存文件，`sys25_log` 分区以 warning 呈现；`read_timeout_sec` 为预留上限，本地文件读取当前未强制超时；诊断包不做设备端实时拉取（平台无入站回连通道，且约束禁止新增 sysmodule 命令/写设备）。
+- **约束遵守**：未关机、未二次 reboot、未删正式游戏、未碰 Boomerang、未改 automation 三项；设备本轮有效重启 **0 次**。
