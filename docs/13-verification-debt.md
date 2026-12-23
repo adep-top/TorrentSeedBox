@@ -253,7 +253,7 @@
 | E5 | D48 多实例限流共享/采样 | closed（2026-12-23；共享 SQLite 计数落地 + 单测闭环；子进程/线程夹具并发补强 7 例；生产单实例，多实例实机采样留债） | 共享 DB 计数（迁移 028）；两子进程共享 DB 互读/双进程互斥 429、640/320 次并发放行恰为阈值、WAL+busy_timeout、路由 429 落审计；生产 429 采样、多副本实机并发一致性与长周期阈值校准待扩缩容/会话复核 |
 | E5 | D49 生产 Token 轮换实测 | closed（2026-12-23；平台轮换/回滚闭环；设备侧 v46 热重载真机收口） | 平台链路：旧 401/新 200、revert 恢复旧 200/新版 401；v46 轮询内重读 `remote.conf`，rotate/revert 免重启热重载，心跳 200、boot 不变；最终恢复原始 token |
 
-**当前基线**：生产 r93/`9a0208d`（rev 207，commit MATCH）；D41 标记持久化/清单去重 + 平台窗口内重复不落 deduped 行保持有效；审计 action `device.events_prune`（「清理设备历史事件」）、`device.auto_cleanup`（「自动清理临时推送文件」）、`device.diagnostic_pack`（「导出设备诊断包」，r93）已登记进 `ACTION_LABELS`（r91/r93，见 `docs/12` §24/§28），审计页不再回退显示动作键本身。设备运行 **v47**（531,673 B / `a35dd84a…f8461`），心跳 200 建链、online、`sd_mounted=1`、`boot=4cdd`；v47 修复 `APP LIST` 截断（D51）已真机闭环：raw 全量 26,841 B/703 行、`count=698`、`01179e9b38a60000` 命中、无截断/污染；平台任务 #57 端到端 done/rc=0，`result_msg` 26,840 字符/703 行/698 条，`/apps` 快照 698 条含 2048、无污染（详见 `docs/12` §26）。历史 v46（531,801 B / `64fdd50e…36087`）为回滚保留版本；`remote.conf` 热重载已真机验证（rotate/revert 免重启）。`device_crash` 识别口径不变（critical/`2168-0002`/`0x4a8`/bda2），mark 131 B 含 4 份转储名，稳态无新增事件行。历史 deduped 行已于 2026-12-23 20:23 CST 经 `tools/prune_device_events.py` 清理：删 264、留 5 deduped + 11 sent，备份 `app.db.prune-20261223-122315.bak`、审计 id 137（证据 `docs/evidence/d41-prune/`）。设置 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
+**当前基线**：生产 r94/`187bd40`（rev 209，commit MATCH）；D41 标记持久化/清单去重 + 平台窗口内重复不落 deduped 行保持有效；审计 action `device.events_prune`（「清理设备历史事件」）、`device.auto_cleanup`（「自动清理临时推送文件」）、`device.diagnostic_pack`（「导出设备诊断包」，r93）、`device.app_library_export`（「导出已安装应用清单」，r94）已登记进 `ACTION_LABELS`（r91/r93/r94，见 `docs/12` §24/§28/§29），审计页不再回退显示动作键本身。设备运行 **v47**（531,673 B / `a35dd84a…f8461`），心跳 200 建链、online、`sd_mounted=1`、`boot=4cdd`；v47 修复 `APP LIST` 截断（D51）已真机闭环：raw 全量 26,841 B/703 行、`count=698`、`01179e9b38a60000` 命中、无截断/污染；平台任务 #57 端到端 done/rc=0，`result_msg` 26,840 字符/703 行/698 条，`/apps` 快照 698 条含 2048、无污染（详见 `docs/12` §26）。历史 v46（531,801 B / `64fdd50e…36087`）为回滚保留版本；`remote.conf` 热重载已真机验证（rotate/revert 免重启）。`device_crash` 识别口径不变（critical/`2168-0002`/`0x4a8`/bda2），mark 131 B 含 4 份转储名，稳态无新增事件行。历史 deduped 行已于 2026-12-23 20:23 CST 经 `tools/prune_device_events.py` 清理：删 264、留 5 deduped + 11 sent，备份 `app.db.prune-20261223-122315.bak`、审计 id 137（证据 `docs/evidence/d41-prune/`）。设置 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。
 
 ## 二十一、F1 诊断包生产复核留债（2026-12-24，r93 已上线）
 
@@ -262,3 +262,11 @@
 - **管理员导出实拉待复核**：本机仅有只读身份会话，生产 `GET /api/devices/{id}/diagnostic-pack` 已实测只读身份 403 `TSB_FORBIDDEN_READONLY`；管理员/写权限身份的 ZIP/JSON 下载、分区完整性与脱敏结果，待下次 admin 会话顺带拉一份核对（单测已覆盖管理员 bypass、授 INSTALL 200、ZIP 结构/脱敏/降级/截断，e2e 覆盖管理员按钮可见）。
 - **sys25.log 缓存**：平台侧当前无既有 `diagnostic-logs/<device_id>/sys25.log` 缓存，`sys25_log` 分区以 warning 呈现；后续若平台落盘该缓存，再复核尾部读取与截断口径。
 - **超时口径**：`read_timeout_sec=3` 为本地既有文件读取预留上限，当前本地文件读取未强制超时；若后续接入慢/远端日志源，需补超时强制与降级断言。
+
+## 二十二、F2 应用库生产复核留债（2026-12-24，r94 已上线）
+
+> F2「已安装应用库增强」后端/前端/单测/e2e 已收口并部署 r94；下列项为生产会话侧待复核，不阻塞 F2 标 done。
+
+- **管理员视角 UI 与导出实拉待复核**：本机仅有只读身份，生产网关签名身份未端到端打开应用库页面、未实拉 JSON/CSV 导出文件；当前复核为容器内服务层只读调用（698 条快照、匹配/未匹配/筛选/排序/导出结构与 BOM 已核对，见 `docs/12` §29）。待下次 admin 会话顺带核对：目录名称/封面展示、来源/版本/补丁标记与限制提示条渲染、导出文件下载与文件名。
+- **更新判定口径**：目录条目普遍缺可比较版本号，`update_status` 恒为 unknown 并附原因；后续若目录补齐稳定版本字段，需再评估是否放开「可更新」自动判定（当前不做猜测性结论）。
+- **来源推断覆盖**：生产快照 698 条中 695 条无任务/合集记录、标 unknown；若后续接入更多安装记录来源（如手动安装台账），可扩充来源索引口径。

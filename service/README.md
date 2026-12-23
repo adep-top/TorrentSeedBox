@@ -76,6 +76,8 @@ service/
 | `WS` | `/api/ws` | 登录 | 每秒快照（`system` / `tasks` / `catalog` / `publish`） |
 | `GET/POST` | `/api/devices/{device_id}/bundles`、`/preview`、`/{id}`、`/{id}/cancel`、`/{id}/retry`、`/{id}/items/{item_id}/retry` | admin（GET 只读可看） | 合集一键安装（base→patch→DLC）：解析预览、创建、明细时间线、取消、整体/单项重试；详见 `docs/05-api-design.md` §三合集表；迁移 023 |
 | `GET` | `/api/devices/{device_id}/diagnostic-pack` | admin / 写权限 | 设备一键诊断包：默认脱敏 ZIP，`?format=json` 返回 JSON；汇总状态/APP LIST 快照/任务/事件/告警/审计/日志尾部，脱敏 token/票据/密钥/密码；只读、不下发设备命令；见 `docs/12` §28 |
+| `GET` | `/api/devices/{device_id}/apps/library` | view（只读可看） | 已安装应用库：`q` 搜索、`sort=title_id/name/type/version/size_bytes`、`order=asc/desc`、`type=all/base/patch/dlc/unknown`、`page`/`page_size`；目录 TitleID 精确匹配回填名称/封面，未命中 `matched=false` 保留 TitleID；附来源/版本/补丁标记与数据限制；见 `docs/12` §29 |
+| `GET` | `/api/devices/{device_id}/apps/export` | view（只读可导出） | 导出应用清单 `format=json|csv`（CSV 带 UTF-8 BOM），可按 `q`/`type` 筛选；审计 `device.app_library_export`；见 `docs/12` §29 |
 
 ## 本地开发
 

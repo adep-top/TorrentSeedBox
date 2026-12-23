@@ -1662,3 +1662,26 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **生产实测**：生产只读身份会话 `GET /api/devices/sw-qodznsrvkt/diagnostic-pack?format=json` → 403 `TSB_FORBIDDEN_READONLY`（权限拦截生效，非 404）；设备 `sw-qodznsrvkt` online、firmware v47、idle、uptime 4477s、sd_free 35,689,529,344，本轮心跳未中断。管理员/写权限身份导出诊断包的端到端下载，因本机无 admin 会话未在生产实拉（单测已覆盖管理员 bypass 与授 INSTALL 200、e2e 覆盖管理员按钮可见），留作下次 admin 会话顺带复核。
 - **剩余风险/边界**：sys25.log 平台侧当前无既有缓存文件，`sys25_log` 分区以 warning 呈现；`read_timeout_sec` 为预留上限，本地文件读取当前未强制超时；诊断包不做设备端实时拉取（平台无入站回连通道，且约束禁止新增 sysmodule 命令/写设备）。
 - **约束遵守**：未关机、未二次 reboot、未删正式游戏、未碰 Boomerang、未改 automation 三项；设备本轮有效重启 **0 次**。
+
+## 二十九、2026-12-24 F2 已安装应用库增强（r94 上线；只读查询/匹配/导出，未改设备端）
+
+> 收口项：docs/17 §F F2。基于最新完整 APP LIST 快照（生产 698 条口径）补齐后端应用库查询（搜索/排序/类型筛选/分页）、目录名称与封面匹配（未命中保留 TitleID、`matched=false`，不造假名称/封面）、来源/版本/补丁标记、JSON+CSV 导出；前端设备应用弹窗补搜索/排序/筛选/标记/限制提示/导出按钮；pytest 500 passed、ruff/build/e2e 全过；生产 r94 部署并核对 `/healthz` commit MATCH、settings 三项不变；设备重启 0 次、未关机、未删正式游戏、未碰 Boomerang。
+
+- **实现文件**：
+  - 后端核心 `service/app/app_library.py`：类型/来源/常量（`TYPE_BASE=128`/`TYPE_PATCH=129`/`TYPE_DLC=130`、`MAX_PAGE_SIZE=1000`、`MAX_EXPORT_ITEMS=698`、`MAX_EXPORT_BYTES=2 MiB`）；`filter_items`（TitleID/名称/类型/版本/目录版本/来源不区分大小写包含匹配 + 类型筛选）、`sort_items`（title_id/name/type/version/size_bytes，稳定排序）、`summarize`、`enrich_item`（来源/版本/更新与补丁标记）、`_update_status`（恒 unknown + 如实原因）、`_patch_status`（本体按标准配对规则检查快照内补丁）、`serialize_json`/`serialize_csv`（CSV 带 UTF-8 BOM，csv 模块负责逗号/引号/换行转义）。
+  - `service/app/devices.py`：新增 `_catalog_fields`（目录命中回填 name/cover/size_bytes/catalog_version，未命中留空）、`_task_source_index`/`_bundle_source_index`（真实记录推断来源）、`_latest_app_snapshot`、`_assemble_apps`；`device_apps` 重构复用同一组装（旧 `/apps` 响应保持兼容）；新增 `device_app_library`（q/sort/order/type/page/page_size）与 `device_app_export`（format=json|csv、q、type）。
+  - 路由 `service/app/main.py`：`GET /api/devices/{device_id}/apps/library`（`q`/`sort`/`order`/`type`/`page`/`page_size`，page/page_size 非整数 400 `TSB_INVALID_REQUEST`）、`GET /api/devices/{device_id}/apps/export`（`format=json|csv`，非法 format 400）；均沿用 `_require_device_view`，只读身份可查看/导出；导出走 `_audit_device_download`，审计动作 `device.app_library_export`。旧 `GET /api/devices/{id}/apps` 保留。
+  - `service/app/audit.py`：`ACTION_LABELS` 登记「导出已安装应用清单」。
+  - 前端 `service/web/src/components/SwitchRemotePanel.vue`：应用弹窗补类型页签（本体/补丁/DLC/未知）、排序下拉、搜索框、来源/版本/补丁标记、目录名称与封面（未命中显示类型兜底图标）、`data_limits` 限制提示条、导出 JSON/CSV 按钮；2048 等未匹配条目保留 TitleID 可见；「退出当前游戏」等写操作仍由 `canDanger` 门控，导出为只读操作不做写权限门控；加载/空/错误态清晰。
+  - 测试 `service/tests/test_app_library.py`（11 例）：空快照、698 夹具分页/导出上限、2048 未匹配标题、目录名称/封面匹配、补丁配对、来源 task/bundle/unknown 推断、筛选/搜索/排序、缺版本字段不造假、CSV 转义/表头与 BOM、JSON 全量、只读查看/导出、404/400 边界。
+- **口径与限制**：
+  - 只读：全部数据来自平台已落库快照/目录/任务/合集记录；不新增 sysmodule 命令、不下发设备命令、不写设备文件。
+  - 目录匹配仅按 `games.title_id` 列精确 LOWER 比对（沿用旧 `/apps` 口径）；未命中时 name/cover/size_bytes/catalog_version 全部留空，`matched=false`，不编造名称或封面。
+  - 安装来源按真实记录推断：`device_tasks` 有同 TID 任务 → `task`；否则 `device_bundle_items` 有同 TID → `bundle`；都无 → `unknown`（不臆断为手动安装），并给出来源依据（任务编号/合集项编号/无记录）。
+  - 版本：设备快照版本取 APP LIST 真实 `v=`；目录版本仅在目录 raw_json 存在时回填，缺省留空，不猜测最新版本。
+  - 更新判定：目录通常不含可比较版本号，后端一律 `update_status=unknown` 并给原因（目录未收录/目录缺少版本信息/版本口径不一致），不输出「可更新/已是最新」结论。补丁配对：本体 TID 前 12 位 + 末四位 `| 0x800`，在快照内存在配对补丁 → `has_patch`，否则 `missing_patch`；非本体 `not_base`。
+- **门禁**：`pytest` **500 passed**（基线 489 + 新增 11，44.30s）、`ruff check app tests` All checks passed、前端 `npm run build`（vite 2.67s）成功、readonly e2e 全部通过（含只读查看/JSON/CSV 导出 200、CSV 表头、2048 保留可见、未知设备 404、bundle 内含 `/apps/library` 与 `/apps/export` 断言）。
+- **生产部署（r94）**：commit `187bd4003b65a19f0d706d99b0823c8bdced780b`（short `187bd40`）；`tools/package_service_tar.py -o /tmp/tsb-r94.tar` 打包 2,877,440 B / 97 文件 / assets=6；Hub build `a0f73853-a307-4883-8be7-1af8e445a751` 成功（imageId `sha256:e007994404941908ac6f38be74100b3b0339088026461d9cd11131408495276a`，`BUILD_REF=r94`、`BUILD_COMMIT=187bd40`、`BUILD_TIME=2026-12-24T02:30:17+0800`）；`services deploy` baseline rev 209/r93 → declared rev 209 → **running desiredRevision 210**（placement `nas-agent-d3`，等待 4,764ms）。`/healthz` 200 `r94/187bd40`（commit MATCH）；settings 容器内只读直读 `automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600` 不变。
+- **生产实测（容器内只读复核，设备未被触达）**：生产设备 `sw-qodznsrvkt` 真实快照 698 条，服务层调用新接口：library 总数 698、单页 698；目录命中 461、未命中 237；类型分布本体 180 / 更新补丁 144 / DLC 374（与原始快照 raw 解析一致）；来源 unknown 695 / 平台任务 3（合集 0）；更新状态 698 全 unknown；补丁状态 missing_patch 180（本体）/ not_base 518。2048 homebrew `01179e9b38a60000`：`matched=false`、name/cover/catalog_version 留空、来源 task（任务 #54 install done）、update unknown「目录未收录…无法判断是否可更新」、补丁 `missing_patch 01179e9b38a60800`，条目保留可见。导出 JSON 698 行、CSV 698 行（UTF-8 BOM 在位、12 列表头：TitleID/名称/类型/版本/存储/目录收录/来源/来源依据/大小(字节)/目录版本/补丁状态/更新说明）；搜索 `01179e` 命中 1；类型筛选 base 180 / patch 144 / dlc 374 / unknown 0；名称降序、TitleID 升序排序正常。旧 `device_apps`（旧 `/apps`）返回 698 条、字段兼容。
+- **剩余风险/边界**：本机无 admin 会话，生产网关签名身份未端到端拉取应用库页面与导出文件下载（单测覆盖只读查看/导出 200、e2e 覆盖只读按钮可见与 2048 保留；管理员/写权限视角 UI 与导出实拉留待下次 admin 会话顺带复核，见 `docs/13` §22）。目录匹配仅 TitleID 精确命中，未用 titles_json 子串匹配以避免前缀误命中；部分目录条目无版本字段，更新判定一律不做自动结论。
+- **约束遵守**：未关机、未重启设备、未删正式游戏、未碰 Boomerang、未改 automation 三项；未向设备下发任何写命令；设备本轮有效重启 **0 次**。
