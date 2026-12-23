@@ -1201,6 +1201,14 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **r73 生产部署（2026-12-23）**：commit `536cb4e`；`/tmp/tsb-r73.tar` 2,672,640 B（85 文件，assets=6 仍 v43）；Hub build `adep/torrentseedbox:r73` 成功（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`）；`services deploy` → **rev 165 running**（desiredRevision 166）；`/healthz` `r73/536cb4e`（commit MATCH）。线上复核：迁移 `023_device_install_bundles` 已应用、两张合集表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、`GET /api/devices/sw-qodznsrvkt/bundles` 200 空列表；`/api/device-assets` 仍 v43、settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch。
 - **未闭环/验证债（D33–D35、D37，见 docs/13 §15）**：真机合集端到端（本轮按用户指示用夹具/mock 验收，未触碰 Boomerang/真实游戏）；加密 NCA 段不可读时回退文件名口径待真实样本复核；只读身份的合集计划/进度浏览与下载超时模型未完善；`needs_review` 人工复核/放行 UX 未提供。E2 按夹具口径标记 done，以上列为持续验证债。
 
+### E2 遗留收口补充（2026-12-23，D34/D37 done；D33/D35 open）
+
+- **D37 `needs_review` 人工复核/放行（done）**：后端 `BundleService.review_item` 新增受控放行接口——`decision=approve` 解除复核回 `planned` 参与编排；`decision=mark_installed` 人工确认已装同版本置 `skipped`；二次确认门禁（`confirmed=true`，缺 400 `TSB_CONFIRM_REQUIRED`）、跨设备 IDOR 404 `TSB_BUNDLE_NOT_FOUND`、非 `needs_review` 项 400 `TSB_INVALID_REQUEST`；审计动作 `device.bundle.review`（标签「合集计划项人工复核放行」），不落凭据。`_reconcile_review_items` 在后台编排每轮执行：APP LIST 快照已回传时，可判定项自动解除（已装同版本/更高 → `skipped`，否则回 `planned`）；缺 TitleID 条目继续保留复核。路由 `POST /api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/review`，权限 `install`，限流 `device.bundle_write`，已加入 ACL 写路径白名单。前端历史项 `needs_review` 展示阻塞原因，`install` 权限可见「放行安装 / 标记已装」按钮并走二次确认弹窗；只读身份不显示写按钮。
+- **D34 只读合集浏览 + 下载超时口径（done）**：合集瓦片从 `install` 门禁改到 `view` 门禁，历史合集/计划项/进度/失败原因/时间线对只读身份开放；创建/预览/重试/取消/复核放行仍按 `install`/`danger` 隐藏，只读面板不发写请求。下载超时：源任务卡在 `queued/fetching_metadata/checking/downloading` 且超过既有 `timeout_cleanup_sec` 仍无可用文件，合集按下载超时 failed 并写明原因（复用既有超时阈值，不新增配置项）；任务不存在/`error` 仍合集 failed 写明原因。
+- **D35 加密 NCA 回退样本（open，合成夹具已验）**：新增合成夹具模拟加密/不可读 CNMT NCA（NCA3 魔数在位、段记录指向 0xAA 填充密文体）：二进制解析判定不可读后回退文件名/后缀口径，`source=filename` 并带低置信度 warning；文件名亦无 TitleID 时 `source=guess`、计划项进 `needs_review`，不静默跳过。外部真实加密样本本轮不可达（仓库无真实加密 NCA/NSZ 样本，未从外网拉取游戏镜像），真实样本上不误判 base/patch/DLC 仍待复核。
+- **D33 真机合集端到端（open）**：收口轮 `ping` 只读可达（`PONG v45 sd=1 tls=on`，心跳 `hbcode=200`），但仓库/平台侧无授权安全测试样本（仅 sysmodule 构建产物，非可安装游戏），8099/网桥间歇不可达；未在 Switch 上跑合集安装，未观测真实 base→patch→DLC 逐项 PUSH/install/回写终态与自动清理。未重启/关机、未删正式游戏。
+- **门禁证据（本轮）**：`service/.venv/bin/python -m pytest -q` **404 passed**；`.venv/bin/ruff check app tests` 全过；前端 `cd service/web && npm run build` 成功；`TMPDIR=<repo>/.tmp-e2e node e2e/readonly-audit.mjs` 全部通过（只读身份无写请求、写按钮隐藏；管理员身份控件可用）。
+
 ## 十六、2026-12-23 E3 设备升级与崩溃防护（本地候选；未 commit/push、未部署生产、未操作 Switch）
 
 > 状态：**open**。代码/本地构建/自动测试/备份回滚脚本/崩溃上报管线已落地；真机部署、重启与崩溃链路联调待主代理报备后执行。基线 HEAD `1e7f4d4`（E2/r73 已上线），线上 sysmodule 仍 v43。

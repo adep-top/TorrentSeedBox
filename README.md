@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | HTTP 推送下载后安装 NSP/XCI（断点续传） | ✅ | 复用 TorrentShopNX 的安装核心，跑在常驻 sysmodule 里 |
 | 平台选片 → BT 下载 → NSZ→NSP 转换 → 下发安装 | ✅ | 平台下载 job + 票据/HTTP 分享 + sysmodule 出站 `PUSH`；Boomerang Fu 主包与更新补丁已真机验证（2026-12-22，含用户启动确认） |
-| 合集一键安装 base+patch+DLC（E2） | ✅（夹具口径；r73 已部署） | 解析 NSP/NSZ ContentMeta，按本体 → 最高版本补丁 → DLC 排序逐项走既有转换→票据→`PUSH`→安装→重试→自动清理；单项失败隔离可重试，已装同版本跳过；未改 `on_install_done_action=none`、不自动关机。真机合集端到端等持续验证见 `docs/13` §15（D33/D34/D35/D37） |
+| 合集一键安装 base+patch+DLC（E2） | ✅（夹具口径；r73 已部署；D34/D37 收口 done） | 解析 NSP/NSZ ContentMeta，按本体 → 最高版本补丁 → DLC 排序逐项走既有转换→票据→`PUSH`→安装→重试→自动清理；单项失败隔离可重试，已装同版本跳过；只读身份可浏览合集计划/进度/复核原因，写操作按权限隐藏；待复核项支持受控放行/标记已装（二次确认 + 审计）；源任务超时回收并写明原因。未改 `on_install_done_action=none`、不自动关机。持续验证债：D33 真机合集端到端、D35 真实加密 NCA 回退样本，见 `docs/13` §15 |
 | 设备升级备份/失败回滚 + 崩溃感知上报（E3） | 🟡 partial：D38 v44/RMDIR/升级/D31 真机闭环；**D39 失败/回滚演练真机完成**；**D40 崩溃路径受控本地联调闭环**；**D41 v45 受控部署一次，修正版待上设备** | sysmodule 安全 `RMDIR`（仅 `/switch/agent/` 下空目录，已清理 `tsb_v43_probe`）；`tools/switch_ctl.py` 升级前备份基线 + 显式回滚 v43/v41（不自动关机、不二次重启）；D39 演练 2 次重启后恢复 v44；平台解析崩溃错误码/Program ID、脱敏限长去重、落 `device_crash` 事件走既有通知渠道；D40 夹具经 `/me/crash` 落 critical 事件进 metrics 时间线、无信号隔离、心跳不阻塞；D41 v45 复用心跳通道扫描本 PID 转储、头部 ≤16KiB、SD 标记去重（v45 一次重启 `PONG v45`/`hbcode=200`；头部读取 + flush 修正版 build #2 本地待部署），详见 `docs/13` §16 |
 | 可观测性与告警面板（E4） | ✅（r77 已部署；持续验证债 D42–D46 open） | 只读指标聚合（任务/Job 成功率与失败原因、传输平均/峰值速率、转换耗时、存储快照趋势、离线/崩溃时间线）+ 可配置告警规则（离线/崩溃/失败率/耗时/存储水位/连续失败，冷却去重、静默/恢复、复用既有通知渠道）；前端「运行指标与告警」面板，写操作按权限隐藏；峰值内存无持久化历史返回空值标注，不伪造。r76 上线发现告警刷屏已修复；阈值校准/内存采样/重试链路 e2e 等待闭环，详见 `docs/17` §E4、`docs/13` §17 |
 | 权限与安全加固（E5） | ✅（r79 已部署；D48/D49 open） | 设备 Token 二次确认轮换、旧 token 立即失效、新 token 一次性返回且审计不落明文；单设备 ACL（查看/传输/安装/危险分级，防跨设备 IDOR，管理员全权；被授分级权限的非 admin 可调用对应设备级写接口，未授权设备 404、缺权 403）；高风险接口限流 429；危险动作与平台记录删除服务端强制确认门禁。限流多实例共享（D48）、生产 Token 轮换真机实测（D49）待后续，详见 `docs/17` §E5、`docs/13` §18 |
@@ -256,7 +256,7 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | `GET/HEAD` | `/s/{token}`、`/s/{token}/{path}` | 公开分享页与文件下载（Range/206） |
 | `GET/HEAD` | `/catalog/{lang}/{file}`、`/c/{token}/{lang}/{file}` | 公开目录整包与 `catalog_diff.json` |
 | `WS` | `/api/ws` | 每秒推送任务/系统/目录快照 |
-| `GET/POST` | `/api/devices/{device_id}/bundles…` | 合集一键安装（base→patch→DLC）：预览/创建/明细时间线/取消/整体与单项重试；详见 `docs/05-api-design.md` |
+| `GET/POST` | `/api/devices/{device_id}/bundles…` | 合集一键安装（base→patch→DLC）：预览/创建/明细时间线/取消/整体与单项重试/待复核项人工放行；详见 `docs/05-api-design.md` |
 | `POST` | `/api/devices/{device_id}/token/rotate` | 设备 Token 重置（admin，`confirmed=true` 二次确认；旧 token 立即失效，新 token 仅一次性返回） |
 | `GET/PUT/DELETE` | `/api/devices/{device_id}/acl…` | 单设备 ACL 授权管理（admin）：查看/授予/撤销 `view/transfer/install/danger` 分级权限；详见 `docs/05-api-design.md` |
 

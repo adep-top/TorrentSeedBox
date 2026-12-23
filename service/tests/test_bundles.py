@@ -692,6 +692,205 @@ def test_parse_container_reads_plaintext_cnmt_xml(tmp_path: Path) -> None:
     assert meta.source == "cnmt"
 
 
+def _encrypted_cnmt_blob() -> bytes:
+    """构造段加密/不可读的 CNMT NCA 夹具：NCA3 魔数在位，段记录指向密文体（0xAA 填充）。"""
+    blob = bytearray(0x4020 + 0x1A)
+    blob[0x100:0x104] = b"NCA3"
+    struct.pack_into("<QQ", blob, 0x4000, 0x4020, 0x1A)
+    blob[0x4020:0x4020 + 0x1A] = b"\xaa" * 0x1A
+    return bytes(blob)
+
+
+def test_parse_container_encrypted_cnmt_falls_back_to_filename(tmp_path: Path) -> None:
+    """D35：加密/不可读 NCA 段解析失败时回退文件名口径，不伪造 CNMT 元数据。"""
+    tid = PATCH_TID
+    entries = {
+        f"{tid}.program.nca": b"PROGRAM-PAYLOAD",
+        f"{tid}.cnmt.nca": _encrypted_cnmt_blob(),
+    }
+    path = tmp_path / f"[{tid}][v1507328].nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == tid
+    assert meta.version == 1507328
+    assert meta.source == "filename"
+    assert meta.warning, "加密段回退应给出 warning"
+    assert meta.content_type == "patch"  # 后缀 8000 推断
+
+
+def test_parse_container_encrypted_unknown_title_id_goes_review(tmp_path: Path) -> None:
+    """D35：容器加密且文件名无 TitleID → 无法识别，计划项进 needs_review，不静默跳过。"""
+    entries = {
+        "unknown.program.nca": b"PROGRAM-PAYLOAD",
+        "unknown.cnmt.nca": _encrypted_cnmt_blob(),
+    }
+    path = tmp_path / "random.nsp"
+    _write_pfs0(path, entries)
+    meta = parse_container(path)
+    assert meta.title_id == ""
+    assert meta.source == "guess"
+    assert meta.warning
+    plan = build_plan([meta], installed=None)
+    assert plan.items[0].status == "needs_review"
+    assert plan.items[0].content_type == "unknown"
+
+
+# —— D37：待复核项人工放行 / 标记已装 / 快照自动解除 ——
+
+
+def _create_review_bundle(client: TestClient, settings: Any, engine: FakeTorrentEngine, device_id: str) -> dict[str, Any]:
+    """不写 APP LIST 快照：全部条目进入 needs_review。"""
+    btih = "a" * 40
+    save_dir = settings.data_root / "data" / btih
+    _make_collection(save_dir)
+    engine.set_snapshot(btih, has_metadata=True, name="Review Bundle")
+    engine.complete(btih, files=[])
+    resp = client.post(
+        f"/api/devices/{device_id}/bundles",
+        json={"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Review Bundle"},
+        headers=_signed("POST", f"/api/devices/{device_id}/bundles"),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["bundle"]
+
+
+def test_bundle_review_approve_moves_item_to_planned(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    reg = _register(client, "switch-bundle-review-approve")
+    bundle = _create_review_bundle(client, settings, engine, reg["device_id"])
+    item = next(i for i in bundle["items"] if i["content_type"] == "base")
+    assert item["state"] == "needs_review"
+
+    resp = client.post(
+        f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review",
+        json={"decision": "approve", "confirmed": True},
+        headers=_signed("POST", f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review"),
+    )
+    assert resp.status_code == 200, resp.text
+    fresh = next(i for i in resp.json()["bundle"]["items"] if i["id"] == item["id"])
+    assert fresh["state"] == "planned"
+    assert fresh["skip_reason"] == ""
+
+
+def test_bundle_review_mark_installed_skips_item(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    reg = _register(client, "switch-bundle-review-mark")
+    bundle = _create_review_bundle(client, settings, engine, reg["device_id"])
+    item = next(i for i in bundle["items"] if i["content_type"] == "dlc")
+
+    resp = client.post(
+        f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review",
+        json={"decision": "mark_installed", "confirmed": True},
+        headers=_signed("POST", f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review"),
+    )
+    assert resp.status_code == 200, resp.text
+    fresh = next(i for i in resp.json()["bundle"]["items"] if i["id"] == item["id"])
+    assert fresh["state"] == "skipped"
+    assert "已装" in fresh["skip_reason"]
+
+
+def test_bundle_review_requires_confirmed_and_rejects_wrong_state(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    reg = _register(client, "switch-bundle-review-guard")
+    bundle = _create_review_bundle(client, settings, engine, reg["device_id"])
+    item = bundle["items"][0]
+
+    denied = client.post(
+        f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review",
+        json={"decision": "approve", "confirmed": False},
+        headers=_signed("POST", f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review"),
+    )
+    assert denied.status_code == 400
+    assert denied.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+    bad_decision = client.post(
+        f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review",
+        json={"decision": "explode", "confirmed": True},
+        headers=_signed("POST", f"/api/devices/{reg['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review"),
+    )
+    assert bad_decision.status_code == 400
+    assert bad_decision.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_bundle_review_idor_across_devices_404(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    reg_a = _register(client, "switch-bundle-review-a")
+    reg_b = _register(client, "switch-bundle-review-b")
+    bundle = _create_review_bundle(client, settings, engine, reg_a["device_id"])
+    item = bundle["items"][0]
+    resp = client.post(
+        f"/api/devices/{reg_b['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review",
+        json={"decision": "approve", "confirmed": True},
+        headers=_signed("POST", f"/api/devices/{reg_b['device_id']}/bundles/{bundle['id']}/items/{item['id']}/review"),
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "TSB_BUNDLE_NOT_FOUND"
+
+
+def test_app_list_snapshot_auto_releases_review_items(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    """D37：APP LIST 快照回传后，可判定的待复核项自动解除（已装跳过 / 否则进入计划），无需人工放行。"""
+    reg = _register(client, "switch-bundle-review-auto")
+    bundle = _create_review_bundle(client, settings, engine, reg["device_id"])
+    # 无快照：合集聚合为 failed，写明复核数量。
+    client.app.state.bundles.sync_bundles()
+    blocked = client.app.state.bundles.get_bundle(bundle["id"])
+    assert blocked["state"] == "failed"
+    assert "待人工复核" in blocked["error"]
+
+    # 回传一份空 APP LIST 快照：所有条目无已装记录 → 自动回到 planned。
+    _seed_app_list_snapshot(settings, reg["device_id"])
+    client.app.state.bundles.sync_bundles()
+    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    assert all(i["state"] != "needs_review" for i in fresh["items"])
+    assert any(i["state"] == "planned" for i in fresh["items"])
+
+
+# —— D34：源任务下载超时回收 ——
+
+
+def test_bundle_stalled_source_task_times_out(
+    client: TestClient, settings: Any, engine: FakeTorrentEngine
+) -> None:
+    """源任务卡在下载类状态超过 timeout_cleanup_sec 仍无文件：合集 failed 并写明超时原因。"""
+    reg = _register(client, "switch-bundle-timeout")
+    btih = "c" * 40
+    engine.set_snapshot(btih, has_metadata=True, name="Timeout Bundle")
+    engine.complete(btih, files=[])
+    resp = client.post(
+        f"/api/devices/{reg['device_id']}/bundles",
+        json={"magnet": f"magnet:?xt=urn:btih:{btih}"},
+        headers=_signed("POST", f"/api/devices/{reg['device_id']}/bundles"),
+    )
+    assert resp.status_code == 201, resp.text
+    bundle = resp.json()["bundle"]
+
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE tasks SET state = 'downloading', updated_at = ? WHERE btih = ?",
+            (int(time.time()) - 100, btih),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    class _FakeCfg:
+        def config(self) -> dict[str, Any]:
+            return {"timeout_cleanup_sec": 1}
+
+    client.app.state.bundles.notifier = _FakeCfg()
+    client.app.state.bundles.sync_bundles()
+    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    assert fresh["state"] == "failed"
+    assert "下载超时" in fresh["error"]
+
+
 def test_parse_container_does_not_read_whole_large_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

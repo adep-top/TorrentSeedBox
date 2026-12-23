@@ -26,6 +26,7 @@ from .config import Settings
 from .contentmeta import (
     CollectionPlan,
     ContentMeta,
+    _is_same_or_newer,
     build_plan,
     detect_container_format,
     parse_container,
@@ -520,6 +521,108 @@ class BundleService:
             (_now(), int(item["id"])),
         )
 
+    # —— 待复核项人工放行 / 标记已装（D37） ——
+
+    #: 人工复核决策：`approve` 放行进入计划安装；`mark_installed` 按已装跳过。
+    REVIEW_DECISIONS = ("approve", "mark_installed")
+
+    def review_item(
+        self,
+        bundle_id: int,
+        device_id: str,
+        item_id: int,
+        decision: str,
+        confirmed: Any,
+        actor: str = "",
+    ) -> dict[str, Any]:
+        """对 `needs_review` 计划项做受控人工复核放行。
+
+        - `approve`：解除复核，回到 `planned` 参与后续编排；
+        - `mark_installed`：人工确认设备已装同版本，置 `skipped` 不参与安装；
+        - 二次确认门禁（`confirmed=true`）+ 跨设备 IDOR 校验 + 审计留痕；不落任何凭据。
+        """
+        if not bool(confirmed):
+            raise ApiError(400, "TSB_CONFIRM_REQUIRED", "人工复核放行须二次确认（confirmed=true）")
+        if decision not in self.REVIEW_DECISIONS:
+            raise ApiError(400, "TSB_INVALID_REQUEST", f"复核决策须为 { '/'.join(self.REVIEW_DECISIONS) }")
+        row = self._bundle_row(bundle_id)
+        self._require_bundle_device(row, device_id)
+        conn = self._connect()
+        try:
+            item = conn.execute(
+                "SELECT * FROM device_bundle_items WHERE id = ? AND bundle_id = ?",
+                (item_id, bundle_id),
+            ).fetchone()
+            if item is None:
+                raise ApiError(404, "TSB_BUNDLE_ITEM_NOT_FOUND", "合集计划项不存在")
+            if str(item["state"]) != "needs_review":
+                raise ApiError(400, "TSB_INVALID_REQUEST", "仅待复核（needs_review）状态的计划项可人工放行")
+            now = _now()
+            if decision == "approve":
+                conn.execute(
+                    "UPDATE device_bundle_items SET state = 'planned', skip_reason = '', updated_at = ? WHERE id = ?",
+                    (now, int(item["id"])),
+                )
+                reason = "人工复核放行，进入安装计划"
+            else:
+                conn.execute(
+                    "UPDATE device_bundle_items SET state = 'skipped', skip_reason = ?, updated_at = ? WHERE id = ?",
+                    ("人工确认设备已装同版本，复核跳过", now, int(item["id"])),
+                )
+                reason = "人工确认已装，复核跳过"
+            conn.commit()
+        finally:
+            conn.close()
+        record_event(
+            self.settings.db_path,
+            action="device.bundle.review",
+            method="POST",
+            path=f"/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/review",
+            target=str(item_id),
+            actor_email=actor,
+            actor_role="admin",
+            detail=f"合集 #{bundle_id} 计划项 #{item_id} 人工复核：{decision}（{reason}）",
+        )
+        return self.get_bundle(bundle_id)
+
+    def _reconcile_review_items(self, conn: sqlite3.Connection, bundle: sqlite3.Row) -> None:
+        """APP LIST 快照回传后，自动解除可判定的 `needs_review` 项。
+
+        - 快照仍未同步（`None`）：保留待复核，不臆造已装状态；
+        - 已有快照：同版本/更高版本 → `skipped`；否则回到 `planned`；
+        - 缺少 TitleID 的条目无法自动判定，继续保留待复核。
+        """
+        snapshot = self._installed_snapshot(str(bundle["device_id"]))
+        if snapshot is None:
+            return
+        now = _now()
+        review_items = conn.execute(
+            "SELECT * FROM device_bundle_items WHERE bundle_id = ? AND state = 'needs_review'",
+            (int(bundle["id"]),),
+        ).fetchall()
+        for item in review_items:
+            title_id = str(item["title_id"] or "")
+            if not title_id:
+                continue
+            installed_entries = list(snapshot.get(title_id) or [])
+            skip, skip_reason = _is_same_or_newer(
+                installed_entries,
+                ContentMeta(
+                    file_path=Path(str(item["file_name"] or "")),
+                    file_name=str(item["file_name"] or ""),
+                    title_id=title_id,
+                    version=int(item["version"]) if item["version"] is not None else None,
+                    content_type=str(item["content_type"] or "unknown"),
+                    contents=int(item["contents"]) if item["contents"] is not None else None,
+                    source="cnmt",
+                ),
+            )
+            new_state = "skipped" if skip else "planned"
+            conn.execute(
+                "UPDATE device_bundle_items SET state = ?, skip_reason = ?, updated_at = ? WHERE id = ?",
+                (new_state, skip_reason, now, int(item["id"])),
+            )
+
     # —— 后台编排：逐项串行推进下载/转换/安装 ——
 
     def sync_bundles(self) -> dict[str, int]:
@@ -572,6 +675,25 @@ class BundleService:
         files = self._files_for_task_row(task)
         if not files:
             # 源文件尚未落盘：继续等待下载，不提前创建空 item、不误标 done。
+            # D34 口径：源任务卡在下载类状态超过 `timeout_cleanup_sec` 仍无文件，
+            # 按下载超时回收合集并写明原因；沿用既有设备任务超时阈值，不新增配置项。
+            active_download = {"queued", "fetching_metadata", "checking", "downloading"}
+            if str(task["state"]) in active_download:
+                cfg = self.notifier.config() if self.notifier is not None else {}
+                timeout_sec = int(cfg.get("timeout_cleanup_sec", 0))
+                last_active = int(task["updated_at"] or task["started_at"] or 0)
+                if timeout_sec > 0 and last_active and now - last_active > timeout_sec:
+                    conn.execute(
+                        "UPDATE device_install_bundles SET state = 'failed', error = ?, updated_at = ?,"
+                        " finished_at = ? WHERE id = ?",
+                        (
+                            f"下载超时：超过 {timeout_sec} 秒无可用源文件，未生成安装计划",
+                            now,
+                            now,
+                            bundle_id,
+                        ),
+                    )
+                return None
             return None
         plan = self._build_plan_for_files(str(bundle["device_id"]), files)
         for item in plan.items:
@@ -617,6 +739,9 @@ class BundleService:
                 )
             else:
                 return
+
+        # APP LIST 快照回传后自动解除可判定的待复核项（D37）。
+        self._reconcile_review_items(conn, bundle)
 
         active_item = None
         for item in items:

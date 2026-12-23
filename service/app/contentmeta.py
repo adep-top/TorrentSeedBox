@@ -270,6 +270,8 @@ def parse_container(path: Path) -> ContentMeta:
             source = "filename" if fallback_title_id else "guess"
             if not fallback_title_id:
                 warning = "无法从容器或文件名识别 TitleID，需人工确认"
+            else:
+                warning = "CNMT 段不可读，已按文件名口径解析（置信度低于 CNMT 直读）"
     except (OSError, ConvertError, struct.error, ET.ParseError):
         title_id, version = fallback_title_id, fallback_version
         content_type = fallback_type

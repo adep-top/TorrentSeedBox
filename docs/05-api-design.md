@@ -258,6 +258,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/{device_id}/bundles/{bundle_id}/cancel` | admin | 取消未启动项；在途项保留到回传终态；请求体 `{confirmed: true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；已取消合集不可重试 409 `TSB_BUNDLE_CANCELED`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.cancel` |
 | POST | `/api/devices/{device_id}/bundles/{bundle_id}/retry` | admin | 整体重试仅回 failed 项为 planned，已完成项保持 done；`{confirmed: true}`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.retry` |
 | POST | `/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/retry` | admin | 仅重试该 failed 项；`{confirmed: true}`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.retry` |
+| POST | `/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/review` | admin/install | 待复核（`needs_review`）项人工放行：`decision=approve` 解除复核回 `planned` 参与编排；`decision=mark_installed` 人工确认已装同版本置 `skipped`；`{confirmed: true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非 `needs_review` 项 400 `TSB_INVALID_REQUEST`；跨设备 404 `TSB_BUNDLE_NOT_FOUND`；审计 `device.bundle.review`。APP LIST 快照回传后可判定的待复核项由后台自动解除（已装跳过 / 否则回 planned），缺 TitleID 条目继续保留复核 |
 
 计划项（item）字段：`id/bundle_id/position/title_id/file_name/source_file_rel/content_type/version/contents/state/skip_reason/result_code/result_msg/source_sha256/product_sha256/device_download_job_id/device_task_id/created_at/updated_at`。合集状态：`queued → installing → done / failed / canceled`；项状态：`planned / needs_review / skipped / installing / done / failed / canceled / conflict`。排序全局按 `base → patch(版本降序) → DLC → unknown`；重复版本补丁标 `conflict`；缺本体记 issue；设备应用列表从未同步（`needs_review`）不静默跳过，**且不自动建 job 安装**——无其他可执行项时合集 failed 并写明 N 项待人工复核；有快照且已装同版本/更高版本标 `skipped`。单项终态/result_code/result_msg/产物哈希/失败原因独立隔离，失败项之后的项不被污染。ContentMeta 解析顺序：明文 `*.cnmt.xml` → 二进制 CNMT NCA（NCA3/2 魔数 0x100、段记录 0x4000）→ 文件名/后缀兜底；按条目 offset/size 局部 seek，不整文件入内存。迁移 023 新增 `device_install_bundles` / `device_bundle_items` 两张表，并给 `device_download_jobs` 增 `source_file_rel TEXT NOT NULL DEFAULT ''`（合集项绑定具体源文件；空串沿用既有最大文件回退）；历史 job/task 表兼容不变。
 
@@ -305,7 +306,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `device.danger` | dispatch 危险动作（reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move） | 60s / 10 次 |
 | `device.token_rotate` | 设备 Token 重置 | 600s / 5 次 |
 | `device.transfer_write` | 传输创建/暂存/完成/取消/清理 | 60s / 30 次 |
-| `device.bundle_write` | 合集预览/创建/取消/重试 | 60s / 10 次 |
+| `device.bundle_write` | 合集预览/创建/取消/重试/复核放行 | 60s / 10 次 |
 
 ### 安装包格式与 NSZ 转换（2026-12-22 设计定稿；ADR 见 `docs/15` §14）
 

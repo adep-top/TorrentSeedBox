@@ -657,72 +657,77 @@
     style="width: 880px; max-width: 95vw"
   >
     <div class="rc-modal">
-      <div class="install-intro">
-        <span class="install-icon">⇩</span>
-        <div>
-          <strong>本体 + 补丁 + DLC 一键编排</strong>
-          <p>解析合集内 NSP/NSZ 的 ContentMeta，按本体 → 最高版本补丁 → DLC 顺序逐项安装；单项失败隔离，不影响其他项。</p>
+      <template v-if="canInstall">
+        <div class="install-intro">
+          <span class="install-icon">⇩</span>
+          <div>
+            <strong>本体 + 补丁 + DLC 一键编排</strong>
+            <p>解析合集内 NSP/NSZ 的 ContentMeta，按本体 → 最高版本补丁 → DLC 顺序逐项安装；单项失败隔离，不影响其他项。</p>
+          </div>
         </div>
-      </div>
 
-      <div class="rc-form">
-        <label>
-          <span>磁力链（magnet:?）<em>*</em></span>
-          <n-input
-            v-model:value="bundleForm.magnet"
-            placeholder="magnet:?xt=urn:btih:…"
-            :disabled="bundleBusy"
-          />
-        </label>
-        <div class="rc-form-row">
+        <div class="rc-form">
           <label>
-            <span>合集名称（可选）</span>
-            <n-input v-model:value="bundleForm.title" placeholder="游戏名，便于辨识" :disabled="bundleBusy" />
-          </label>
-          <label>
-            <span>TitleID（可选）</span>
+            <span>磁力链（magnet:?）<em>*</em></span>
             <n-input
-              v-model:value="bundleForm.title_id"
-              placeholder="16 位十六进制，如 010081a00ee62000"
+              v-model:value="bundleForm.magnet"
+              placeholder="magnet:?xt=urn:btih:…"
               :disabled="bundleBusy"
             />
           </label>
-        </div>
-      </div>
-
-      <div v-if="bundleError" class="rc-alert warn">{{ bundleError }}</div>
-
-      <div v-if="bundlePlan" class="bundle-plan">
-        <div class="rc-toolbar">
-          <div class="rc-toolbar-info">
-            <span class="rc-snapshot">解析计划 · {{ bundlePlan.source_file_count }} 个源文件 / {{ bundlePlan.items.length }} 项</span>
+          <div class="rc-form-row">
+            <label>
+              <span>合集名称（可选）</span>
+              <n-input v-model:value="bundleForm.title" placeholder="游戏名，便于辨识" :disabled="bundleBusy" />
+            </label>
+            <label>
+              <span>TitleID（可选）</span>
+              <n-input
+                v-model:value="bundleForm.title_id"
+                placeholder="16 位十六进制，如 010081a00ee62000"
+                :disabled="bundleBusy"
+              />
+            </label>
           </div>
         </div>
-        <div v-if="bundlePlan.issues.length" class="rc-alert warn">
-          <div v-for="(issue, i) in bundlePlan.issues" :key="i">· {{ issue }}</div>
-        </div>
-        <div v-for="item in bundlePlan.items" :key="`preview-${item.position}-${item.file_name}`" class="bundle-item">
-          <n-tag size="tiny" :bordered="false" :type="itemTypeTagType(item.content_type)">{{ itemTypeLabel(item.content_type) }}</n-tag>
-          <span class="mono">{{ item.title_id || '未识别' }}</span>
-          <span v-if="item.version" class="muted">v{{ item.version }}</span>
-          <span class="bundle-item-name">{{ item.file_name }}</span>
-          <n-tag size="tiny" :bordered="false" :type="bundleItemTagType(item.status)">{{ bundleItemLabel(item.status) }}</n-tag>
-          <span v-if="item.reason" class="muted">{{ item.reason }}</span>
-        </div>
-      </div>
 
-      <div class="rc-modal-foot">
-        <n-button secondary :loading="bundlePreviewing" :disabled="bundleBusy || !online" @click="previewBundle">解析合集</n-button>
-        <n-button
-          type="primary"
-          :loading="bundleCreating"
-          :disabled="bundleBusy || !online || !bundlePlan"
-          @click="submitBundleCreate"
-        >
-          创建并开始安装
-        </n-button>
-        <n-button secondary :disabled="bundleBusy" @click="bundlesShow = false">关闭</n-button>
-        <span v-if="!online" class="muted">设备当前离线，无法执行安装。</span>
+        <div v-if="bundleError" class="rc-alert warn">{{ bundleError }}</div>
+
+        <div v-if="bundlePlan" class="bundle-plan">
+          <div class="rc-toolbar">
+            <div class="rc-toolbar-info">
+              <span class="rc-snapshot">解析计划 · {{ bundlePlan.source_file_count }} 个源文件 / {{ bundlePlan.items.length }} 项</span>
+            </div>
+          </div>
+          <div v-if="bundlePlan.issues.length" class="rc-alert warn">
+            <div v-for="(issue, i) in bundlePlan.issues" :key="i">· {{ issue }}</div>
+          </div>
+          <div v-for="item in bundlePlan.items" :key="`preview-${item.position}-${item.file_name}`" class="bundle-item">
+            <n-tag size="tiny" :bordered="false" :type="itemTypeTagType(item.content_type)">{{ itemTypeLabel(item.content_type) }}</n-tag>
+            <span class="mono">{{ item.title_id || '未识别' }}</span>
+            <span v-if="item.version" class="muted">v{{ item.version }}</span>
+            <span class="bundle-item-name">{{ item.file_name }}</span>
+            <n-tag size="tiny" :bordered="false" :type="bundleItemTagType(item.status)">{{ bundleItemLabel(item.status) }}</n-tag>
+            <span v-if="item.reason" class="muted">{{ item.reason }}</span>
+          </div>
+        </div>
+
+        <div class="rc-modal-foot">
+          <n-button secondary :loading="bundlePreviewing" :disabled="bundleBusy || !online" @click="previewBundle">解析合集</n-button>
+          <n-button
+            type="primary"
+            :loading="bundleCreating"
+            :disabled="bundleBusy || !online || !bundlePlan"
+            @click="submitBundleCreate"
+          >
+            创建并开始安装
+          </n-button>
+          <n-button secondary :disabled="bundleBusy" @click="bundlesShow = false">关闭</n-button>
+          <span v-if="!online" class="muted">设备当前离线，无法执行安装。</span>
+        </div>
+      </template>
+      <div v-else class="rc-alert">
+        当前为只读身份：可浏览下方合集计划、进度与复核阻塞原因；创建、重试、取消与复核放行需安装权限。
       </div>
 
       <NDivider />
@@ -784,6 +789,23 @@
           >
             重试该项
           </n-button>
+          <template v-if="canInstall && item.state === 'needs_review'">
+            <n-button
+              size="tiny"
+              tertiary
+              type="primary"
+              @click="reviewBundleItem(bundle, item, 'approve')"
+            >
+              放行安装
+            </n-button>
+            <n-button
+              size="tiny"
+              tertiary
+              @click="reviewBundleItem(bundle, item, 'mark_installed')"
+            >
+              标记已装
+            </n-button>
+          </template>
         </div>
         <div v-if="bundle.timeline && bundle.timeline.length" class="bundle-timeline">
           <div v-for="event in bundle.timeline" :key="event.id" class="bundle-timeline-item">
@@ -1012,9 +1034,10 @@ const allTiles = [
   { id: 'system', label: '系统控制', desc: '重启、关机与素材采集说明', color: '#ff8d9e', soft: 'rgba(255,120,143,.15)', icon: 'M12 3v8M7.5 6.5a7.5 7.5 0 1 0 9 0' },
 ]
 
-// 只读瓦片（状态/应用/相册/文件）需 view；安装与合集瓦片需 install；系统控制需 danger。
-const VIEW_TILES = new Set(['status', 'apps', 'album', 'files'])
-const INSTALL_TILES = new Set(['install', 'bundles'])
+// 只读瓦片（状态/应用/相册/文件/合集浏览）需 view；安装瓦片需 install；系统控制需 danger。
+// 合集历史/计划/进度对只读身份开放浏览，写操作（创建/预览/重试/取消/复核放行）仍按 install/danger 隐藏。
+const VIEW_TILES = new Set(['status', 'apps', 'album', 'files', 'bundles'])
+const INSTALL_TILES = new Set(['install'])
 const visibleTiles = computed(() =>
   allTiles.filter((tile) => {
     if (VIEW_TILES.has(tile.id)) return canView.value
@@ -1036,7 +1059,7 @@ function tileMeta(tile) {
   if (tile.id === 'album') return '相册目录浏览与整理'
   if (tile.id === 'files') return '浏览 SD 卡、新建与删除'
   if (tile.id === 'install') return '通过 NSP 直链远程安装'
-  if (tile.id === 'bundles') return '按本体 → 补丁 → DLC 顺序逐项安装'
+  if (tile.id === 'bundles') return canInstall.value ? '按本体 → 补丁 → DLC 顺序逐项安装' : '浏览合集计划、进度与复核阻塞原因'
   return '重启、关闭设备，查看素材采集方案说明'
 }
 
@@ -2081,6 +2104,33 @@ async function cancelBundle(bundle) {
         emit('updated')
       } catch (cause) {
         bundleError.value = cause.message || '取消失败'
+      }
+    },
+  })
+}
+
+async function reviewBundleItem(bundle, item, decision) {
+  if (bundleBusy.value) return
+  bundleError.value = ''
+  const isApprove = decision === 'approve'
+  dialog.warning({
+    title: isApprove ? '放行该待复核项安装？' : '确认该条目设备已装？',
+    content: isApprove
+      ? `将解除合集 #${bundle.id} 项「${item.file_name}」的人工复核并进入安装计划；请确认设备上不存在同版本冲突。`
+      : `将把合集 #${bundle.id} 项「${item.file_name}」标记为设备已装并跳过；若实际未装，后续需重新创建合集安装。`,
+    positiveText: isApprove ? '确认放行' : '确认已装',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await apiPost(
+          `/api/devices/${encodeURIComponent(deviceId.value)}/bundles/${bundle.id}/items/${item.id}/review`,
+          { decision, confirmed: true }
+        )
+        message.success(isApprove ? '已放行，进入安装计划' : '已标记为设备已装')
+        await loadBundles()
+        emit('updated')
+      } catch (cause) {
+        bundleError.value = cause.message || '复核放行失败'
       }
     },
   })

@@ -294,6 +294,7 @@ _DEVICE_ACL_WRITE_PATTERNS = [
     re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/cancel$"),
     re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/retry$"),
     re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/items/[^/]+/retry$"),
+    re.compile(r"^/api/devices/[^/]+/bundles/[^/]+/items/[^/]+/review$"),
 ]
 
 
@@ -1990,6 +1991,24 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         payload = await _json_body(request)
         bundle = svc.retry_bundle(
             bundle_id, device_id, item_id=item_id, confirmed=payload.get("confirmed", False), actor=_bundle_actor(request)
+        )
+        return {"bundle": bundle}
+
+    @app.post("/api/devices/{device_id}/bundles/{bundle_id}/items/{item_id}/review")
+    async def api_device_bundle_item_review(
+        device_id: str, bundle_id: int, item_id: int, request: Request
+    ) -> dict[str, Any]:
+        _require_device_perm(request, device_id, INSTALL)
+        _rate_limit("device.bundle_write", request, device_id)
+        svc: BundleService = request.app.state.bundles
+        payload = await _json_body(request)
+        bundle = svc.review_item(
+            bundle_id,
+            device_id,
+            item_id,
+            decision=str(payload.get("decision") or ""),
+            confirmed=payload.get("confirmed", False),
+            actor=_bundle_actor(request),
         )
         return {"bundle": bundle}
 

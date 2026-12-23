@@ -194,7 +194,7 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 - 前端 `SwitchRemotePanel.vue` 新增「合集安装」入口：解析计划（本体/补丁/DLC 顺序、跳过/待复核/冲突标识）、历史合集逐项状态/失败原因/取消/整体与单项重试、本合集过滤后的时间线；写操作按钮 `v-if="canWrite"`，只读身份面板不渲染。
 - 测试：`tests/test_bundles.py` 20 例（CNMT/XML 解析、全局排序、已装跳过、缺本体+重复版本冲突、无 TitleID 待复核、端到端逐项闭环、失败隔离+整体重试、单项重试、取消、预览不落库且任务数不变、无任务空计划、异步下载完成后落计划、下载失败合集 failed、needs_review 拦截自动安装、跨设备 404、大文件不整读、坏 magnet 400、NSZ 走既有转换链路）；全量 `pytest` **346 passed**、`ruff check app tests` 全过、前端 `npm run build` 成功、`node e2e/readonly-audit.mjs` 全过。
 - **生产部署与线上复核（r73/rev 165）**：commit `536cb4e`；`tools/package_service_tar.py -o /tmp/tsb-r73.tar` 打包 2,672,640 B（85 文件，assets=6 仍 v43）；Hub build `adep/torrentseedbox:r73`（build `dd32340e-b4df-4e1a-8a43-b2874caf20b2`，`BUILD_REF=r73`、`BUILD_COMMIT=536cb4e`）成功，imageId `sha256:25b88c69d286b717d4d8b55a7052a3061fbf813742e291f31798a96dd151ee77`；`services deploy` → **rev 165 running**（desiredRevision 166，placement `nas-agent-d3`）；`/healthz` 200 `r73/536cb4e`。线上复核：迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表存在、`device_download_jobs.source_file_rel` 列存在、`device_install_bundles` 0 行、历史 job 仅 #1–#14；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43（527,990 B / `00fda357…4208`）；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未改设备、未重启/关机/安装 Switch。
-- **状态**：E2 **done**（平台/夹具/前端/门禁/r73 部署闭环）；未闭环项 D33 真机合集端到端、D34 只读浏览/下载超时、D35 加密 NCA 回退样本、D37 needs_review 人工放行 UX 保留为 docs/13 §15 验证债（不影响本轮夹具口径验收）。
+- **状态**：E2 **done**（平台/夹具/前端/门禁/r73 部署闭环）；收口轮 D34 只读浏览/下载超时、D37 needs_review 人工放行 UX 已闭环（2026-12-23，见 docs/13 §15）；未闭环项 D33 真机合集端到端、D35 真实加密 NCA 回退样本保留为 docs/13 §15 验证债（不影响夹具口径验收）。
 
 ### E3 设备升级与崩溃防护（partial：v44/RMDIR/升级/D31 真机闭环；D39 回滚演练、D40 受控联调已闭环；D41 v45 受控部署一次、修正版待上设备）
 
@@ -250,10 +250,10 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
    - [x] D40：真机崩溃路径联调（确认 `crash_reports`/`sys25.log` 实际路径与可读性；用可控夹具/既有事故日志走解析→`device_crash` 事件→告警展示，不人为制造真实崩溃）。**done（受控本地/端到端演练，2026-12-23）**：真机只读核对 `sys25.log` 12,948 行/765,852 B、`/atmosphere/crash_reports/` 本 PID `010000000000bda2` 四个转储可读；夹具经 `/me/crash` 落 `device_crash` critical（`2168-0002`/`0x4a8`/PID/摘要），进 metrics 时间线；无信号文本 `no_signal` 隔离、心跳 200 不阻塞；去重由单测覆盖（重复 `deduped`、仅 1 `sent`）。**留待复核**：生产 `device_crash` 行本轮未直读（无管理员会话/DB 访问）。
    - [ ] D41：sysmodule v45 最小可靠主动崩溃日志上报（静态/单测、容器构建、保留 v44 回滚包；允许一次 `switch_ctl.py deploy` 重启并等待 `PONG v45`）。**partial（2026-12-23，v45 受控部署一次；修正版待下一受控窗口上设备）**：已复用心跳/设备 token 通道，扫描本 PID `010000000000bda2` 转储，头部 ≤16KiB，签名识别 `2168-0002`/`0x4a8`/`abort`/`panic`/`fatal`/`crash`，SD 标记去重、失败下轮重试、不阻塞主循环；宿主 C 边界 `tools/test_sysmodule_crash.py` + 静态 v45 断言通过，服务 `pytest` 396 passed；容器构建成功。真机 08:15:16 CST 一次重启 `deploy --want v45` → `PONG v45 sd=1 tls=on`、`hbcode=200`、`boot=35d3`、心跳 `firmware=v45`。**待办**：在设备 build #1（530,429 B / `6ca74f42…bd6a5`）口径为尾部、标记缺 `fsFileFlush`；源码已修正为头部读取 + flush，本地重建 build #2（530,519 B / `65bb36e4…d789a3`）尚未部署（受 v45 单重启预算约束），待 Organizer 验收后下一受控窗口升级；生产 `device_crash` 行待有管理员会话复核。详见 `docs/13` §16 D41。
 2. **E2 遗留**
-   - [ ] D33：真机合集端到端（安全测试样本/夹具，不动 Boomerang 与其他正式游戏）。
-   - [ ] D34：只读合集浏览视图与下载超时口径。
-   - [ ] D37：`needs_review` 人工复核/放行 UX（确认门禁 + 审计）。
-   - [ ] D35：加密/不可读 NCA 回退样本核验（外部样本不可达则如实保留证据）。
+   - [ ] D33：真机合集端到端（安全测试样本/夹具，不动 Boomerang 与其他正式游戏）。**open（2026-12-23 收口轮）**：ping 只读可达（PONG v45 sd=1 tls=on），但无授权安全测试样本、8099/网桥间歇不可达；平台/夹具/前端部分已闭环，真机逐项终态/清理/失败隔离待授权窗口，未虚报。
+   - [x] D34：只读合集浏览视图与下载超时口径。**done（2026-12-23）**：合集瓦片对 view 身份开放只读浏览（计划/进度/原因/时间线），写操作按 install/danger 隐藏；源任务超 `timeout_cleanup_sec` 无可用文件按下载超时 failed 并写明原因；夹具覆盖异步落计划/下载失败/超时回收。
+   - [x] D37：`needs_review` 人工复核/放行 UX（确认门禁 + 审计）。**done（2026-12-23）**：后端 `approve`/`mark_installed` 受控放行 + 二次确认 + 跨设备 IDOR + 审计；APP LIST 快照回传后自动解除可判定复核项；前端展示阻塞原因与放行/标记已装按钮。
+   - [ ] D35：加密/不可读 NCA 回退样本核验（外部样本不可达则如实保留证据）。**open（2026-12-23）**：合成加密 NCA 夹具验证回退文件名/guess 口径与 needs_review 分类；外部真实加密样本不可达，如实保留证据，真实样本上不误判 base/patch/DLC 待复核。
 3. **E4 遗留**
    - [ ] D42：告警阈值校准与规则触发/恢复/静默验证。
    - [ ] D43：转换峰值内存采样落库与展示。

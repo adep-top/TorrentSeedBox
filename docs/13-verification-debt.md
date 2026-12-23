@@ -169,11 +169,11 @@
 
 | ID | 债项 | 现状 / 证据 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- |
-| D33 | 合集真机端到端安装 | 本轮仅夹具/mock：`tests/test_bundles.py` 20 例覆盖解析（CNMT/XML）、全局排序、跳过、缺本体/冲突、待复核拦截、逐项闭环、失败隔离、整体/单项重试、取消、preview 不落库且任务数不变、异步下载完成后落计划、下载失败合集 failed、跨设备 404、大文件不整读、坏 magnet 400、NSZ 走既有转换链路；全量 pytest 346 passed、ruff 过、前端 build 成功、readonly e2e 全过。真机未操作：未在 Switch 上跑合集安装，未观测真实 base→patch→DLC 逐项 PUSH/install/回写终态与自动清理 | 授权窗口用安全样本（只读或已装重复安装）跑通合集：计划顺序正确、已装项跳过、单项失败隔离可重试、终态/产物哈希/失败原因落库、`tsb_push_job_<id>.nsp` 自动清理；不重启/关机、不改 `on_install_done_action=none`、不删正式游戏 | open |
-| D34 | 合集计划落盘后的自动解析 + 只读浏览 | **下载完成后补解析已实现**：合集创建时源文件未落盘则 queued，后台 `sync_bundles` 在文件出现后解析 ContentMeta 落库计划项，任务不存在/`error` 则合集 failed 写明原因（夹具覆盖异步落计划与下载失败两条路径）。遗留：下载超时未在合集层单独建模（沿用任务既有状态/错误）；前端合集面板沿用 `SwitchRemotePanel` 既有 `v-if="canWrite"` 门禁，只读身份不渲染合集入口（GET 列表/明细接口本身允许只读读取，仅前端未暴露只读浏览视图）；取消/重试按钮在面板内仍按 `canWrite` 隐藏 | 如需只读浏览合集计划/进度，前端面板按只读权限放开查看、仍隐藏写操作；后续若源文件在创建后才补齐，确认增量刷新口径与既有任务文件一致；明确下载超时的判定与告警口径 | open |
-| D35 | 加密/不可读 NCA 段的元数据回退口径 | 解析顺序：明文 `*.cnmt.xml` → 二进制 CNMT NCA（NCA3/2 魔数 0x100、段记录 0x4000）→ 文件名正则/后缀兜底；夹具覆盖 XML 直读与回退路径，但未用真实加密段样本核验。回退识别结果置信度低于 CNMT/XML 直读；`needs_review` 与「未识别」口径待真机样本复核 | 真实合集样本上回退口径不误判 base/patch/DLC；不可识别条目进 `needs_review` 而不是静默跳过；冲突/缺本体有明确失败原因 | open |
+| D33 | 合集真机端到端安装 | 本轮仅夹具/mock：`tests/test_bundles.py` 覆盖解析（CNMT/XML）、全局排序、跳过、缺本体/冲突、待复核拦截、逐项闭环、失败隔离、整体/单项重试、取消、preview 不落库且任务数不变、异步下载完成后落计划、下载失败合集 failed、跨设备 404、大文件不整读、坏 magnet 400、NSZ 走既有转换链路；全量 pytest 404 passed、ruff 过、前端 build 成功、readonly e2e 全过。**真机仍未操作**：收口本轮 `ping` 只读可达（`PONG v45 sd=1 tls=on`，心跳 `hbcode=200`），但仓库/平台侧无授权安全测试样本（仅 sysmodule 构建产物，非可安装游戏），8099/网桥间歇不可达；未在 Switch 上跑合集安装，未观测真实 base→patch→DLC 逐项 PUSH/install/回写终态与自动清理。未重启/关机、未删正式游戏 | 授权窗口用安全样本（只读或已装重复安装）跑通合集：计划顺序正确、已装项跳过、单项失败隔离可重试、终态/产物哈希/失败原因落库、`tsb_push_job_<id>.nsp` 自动清理；不重启/关机、不改 `on_install_done_action=none`、不删正式游戏 | open |
+| D34 | 合集计划落盘后的自动解析 + 只读浏览 + 下载超时口径 | **已收口（2026-12-23）**：① 只读浏览——合集瓦片对 `view` 身份开放，历史合集/计划项/进度/失败原因/时间线只读可见；创建/预览/重试/取消/复核放行仍按 `install`/`danger` 隐藏，只读面板不发写请求。② 下载超时——源任务卡在 `queued/fetching_metadata/checking/downloading` 且超过既有 `timeout_cleanup_sec` 仍无可用文件，合集按下载超时 failed 并写明原因（复用既有超时阈值，不新增配置项）；任务不存在/`error` 仍合集 failed 写明原因。夹具覆盖异步落计划、下载失败、超时回收三条路径；全量 pytest 404 passed、ruff 过、前端 build 成功、readonly e2e 全过。遗留观察：源文件在创建后才补齐的增量刷新口径与既有任务文件一致（后台 `sync_bundles` 每轮重扫目录）；真机长时间停下载的超时触发待有真实任务时复核 | 只读视图无写请求；下载超时判定与告警口径固化（复用 `timeout_cleanup_sec`，合集层写明超时原因）；源文件后补齐增量刷新与既有任务文件一致 | done |
+| D35 | 加密/不可读 NCA 段的元数据回退口径 | **部分收口（2026-12-23）**：新增合成夹具模拟加密/不可读 CNMT NCA（NCA3 魔数在位、段记录指向 0xAA 填充密文体）：二进制解析判定不可读后回退文件名/后缀口径，`source=filename` 并带低置信度 warning；文件名亦无 TitleID 时 `source=guess`、计划项进 `needs_review`，不静默跳过。**未闭环**：外部真实加密段样本本轮不可达（仓库无真实加密 NCA/NSZ 样本，未从外网拉取游戏镜像），回退口径在真实加密合集样本上不误判 base/patch/DLC 仍待真机/真实样本复核；`needs_review` 与「未识别」边界以合成夹具口径为准 | 真实合集样本上回退口径不误判 base/patch/DLC；不可识别条目进 `needs_review` 而不是静默跳过；冲突/缺本体有明确失败原因 | open（合成夹具回退路径已验；真实加密样本待补） |
 | D36 | 合集生产部署与线上复核 | **done（r73/rev 165，commit `536cb4e`）**：image `sha256:25b88c69…1ee77`；`/healthz` `r73/536cb4e`；迁移 `023_device_install_bundles` 已应用、`device_install_bundles`/`device_bundle_items` 表与 `source_file_rel` 列存在、历史 job 仅 #1–#14、合集表 0 行；`GET /api/devices/sw-qodznsrvkt/bundles` 200 `{"items":[]}`；`/api/device-assets` 仍 v43；settings `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；未操作 Switch | 已闭环；线上真实合集安装数据出现后再补实测 | done |
-| D37 | `needs_review` 人工复核/放行 UX | 设备应用列表未同步时条目进 `needs_review`，聚合时阻止自动安装（无其他可执行项则合集 failed）；当前没有前端「人工确认已装版本/放行安装」的操作入口，也未提供单条复核后重排计划的后端路径。待复核项会一直阻塞合集，直到 APP LIST 回传快照 | 明确复核闭环：要么 APP LIST 同步后自动解除复核，要么提供受控的人工放行/标记已装操作（二次确认 + 审计），并在前端展示阻塞原因 | open |
+| D37 | `needs_review` 人工复核/放行 UX | **已收口（2026-12-23）**：① 后端 `review_item` 受控放行接口——`decision=approve` 解除复核回 `planned` 参与编排；`decision=mark_installed` 人工确认已装同版本置 `skipped`；二次确认门禁（`confirmed=true`，缺 400 `TSB_CONFIRM_REQUIRED`）、跨设备 IDOR 404、非 `needs_review` 项 400；审计 `device.bundle.review` 留痕，不落凭据。② APP LIST 快照回传后后台自动解除可判定的待复核项（已装同版本/更高 → `skipped`，否则回 `planned`）；缺 TitleID 条目无法自动判定，继续保留复核。③ 前端历史项 `needs_review` 展示阻塞原因，`install` 权限可见「放行安装 / 标记已装」按钮并走二次确认弹窗；只读身份不显示写按钮。单测覆盖 approve/mark_installed/缺确认/非法决策/跨设备 404/快照自动解除；全量 pytest 404 passed、ruff 过、前端 build 成功、readonly e2e 全过。遗留观察：真机 APP LIST 回传后自动解除复核的实际触发待有设备会话时复核 | 复核闭环：APP LIST 同步后自动解除可判定项；受控人工放行/标记已装（二次确认 + 审计）；前端展示阻塞原因 | done |
 
 ## 十六、2026-12-23 E3 设备升级与崩溃防护（v44/RMDIR/升级/D31 真机闭环；D39 回滚演练已闭环；D40 本地/受控联调闭环；D41 v45 受控部署一次、修正版待上设备）
 
@@ -240,10 +240,10 @@
 | E3 | 遗留目录清理 + D39 | done（2026-12-23） | `RMDIR /switch/agent/tsb_v43_probe` rc=0 目录消失；失败注入不重启中止；回滚 v43 一次重启、恢复 v44 一次重启，共 2 次重启；审计见 `backups/audit.jsonl`；未关机、未二次重试 |
 | E3 | D40 崩溃路径联调 | done（本地受控；生产事件待复核） | 真机核对 `sys25.log`/`/atmosphere/crash_reports/` 路径与可读性；夹具经 `/me/crash` 落 `device_crash` critical 进 metrics 时间线；无信号隔离、心跳 200 不阻塞；去重单测覆盖；生产 `device_crash` 行待有管理员会话复核 |
 | E3 | D41 主动上报 | partial（v45 受控部署一次；修正版待上设备） | v45 已复用心跳通道扫描本 PID 转储、头部 ≤16KiB、SD 标记去重、失败重试、不阻塞主循环；宿主/静态测试 + 服务 396 passed；真机一次重启 `PONG v45`/`hbcode=200`。在设备 build #1 为尾部口径且标记缺 flush；源码修正版 build #2 本地重建待下一受控窗口部署；生产 `device_crash` 行待有会话复核。详见 §16 D41 |
-| E2 | D33 真机合集端到端 | open | 安全样本走 base→patch→DLC 逐项终态/清理/失败隔离 |
-| E2 | D34 只读合集/下载超时 | open | 只读视图无写请求；下载超时口径固化 |
-| E2 | D37 needs_review 人工放行 | open | 受控放行/标记已装后端+前端+审计+确认 |
-| E2 | D35 加密 NCA 回退样本 | open | 真实/可控样本核验或如实保留证据 |
+| E2 | D33 真机合集端到端 | open（2026-12-23 收口轮） | ping 只读可达（PONG v45），但无授权安全测试样本、8099 间歇不可达；平台/夹具/前端部分已闭环，真机 base→patch→DLC 逐项终态/清理/失败隔离待授权窗口 |
+| E2 | D34 只读合集/下载超时 | done（2026-12-23） | 只读视图无写请求；源任务超 `timeout_cleanup_sec` 无文件按下载超时 failed 并写明原因；夹具覆盖异步落计划/下载失败/超时回收 |
+| E2 | D37 needs_review 人工放行 | done（2026-12-23） | 受控放行/标记已装后端+前端+审计+二次确认；APP LIST 快照回传后自动解除可判定复核项 |
+| E2 | D35 加密 NCA 回退样本 | open（合成夹具已验，真实样本待补） | 合成加密 NCA 夹具验证回退文件名/guess 口径与 needs_review 分类；外部真实加密样本不可达，如实保留证据，未伪造真机结论 |
 | E4 | D42 告警阈值校准 | open | 规则样本/阈值校准、恢复与静默验证 |
 | E4 | D43 转换峰值内存采样 | open | 转换任务 RSS 埋点落库并展示，不伪造历史 |
 | E4 | D44 秒级速率曲线 | open | 采样落库/展示或明确口径关闭 |
