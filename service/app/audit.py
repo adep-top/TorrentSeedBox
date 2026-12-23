@@ -81,6 +81,7 @@ ACTION_LABELS: dict[str, str] = {
     "device.acl.revoke": "撤销设备 ACL 授权",
     "device.events_prune": "清理设备历史事件",
     "device.diagnostic_pack": "导出设备诊断包",
+    "device.app_library_export": "导出已安装应用清单",
     "settings.retry_failed_enabled": "开启失败任务自动重试",
     "settings.retry_failed_disabled": "关闭失败任务自动重试",
     "settings.auto_shutdown_enabled": "开启安装完成自动关机",

@@ -1705,6 +1705,53 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         _require_device_view(request, device_id)
         return request.app.state.devices.device_apps(device_id)
 
+    @app.get("/api/devices/{device_id}/apps/library")
+    def api_device_app_library(device_id: str, request: Request) -> dict[str, Any]:
+        # F2 应用库：搜索 / 类型筛选 / 排序 / 分页；只读身份可查看（view 权限）。
+        _require_device_view(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        def _int_param(name: str, default: int) -> int:
+            raw = request.query_params.get(name)
+            if raw is None or raw == "":
+                return default
+            try:
+                return int(raw)
+            except ValueError as cause:
+                raise ApiError(400, "TSB_INVALID_REQUEST", f"{name} 须为整数") from cause
+        return svc.device_app_library(
+            device_id,
+            query=request.query_params.get("q", ""),
+            sort=request.query_params.get("sort", "title_id"),
+            order=request.query_params.get("order", "asc"),
+            type_filter=request.query_params.get("type", "all"),
+            page=_int_param("page", 1),
+            page_size=_int_param("page_size", 200),
+        )
+
+    @app.get("/api/devices/{device_id}/apps/export")
+    def api_device_app_export(device_id: str, request: Request) -> Response:
+        # F2 应用清单导出：JSON / CSV；只读身份可导出，不下发命令、不写设备。
+        _require_device_view(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        fmt = (request.query_params.get("format") or "json").lower()
+        if fmt not in ("json", "csv"):
+            raise ApiError(400, "TSB_INVALID_REQUEST", "format 须为 json 或 csv")
+        body, filename, mime = svc.device_app_export(
+            device_id,
+            fmt=fmt,
+            query=request.query_params.get("q", ""),
+            type_filter=request.query_params.get("type", "all"),
+        )
+        _audit_device_download(request, "device.app_library_export", device_id)
+        return Response(
+            content=body,
+            media_type=mime,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.get("/api/devices/{device_id}/activity")
     def api_device_activity(device_id: str, request: Request) -> dict[str, Any]:
         _require_device_view(request, device_id)
