@@ -1260,7 +1260,7 @@ class DeviceService:
             detail_obj = json.loads(str(row["detail"] or "{}"))
         except (json.JSONDecodeError, TypeError):
             detail_obj = {}
-        if detail_obj.get("internal") == _INTERNAL_TASK_DETAIL["internal"]:
+        if detail_obj.get("internal"):
             return
         title = str(row["title"] or "")
         if state == "failed":
@@ -3282,6 +3282,7 @@ class DeviceService:
         action: str,
         params: dict[str, Any],
         title: str,
+        internal: str = "diag_log_fetch",
     ) -> int:
         """插入内部只读抓取任务（不经过公开 dispatch 校验/确认链路）。
 
@@ -3301,7 +3302,7 @@ class DeviceService:
                     title,
                     json.dumps(norm, ensure_ascii=False),
                     command,
-                    json.dumps(_INTERNAL_TASK_DETAIL, ensure_ascii=False),
+                    json.dumps({"internal": internal}, ensure_ascii=False),
                     now,
                     now,
                 ),

@@ -74,6 +74,9 @@ ACTION_LABELS: dict[str, str] = {
     "device.transfer.cancel": "取消设备文件传输",
     "device.transfer.clear_finished": "清空已结束设备文件传输",
     "device.transfer.download": "下载设备已上传文件",
+    "device.media_sync.run": "媒体素材增量同步",
+    "device.media_sync.cleanup": "清理平台媒体归档副本",
+    "device.media_sync.download": "下载已同步媒体素材",
     "device.auto_shutdown": "设备自动关机（自动化规则）",
     "device.auto_cleanup": "自动清理临时推送文件",
     "device.task_retry": "重试设备任务",
@@ -183,6 +186,14 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/clear-finished$"), "device.transfer.clear_finished", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/cancel$"), "device.transfer.cancel", 2),
     ("GET", re.compile(r"^/api/devices/([^/]+)/transfers/(\d+)/download$"), "device.transfer.download", 2),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/media-sync/cleanup$"), "device.media_sync.cleanup", 1),
+    ("POST", re.compile(r"^/api/devices/([^/]+)/media-sync$"), "device.media_sync.run", 1),
+    (
+        "GET",
+        re.compile(r"^/api/devices/([^/]+)/media-sync/items/(\d+)/download$"),
+        "device.media_sync.download",
+        2,
+    ),
 ]
 
 

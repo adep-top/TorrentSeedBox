@@ -54,6 +54,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "027_device_token_revert",
         "028_rate_limit_events",
         "029_device_fs_read_action",
+        "030_device_media_sync",
     ]
     for directory in (
         settings.config_dir,
@@ -100,6 +101,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "027_device_token_revert",
             "028_rate_limit_events",
             "029_device_fs_read_action",
+            "030_device_media_sync",
         ]
         names = table_names(settings.db_path)
         assert {
@@ -123,6 +125,8 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "device_acl",
             "device_transfer_samples",
             "device_storage_daily",
+            "device_media_sync",
+            "device_media_items",
         } <= names
         game_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()

@@ -74,6 +74,7 @@ from .library import (
 )
 from .maintenance import MaintenanceService
 from .media import MediaError, MediaProxy
+from .media_sync import MediaSyncService
 from .notifications import NotificationService
 from .observability import ObservabilityService
 from .passwords import verify_password
@@ -166,6 +167,7 @@ async def _device_jobs_loop(
     bundles: BundleService,
     observability: ObservabilityService,
     maintenance: MaintenanceService,
+    media_sync: MediaSyncService,
 ) -> None:
     """设备远程任务循环：推进磁力下载 -> 生成安装任务，同步设备任务终态，并评估设备告警。"""
     while True:
@@ -175,6 +177,7 @@ async def _device_jobs_loop(
             await asyncio.to_thread(devices.automation_maintenance)
             await asyncio.to_thread(observability.evaluate_alerts)
             await asyncio.to_thread(maintenance.run_scheduled)
+            await asyncio.to_thread(media_sync.advance_all)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -437,6 +440,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.acl = AclService(resolved)
         app.state.observability = ObservabilityService(resolved, notifier=notify_service)
         app.state.maintenance = MaintenanceService(resolved, notifier=notify_service)
+        app.state.media_sync = MediaSyncService(resolved, devices=app.state.devices, notifier=notify_service)
         app.state.bundles = BundleService(
             resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
         )
@@ -457,6 +461,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     app.state.bundles,
                     app.state.observability,
                     app.state.maintenance,
+                    app.state.media_sync,
                 )
             )
         try:
@@ -2072,6 +2077,42 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc: DeviceService = request.app.state.devices
         path, file_name, _size = svc.transfer_uploaded_file(transfer_id, device_id)
         _audit_device_download(request, "device.transfer.download", f"{device_id}/{transfer_id}")
+        return _stream_file(path, file_name, request.headers.get("range") or "")
+
+    # —— G3：设备媒体素材增量同步（平台侧；设备端只读/下载，清理仅平台归档副本） ——
+
+    @app.get("/api/devices/{device_id}/media-sync")
+    def api_device_media_sync_status(device_id: str, request: Request) -> dict[str, Any]:
+        # 只读身份可查看同步状态 / 游标 / 清单。
+        _require_device_view(request, device_id)
+        media: MediaSyncService = request.app.state.media_sync
+        return media.get_status(device_id)
+
+    @app.post("/api/devices/{device_id}/media-sync", status_code=201)
+    async def api_device_media_sync_run(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
+        identity = getattr(request.state, "identity", None)
+        actor = str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
+        media: MediaSyncService = request.app.state.media_sync
+        return media.start_sync(device_id, actor=actor)
+
+    @app.post("/api/devices/{device_id}/media-sync/cleanup")
+    async def api_device_media_sync_cleanup(device_id: str, request: Request) -> dict[str, Any]:
+        _require_device_perm(request, device_id, TRANSFER)
+        _rate_limit("device.transfer_write", request, device_id)
+        payload = await _json_body(request)
+        identity = getattr(request.state, "identity", None)
+        actor = str(getattr(identity, "email", "") or getattr(identity, "user_id", "") or "")
+        media: MediaSyncService = request.app.state.media_sync
+        return media.cleanup_archive(device_id, payload.get("confirmed", False), actor=actor)
+
+    @app.get("/api/devices/{device_id}/media-sync/items/{item_id}/download")
+    def api_device_media_sync_download(device_id: str, item_id: int, request: Request) -> Response:
+        _require_device_view(request, device_id)
+        media: MediaSyncService = request.app.state.media_sync
+        path, file_name, _size = media.archived_file(device_id, item_id)
+        _audit_device_download(request, "device.media_sync.download", f"{device_id}/{item_id}")
         return _stream_file(path, file_name, request.headers.get("range") or "")
 
     @app.get("/api/device-download-jobs")

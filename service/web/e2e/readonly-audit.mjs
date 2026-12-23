@@ -146,6 +146,10 @@ async function main() {
   assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
   assert.ok(distJs.includes('导出 JSON'), '前端缺少应用清单 JSON 导出按钮')
   assert.ok(distJs.includes('导出 CSV'), '前端缺少应用清单 CSV 导出按钮')
+  // G3 素材同步：状态/清单只读接口进 bundle；增量同步与清理为写操作，按钮按权限隐藏
+  assert.ok(distJs.includes('/media-sync'), '前端缺少 G3 素材同步接口调用')
+  assert.ok(distJs.includes('拉取新相册素材 / 增量同步'), '前端缺少 G3 增量同步按钮文案')
+  assert.ok(distJs.includes('清理平台副本'), '前端缺少 G3 平台副本清理按钮文案')
   // F3 定时维护与巡检：状态只读接口进 bundle；预览/执行/巡检写接口仅管理员可见
   assert.ok(distJs.includes('定时维护与存储巡检'), '前端缺少 F3 维护巡检面板')
   assert.ok(distJs.includes('/api/maintenance/status'), '前端缺少维护巡检状态接口调用')
@@ -284,6 +288,24 @@ async function main() {
     // 未知设备：404
     const missingLib = await api('GET', '/api/devices/sw-missing/apps/library', undefined, READONLY_EMAIL)
     assert.equal(missingLib.status, 404, '未知设备应用库应 404')
+
+    // G3 素材同步：只读可查看状态/清单；触发同步与清理为写操作，只读 403
+    const readonlyMedia = await api(
+      'GET', `/api/devices/${fixtureDeviceId}/media-sync`, undefined, READONLY_EMAIL
+    )
+    assert.equal(readonlyMedia.status, 200, `只读素材同步状态查询失败：${JSON.stringify(readonlyMedia.data)}`)
+    const readonlyMediaRun = await api(
+      'POST', `/api/devices/${fixtureDeviceId}/media-sync`, {}, READONLY_EMAIL
+    )
+    assert.equal(readonlyMediaRun.status, 403, `只读触发素材同步应 403：${JSON.stringify(readonlyMediaRun.data)}`)
+    const readonlyMediaClean = await api(
+      'POST', `/api/devices/${fixtureDeviceId}/media-sync/cleanup`, { confirmed: true }, READONLY_EMAIL
+    )
+    assert.equal(readonlyMediaClean.status, 403, `只读清理平台副本应 403：${JSON.stringify(readonlyMediaClean.data)}`)
+    const adminMedia = await api('GET', `/api/devices/${fixtureDeviceId}/media-sync`)
+    assert.equal(adminMedia.status, 200, `管理员素材同步状态查询失败：${JSON.stringify(adminMedia.data)}`)
+    const missingMedia = await api('GET', '/api/devices/sw-missing/media-sync', undefined, READONLY_EMAIL)
+    assert.equal(missingMedia.status, 404, '未知设备素材同步应 404')
 
     // —— D46：种入重试链路夹具（瞬时可重试 / 确定性失败 / 危险动作）——
     const retryReg = await api('POST', '/api/devices/register', { device_id: 'sw-e2e-retry', firmware: 'v44' })

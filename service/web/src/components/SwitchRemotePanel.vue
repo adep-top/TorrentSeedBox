@@ -932,10 +932,86 @@
       </div>
     </div>
   </n-modal>
+
+  <!-- G3 设备媒体素材增量同步（平台归档；只读可查看/下载，写与清理按权限隐藏） -->
+  <n-modal
+    v-model:show="mediaShow"
+    preset="card"
+    :bordered="false"
+    :title="`素材同步 · ${dev.display_name}`"
+    :mask-closable="false"
+    style="width: 960px; max-width: 96vw"
+  >
+    <div class="rc-modal">
+      <div class="rc-toolbar rc-toolbar-stack">
+        <div class="rc-toolbar-info">
+          <span class="rc-snapshot">{{ mediaStateText }}</span>
+          <span v-if="mediaStatus.last_sync_at" class="rc-snapshot">最近完成 {{ relTime(mediaStatus.last_sync_at) }}</span>
+          <span v-if="mediaStatus.total_bytes" class="rc-snapshot">已归档 {{ fmtBytes(mediaStatus.total_bytes) }}</span>
+        </div>
+        <div class="rc-toolbar-actions">
+          <n-button size="small" secondary :loading="mediaLoading" @click="loadMediaSync">刷新</n-button>
+          <n-button
+            v-if="canTransfer"
+            size="small"
+            type="primary"
+            secondary
+            :loading="mediaBusy"
+            :disabled="mediaStatus.state === 'running'"
+            @click="runMediaSync"
+          >拉取新相册素材 / 增量同步</n-button>
+          <n-button
+            v-if="canTransfer"
+            size="small"
+            tertiary
+            type="error"
+            :disabled="!mediaItems.length || mediaCleaning"
+            @click="cleanMediaSync"
+          >清理平台副本</n-button>
+        </div>
+      </div>
+
+      <div v-if="mediaError" class="rc-alert warn">{{ mediaError }}</div>
+      <div v-if="mediaStatus.state === 'failed'" class="rc-alert warn">
+        同步未完成：{{ mediaStatus.error || '未知原因' }}（未伪造素材，可重试）
+      </div>
+
+      <div v-if="mediaLoading && !mediaItems.length" class="rc-empty">
+        <div class="rc-skeleton-line"></div>
+        <div class="rc-skeleton-line short"></div>
+        <span>正在读取同步状态…</span>
+      </div>
+      <div v-else-if="!mediaItems.length" class="rc-empty">
+        <div class="rc-empty-icon">▤</div>
+        <strong>{{ mediaStatus.state === 'cleared' ? '平台归档已清理' : '暂无已归档素材' }}</strong>
+        <span>{{ canTransfer ? '点击「拉取新相册素材 / 增量同步」把相册新素材归档到平台。' : '当前为只读身份，可查看管理员归档的素材。' }}</span>
+      </div>
+
+      <div v-else class="media-list">
+        <div v-for="item in mediaItems" :key="item.id" class="media-item" :class="item.state">
+          <div class="media-main">
+            <strong :title="item.source_path">{{ item.file_name }}</strong>
+            <span class="muted">{{ item.source_path }}</span>
+          </div>
+          <div class="media-meta">
+            <span class="media-state" :class="item.state">{{ mediaItemStateText(item.state) }}</span>
+            <span>{{ fmtBytes(item.size) }}</span>
+            <span v-if="item.sha256" class="muted" :title="item.sha256">{{ item.sha256.slice(0, 10) }}</span>
+            <span v-if="item.sync_at" class="muted">{{ relTime(item.sync_at) }}</span>
+          </div>
+          <div class="media-actions">
+            <button v-if="item.state === 'synced'" type="button" title="下载到本机" @click="downloadMediaItem(item)">⤓</button>
+            <span v-if="item.state === 'failed' && item.error" class="media-error">{{ item.error }}</span>
+            <span v-if="item.state === 'skipped' && item.error" class="muted">{{ mediaSkipReason(item.error) }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </n-modal>
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   apiFetchBlob,
   apiGet,
@@ -1056,6 +1132,7 @@ const allTiles = [
   { id: 'status', label: '设备状态', desc: '电量、温度与存储', color: '#5aa7ff', soft: 'rgba(68,145,255,.16)', icon: 'M4 7h13a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm17 3v4M7 10v4m3-4v4' },
   { id: 'apps', label: '应用管理', desc: '查看与卸载软件', color: '#6fd6a4', soft: 'rgba(75,196,134,.15)', icon: 'M4 4h6v6H4V4Zm10 0h6v6h-6V4ZM4 14h6v6H4v-6Zm10 0h6v6h-6v-6Z' },
   { id: 'album', label: '相册管理', desc: '浏览相册文件', color: '#f0bf6a', soft: 'rgba(240,179,90,.15)', icon: 'M4 5h16v14H4V5Zm3 10 3.5-4 3 3 2-2 2.5 3M8.5 9h.01' },
+  { id: 'media', label: '素材同步', desc: '相册素材增量归档', color: '#8fd0c8', soft: 'rgba(111,206,194,.15)', icon: 'M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' },
   { id: 'files', label: 'SD 卡文件', desc: '目录、新建与整理', color: '#b79bff', soft: 'rgba(155,124,255,.16)', icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z' },
   { id: 'install', label: '安装 NSP', desc: '直链下载并安装', color: '#ff9f7a', soft: 'rgba(255,147,105,.15)', icon: 'M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' },
   { id: 'bundles', label: '合集安装', desc: '本体 + 补丁 + DLC 一键编排', color: '#7ac7ff', soft: 'rgba(102,180,255,.15)', icon: 'M4 5h16v4H4V5Zm0 5h10v4H4v-4Zm0 5h16v4H4v-4Z' },
@@ -1064,7 +1141,7 @@ const allTiles = [
 
 // 只读瓦片（状态/应用/相册/文件/合集浏览）需 view；安装瓦片需 install；系统控制需 danger。
 // 合集历史/计划/进度对只读身份开放浏览，写操作（创建/预览/重试/取消/复核放行）仍按 install/danger 隐藏。
-const VIEW_TILES = new Set(['status', 'apps', 'album', 'files', 'bundles'])
+const VIEW_TILES = new Set(['status', 'apps', 'album', 'files', 'bundles', 'media'])
 const INSTALL_TILES = new Set(['install'])
 const visibleTiles = computed(() =>
   allTiles.filter((tile) => {
@@ -1085,6 +1162,7 @@ function tileMeta(tile) {
   }
   if (tile.id === 'apps') return '查看已安装应用与卸载'
   if (tile.id === 'album') return '相册目录浏览与整理'
+  if (tile.id === 'media') return canTransfer.value ? '增量拉取相册素材到平台归档' : '查看已归档素材清单与状态'
   if (tile.id === 'files') return '浏览 SD 卡、新建与删除'
   if (tile.id === 'install') return '通过 NSP 直链远程安装'
   if (tile.id === 'bundles') return canInstall.value ? '按本体 → 补丁 → DLC 顺序逐项安装' : '浏览合集计划、进度与复核阻塞原因'
@@ -2249,6 +2327,134 @@ async function reviewBundleItem(bundle, item, decision) {
   })
 }
 
+// ---------- G3 素材同步（平台归档） ----------
+const mediaShow = ref(false)
+const mediaLoading = ref(false)
+const mediaBusy = ref(false)
+const mediaCleaning = ref(false)
+const mediaError = ref('')
+const mediaStatus = ref({
+  state: 'idle',
+  last_cursor: 0,
+  last_sync_at: 0,
+  total_bytes: 0,
+  items: [],
+  summary: {},
+})
+const mediaItems = computed(() => mediaStatus.value.items || [])
+const mediaPoll = ref(null)
+
+const MEDIA_STATE_LABELS = {
+  idle: '未同步',
+  running: '同步中',
+  done: '已完成',
+  failed: '失败',
+  cleared: '已清理',
+}
+const MEDIA_ITEM_STATE_LABELS = {
+  pending: '待同步',
+  synced: '已归档',
+  skipped: '已跳过',
+  failed: '失败',
+}
+const MEDIA_SKIP_REASONS = {
+  too_large: '超过单文件大小上限',
+  budget_exceeded: '超过本轮总预算',
+  file_limit: '超过单轮文件数上限',
+}
+
+const mediaStateText = computed(() => MEDIA_STATE_LABELS[mediaStatus.value.state] || mediaStatus.value.state)
+function mediaItemStateText(state) {
+  return MEDIA_ITEM_STATE_LABELS[state] || state
+}
+function mediaSkipReason(reason) {
+  return MEDIA_SKIP_REASONS[reason] || reason
+}
+
+async function loadMediaSync() {
+  if (!mediaShow.value) return
+  mediaLoading.value = true
+  mediaError.value = ''
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/media-sync`)
+    mediaStatus.value = data || mediaStatus.value
+  } catch (cause) {
+    mediaError.value = cause.message || '读取同步状态失败'
+  } finally {
+    mediaLoading.value = false
+  }
+}
+
+async function runMediaSync() {
+  if (mediaBusy.value || mediaStatus.value.state === 'running') return
+  mediaBusy.value = true
+  mediaError.value = ''
+  try {
+    await apiPost(`/api/devices/${encodeURIComponent(deviceId.value)}/media-sync`, {})
+    await loadMediaSync()
+    message.success('已发起增量同步，后台继续归档')
+  } catch (cause) {
+    mediaError.value = cause.message || '发起同步失败'
+  } finally {
+    mediaBusy.value = false
+  }
+}
+
+function cleanMediaSync() {
+  if (mediaCleaning.value || !mediaItems.length) return
+  dialog.warning({
+    title: '清理平台副本',
+    content: `将删除平台归档中的 ${mediaItems.length} 条素材副本与清单；不会删除 Switch 设备上的原文件，此操作不可恢复。`,
+    positiveText: '确认清理',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      mediaCleaning.value = true
+      try {
+        const res = await apiPost(
+          `/api/devices/${encodeURIComponent(deviceId.value)}/media-sync/cleanup`,
+          { confirmed: true }
+        )
+        await loadMediaSync()
+        message.success(`已清理 ${res.removed ?? mediaItems.length} 条平台副本`)
+      } catch (cause) {
+        mediaError.value = cause.message || '清理失败'
+      } finally {
+        mediaCleaning.value = false
+      }
+    },
+  })
+}
+
+async function downloadMediaItem(item) {
+  try {
+    const blob = await apiFetchBlob(
+      `/api/devices/${encodeURIComponent(deviceId.value)}/media-sync/items/${item.id}/download`
+    )
+    saveBlob(blob, item.file_name || `media-${item.id}`)
+  } catch (cause) {
+    message.error(cause.message || '下载失败')
+  }
+}
+
+function stopMediaPoll() {
+  if (mediaPoll.value) {
+    clearInterval(mediaPoll.value)
+    mediaPoll.value = null
+  }
+}
+
+watch(mediaShow, (open) => {
+  if (open) {
+    loadMediaSync()
+    stopMediaPoll()
+    mediaPoll.value = setInterval(() => {
+      if (mediaStatus.value.state === 'running') loadMediaSync()
+    }, 3000)
+  } else {
+    stopMediaPoll()
+  }
+})
+
 // ---------- 系统控制 ----------
 const systemShow = ref(false)
 const sysBusy = ref('')
@@ -2292,6 +2498,10 @@ function openTile(id) {
     loadApps()
   } else if (id === 'album') {
     openFileBrowser('album')
+  } else if (id === 'media') {
+    mediaError.value = ''
+    mediaShow.value = true
+    loadMediaSync()
   } else if (id === 'files') {
     openFileBrowser('files')
   } else if (id === 'install') {
@@ -3295,6 +3505,99 @@ function openTile(id) {
   color: #ffb3b3;
 }
 .transfer-error {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: #ffb3b3;
+  overflow-wrap: anywhere;
+}
+
+/* ---- G3 素材同步清单 ---- */
+.media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.media-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.03);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+}
+.media-item.synced {
+  border-color: rgba(111, 214, 164, 0.3);
+}
+.media-item.failed {
+  border-color: rgba(255, 140, 140, 0.28);
+}
+.media-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.media-main strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-main .muted {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.media-state {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+  line-height: 17px;
+}
+.media-state.synced {
+  border-color: rgba(111, 214, 164, 0.4);
+  background: rgba(111, 214, 164, 0.1);
+  color: #7fdcae;
+}
+.media-state.pending {
+  border-color: rgba(79, 140, 255, 0.4);
+  background: rgba(79, 140, 255, 0.1);
+  color: #8fb8ff;
+}
+.media-state.failed {
+  border-color: rgba(255, 140, 140, 0.35);
+  background: rgba(255, 140, 140, 0.08);
+  color: #ffb3b3;
+}
+.media-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.media-actions button {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(10, 14, 20, 0.78);
+  color: #d7e2ee;
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.media-error {
   grid-column: 1 / -1;
   font-size: 11px;
   color: #ffb3b3;
