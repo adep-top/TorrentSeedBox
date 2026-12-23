@@ -1604,6 +1604,9 @@ static bool sendHeartbeat(CURL* curl) {
             snprintf(body, 40 * 1024,
                      "%.*s,\"crash\":{\"source\":\"sysmodule_dump\",\"text\":\"%s\"}}",
                      (int)(blen - 1), base, esc);
+        } else {
+            /* 任一分配失败：丢弃待上报缓冲，本轮退回无 crash 的心跳（不泄漏、不发未初始化 body）。 */
+            free(body); free(esc); body = NULL; esc = NULL;
         }
     }
     free(esc);

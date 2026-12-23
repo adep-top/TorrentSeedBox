@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -78,7 +80,73 @@ def _c_text(path: pathlib.Path) -> str:
     return '"' + data + '"'
 
 
+def _static_json_assembly_checks() -> None:
+    """宿主静态断言：心跳 crash 字段必须插进根对象闭合 } 之前，组装结果须为合法 JSON。
+
+    回归 D41 build#2 缺陷：旧装配把 ,\"crash\":{…} 拼到 base JSON 的闭合 } 之后，
+    根对象外多出字段，平台按非法 JSON 拒绝（400 TSB_INVALID_REQUEST）。
+    """
+    src = SRC.read_text()
+
+    # 1) 源码必须是「去末位 } 的插入式」装配：%.*s + blen - 1；禁止把 crash 拼在 base 的 } 之后。
+    assert "%.*s" in src, "心跳 body 必须用 %.*s 截断 base 末位 }"
+    assert "blen - 1" in src, "心跳装配须用 blen - 1 去掉 base 末位 }"
+    assert not re.search(r'snprintf\(body, 40 \* 1024,\s*"%s,\\"crash\\"', src), (
+        "旧缺陷形态：crash 被拼到 base 闭合 } 之后（根外多余字段，平台 400 非法 JSON）")
+
+    def _esc(t: str) -> str:
+        out = []
+        for ch in t:
+            if ch == '"' or ch == "\\":
+                out.extend(["\\", ch])
+            elif ch == "\n":
+                out.extend(["\\", "n"])
+            elif ch == "\r":
+                out.extend(["\\", "r"])
+            elif ch == "\t":
+                out.extend(["\\", "t"])
+            elif ord(ch) < 0x20:
+                out.append("\\u%04x" % ord(ch))
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    def _assemble(base: str, crash_text: str) -> str:
+        blen = len(base)
+        return "%.*s,\"crash\":{\"source\":\"sysmodule_dump\",\"text\":\"%s\"}}" % (
+            blen - 1, base, _esc(crash_text))
+
+    # 代表性 base（idle / installing / in_game，字段口径与 main.c 一致）。
+    bases = [
+        '{"machine_state":"idle","storage_free":123456,"uptime_s":955,'
+        '"firmware":"v45","capabilities":["install","remote"]}',
+        '{"machine_state":"installing","storage_free":123456,"uptime_s":955,'
+        '"firmware":"v45","capabilities":["install","remote"]}',
+        '{"machine_state":"in_game","foreground_title_id":"010000000000bda2",'
+        '"storage_free":123456,"uptime_s":955,"firmware":"v45",'
+        '"capabilities":["install","remote"]}',
+    ]
+    sample_crash = FIX1.read_text()
+    for base in bases:
+        assert base.endswith("}"), "base 必须是闭合的 JSON 对象（末位 }）"
+        body = _assemble(base, sample_crash)
+        obj = json.loads(body)  # 非法 JSON 在此抛 JSONDecodeError
+        assert "crash" in obj, "crash 字段须落在根对象内"
+        assert obj["crash"]["source"] == "sysmodule_dump"
+        # 转义往返：文本里的引号/反斜杠/换行能被正确还原。
+        assert obj["crash"]["text"] == sample_crash
+
+    # 反例对照：旧缺陷形态（整串 base + ,\"crash\"）必须无法被 json.loads 接受。
+    buggy = bases[0] + ',"crash":{"source":"sysmodule_dump","text":"x"}}'
+    try:
+        json.loads(buggy)
+        raise AssertionError("反例：根外多余字段的旧形态不应被 json.loads 接受")
+    except json.JSONDecodeError:
+        pass
+
+
 def main() -> int:
+    _static_json_assembly_checks()
     text = SRC.read_text()
     block = _extract(text, "static unsigned char lowerc", "static void crashLoadMark")
     csrc = (
