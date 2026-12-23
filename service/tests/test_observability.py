@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db import connect, initialize_database, write_settings
+from app.devices import DeviceService
 from app.main import create_app
 from app.observability import ObservabilityService
 from tests.conftest import sign_headers
@@ -561,3 +563,297 @@ def test_alert_flapping_suppressed_within_cooldown(settings: Settings, monkeypat
         finally:
             conn.close()
         assert svc.evaluate_alerts()["events"] == []
+
+
+# —— D42 其余规则触发样本 / 恢复 / 阈值概览 ——
+
+
+def test_alert_crash_and_convert_duration_slow_rules_trigger(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01")
+        conn.execute(
+            "INSERT INTO device_events (device_id, event_type, level, message, detail, delivery, created_at)"
+            " VALUES (?, 'device_crash', 'critical', '设备崩溃事件', ?, 'sent', ?)",
+            (
+                "switch-01",
+                json.dumps({"error_code": "2168-0002", "program_id": "010000000000dba2"}),
+                NOW,
+            ),
+        )
+        # 两条长耗时完成 job：平均耗时高于默认 1800s 阈值，样本数满足 min_samples=3 前不触发；
+        # 这里补到 3 条，验证 convert_duration_slow 规则。
+        for _ in range(3):
+            _seed_job(conn, state="done", started_at=NOW - 2000)
+        conn.commit()
+    finally:
+        conn.close()
+
+    active = ObservabilityService(settings).evaluate_alerts()["active"]
+    assert any(key.startswith("crash:switch-01:") for key in active)
+    assert "convert_duration_slow:switch-01" in active
+
+
+def test_alert_resolved_event_emitted_after_condition_clears(settings: Settings, monkeypatch) -> None:
+    """离线触发 → 条件消除（冷却到期）→ 发出 resolved 事件，激活项清空。"""
+    from app import observability as obs_mod
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01", status="offline", last_seen=NOW - 300)
+        conn.commit()
+    finally:
+        conn.close()
+
+    clock = {"v": NOW}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    svc = ObservabilityService(settings)
+    first = svc.evaluate_alerts()
+    assert [e["transition"] for e in first["events"]] == ["triggered"]
+
+    # 设备恢复在线，跨过冷却窗口后本轮评估应产出 resolved
+    clock["v"] = NOW + 31 * 60
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (clock["v"], "switch-01"))
+        conn.commit()
+    finally:
+        conn.close()
+    resolved = svc.evaluate_alerts()
+    assert resolved["active_count"] == 0
+    assert any(event["transition"] == "resolved" for event in resolved["events"])
+
+
+def test_alerts_status_exposes_thresholds_and_sample_summary(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01")
+        _seed_task(conn, state="done")
+        _seed_job(conn, state="done", started_at=NOW - 60)
+        _seed_snapshot(conn, "switch-01", free=100 * 1024 * 1024, total=32 * 1024**3)
+        conn.commit()
+    finally:
+        conn.close()
+
+    status = ObservabilityService(settings).alerts_status()
+    thresholds = status["thresholds"]
+    assert thresholds["offline_after_sec"] == 90
+    assert thresholds["min_samples"] == 3
+    assert thresholds["cooldown_minutes"] == 30
+    summary = status["sample_summary"]
+    assert summary["devices"] == 1
+    assert summary["recent_tasks"] == 1
+    assert summary["recent_jobs"] == 1
+    assert summary["storage_snapshots"] == 1
+
+
+# —— D43 转换峰值内存采样 ——
+
+
+def test_conversion_peak_memory_aggregates_only_sampled_rss(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn)
+        # 迁移 026 之后真实采样落库的 job
+        _seed_job(conn, state="done", started_at=NOW - 120)
+        conn.execute(
+            "UPDATE device_download_jobs SET peak_memory_rss = ?, memory_sampled_at = ? WHERE id = ?",
+            (4 * 1024**2, NOW, conn.execute("SELECT id FROM device_download_jobs ORDER BY id DESC LIMIT 1").fetchone()["id"]),
+        )
+        # 历史空窗 job：无采样点，保持 NULL 不回填
+        _seed_job(conn, state="done", started_at=NOW - 60)
+        conn.commit()
+    finally:
+        conn.close()
+
+    conv = ObservabilityService(settings).metrics()["conversion"]
+    assert conv["sample_count"] == 2
+    assert conv["peak_memory_rss"] == 4 * 1024**2
+    assert conv["memory_sampling"] == "rss"
+
+
+def test_conversion_memory_unsampled_history_stays_null(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn)
+        _seed_job(conn, state="done", started_at=NOW - 60)
+        conn.commit()
+    finally:
+        conn.close()
+
+    conv = ObservabilityService(settings).metrics()["conversion"]
+    assert conv["peak_memory_rss"] is None
+    assert conv["memory_sampling"] == "none"
+
+
+# —— D44 传输秒级轻量快照 ——
+
+
+def _seed_transfer(
+    conn,
+    *,
+    device_id: str = "switch-01",
+    direction: str = "upload",
+    created_at: int = NOW - 10,
+) -> int:
+    conn.execute(
+        "INSERT INTO device_transfers (device_id, direction, ticket_hash, device_path, file_name,"
+        " size, progress, sha256, state, error, created_by, staged_path, created_at, updated_at, expires_at)"
+        " VALUES (?, ?, 'hash', '/switch/agent/x.nsp', 'x.nsp', ?, 0, '', 'downloading', '', '', '', ?, ?, ?)",
+        (device_id, direction, 100_000, created_at, NOW, NOW + 7200),
+    )
+    return int(conn.execute("SELECT id FROM device_transfers ORDER BY id DESC LIMIT 1").fetchone()["id"])
+
+
+def test_transfer_samples_expose_instantaneous_rate(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn)
+        transfer_id = _seed_transfer(conn)
+        # 相邻两点：5s 内推进 20_000 B → 瞬时速率 4000 B/s
+        conn.execute(
+            "INSERT INTO device_transfer_samples (transfer_id, captured_at, bytes) VALUES (?, ?, ?), (?, ?, ?)",
+            (transfer_id, NOW - 5, 10_000, transfer_id, NOW, 30_000),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    transfers = ObservabilityService(settings).metrics()["transfers"]
+    assert len(transfers["samples"]) == 1
+    bucket = transfers["samples"][0]
+    assert bucket["transfer_id"] == transfer_id
+    assert bucket["points"][0]["rate_bps"] is None
+    assert bucket["points"][1]["rate_bps"] == 4000.0
+
+
+def test_transfer_samples_empty_when_unsampled(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn)
+        _seed_transfer(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    transfers = ObservabilityService(settings).metrics()["transfers"]
+    assert transfers["samples"] == []
+
+
+# —— D45 存储快照日聚合归档 ——
+
+
+def test_storage_snapshot_rollup_archives_old_points(settings: Settings) -> None:
+    initialize_database(settings)
+    old = NOW - 31 * 24 * 3600
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-01")
+        conn.execute(
+            "INSERT INTO device_storage_snapshots (device_id, captured_at, sd_free, sd_total, sd_mounted, source)"
+            " VALUES (?, ?, ?, ?, 1, 'heartbeat'), (?, ?, ?, ?, 1, 'heartbeat')",
+            (
+                "switch-01", old, 100 * 1024**2, 32 * 1024**3,
+                "switch-01", old + 3600, 120 * 1024**2, 32 * 1024**3,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    devices = DeviceService(settings)
+    conn = connect(settings.db_path)
+    try:
+        rolled = devices._rollup_storage_snapshots(conn, NOW)
+        conn.commit()
+        assert rolled == 2
+        daily = conn.execute(
+            "SELECT free_min, free_avg, free_max, point_count FROM device_storage_daily WHERE device_id = ?",
+            ("switch-01",),
+        ).fetchone()
+        assert daily["point_count"] == 2
+        assert daily["free_min"] == 100 * 1024**2
+        assert daily["free_max"] == 120 * 1024**2
+        assert daily["free_avg"] == 110 * 1024**2
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS c FROM device_storage_snapshots WHERE device_id = ?", ("switch-01",)
+        ).fetchone()["c"]
+        assert remaining == 0
+    finally:
+        conn.close()
+
+    storage = ObservabilityService(settings).metrics()["storage"]
+    assert storage["sample_count"] == 0
+    assert len(storage["daily"]) == 1
+
+
+# —— D46 管理员重试链路：成功重派 / 确定性失败拒绝 / 危险动作禁止 ——
+
+
+def _dispatch(client: TestClient, device_id: str, action: str, *, confirmed: bool = False) -> int:
+    path = f"/api/devices/{device_id}/dispatch"
+    resp = client.post(
+        path,
+        json={"action": action, "nsp_url": "https://box.adep.top/s/x/n.nsp", "confirmed": confirmed},
+        headers=sign_headers(method="POST", path=path),
+    )
+    assert resp.status_code == 201, resp.text
+    return int(resp.json()["task"]["id"])
+
+
+def test_retry_successfully_requeues_retryable_transient_task(client: TestClient) -> None:
+    reg = client.post("/api/devices/register", json={"device_id": "switch-retry", "firmware": "v44"}).json()
+    token = reg["token"]
+    task_id = _dispatch(client, "switch-retry", "install")
+    client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={"state": "failed", "result_code": 56, "result_msg": "http 206 rc=56 接收错误"},
+        headers={"X-Device-Token": token},
+    )
+
+    retry_path = f"/api/devices/switch-retry/tasks/{task_id}/retry"
+    retry = client.post(
+        retry_path,
+        json={"confirmed": True},
+        headers=sign_headers(method="POST", path=retry_path),
+    )
+    assert retry.status_code == 200, retry.text
+    task = retry.json()["task"]
+    assert task["state"] == "dispatched"
+    assert task["retries"] == 1
+
+    # 缺二次确认门禁不放行
+    denied = client.post(
+        retry_path,
+        json={"confirmed": False},
+        headers=sign_headers(method="POST", path=retry_path),
+    )
+    assert denied.status_code == 400
+    assert denied.json()["error"]["code"] == "TSB_CONFIRM_REQUIRED"
+
+
+def test_retry_rejects_danger_action_even_if_transient(client: TestClient) -> None:
+    reg = client.post("/api/devices/register", json={"device_id": "switch-danger"}).json()
+    token = reg["token"]
+    task_id = _dispatch(client, "switch-danger", "reboot", confirmed=True)
+    client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={"state": "failed", "result_code": 28, "result_msg": "timeout 超时"},
+        headers={"X-Device-Token": token},
+    )
+
+    retry_path = f"/api/devices/switch-danger/tasks/{task_id}/retry"
+    retry = client.post(
+        retry_path,
+        json={"confirmed": True},
+        headers=sign_headers(method="POST", path=retry_path),
+    )
+    assert retry.status_code == 400
+    assert retry.json()["error"]["code"] == "TSB_ACTION_NOT_RETRYABLE"

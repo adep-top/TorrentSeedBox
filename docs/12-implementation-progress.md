@@ -1294,9 +1294,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 平台侧解析已用真机历史转储（非新造崩溃）头部喂入本地 `parse_crash` 复核：recognized、`error_code=2168-0002`、`hex=0x4a8`、`program_id=010000000000bda2`、severity `critical`。
 - 未做：生产 `device_crash` 行本轮未直读（prod DB 在 Hub 节点，无管理员会话）；修正版 build #2 未上设备、未在真机验证补报不刷屏。
 
-## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77 已部署，D42–D46 open）
+## 十七、2026-12-23 E4 设备可观测性与告警面板（done；r76/r77 已部署；D42–D46 本轮收口）
 
-> 状态：**done（实现+部署+线上初验）；持续验证债 D42–D46 open**。基线 HEAD `04456df`（E3/r75 已上线，设备 v44）。后端聚合/告警规则、前端面板、单测与只读 e2e 已落地并部署生产；未操作/重启 Switch，未动 `on_install_done_action=none`。
+> 状态：**done（实现+部署+线上初验；D42–D46 验证债本轮收口）**。基线 HEAD `04456df`（E3/r75 已上线，设备 v44）。后端聚合/告警规则、前端面板、单测与只读 e2e 已落地并部署生产；未操作/重启 Switch，未动 `on_install_done_action=none`。
 
 ### 后端实现（`service/app/observability.py` + 迁移 024）
 
@@ -1324,9 +1324,19 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **发现并修复刷屏**：r76 运行窗口内 `device_alert` 事件每 5s 成对写入（`NotificationService.notify` 本已落库 + 本模块再插一条；离线文案动态秒数每轮判 changed），共积累 62 条 deduped 噪音；commit `7a6e431` 修复并补回归测试（`pytest 374 passed`），打包 2,744,320 B / 88 文件部署 **r77**（build `4c0f9c6f-d153-4158-9628-8907429d6b38`，image `sha256:7878b58ac3e61c1324beec3f542ea5a5d7a6edfb23c4849af8e28fe30b677c56`，`/healthz` `r77/7a6e431`）。
 - **r77 线上复核**：清理验证期重复 `device_alert` 噪音，仅保留首条 `sent` 事件（id 96，飞书已发 1 次）；连续 12s 观察无新增告警事件、状态 `last_check` 正常推进；真实设备在部署窗口心跳中断后恢复上报（`last_seen_at=1797970490`、`firmware=v44`、`sd_mounted=1`；本机直连 8099 PING 当时超时，平台以心跳为准，未对设备做任何操作）；告警配置均为保守默认（离线 90s、存储水位 2048MB、失败率 0.5/最小样本 3、耗时 1800s、连续失败 3、冷却 30min、静默空）；`/api/settings` 保持 `automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600`；`/api/device-assets` 仍 v44（528,843 B / `e8620665…bcfd6f`）；`device_install_bundles` 0 行、历史 job 仍 #1–#14。**未重启/关机/安装 Switch、未删用户正式游戏。**
 
+### 本轮收口（2026-12-23，迁移 026；D42–D46）
+
+- **D43 转换峰值内存采样**：`service/app/memory_sampler.py` 进程 RSS 采样器（`ru_maxrss`，macOS 字节 / Linux KiB 换算）；两条转换链路（下载后转换、流式转换）在开始/进度回调/结束采样，成功落 `device_download_jobs.peak_memory_rss`/`memory_sampled_at`；聚合只统计真实采样行（`memory_sampling="rss"`），迁移前历史行保持 `null`/`"none"` 不回填。口径：RSS 为进程级常驻集峰值，单 job 为上界。
+- **D44 传输秒级快照**：迁移 026 新增 `device_transfer_samples`，分片上传与进度上报按 ≥2s 最小间隔落快照点；聚合按传输分组、相邻点差算瞬时 `rate_bps`，未采样传输不出现在快照列表、不插值。
+- **D45 存储日聚合归档**：迁移 026 新增 `device_storage_daily`；巡检循环 `_rollup_storage_snapshots` 把超 30 天保留期的原始快照按天聚合（极值并集、均值按样本量加权）后清理；趋势缺原始点时回退日聚合均值，缺采样不插值。
+- **D42 告警校准**：`alerts_status` 增补阈值概览与样本概览（设备/近 24h 任务/Job/崩溃/快照数）；崩溃/耗时/恢复 `resolved`/静默去重由夹具单测覆盖。
+- **D46 重试链路 e2e**：夹具种入瞬时可重试（rc=56）/确定性失败（403）/危险动作（reboot）任务；readonly e2e 浏览器回归：瞬时失败二次确认 200 重派并移出列表、确定性失败 400 `TSB_TASK_NOT_RETRYABLE` 留失败列表、危险动作 400 `TSB_ACTION_NOT_RETRYABLE`。后端 `DANGER_RETRY_BLOCKED_ACTIONS` 强制危险动作不可一键重试（install 除外）。
+- **门禁证据**：`cd service && .venv/bin/python -m pytest -q` **414 passed**；`.venv/bin/ruff check app tests` 通过；`cd service/web && npm run build` 成功；`TMPDIR=$PWD/../.tmp-e2e node e2e/readonly-audit.mjs` 全部通过。
+- **遗留**：生产真实触发样本与阈值最终校准待有管理员会话/DB 访问时复核；convert-failed Job 重试由后端单测覆盖，未在 e2e 内制造 Job 失败夹具。
+
 ### 未闭环项（见 docs/13 §十七）
 
-- 告警规则未在生产/真机采样验证；转换峰值内存、秒级速率曲线、长周期存储趋势待后续采样；管理员 e2e 仅覆盖面板可见性，未在夹具内制造失败项跑通重试链路。
+- 告警规则生产真实样本校准待复核；转换峰值内存/秒级速率/长周期趋势已按真实采样口径落地，历史空窗与缺采样点保持空态，不伪造；管理员 e2e 任务链路已浏览器闭环，Job 重试由后端单测覆盖。
 
 ## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79 已部署，D48/D49 open）
 

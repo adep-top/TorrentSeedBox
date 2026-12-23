@@ -185,13 +185,23 @@
 
         <div class="obs-section">
           <h3 class="obs-subtitle">SD 存储趋势</h3>
-          <div v-if="!storagePoints.length" class="muted">暂无心跳快照，接入后这里展示剩余空间趋势。</div>
+          <div v-if="!storageLatest" class="muted">暂无心跳快照，接入后这里展示剩余空间趋势。</div>
           <svg v-else viewBox="0 0 320 120" class="storage-trend" role="img" aria-label="SD 剩余空间趋势">
             <polyline :points="storagePath" fill="none" stroke="#2080f0" stroke-width="2" />
           </svg>
-          <div v-if="storagePoints.length" class="muted">
-            最新 {{ storagePoints[storagePoints.length - 1].sd_free !== null ? fmtBytes(storagePoints[storagePoints.length - 1].sd_free) : '未知' }}
-            / {{ storagePoints[storagePoints.length - 1].sd_total !== null ? fmtBytes(storagePoints[storagePoints.length - 1].sd_total) : '未知' }}
+          <div v-if="storageLatest" class="muted">
+            最新 {{ storageLatest.sd_free !== null && storageLatest.sd_free !== undefined ? fmtBytes(storageLatest.sd_free) : '未知' }}
+            / {{ storageLatest.sd_total !== null && storageLatest.sd_total !== undefined ? fmtBytes(storageLatest.sd_total) : '未知' }}
+            <span v-if="!storagePoints.length && storageDaily.length">（超过保留期的快照已按日聚合，日趋势读日聚合点，缺采样不插值）</span>
+          </div>
+        </div>
+
+        <div class="obs-section">
+          <h3 class="obs-subtitle">近期传输速率快照</h3>
+          <div v-if="!transferSamples.length" class="muted">窗口内无传输进度快照；终态速率按字节/耗时估算，未采样传输不插值。</div>
+          <div v-for="s in transferSamples" :key="s.transfer_id" class="reason-row">
+            <span class="reason-text">{{ s.direction === 'upload' ? '设备→平台' : '平台→设备' }} · 传输 #{{ s.transfer_id }}</span>
+            <span class="reason-count">{{ latestRate(s) ? `${fmtBytes(latestRate(s))}/s` : '—' }}</span>
           </div>
         </div>
 
@@ -607,6 +617,8 @@ const timelineItems = computed(() => {
   return types.length ? items.filter((item) => types.includes(item.event_type)) : items
 })
 const storagePoints = computed(() => metrics.value?.storage?.points || [])
+const storageDaily = computed(() => metrics.value?.storage?.daily || [])
+const transferSamples = computed(() => metrics.value?.transfers?.samples || [])
 const failureReasons = computed(() => metrics.value?.tasks?.failure_reasons || [])
 const jobFailureReasons = computed(() => metrics.value?.download_jobs?.failure_reasons || [])
 const maxReasonCount = computed(() =>
@@ -627,7 +639,8 @@ const hasRetryableItems = computed(() =>
   devices.value.some((dev) => failedTasksOf(dev.device_id).length || failedJobsOf(dev.device_id).length)
 )
 const storagePath = computed(() => {
-  const pts = storagePoints.value
+  const raw = storagePoints.value
+  const pts = raw.length ? raw : storageDaily.value.map((d) => ({ sd_free: d.free_avg }))
   if (pts.length < 2) return ''
   const frees = pts.map((p) => p.sd_free ?? 0)
   const max = Math.max(1, ...frees)
@@ -636,6 +649,18 @@ const storagePath = computed(() => {
     .map((p, i) => `${(10 + i * stepX).toFixed(1)},${(110 - ((p.sd_free ?? 0) / max) * 90).toFixed(1)}`)
     .join(' ')
 })
+const storageLatest = computed(() => {
+  if (storagePoints.value.length) return storagePoints.value[storagePoints.value.length - 1]
+  const daily = storageDaily.value
+  return daily.length ? { sd_free: daily[daily.length - 1].free_avg, sd_total: daily[daily.length - 1].sd_total } : null
+})
+function latestRate(sample) {
+  const points = sample.points || []
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    if (points[i].rate_bps !== null && points[i].rate_bps !== undefined) return points[i].rate_bps
+  }
+  return null
+}
 
 const createShow = ref(false)
 const createName = ref('')

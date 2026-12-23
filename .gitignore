@@ -26,6 +26,9 @@ service/config/
 service/cache/
 service/exports/
 service/state/
+# e2e 本机夹具临时数据（readonly-audit.mjs 的 TMPDIR 落点）
+.tmp-e2e/
+service/.tmp-e2e/
 
 # 编辑器 / 系统
 .DS_Store

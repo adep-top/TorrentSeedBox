@@ -162,16 +162,18 @@ class ObservabilityService:
             task_rows = self._query_tasks(conn, device, start)
             job_rows = self._query_jobs(conn, device, start)
             transfer_rows = self._query_transfers(conn, device)
+            sample_rows = self._query_transfer_samples(conn, device, start)
             storage_points = self._query_storage(conn, device, start)
+            storage_daily = self._query_storage_daily(conn, device)
             timeline = self._query_timeline(conn, device, start, limit)
         finally:
             conn.close()
 
         tasks = self._aggregate_tasks(task_rows)
         jobs = self._aggregate_jobs(job_rows)
-        transfers = self._aggregate_transfers(transfer_rows)
+        transfers = self._aggregate_transfers(transfer_rows, sample_rows)
         conversion = self._aggregate_conversion(job_rows)
-        storage = self._aggregate_storage(storage_points)
+        storage = self._aggregate_storage(storage_points, storage_daily)
 
         return {
             "window_hours": window_hours,
@@ -183,8 +185,9 @@ class ObservabilityService:
             "storage": storage,
             "timeline": timeline,
             "sample_note": (
-                "传输速度按终态记录字节/耗时估算，无秒级时间序列；转换峰值内存暂无持久化采样；"
-                "存储趋势来自心跳快照与迁移回填，回填点之前无历史序列。"
+                "传输速率：终态记录按字节/耗时估算；窗口内轻量快照点给出瞬时速率（秒级口径），"
+                "未采样的传输无快照点不插值。转换峰值内存仅聚合真实采样 RSS，历史空窗为 null。"
+                "存储趋势来自心跳快照与日聚合；回填点之前无历史序列。"
             ),
         }
 
@@ -206,7 +209,7 @@ class ObservabilityService:
     ) -> list[sqlite3.Row]:
         sql = (
             "SELECT id, state, convert_state, convert_error, error, created_at, updated_at,"
-            " convert_started_at, title, file_name"
+            " convert_started_at, title, file_name, peak_memory_rss"
             " FROM device_download_jobs WHERE created_at >= ?"
         )
         params: list[Any] = [start]
@@ -237,6 +240,36 @@ class ObservabilityService:
         if device:
             sql += " AND device_id = ?"
             params.append(device)
+        return conn.execute(sql, params).fetchall()
+
+    def _query_storage_daily(
+        self, conn: sqlite3.Connection, device: str | None
+    ) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT device_id, day, free_min, free_avg, free_max, sd_total, point_count"
+            " FROM device_storage_daily"
+        )
+        params: list[Any] = []
+        if device:
+            sql += " WHERE device_id = ?"
+            params.append(device)
+        sql += " ORDER BY day ASC LIMIT 500"
+        return conn.execute(sql, params).fetchall()
+
+    def _query_transfer_samples(
+        self, conn: sqlite3.Connection, device: str | None, start: int
+    ) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT s.transfer_id, s.captured_at, s.bytes, t.direction"
+            " FROM device_transfer_samples s"
+            " JOIN device_transfers t ON t.id = s.transfer_id"
+            " WHERE s.captured_at >= ?"
+        )
+        params: list[Any] = [start]
+        if device:
+            sql += " AND t.device_id = ?"
+            params.append(device)
+        sql += " ORDER BY s.transfer_id ASC, s.captured_at ASC"
         return conn.execute(sql, params).fetchall()
 
     def _query_timeline(
@@ -347,7 +380,9 @@ class ObservabilityService:
         }
 
     @staticmethod
-    def _aggregate_transfers(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    def _aggregate_transfers(
+        rows: list[sqlite3.Row], sample_rows: list[sqlite3.Row]
+    ) -> dict[str, Any]:
         by_direction: dict[str, dict[str, Any]] = {}
         totals = {"count": 0, "bytes": 0, "duration_sec": 0.0}
         peak_rate = 0.0
@@ -374,10 +409,32 @@ class ObservabilityService:
             round(totals["bytes"] / totals["duration_sec"], 1) if totals["duration_sec"] > 0 else None
         )
         totals["peak_rate_bps"] = round(peak_rate, 1) if peak_rate > 0 else None
+
+        # 轻量快照点：按传输分组，相邻两点算瞬时速率；间隔 ≤0 或字节回退的点不参与，不插值。
+        samples_by_transfer: dict[int, dict[str, Any]] = {}
+        for row in sample_rows:
+            transfer_id = int(row["transfer_id"])
+            bucket = samples_by_transfer.setdefault(
+                transfer_id,
+                {"transfer_id": transfer_id, "direction": str(row["direction"]), "points": []},
+            )
+            bucket["points"].append(
+                {"captured_at": int(row["captured_at"]), "bytes": int(row["bytes"]), "rate_bps": None}
+            )
+        for bucket in samples_by_transfer.values():
+            points = bucket["points"]
+            for idx in range(1, len(points)):
+                prev, cur = points[idx - 1], points[idx]
+                dt = cur["captured_at"] - prev["captured_at"]
+                db = cur["bytes"] - prev["bytes"]
+                if dt > 0 and db >= 0:
+                    cur["rate_bps"] = round(db / dt, 1)
         return {
             "by_direction": by_direction,
             "total": totals,
-            "sample_note": "速率=字节/耗时估算；峰值为单条记录内最大值，非实时速率曲线；进行中记录耗时不完整。",
+            # samples 仅含窗口内有快照点的传输；未采样的传输不出现在此列表。
+            "samples": sorted(samples_by_transfer.values(), key=lambda item: item["transfer_id"]),
+            "sample_note": "终态速率=字节/耗时估算；快照点为秒级瞬时速率（相邻采样差），未采样传输无点、不插值；进行中记录耗时不完整。",
         }
 
     @staticmethod
@@ -385,6 +442,7 @@ class ObservabilityService:
         durations: list[float] = []
         converting = 0
         convert_failed = 0
+        sampled_rss: list[int] = []
         for row in rows:
             state = str(row["state"])
             if str(row["convert_state"]) == "converting":
@@ -396,8 +454,12 @@ class ObservabilityService:
                 duration = int(row["updated_at"] or 0) - int(started)
                 if duration >= 0:
                     durations.append(float(duration))
+            peak = row["peak_memory_rss"]
+            if peak is not None:
+                sampled_rss.append(int(peak))
         durations.sort()
         avg = round(sum(durations) / len(durations), 1) if durations else None
+        peak_rss = max(sampled_rss) if sampled_rss else None
         return {
             "sample_count": len(durations),
             "avg_duration_sec": avg,
@@ -405,14 +467,19 @@ class ObservabilityService:
             "max_duration_sec": round(max(durations), 1) if durations else None,
             "in_flight": converting,
             "convert_failed": convert_failed,
-            # 峰值内存：转换器当前未持久化 RSS 历史，不填伪造数值。
-            "peak_memory_rss": None,
-            "memory_sampling": "none",
-            "memory_note": "平台未持久化转换峰值 RSS 历史，暂无采样；大样本 RSS 结论见 docs/12 §14。",
+            # 峰值内存：仅聚合迁移 026 之后真实采样落库的 RSS；历史空窗保持 null，不回填。
+            "peak_memory_rss": peak_rss,
+            "memory_sampling": "rss" if sampled_rss else "none",
+            "memory_note": (
+                "RSS 为进程级常驻集峰值（单 job 为上界）；迁移 026 之前的历史任务无采样点，"
+                "保持 null 不回填。大样本 RSS 实测口径见 docs/12 §14。"
+            ),
         }
 
     @staticmethod
-    def _aggregate_storage(points: list[sqlite3.Row]) -> dict[str, Any]:
+    def _aggregate_storage(
+        points: list[sqlite3.Row], daily_rows: list[sqlite3.Row]
+    ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         for row in points[-_MAX_SNAPSHOT_POINTS:]:
             items.append(
@@ -425,7 +492,19 @@ class ObservabilityService:
                 }
             )
         latest = items[-1] if items else None
-        return {"points": items, "latest": latest, "sample_count": len(items)}
+        daily: list[dict[str, Any]] = []
+        for row in daily_rows:
+            daily.append(
+                {
+                    "day": str(row["day"]),
+                    "free_min": int(row["free_min"]) if row["free_min"] is not None else None,
+                    "free_avg": int(row["free_avg"]) if row["free_avg"] is not None else None,
+                    "free_max": int(row["free_max"]) if row["free_max"] is not None else None,
+                    "sd_total": int(row["sd_total"]) if row["sd_total"] is not None else None,
+                    "point_count": int(row["point_count"] or 0),
+                }
+            )
+        return {"points": items, "latest": latest, "sample_count": len(items), "daily": daily}
 
     # —— 告警规则与评估 ——
 
@@ -716,7 +795,7 @@ class ObservabilityService:
             }
 
     def alerts_status(self) -> dict[str, Any]:
-        """只读告警状态：激活项、静默名单、最近事件；不触发评估。"""
+        """只读告警状态：激活项、静默名单、最近事件、阈值与样本概览；不触发评估。"""
         conn = self._connect()
         try:
             cfg = self._config(conn)
@@ -729,6 +808,30 @@ class ObservabilityService:
                 " FROM device_events WHERE event_type = 'device_alert'"
                 " ORDER BY id DESC LIMIT 50"
             ).fetchall()
+            day_ago = _now() - 24 * 3600
+            sample_summary = {
+                "devices": int(conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"]),
+                "recent_tasks": int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM device_tasks WHERE created_at >= ?", (day_ago,)
+                    ).fetchone()["c"]
+                ),
+                "recent_jobs": int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM device_download_jobs WHERE created_at >= ?", (day_ago,)
+                    ).fetchone()["c"]
+                ),
+                "recent_crashes": int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM device_events"
+                        " WHERE event_type = 'device_crash' AND created_at >= ?",
+                        (day_ago,),
+                    ).fetchone()["c"]
+                ),
+                "storage_snapshots": int(
+                    conn.execute("SELECT COUNT(*) AS c FROM device_storage_snapshots").fetchone()["c"]
+                ),
+            }
         finally:
             conn.close()
         events: list[dict[str, Any]] = []
@@ -755,6 +858,16 @@ class ObservabilityService:
             "active": active,
             "active_count": len(active),
             "silenced": sorted(set(cfg["alert.device_silenced"])),
+            "thresholds": {
+                "offline_after_sec": cfg["alert.device_offline_after_sec"],
+                "storage_free_mb": cfg["alert.device_storage_free_mb"],
+                "convert_fail_rate": cfg["alert.device_convert_fail_rate"],
+                "min_samples": cfg["alert.device_min_samples"],
+                "convert_duration_sec": cfg["alert.device_convert_duration_sec"],
+                "consecutive_failures": cfg["alert.device_consecutive_failures"],
+                "cooldown_minutes": cfg["alert.device_cooldown_minutes"],
+            },
+            "sample_summary": sample_summary,
             "last_check": state.get("last_check"),
             "events": events,
         }

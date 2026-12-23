@@ -183,6 +183,23 @@ async function main() {
       return { status: response.status, data }
     }
 
+    // 设备自鉴权调用：携带一次性设备 token，不走网关签名头。
+    async function deviceApi(method, pathWithQuery, body, token) {
+      const response = await fetch(`${baseUrl}${pathWithQuery}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Device-Token': token },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      const text = await response.text()
+      let data = null
+      try {
+        data = text ? JSON.parse(text) : null
+      } catch {
+        data = text
+      }
+      return { status: response.status, data }
+    }
+
     const source = await api('POST', '/api/catalog/sources', {
       name: 'E2E 上游源',
       type: 'json_url',
@@ -210,6 +227,42 @@ async function main() {
     assert.ok(device.data.token, '预配设备未返回 token')
     assert.ok(device.data.device.device_id.startsWith('sw-'), '预配设备 device_id 异常')
     assert.equal(device.data.device.link_state, 'pending')
+
+    // —— D46：种入重试链路夹具（瞬时可重试 / 确定性失败 / 危险动作）——
+    const retryReg = await api('POST', '/api/devices/register', { device_id: 'sw-e2e-retry', firmware: 'v44' })
+    assert.equal(retryReg.status, 201, `注册重试夹具设备失败：${JSON.stringify(retryReg.data)}`)
+    const retryToken = retryReg.data.token
+    const retryableTask = await api('POST', '/api/devices/sw-e2e-retry/dispatch', {
+      action: 'install', nsp_url: 'https://box.adep.top/s/x/a.nsp',
+    })
+    assert.equal(retryableTask.status, 201, `下发瞬时失败任务失败：${JSON.stringify(retryableTask.data)}`)
+    const retryableTaskId = retryableTask.data.task.id
+    const deterministicTask = await api('POST', '/api/devices/sw-e2e-retry/dispatch', {
+      action: 'install', nsp_url: 'https://box.adep.top/s/x/b.nsp',
+    })
+    assert.equal(deterministicTask.status, 201, `下发确定性失败任务失败：${JSON.stringify(deterministicTask.data)}`)
+    const deterministicTaskId = deterministicTask.data.task.id
+    const dangerTask = await api('POST', '/api/devices/sw-e2e-retry/dispatch', {
+      action: 'reboot', confirmed: true,
+    })
+    assert.equal(dangerTask.status, 201, `下发危险动作任务失败：${JSON.stringify(dangerTask.data)}`)
+    const dangerTaskId = dangerTask.data.task.id
+
+    const repRetryable = await deviceApi(
+      'POST', `/api/devices/me/tasks/${retryableTaskId}/report`,
+      { state: 'failed', result_code: 56, result_msg: 'http 206 rc=56 接收错误' }, retryToken,
+    )
+    assert.equal(repRetryable.status, 200, `瞬时失败上报失败：${JSON.stringify(repRetryable.data)}`)
+    const repDeterministic = await deviceApi(
+      'POST', `/api/devices/me/tasks/${deterministicTaskId}/report`,
+      { state: 'failed', result_code: 403, result_msg: 'permission denied 权限不足' }, retryToken,
+    )
+    assert.equal(repDeterministic.status, 200, `确定性失败上报失败：${JSON.stringify(repDeterministic.data)}`)
+    const repDanger = await deviceApi(
+      'POST', `/api/devices/me/tasks/${dangerTaskId}/report`,
+      { state: 'failed', result_code: 28, result_msg: 'timeout 超时' }, retryToken,
+    )
+    assert.equal(repDanger.status, 200, `危险动作失败上报失败：${JSON.stringify(repDanger.data)}`)
 
     // 管理员改设置（ok）+ 只读改设置（403 denied），供操作日志页展示
     const adminSetting = await api('PUT', '/api/settings', {
@@ -246,6 +299,8 @@ async function main() {
     })
     const page = await context.newPage()
     page.on('pageerror', (error) => pageErrors.push(String(error)))
+    page.on('request', (r) => console.error(`[net] -> ${r.method()} ${r.url()}`))
+    page.on('response', (r) => console.error(`[net] <- ${r.status()} ${r.url()}`))
 
     async function gotoPage(pathname, apiSuffix) {
       const responsePromise = page.waitForResponse(
@@ -548,6 +603,50 @@ async function main() {
     assert.ok((await page.locator('text=E2E 新 Switch').count()) >= 1, '新建设备未出现在列表')
     assert.ok(writes.some((item) => item.method === 'POST' && item.path === '/api/devices'), '未产生创建设备写请求')
     log('管理员 /devices：可添加设备并展示 token/配置/部署包操作')
+
+    // —— D46：管理员重试链路浏览器回归（二次确认 → 重派 / 确定性失败拒绝 / 危险动作禁止）——
+    const retryableRow = page.locator('.retry-row', { hasText: `任务 #${retryableTaskId}` })
+    assert.ok(await retryableRow.count() === 1, `未找到瞬时失败任务 #${retryableTaskId} 的重试入口`)
+    await retryableRow.getByRole('button', { name: '重试' }).click()
+    const positiveBtn = page.locator('.n-dialog__action .n-button--warning-type')
+    await positiveBtn.waitFor({ state: 'visible', timeout: 5000 })
+    const retryRespPromise = page.waitForResponse(
+      (resp) => resp.url().includes(`/tasks/${retryableTaskId}/retry`) && resp.request().method() === 'POST',
+      { timeout: 10000 }
+    )
+    await positiveBtn.click()
+    const retryResp = await retryRespPromise
+    assert.equal(retryResp.status(), 200, `瞬时失败任务重试应 200：${retryResp.status()}`)
+    await page.waitForTimeout(300)
+    // 重派后该任务不再出现在失败重试列表
+    assert.ok(
+      (await page.locator('.retry-row', { hasText: `任务 #${retryableTaskId}` }).count()) === 0,
+      '重派后瞬时失败任务仍残留在重试列表'
+    )
+
+    const detRow = page.locator('.retry-row', { hasText: `任务 #${deterministicTaskId}` })
+    assert.ok(await detRow.count() === 1, `未找到确定性失败任务 #${deterministicTaskId} 的重试入口`)
+    await detRow.getByRole('button', { name: '重试' }).click()
+    const detBtn = page.locator('.n-dialog__action .n-button--warning-type')
+    await detBtn.waitFor({ state: 'visible', timeout: 5000 })
+    const detRespPromise = page.waitForResponse(
+      (resp) => resp.url().includes(`/tasks/${deterministicTaskId}/retry`) && resp.request().method() === 'POST',
+      { timeout: 10000 }
+    )
+    await detBtn.click()
+    const detResp = await detRespPromise
+    assert.equal(detResp.status(), 400, `确定性失败任务重试应 400：${detResp.status()}`)
+    await page.waitForTimeout(200)
+    assert.ok(
+      (await page.locator('.retry-row', { hasText: `任务 #${deterministicTaskId}` }).count()) === 1,
+      '确定性失败任务被错误重派'
+    )
+
+    // 危险动作（reboot）后端强制拒绝，不进入重试白名单
+    const dangerRetry = await api('POST', `/api/devices/sw-e2e-retry/tasks/${dangerTaskId}/retry`, { confirmed: true })
+    assert.equal(dangerRetry.status, 400, `危险动作重试应 400：${dangerRetry.status}`)
+    assert.equal(dangerRetry.data.error.code, 'TSB_ACTION_NOT_RETRYABLE')
+    log('D46 管理员重试链路：瞬时失败二次确认后重派、确定性失败 400 拒绝、危险动作禁止重试')
     log('管理员身份：配置页无只读横幅，开关/输入/写按钮均可用')
 
     assert.deepEqual(pageErrors, [], `页面出现未捕获异常：${JSON.stringify(pageErrors)}`)

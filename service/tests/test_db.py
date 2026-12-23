@@ -50,6 +50,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "023_device_install_bundles",
         "024_device_storage_snapshots",
         "025_device_acl",
+        "026_device_observability_samples",
     ]
     for directory in (
         settings.config_dir,
@@ -92,6 +93,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "023_device_install_bundles",
             "024_device_storage_snapshots",
             "025_device_acl",
+            "026_device_observability_samples",
         ]
         names = table_names(settings.db_path)
         assert {
@@ -113,6 +115,8 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "device_bundle_items",
             "device_storage_snapshots",
             "device_acl",
+            "device_transfer_samples",
+            "device_storage_daily",
         } <= names
         game_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(games)").fetchall()

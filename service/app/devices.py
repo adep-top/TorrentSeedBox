@@ -18,6 +18,7 @@ import logging
 import re
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 import zipfile
@@ -30,6 +31,7 @@ from .config import Settings
 from .crash_reports import CrashReportService
 from .db import connect
 from .errors import ApiError
+from .memory_sampler import MemorySampler
 from .nsz_convert import (
     ConvertError,
     SourceProvider,
@@ -38,6 +40,7 @@ from .nsz_convert import (
     detect_format,
 )
 from .retry_policy import (
+    DANGER_RETRY_BLOCKED_ACTIONS,
     DEFAULT_RETRYABLE_ACTIONS,
     classify_failure,
 )
@@ -45,6 +48,8 @@ from .retry_policy import (
 _logger = logging.getLogger("tsb.devices")
 # 设备超过该秒数无心跳视为离线（与通知服务同口径）。
 _OFFLINE_AFTER_SEC = 90
+# 存储原始心跳快照保留期：超过后按天聚合进 device_storage_daily 并清理原始点（D45 归档口径）。
+_STORAGE_SNAPSHOT_RETENTION_SEC = 30 * 24 * 3600
 
 _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
@@ -1318,6 +1323,8 @@ class DeviceService:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
             if str(row["state"]) != "failed":
                 raise ApiError(400, "TSB_INVALID_REQUEST", "仅失败状态的任务可手动重试")
+            if str(row["action"]) in DANGER_RETRY_BLOCKED_ACTIONS:
+                raise ApiError(400, "TSB_ACTION_NOT_RETRYABLE", "危险动作不可一键重试")
             cfg = self.notifier.config() if self.notifier is not None else {}
             retries = int(row["retries"] or 0)
             max_retries = int(cfg.get("max_retries", 1))
@@ -1363,6 +1370,8 @@ class DeviceService:
                             detail={"machine_state": str(dev["machine_state"] or "unknown")},
                             dedup_key=f"device_offline:{dev['device_id']}",
                         )
+            # 存储快照日聚合：超过保留期的原始点按天归档后清理（D45），近期原始点保留。
+            self._rollup_storage_snapshots(conn, now)
             # 超时任务清理：非终态且超过阈值仍未完成，标记失败。
             # D27 口径：设备在线且心跳上报 `installing`（设备侧 g_task_busy）时，
             # 说明任务仍在真机执行（大文件 PUSH 期间任务行 updated_at 不会随进度刷新），
@@ -1783,10 +1792,13 @@ class DeviceService:
         engine = self._streaming_engine()
         product_dir = self._product_dir(job_id)
         progress_state = {"bytes": 0, "total": 0, "last": 0.0}
+        sampler = MemorySampler()
+        sampler.start()
 
         def progress_cb(written: int, total: int) -> None:
             progress_state["bytes"] = written
             progress_state["total"] = total
+            sampler.sample()
             now = time.monotonic()
             if now - progress_state["last"] >= 0.25:
                 progress_state["last"] = now
@@ -1830,6 +1842,8 @@ class DeviceService:
             source_sha256 = result.source_sha256
             if not source_sha256 and src_abs.exists():
                 source_sha256 = _sha256_file_path(src_abs)
+            peak_rss = sampler.sample()
+            now = _now()
             conn = self._connect()
             try:
                 conn.execute(
@@ -1837,7 +1851,7 @@ class DeviceService:
                     " convert_state = 'done', converted_format = 'nsp', product_path = ?, product_sha256 = ?,"
                     " source_sha256 = ?, file_name = ?, convert_progress = 1.0, convert_bytes = ?,"
                     " convert_total = ?, convert_started_at = NULL, convert_error = '', error = '',"
-                    " updated_at = ? WHERE id = ?",
+                    " peak_memory_rss = ?, memory_sampled_at = ?, updated_at = ? WHERE id = ?",
                     (
                         result.product_rel,
                         result.product_sha256,
@@ -1845,7 +1859,9 @@ class DeviceService:
                         result.product_path.name,
                         result.product_size,
                         result.product_size,
-                        _now(),
+                        peak_rss,
+                        now,
+                        now,
                         job_id,
                     ),
                 )
@@ -1924,7 +1940,10 @@ class DeviceService:
             size = (self.settings.data_root / src_rel).stat().st_size
             return self._stage_ticket_for_product(job, src_rel, Path(src_rel).name, size, now)
 
+        sampler = MemorySampler()
+        sampler.start()
         result = convert_nsz_to_nsp(src_abs, self._product_dir(job_id), self.settings.data_root, job_id=job_id)
+        peak_rss = sampler.sample()
         conn = self._connect()
         try:
             conn.execute(
@@ -1932,7 +1951,7 @@ class DeviceService:
                 " convert_mode = 'after_download', converted_format = 'nsp', product_path = ?,"
                 " product_sha256 = ?, source_sha256 = ?, file_name = ?, convert_progress = 1.0,"
                 " convert_bytes = ?, convert_total = ?, convert_started_at = NULL, error = '',"
-                " updated_at = ? WHERE id = ?",
+                " peak_memory_rss = ?, memory_sampled_at = ?, updated_at = ? WHERE id = ?",
                 (
                     result.product_rel,
                     result.product_sha256,
@@ -1940,6 +1959,8 @@ class DeviceService:
                     result.product_path.name,
                     result.product_size,
                     result.product_size,
+                    peak_rss,
+                    now,
                     now,
                     job_id,
                 ),
@@ -2550,6 +2571,91 @@ class DeviceService:
             out.append(self._transfer_view(row))
         return out
 
+    # 传输秒级轻量快照最小间隔（秒）：同一条传输 2s 内的进度更新只落一个点，避免分片洪泛。
+    _TRANSFER_SAMPLE_MIN_SEC = 2
+
+    def _record_transfer_sample(
+        self, conn: sqlite3.Connection, transfer_id: int, bytes_done: int
+    ) -> None:
+        """落一条传输进度快照点；间隔内重复调用跳过。调用方负责提交事务。"""
+        now = _now()
+        last = conn.execute(
+            "SELECT captured_at FROM device_transfer_samples WHERE transfer_id = ?"
+            " ORDER BY captured_at DESC LIMIT 1",
+            (transfer_id,),
+        ).fetchone()
+        if last is not None and now - int(last["captured_at"]) < self._TRANSFER_SAMPLE_MIN_SEC:
+            return
+        conn.execute(
+            "INSERT INTO device_transfer_samples (transfer_id, captured_at, bytes) VALUES (?, ?, ?)",
+            (transfer_id, now, int(bytes_done)),
+        )
+
+    def _rollup_storage_snapshots(self, conn: sqlite3.Connection, now: int) -> int:
+        """把超过保留期的原始存储快照按天聚合进 device_storage_daily，随后清理原始点。
+
+        口径：日聚合保留 min/avg/max 剩余空间；多次巡检叠加时极值取并集、均值按样本量加权；
+        缺采样点不插值。返回本轮被聚合的原始点数。
+        """
+        cutoff = now - _STORAGE_SNAPSHOT_RETENTION_SEC
+        old = conn.execute(
+            "SELECT device_id, captured_at, sd_free, sd_total FROM device_storage_snapshots"
+            " WHERE captured_at < ?",
+            (cutoff,),
+        ).fetchall()
+        if not old:
+            return 0
+        groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        for row in old:
+            day = time.strftime("%Y-%m-%d", time.gmtime(int(row["captured_at"])))
+            groups.setdefault((str(row["device_id"]), day), []).append(row)
+        for (device_id, day), rows in groups.items():
+            frees = [int(r["sd_free"]) for r in rows if r["sd_free"] is not None]
+            totals = [int(r["sd_total"]) for r in rows if r["sd_total"] is not None]
+            free_min = min(frees) if frees else None
+            free_max = max(frees) if frees else None
+            free_avg = round(sum(frees) / len(frees)) if frees else None
+            sd_total = totals[-1] if totals else None
+            existing = conn.execute(
+                "SELECT free_min, free_avg, free_max, sd_total, point_count FROM device_storage_daily"
+                " WHERE device_id = ? AND day = ?",
+                (device_id, day),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO device_storage_daily"
+                    " (device_id, day, free_min, free_avg, free_max, sd_total, point_count, aggregated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (device_id, day, free_min, free_avg, free_max, sd_total, len(rows), now),
+                )
+            else:
+                prev_n = int(existing["point_count"] or 0)
+                cur_n = len(rows)
+                if prev_n and free_avg is not None:
+                    merged_avg = round(
+                        (int(existing["free_avg"]) * prev_n + free_avg * cur_n) / (prev_n + cur_n)
+                    )
+                else:
+                    merged_avg = free_avg
+                mins = [x for x in (existing["free_min"], free_min) if x is not None]
+                maxs = [x for x in (existing["free_max"], free_max) if x is not None]
+                conn.execute(
+                    "UPDATE device_storage_daily SET free_min = ?, free_avg = ?, free_max = ?,"
+                    " sd_total = ?, point_count = ?, aggregated_at = ? WHERE device_id = ? AND day = ?",
+                    (
+                        min(mins) if mins else None,
+                        merged_avg,
+                        max(maxs) if maxs else None,
+                        sd_total if sd_total is not None else existing["sd_total"],
+                        prev_n + cur_n,
+                        now,
+                        device_id,
+                        day,
+                    ),
+                )
+        conn.execute("DELETE FROM device_storage_snapshots WHERE captured_at < ?", (cutoff,))
+        return len(old)
+
     def append_transfer_chunk(self, transfer_id: int, device_id: str, offset: int, body: bytes) -> dict[str, Any]:
         if offset < 0:
             raise ApiError(400, "TSB_INVALID_REQUEST", "offset 须为非负整数")
@@ -2585,6 +2691,7 @@ class DeviceService:
                 "UPDATE device_transfers SET progress = ?, state = ?, updated_at = ? WHERE id = ?",
                 (progress, state, _now(), transfer_id),
             )
+            self._record_transfer_sample(conn, transfer_id, progress)
             conn.commit()
             row = self._transfer_row(conn, transfer_id, device_id)
             return {"transfer": self._transfer_view(row)}
@@ -2672,6 +2779,8 @@ class DeviceService:
                 " updated_at = ? WHERE id = ?",
                 (final_state, error or result_msg, terminal, now, transfer_id),
             )
+            if not terminal:
+                self._record_transfer_sample(conn, transfer_id, progress)
             conn.commit()
             row = self._transfer_row(conn, transfer_id, device_id)
             view = self._transfer_view(row)

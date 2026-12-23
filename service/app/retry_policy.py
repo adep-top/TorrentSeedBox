@@ -42,6 +42,17 @@ NON_RETRYABLE_ACTIONS: tuple[str, ...] = (
     "fs_move",
 )
 
+# 手动重试也禁止回放的危险动作（状态改变/破坏性）；install 不在此列——管理员显式二次确认后
+# 可重派并重建下载票据。与 `_CONFIRM_ACTIONS` 的危险集合对齐。
+DANGER_RETRY_BLOCKED_ACTIONS: tuple[str, ...] = (
+    "reboot",
+    "shutdown",
+    "app_uninstall",
+    "app_exit",
+    "fs_delete",
+    "fs_move",
+)
+
 # 不可重试失败报文特征（确定性失败，重放只会再失败或重复副作用）。
 _NON_RETRYABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
