@@ -195,5 +195,7 @@ class CrashReportService:
                 message=message,
                 detail=detail,
                 dedup_key=dedup_key,
+                # D41：窗口内重复崩溃不再向 device_events 落 deduped 行，防心跳刷屏。
+                persist_deduped=False,
             )
         return {"recognized": True, "event": event, "detail": detail}

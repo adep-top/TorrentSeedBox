@@ -43,6 +43,7 @@ static u8 g_stack_tr[STACK_WORKER] __attribute__((aligned(0x1000)));
 
 static const u16 PEER_PORT = 9999;
 static const char* LOG_PATH = "/switch/agent/sys25.log";
+static void logf_(const char* fmt, ...);
 
 static int  g_sock = -1;
 static struct sockaddr_in g_peer;
@@ -131,6 +132,44 @@ static bool crashNameOwn(const char* name) {
     return strstr(low, CRASH_OWN_PID) != NULL;
 }
 
+/* 清单（换行分隔）中是否已含指定转储名；忽略 token 两端 \r/空白。 */
+static bool crashMarkContains(const char* mark, const char* name) {
+    if (!mark || !*mark || !name || !*name) return false;
+    const char* p = mark;
+    while (*p) {
+        const char* nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char token[FS_MAX_PATH]; size_t ti = 0;
+        for (size_t i = 0; i < len; i++) {
+            char c = p[i];
+            if (c == '\r' || c == ' ' || c == '\t') continue;
+            if (ti < sizeof(token) - 1) token[ti++] = c;
+        }
+        token[ti] = 0;
+        if (token[0] && strcmp(token, name) == 0) return true;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+/* 把已上报转储名并入清单：已存在则保持原样，否则换行追加；
+ * 纯字符串拼接，不碰文件系统，便于宿主 C 边界测试。 */
+static void crashMarkAppend(char* out, size_t outsz, const char* existing, const char* name) {
+    if (!outsz) return;
+    out[0] = 0;
+    if (!name || !*name) return;
+    if (crashMarkContains(existing, name)) {
+        snprintf(out, outsz, "%s", existing ? existing : "");
+        return;
+    }
+    if (!existing || !*existing) {
+        snprintf(out, outsz, "%s", name);
+        return;
+    }
+    snprintf(out, outsz, "%s\n%s", existing, name);
+}
+
 static void crashLoadMark(char* out, size_t outsz) {
     out[0] = 0;
     FsFileSystem sd; FsFile f;
@@ -146,14 +185,31 @@ static void crashLoadMark(char* out, size_t outsz) {
 static void crashSaveMark(const char* name) {
     FsFileSystem sd;
     if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return;
+    char existing[FS_MAX_PATH] = "";
+    crashLoadMark(existing, sizeof(existing));
+    char merged[FS_MAX_PATH] = "";
+    crashMarkAppend(merged, sizeof(merged), existing, name);
+    if (!merged[0]) { fsFsClose(&sd); return; }
     fsFsCreateFile(&sd, CRASH_MARK_PATH, 0, 0);
     FsFile f;
-    if (R_SUCCEEDED(fsFsOpenFile(&sd, CRASH_MARK_PATH, FsOpenMode_Write, &f))) {
-        fsFileSetSize(&f, 0);
-        Result wrc = fsFileWrite(&f, 0, name, (u64)strlen(name), 0);
-        if (R_SUCCEEDED(wrc)) fsFileFlush(&f);
-        fsFileClose(&f);
+    Result orc = fsFsOpenFile(&sd, CRASH_MARK_PATH, FsOpenMode_Write, &f);
+    if (R_FAILED(orc)) {
+        logf_("crash mark open 0x%08x", orc);
+        fsFsClose(&sd);
+        return;
     }
+    /* 先把文件大小扩展到合并清单长度再写（参考 writerThread 先 SetSize 后 Write）；
+     * 旧版先 SetSize(0) 直接 Write 会落成 0 字节标记。返回码记录到 sys25.log。 */
+    u64 mlen = (u64)strlen(merged);
+    Result src = fsFileSetSize(&f, (s64)mlen);
+    Result wrc = R_FAILED(src) ? src : fsFileWrite(&f, 0, merged, mlen, 0);
+    if (R_SUCCEEDED(wrc)) {
+        Result frc = fsFileFlush(&f);
+        if (R_FAILED(frc)) logf_("crash mark flush 0x%08x", frc);
+    } else {
+        logf_("crash mark write 0x%08x", wrc);
+    }
+    fsFileClose(&f);
     fsFsClose(&sd);
 }
 
@@ -170,7 +226,7 @@ static bool crashScanNext(void) {
     s64 nr = 0;
     while (ent && R_SUCCEEDED(fsDirRead(&d, &nr, 1, ent)) && nr > 0) {
         if (!crashNameOwn(ent->name)) continue;
-        if (strcmp(ent->name, mark) == 0) continue;
+        if (crashMarkContains(mark, ent->name)) continue;
         snprintf(cand, sizeof(cand), "%s", ent->name);
     }
     fsDirClose(&d); fsFsClose(&sd);

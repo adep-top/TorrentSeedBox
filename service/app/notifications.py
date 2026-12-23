@@ -251,8 +251,15 @@ class NotificationService:
         message: str,
         detail: Any = None,
         dedup_key: str | None = None,
+        persist_deduped: bool = True,
     ) -> dict[str, Any]:
-        """记录事件并按规则决定是否外发；任何发送异常都不向上抛出。"""
+        """记录事件并按规则决定是否外发；任何发送异常都不向上抛出。
+
+        ``persist_deduped=False``（仅崩溃事件启用）：冷却窗口内命中去重的重复项
+        不再向 ``device_events`` 落 ``deduped`` 行，避免设备每 15s 重发导致事件表
+        无限膨胀；首次仍 ``sent``，窗口过后仍可重新 ``sent``。其他事件类型保持既有
+        语义（去重行照常落库）。
+        """
         cfg = self.config()
         key = dedup_key or ""
         delivery = "pending"
@@ -294,6 +301,20 @@ class NotificationService:
                     message = f"{message}（发送失败：{_sanitize_error(exc)}）"
                     _logger.warning("通知发送失败（已脱敏）：%s", _sanitize_error(exc))
 
+        if delivery == "deduped" and not persist_deduped:
+            # D41：崩溃事件冷却窗口内的重复项不落库；返回结果仍标明 deduped，
+            # 便于调用方与测试核对去重命中。事件行不重复插入。
+            return {
+                "id": None,
+                "device_id": device_id,
+                "event_type": event_type,
+                "level": level,
+                "message": message,
+                "detail": detail_map,
+                "delivery": delivery,
+                "dedup_key": key,
+                "created_at": _now(),
+            }
         return self._insert_event(
             device_id=device_id,
             event_type=event_type,

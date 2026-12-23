@@ -53,6 +53,10 @@ static int fails = 0;
     int got = crashNameOwn((name)); \
     if (got != (want)) { printf("name: want=%d got=%d :: %s\n", (want), got, (name)); fails++; } \
 } while (0)
+#define CHECK_MARK(list, name, want) do { \
+    int got = crashMarkContains((list), (name)); \
+    if (got != (want)) { printf("mark: want=%d got=%d :: list=%.40s name=%s\n", (want), got, (list), (name)); fails++; } \
+} while (0)
 
 int main(void) {
     const char* f1 = FIX1_TEXT;
@@ -68,8 +72,24 @@ int main(void) {
     CHECK_NAME("0100000000000001_x.log", 0);
     CHECK_NAME("", 0);
 
+    /* D41 build#4：已上报清单（换行分隔）匹配；CRLF / 空白容忍，空清单不命中。 */
+    CHECK_MARK("a.log\nb.log", "b.log", 1);
+    CHECK_MARK("a.log\r\nb.log", "a.log", 1);
+    CHECK_MARK("a.log\nb.log", "c.log", 0);
+    CHECK_MARK("", "a.log", 0);
+    CHECK_MARK("a.log", "", 0);
+
+    /* 清单追加：空清单 → 仅该名；已存在 → 原样保留；其他名 → 换行追加。 */
+    char out[FS_MAX_PATH];
+    crashMarkAppend(out, sizeof(out), "", "first.log");
+    if (strcmp(out, "first.log") != 0) { printf("append empty: %s\n", out); fails++; }
+    crashMarkAppend(out, sizeof(out), "first.log", "first.log");
+    if (strcmp(out, "first.log") != 0) { printf("append dup: %s\n", out); fails++; }
+    crashMarkAppend(out, sizeof(out), "first.log", "second.log");
+    if (strcmp(out, "first.log\nsecond.log") != 0) { printf("append two: %s\n", out); fails++; }
+
     if (fails) { printf("FAILED: %d\n", fails); return 1; }
-    printf("PASS: crash signature / own-PID name match bounds\n");
+    printf("PASS: crash signature / own-PID name / reported-mark list bounds\n");
     return 0;
 }
 """

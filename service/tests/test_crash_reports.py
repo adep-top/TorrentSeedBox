@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -92,8 +93,45 @@ def test_ingest_records_event_and_dedups(tmp_path: Path) -> None:
             "SELECT event_type, delivery FROM device_events WHERE device_id = ?", ("sw-1",)
         ).fetchall()
         crashes = [r for r in rows if r["event_type"] == "device_crash"]
-        assert len(crashes) == 2  # 首条 sent，重复条目 deduped 仍落库
+        # D41：冷却窗口内重复崩溃只落首条 sent，deduped 重复项不再插行（防心跳刷屏）。
+        assert len(crashes) == 1
         assert sum(r["delivery"] == "sent" for r in crashes) == 1
+    finally:
+        conn.close()
+
+
+def test_ingest_resends_after_dedup_window(tmp_path: Path, monkeypatch: Any) -> None:
+    """窗口过后同一崩溃仍可重新 sent；窗口内重复不补 deduped 行。"""
+    from app import notifications as notify_mod
+
+    settings = Settings(
+        data_root=tmp_path / "data", gateway_secret="secret",
+        feishu_webhook="https://example.invalid/webhook-crash",
+    )
+    initialize_database(settings)
+    notifier, sent = _notifier(settings)
+    svc = CrashReportService(notifier)
+
+    clock = {"v": int(time.time())}
+    monkeypatch.setattr(notify_mod, "_now", lambda: clock["v"])
+
+    report = _read("switch_crash_report.txt")
+    first = svc.ingest("sw-4", report, source="crash_report", firmware="v45")
+    assert first["event"]["delivery"] == "sent"
+
+    clock["v"] += 601  # 越过默认 600s 去重窗口
+    second = svc.ingest("sw-4", report, source="crash_report", firmware="v45")
+    assert second["event"]["delivery"] == "sent"
+    assert len(sent) == 2
+
+    conn = connect(settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT event_type, delivery FROM device_events WHERE device_id = ?", ("sw-4",)
+        ).fetchall()
+        crashes = [r for r in rows if r["event_type"] == "device_crash"]
+        assert len(crashes) == 2
+        assert all(r["delivery"] == "sent" for r in crashes)
     finally:
         conn.close()
 
