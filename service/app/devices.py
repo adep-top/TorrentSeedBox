@@ -59,7 +59,10 @@ _ACTIONS = (
     "fs_mkdir", "fs_move", "album_list", "screenshot",
 )
 _CONFIRM_ACTIONS = ("reboot", "shutdown", "app_uninstall", "app_exit", "fs_delete", "fs_move")
-_MAX_RESULT_MSG = 12000
+# v47：任务回包上限由 12000 提到 64 KiB。真机全量 APP LIST 698 条 ≈ 26.8 KiB，
+# 旧 12000 字符会在设备缓冲扩容后继续截断平台落库快照；SQLite TEXT 无定长上限，
+# 64 KiB 与设备侧 g_task_resp/DISP_SINK_CAP 对齐，留约 2.4× 余量。
+_MAX_RESULT_MSG = 65536
 _MAX_DETAIL_TEXT = 60000
 # 下载票据（Switch PULL NSP）有效期 1 h；上传/下载传输票据有效期 2 h。
 # 票据只对绑定的 device_id + device_task_id 有效，终态立即撤销（见 018 迁移）。

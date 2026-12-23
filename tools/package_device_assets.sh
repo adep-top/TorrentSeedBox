@@ -10,11 +10,11 @@
 # 可通过环境变量覆盖默认源产物与版本标注（发新版、换产物时改这里）：
 #   SYS_SRC=device-agent/sysmodule/tseed-sys.nsp \
 #   BRIDGE_SRC=device-agent/bridge/tseed-bridge.nro \
-#   SYS_VERSION=v46 BRIDGE_VERSION=v2 \
+#   SYS_VERSION=v47 BRIDGE_VERSION=v2 \
 #     bash tools/package_device_assets.sh
 #
 # 输出（device-agent/dist/）：
-#   tseed-sdcard-v46.zip  SD 卡一键安装包（包内已是卡上最终目录结构，解压后整目录拖到卡根目录即可）
+#   tseed-sdcard-v47.zip  SD 卡一键安装包（包内已是卡上最终目录结构，解压后整目录拖到卡根目录即可）
 #   tseed-sysmodule.nsp   常驻后台服务（部署到 atmosphere/contents/010000000000bda2/exefs.nsp）
 #   tseed-bridge.nro      applet 伴生程序（部署到 /switch/tseed-bridge.nro）
 #   install_sdcard.py     一键 SD 卡部署脚本（脚本化兜底路径，自动探测卡并摆目录）
@@ -33,7 +33,7 @@ DIST="device-agent/dist"
 # 随附产物的版本标注（与源码 PING/界面串对应；更新产物时一并修改）。
 # 也可用环境变量覆盖：自动发版流水线会从上一个 Release 的 manifest.json 读出实际版本再传入，
 # 避免每次发版都要改脚本里的硬编码。
-SYS_VERSION="${SYS_VERSION:-v46}"
+SYS_VERSION="${SYS_VERSION:-v47}"
 BRIDGE_VERSION="${BRIDGE_VERSION:-v2}"
 
 fail() { echo "package_device_assets: $*" >&2; exit 1; }

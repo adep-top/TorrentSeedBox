@@ -1254,6 +1254,99 @@ def test_device_apps_unknown_device_404(client: TestClient) -> None:
     assert resp.json()["error"]["code"] == "TSB_DEVICE_NOT_FOUND"
 
 
+# —— v47：全量 APP LIST 大回包不截断、不混入并发 PONG/ERR 污染 ——
+
+
+def test_parse_app_list_large_list_excludes_pollution_and_sorts() -> None:
+    """纯函数回归：700+ 条大列表全量解析；PONG/ERR/注释/汇总/END 行不入快照；按 TitleID 排序。"""
+    from app.devices import _parse_app_list
+
+    entries = [f"A {0x0100000000000000 + i:016x} v=128 st=sd type=80" for i in range(700)]
+    entries.append("A 01179e9b38a60000 v=0 st=sd type=80")
+    # 污染行：并发 PONG、ERR、NCM 注释、计数汇总、END、空行——一律不得进入快照
+    entries += [
+        "PONG v47 sd=1 tls=on hbcode=200",
+        "ERR something went wrong",
+        "# sd wr=700 tot=700",
+        "APP LIST count=700 sd_rc=0x00000000 nand_rc=0x00000000",
+        "OK",
+        "END",
+        "",
+    ]
+    apps = _parse_app_list("\n".join(entries))
+
+    assert len(apps) == 701
+    ids = [item["title_id"] for item in apps]
+    assert ids == sorted(ids)  # 解析后按 TitleID 升序
+    assert "01179e9b38a60000" in ids
+    assert "pong" not in " ".join(ids)
+    # 首条为本体应用、存储与版本字段保留
+    first = apps[0]
+    assert first["storage"] == "sd"
+    assert first["version"] == 128
+    assert first["type_label"] == "本体应用"
+
+
+def test_parse_app_list_old_format_and_unknown_type_compat() -> None:
+    """旧格式兼容：既有 `A <tid> v=<ver> st=<sd|nand> type=<hex>` 行继续解析；未知类型保留兜底标签。"""
+    from app.devices import _parse_app_list
+
+    msg = (
+        "A 01004EA00DF70000 v=65536 st=sd type=80\n"
+        "A 010081a00ee62000 v=1507328 st=nand type=82\n"
+        "A 010081a00ee62001 v=1 st=sd type=99\n"
+    )
+    apps = _parse_app_list(msg)
+    assert len(apps) == 3
+    by_id = {item["title_id"]: item for item in apps}
+    assert by_id["01004ea00df70000"]["storage"] == "sd"
+    assert by_id["010081a00ee62000"]["type_label"] == "追加内容 / DLC"
+    assert by_id["010081a00ee62001"]["type_label"] == "类型 0x99"
+
+
+def test_app_list_large_result_persisted_without_truncation(
+    client: TestClient, settings: Settings
+) -> None:
+    """API 回归：>12 KiB 的全量 APP LIST 回包完整落库，apps 快照返回全部条目（不按旧 12000 截断）。"""
+    reg = _register(client, "switch-large")
+    token = reg["token"]
+
+    dispatch_path = "/api/devices/switch-large/dispatch"
+    dispatched = client.post(
+        dispatch_path, json={"action": "app_list"}, headers=_signed("POST", dispatch_path)
+    )
+    assert dispatched.status_code == 201, dispatched.text
+    task_id = dispatched.json()["task"]["id"]
+
+    # 400 条 ≈ 15 KiB，超过旧 _MAX_RESULT_MSG=12000 的截断点
+    lines = [f"A {0x0100000000000000 + i:016x} v=128 st=sd type=80" for i in range(400)]
+    msg = "\n".join(lines) + "\nEND\n"
+    assert len(msg) > 12000
+
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={"state": "done", "result_code": 0, "result_msg": msg},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT result_msg FROM device_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert row is not None
+        # 上报入口会 strip 首尾空白；核对的是未被按旧 12000 截断（内容长度一致）
+        assert len(row["result_msg"]) == len(msg.strip()), "落库回包被截断"
+    finally:
+        conn.close()
+
+    apps_path = "/api/devices/switch-large/apps"
+    resp = client.get(apps_path, headers=_signed("GET", apps_path))
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["items"]) == 400
+
+
 def _dispatch_magnet_ticket(
     client: TestClient, settings: Settings, engine: FakeTorrentEngine, device_id: str, btih_char: str
 ) -> tuple[str, dict[str, Any], str]:

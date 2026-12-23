@@ -1,4 +1,4 @@
-"""E3 静态回归：安全 RMDIR 边界、v46 版本串与热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
+"""E3 静态回归：安全 RMDIR 边界、v47 版本串与任务回包缓冲扩容、v46 热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
 
 真机 RMDIR 与升级回滚需主代理授权后部署验证；本文件只做源码级静态断言。
 """
@@ -49,13 +49,16 @@ def test_rmdir_scope_and_escape_guards_present() -> None:
     assert "Recursively" not in text
 
 
-def test_sysmodule_version_bumped_to_v46() -> None:
+def test_sysmodule_version_bumped_to_v47() -> None:
     text = MAIN.read_text()
-    assert "PONG v46 sd=" in text
-    assert '\\"firmware\\":\\"v46\\"' in text
-    assert "tseed-sys/v46" in text
-    assert "==== tseed-sys v46 boot ====" in text
-    # 功能串不得残留旧版（历史注释里的 v43/v44/v45 描述除外）
+    assert "PONG v47 sd=" in text
+    assert text.count('\\"firmware\\":\\"v47\\"') == 3
+    assert "tseed-sys/v47" in text
+    assert "==== tseed-sys v47 boot ====" in text
+    # 功能串不得残留旧版（历史注释里的 v43/v44/v45/v46 描述除外）
+    assert "PONG v46" not in text
+    assert '\\"firmware\\":\\"v46\\"' not in text
+    assert "tseed-sys/v46" not in text
     assert "PONG v45" not in text
     assert '\\"firmware\\":\\"v45\\"' not in text
     assert "tseed-sys/v45" not in text
@@ -63,6 +66,29 @@ def test_sysmodule_version_bumped_to_v46() -> None:
     assert '\\"firmware\\":\\"v44\\"' not in text
     assert "PONG v43" not in text
     assert '\\"firmware\\":\\"v43\\"' not in text
+
+
+def test_v47_response_buffers_expanded() -> None:
+    """v47：任务回包捕获缓冲与任务结果缓冲扩到 64 KiB，平台落库上限同步到 64 KiB。
+
+    回归点：旧 8192 B 捕获缓冲在全量 APP LIST 枚举中途截断（任务 #56 回包 len=8191）。
+    缓冲必须是静态全局 BSS，不能落到 poll/worker 线程栈上；捕获仍只认进程内 c < 0。
+    """
+    text = MAIN.read_text()
+    assert "#define DISP_SINK_CAP (64 * 1024)" in text
+    assert "static char g_disp_sink[DISP_SINK_CAP];" in text
+    assert "#define TASK_RESP_CAP (64 * 1024)" in text
+    assert "static char g_task_resp[TASK_RESP_CAP];" in text
+    # 旧的小缓冲容量不得残留在全局定义里
+    assert "static char g_disp_sink[8192];" not in text
+    assert "static char g_task_resp[16384];" not in text
+    # 捕获逻辑仍只收集进程内任务（c < 0），并发 PONG/8099 查询不得混入
+    assert "if (c < 0 && g_disp_capture)" in text
+
+    devices = DEVICES.read_text()
+    assert "_MAX_RESULT_MSG = 65536" in devices
+    # 平台落库上限不得回到旧的 12000
+    assert "_MAX_RESULT_MSG = 12000" not in devices
 
 
 def test_v46_hot_reload_instrumentation_present() -> None:
