@@ -1538,3 +1538,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - **免重启热重载（正向轮换）**：受控 rotate（admin `adep@foxmail.com`，`confirmed=true`），平台侧旧 token 401 / 新 token 200（token 长度 48，hint `tsbd_CDdS…2yrM` → `tsbd_nwVX…BIas`）；设备先 401，PUT 新 `remote.conf`（294 B，保留 `tls_verify`/`ca_bundle_path`）后约 5s 内 `sys25.log` 出现 `remote: conf reloaded`，心跳回到 `hbcode=200`；**boot `489e` 未变、`up_s` 单调前进（201→222→274），未重启**；平台 online、新 hint。
   - **回滚方向**：admin revert 恢复上一版 token（旧 200 / 被换下 401），备份 `remote.conf` 逐字写回（294 B / sha1 `b39ba9ef…c317`，与基线一致），再次 `conf reloaded` 后 `hbcode=200`；boot 仍 `489e` 未变、`up_s` 继续前进；平台 online、hint 回到 `tsbd_CDdS…2yrM`。最终设备身份与轮换前一致，`prev_*` 已清空；审计不落旧/新明文，容器/本机临时 token 响应文件已清理。
 - **重启记账**：v46 部署 1 次有效重启（sysmodule REBOOT，部署流程必需）；热重载 rotate/revert 方向 **0 次重启**（boot `489e` 全程不变、up_s 单调）。v45 累计 4 次重启不变；设备未关机、未删正式游戏、未碰 Boomerang、未改 automation 三项。
+
+## 二十三、v0.3.0 发布 + 自动 CI/CD 发版流水线（2026-12-23）
+
+> 背景：`v0.2.1`（12-22 11:12）之后累计 108 个提交（21 feat / 20 fix / 1 perf + 61 docs + 3 test + 1 chore + 1 merge），GitHub Releases 一直停在 v0.2.1。根因是旧 `release.yml` 只由 `v*` tag 触发，而按轮流程只做生产镜像部署（r66→r90，adep Hub 链路与 GitHub Release 独立），"发新 release" 没纳入固定动作。本轮补发 v0.3.0，并把发布改成 push `main` 自动完成。
+
+- **自动发版流水线（`feat(ci)`，提交 `40ac955`）**：
+  - 新增 `tools/release_next.py`（零第三方依赖）：`plan` 按 Conventional Commits 定版（`feat`→minor、`fix`/`perf`→patch、破坏性 `type!:` 1.0+→major / 0.x→minor、仅 docs/test/chore→`none`、忽略 `chore(release):` 版本提交）；`bump` 同步改写 `service/pyproject.toml`、`service/web/package.json`、`service/app/__init__.py` 三处版本号；`notes` 按类型分组生成 Release 说明。自测 `tools/test_release_next.py` **10 passed**（临时 git 仓库真实跑 feat/fix/perf/breaking/docs-only/空区间/版本提交忽略/bump 幂等/notes 分组/CLI JSON）。
+  - `.github/workflows/release.yml` 改为 `plan` → `release` 双 job：push `main` 走 `auto`（门禁 ruff + pytest + `bun run build` → `chore(release): vX.Y.Z` 提交 → annotated tag → 推 main/tag → 从上一个 Release 下载 `tseed-sysmodule.nsp` / `tseed-bridge.nro` / `manifest.json` 读出实际版本重打包 → `gh release create` 挂 `device-agent/dist/*`）；push `v*` tag / `workflow_dispatch` 走 `tag`（Release 已存在则 skip，不存在则门禁后建空白 Release，资产事后补传）；工作流用 `GITHUB_TOKEN` 推送，不触发新 workflow，无自循环。
+  - `tools/package_device_assets.sh` 的 `SYS_VERSION` / `BRIDGE_VERSION` 支持环境变量覆盖（默认 v46 / v2 不变）。
+  - 文档同步：`docs/16` §1 / §1.2 / §3.1 / §3.3 / §3.4（定版规则表、设备二进制更新方式、本地预演）/ §5（设备端产物口径 v28→v46、自动发版沿用上一版二进制的说明），README「CI 与发版」。
+  - 本地门禁：`pytest` **463 passed**、`ruff check app` 全过、`bun run build` 成功、`tools/test_release_next.py` 10 passed；假 `gh` 在临时克隆模拟 `plan`：`40ac955` 状态输出 `mode=auto tag=v0.3.0 next=0.3.0 prev=v0.2.1`，HEAD 为 `chore(release):` 时输出 `mode=skip`。
+- **v0.3.0 发布（`chore(release)`，提交 `6a15a98`）**：
+  - 三处版本号 `0.2.0 → 0.3.0`；annotated tag `v0.3.0` 指向 `6a15a98`；`main` 与 tag 已推送 origin（gitea）与 github。
+  - Release 标题 `v0.3.0 · Switch 远程管理 E1–E5 + sysmodule v46 热重载`（`gh release create` 本机上传，2026-12-23 22:25 发布）；说明为亮点摘要 + `v0.2.1..v0.3.0` 全量提交（按 新功能 / 修复 / 性能 / 测试 / 文档 / 其他 分组）。
+  - 资产（`bash tools/package_device_assets.sh`，manifest `commit=6a15a98`）：`tseed-sysmodule.nsp` 531,801 B（v46，sha256 `64fdd50eadbb08d4cda017f5806dbce1c97222b81e687703a05579d299c36087`）、`tseed-bridge.nro` 221,184 B（v2，`5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`）、`tseed-sdcard-v46.zip` 510,012 B（`ed3c1212033ae19d121cb881e81bb27624e3e120de5f1a25d1a747cf5d83e140`，内含 v46 `exefs.nsp` + v2 bridge + 两个 0 字节 flag + `安装说明.txt`）、`install_sdcard.py`、`SHA256SUMS.txt`、`manifest.json`。
+  - **发布后回验**：从 Release 重新下载全部资产，`shasum -a 256 -c SHA256SUMS.txt` 三项 OK；zip 内 `exefs.nsp` sha256 与 `64fdd50e…` 一致；`manifest.json` commit `6a15a98`、版本 v46 / v2。
+  - **流水线实测**：tag push 触发的 Release run `51355623827` success → `plan: skip`（日志「Release v0.3.0 已存在，无需重复发布。」）；main push 触发的 Release run `51355668025` success → `plan: skip`（「HEAD 是版本提交（chore(release): v0.3.0），跳过。」）；main CI run `51355668219` success。自动 `auto` 分支（bump→tag→资产→Release）尚待下一次 `feat`/`fix` 提交合入 main 时首次真跑（本轮真机已验证推 tag / push main 的判定与跳过，自动分支用假 `gh` + 临时仓库本地走通）。
