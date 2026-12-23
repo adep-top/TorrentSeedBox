@@ -202,16 +202,16 @@
 
 ## 十八、2026-12-23 E5 权限与安全加固（已部署 r78/r79/r82；D48 closed、D49 open）
 
-> 对应 `docs/17` §E5。后端 ACL/限流/确认门禁/审计脱敏、前端权限 UI 与单测已落地并部署 r78（`6b45860`）/r79（`3288327`，含告警抖动冷却修复）；pytest 395 passed、ruff 过、前端 build + readonly e2e 全过；线上迁移 025 已应用、ACL 表 0 行、Token 轮换无确认返回 400 未替换生产 token。2026-12-23 收口轮：D48 限流口径/单测 + 生产采样闭环（closed）；D49 回滚安全网（迁移 027 + revert 接口）与本地演练就绪，真机闭环待设备可达窗口（open）。
+> 对应 `docs/17` §E5。后端 ACL/限流/确认门禁/审计脱敏、前端权限 UI 与单测已落地并部署 r78（`6b45860`）/r79（`3288327`，含告警抖动冷却修复）；pytest 395 passed、ruff 过、前端 build + readonly e2e 全过；线上迁移 025 已应用、ACL 表 0 行、Token 轮换无确认返回 400 未替换生产 token。2026-12-23 收口轮：D48 限流改共享 SQLite 计数（迁移 028）+ 单测闭环（closed）；生产仍单实例，多实例实机采样与长周期阈值校准留债；D49 回滚安全网（迁移 027 + revert 接口）与本地演练就绪，真机闭环待设备可达窗口（open）。
 
 | ID | 债项 | 现状 / 证据 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- |
 | D47 | ACL 写分级放行（普通授权账号） | 后端 ACL 表/判定/管理接口与 IDOR 防护已落地；本轮已让被授予 `transfer/install/danger` 的非 admin 身份调用对应设备级写接口，路由端 `_require_device_perm` 先校验可见性（未授权设备 404 `TSB_DEVICE_NOT_FOUND`）再校验动作权限（缺权 403 `TSB_FORBIDDEN_DEVICE`）；无 ACL 条目身份沿用只读口径 403 `TSB_FORBIDDEN_READONLY`；管理员全权 bypass。前端按 `/api/me` 设备权限显隐传输/安装/危险入口，设备新增/删除/Token 重置/ACL 管理/配置下载仍仅 admin | 剩余边界：未引入独立角色表，授权以 ACL 条目为准；平台记录写（任务/分享/目录源/游戏库/设置/发布）仍仅 admin；浏览器端「ACL 授权账号」场景未在 e2e 脚本走查，分级放行由后端单测覆盖 | closed |
-| D48 | 限流多实例共享与生产采样 | **closed（2026-12-23 收口轮；单实例口径/单测闭环，生产采样受会话与日志窗口限制）**。代码口径已写死并补单测：窗口为进程内存固定窗口，重启/新进程清空，多副本/多实例计数不汇总不互通（`app/ratelimit.py` 模块注释 + `test_security_ratelimit.py` 未知动作不限/重启清空/进程本地内存三例）；只读 GET/心跳/轮询不经限流。生产采样：审计库最近 130 行无 429 / `TSB_RATE_LIMITED`（状态分布 200×52、201×70、400×3、401×2、403×3）；r81 容器启动后 stdout 104 行访问记录无 429；当前为单副本部署（placement `nas-agent-d3`，一个容器），无多实例条件。**未做/留债**：水平扩缩容前若需全局统一口径，须改共享存储（Redis/DB）计数；长周期 429 分布与阈值按真实频率校准待后续会话复核 | 多实例部署前评估改共享存储（Redis/DB）计数；上线后观察 429 事件分布，按真实频率校准窗口/上限；确认心跳/轮询/普通读不受影响 | closed（单实例口径闭环；共享存储与长周期样本待扩缩容/会话复核） |
+| D48 | 限流多实例共享与生产采样 | **closed（2026-12-23 收口轮；共享 SQLite 计数最小可用版本落地，单测闭环；生产仍单实例，未做多实例实机采样）**。实现：迁移 `028_rate_limit_events.sql` 建 `rate_limit_events(bucket TEXT, ts REAL)` + 索引 `(bucket, ts)`；`app/ratelimit.py` 经 `configure(db_path)` 在 `create_app` lifespan 挂到同一 Volume `app.db`，共享模式下清理过期/计数/插入在 `BEGIN IMMEDIATE` 事务内原子完成，连接 WAL + `busy_timeout`，跨线程由模块锁串行化；`enforce/remaining/reset` 签名与 429 `TSB_RATE_LIMITED` 语义不变；未 configure 时退回进程内存固定窗口（单测隔离/降级兜底），`reset` 两种模式都清空。共享模式单测：两个独立连接/limiter 共享同一 db 计数、达阈值互相同步拒绝、过期窗口恢复、reset 清表、按 action/key/device 隔离、未登记动作不限。生产采样：审计库最近 130 行无 429 / `TSB_RATE_LIMITED`（状态分布 200×52、201×70、400×3、401×2、403×3）；当前单副本部署（placement `nas-agent-d3`），无多实例条件。**未做/留债**：未在真实多实例/多进程并发下采样计数一致性与 429 分布；长周期阈值按真实频率校准待后续会话复核；未来水平扩容到多副本时需复核 SQLite 共享写入口径（必要时再迁 Redis 等外部存储） | 多实例部署前复核共享存储计数一致性；上线后观察 429 事件分布，按真实频率校准窗口/上限；确认心跳/轮询/普通读不受影响 | closed（共享 DB 计数落地；生产单实例，多实例实机采样与长周期校准待复核） |
 | D49 | 生产设备 Token 轮换实测 | **open（2026-12-23 收口轮；真机未轮换，回滚安全网已就绪）**。本轮设备 8099 五次只读探测全部不可达（connect timeout / `Network is unreachable`），stats 在线 0/离线 1、`heartbeat_timeout=81`，不具备受控真机轮换条件，**未替换生产设备当前 token**。本地 TestClient 闭环演练通过：create → rotate（confirmed）→ 旧 token 401 → 新 token 心跳 200；revert → 旧 token 恢复心跳 200、新版 401；无 prev 回滚 409 `TSB_NO_PREV_TOKEN`；轮换响应配置与 `GET /config` 一致；审计不落旧/新明文。安全网：迁移 027 `prev_token_*` 单级回滚位 + `POST /api/devices/{id}/token/rotate/revert`（admin/danger/确认门禁/`device.token_rotate` 限流/审计 `device.token.revert`）；设备侧兜底为轮换前备份既有 `remote.conf`。线上审计仅 1 条 `device.token.rotate`（#126，400 确认门禁拦截）；r82 上线后 2 条 revert 探测为只读身份 403 `device.token.revert`，无成功轮换/回滚记录 | 授权窗口设备可达时受控走完整轮换：重置后旧 token 401、新配置上线心跳正常；异常时 revert 回滚 + 备份配置写回 SD；确认不影响在跑任务；不删除用户正式游戏、不自动关机、不重启设备 | open（真机闭环待设备可达窗口；本地演练与回滚安全网已闭环） |
 | D50 | 平台记录级删除的二次确认收口 | 设备侧危险动作确认门禁已全量复核；本轮已对平台侧任务/分享/目录源/游戏库/自建游戏图片/在传上传记录删除补服务端 `confirmed=true` 门禁（缺门禁 400 `TSB_CONFIRM_REQUIRED`），审计不落 token/密码/URL 凭据；前端删除确认弹窗随接口携带 confirmed | 剩余边界：平台记录删除为 admin 专属操作，未纳入 ACL 分级写；后续若开放普通账号记录管理，需同步分级权限与审计细分 | closed |
 
-**边界声明**：E5 已部署 r78/r79/r82；未操作/重启/关机/安装 Switch，未删用户正式游戏，未触碰 Boomerang，未改生产设备 token；线上 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600` 保持不变；D48 生产采样基于审计库最近 130 行与 r81 容器 stdout 窗口，未做长周期/多实例压测；凭据（token/密码/URL）不入库、不进日志、不进响应明文。
+**边界声明**：E5 已部署 r78/r79/r82（D48 共享 DB 计数随 r85 上线）；未操作/重启/关机/安装 Switch，未删用户正式游戏，未触碰 Boomerang，未改生产设备 token；线上 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600` 保持不变；D48 限流计数已落共享 SQLite（迁移 028），但生产仍单实例，未做多实例并发压测与长周期 429 分布采样；凭据（token/密码/URL）不入库、不进日志、不进响应明文。
 
 > 补充（E4 D42）：r79 修复合计将设备心跳抖动导致的告警冷却扩展到 triggered/changed/resolved，线上 `device_alert` 保持 18 条无新增（此前 r77 后因心跳间歇产生 18 条）。r81 上线复核：25 条事件 13 `deduped`/12 `sent`、active 0，阈值/样本概览在线；告警阈值真实校准与其他规则触发样本仍待有会话复核（D42 closed，夹具闭环）。
 
@@ -249,7 +249,7 @@
 | E4 | D44 秒级速率曲线 | done（2026-12-23，轻量快照口径） | 传输进度 ≥2s 落快照点，相邻点瞬时速率；未采样不插值 |
 | E4 | D45 长周期存储趋势 | done（2026-12-23，归档口径） | 30 天原始快照按日聚合后清理；趋势回退日聚合，缺采样不插值 |
 | E4 | D46 管理员重试 e2e | done（2026-12-23） | 夹具瞬时/确定性/危险任务浏览器回归：重派 200、确定性 400、危险禁止；Job 重试后端单测覆盖 |
-| E5 | D48 多实例限流共享/采样 | closed（2026-12-23；单实例口径/单测 + 生产采样 0 次 429） | 共享存储限流或如实评估 + 生产 429 采样；多实例共享与长周期样本待扩缩容/会话复核 |
+| E5 | D48 多实例限流共享/采样 | closed（2026-12-23；共享 SQLite 计数最小可用版本落地 + 单测闭环；生产单实例，多实例实机采样留债） | 共享 DB 计数（迁移 028）；生产 429 采样、多实例并发计数一致性与长周期阈值校准待扩缩容/会话复核 |
 | E5 | D49 生产 Token 轮换实测 | open（2026-12-23；真机未轮换） | 受控设备轮换全链路，保留回滚/恢复不锁死；本地演练 + revert 安全网已闭环，待设备可达窗口真机执行 |
 
 **当前基线**：生产 r83/`24fa64b` rev 185；本地 build#3 心跳 JSON 修复 commit 见 git log（尚未部署上线）。设备运行 build#2 心跳 400 未建链（平台快照固件 v45、`sd_mounted=1`、uptime_s 停在 19362、crash 事件 0 条）；设置 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`。

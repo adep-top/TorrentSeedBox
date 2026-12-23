@@ -86,23 +86,22 @@ def test_unknown_action_is_unlimited() -> None:
 
 
 def test_window_clears_on_restart(monkeypatch: pytest.MonkeyPatch) -> None:
-    # D48 口径：窗口为进程内存态。模拟新进程/重启 = 清空后的全新状态，计数不归零延续。
+    # D48 口径：reset 清空当前模式的全部窗口（内存兜底清字典，共享 DB 清表），额度恢复。
     max_events, _ = ratelimit.LIMITS["auth.login"]
     for _ in range(max_events):
         ratelimit.enforce("auth.login", "restart-actor")
     assert ratelimit.remaining("auth.login", "restart-actor") == 0
-    # 进程重启后内存窗口清空（reset 代表新进程起始状态），额度恢复
     ratelimit.reset()
     assert ratelimit.remaining("auth.login", "restart-actor") == max_events
 
 
-def test_buckets_are_process_local_memory() -> None:
-    # D48 口径：限流状态只存在本进程内存字典，无 DB/Redis 等外部共享存储句柄。
-    assert isinstance(ratelimit._buckets, dict)
-    assert not hasattr(ratelimit, "redis")
-    assert not hasattr(ratelimit, "_db")
+def test_unconfigured_falls_back_to_memory_store() -> None:
+    # D48 兜底口径：未调用 configure 时限流状态只存在进程内存字典，无 DB 句柄。
+    ratelimit.close()
+    assert isinstance(ratelimit._store, ratelimit._MemoryStore)
     ratelimit.enforce("device.danger", "local-actor", "local-dev")
-    assert "device.danger|local-actor|local-dev" in ratelimit._buckets
+    assert "device.danger|local-actor|local-dev" in ratelimit._store.buckets
+    ratelimit.reset()
 
 
 def test_token_rotate_rate_limited(client: TestClient) -> None:

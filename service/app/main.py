@@ -396,6 +396,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         initialize_database(resolved)
+        # D48：限流计数挂到同一 Volume app.db（共享窗口）；未 configure 时 ratelimit 内存兜底。
+        ratelimit.configure(resolved.db_path)
         active_engine: TorrentEngine = engine if engine is not None else create_engine(resolved)
         task_service = TaskService(resolved, active_engine)
         share_service = ShareService(resolved, task_service)

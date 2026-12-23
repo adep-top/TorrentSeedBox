@@ -1361,15 +1361,15 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 - 告警规则生产真实样本校准待复核；转换峰值内存/秒级速率/长周期趋势已按真实采样口径落地，历史空窗与缺采样点保持空态，不伪造；管理员 e2e 任务链路已浏览器闭环，Job 重试由后端单测覆盖。
 
-## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79/r82 已部署，D48 closed、D49 open）
+## 十八、2026-12-23 E5 权限与安全加固（done；r78/r79/r82/r85 已部署，D48 closed、D49 open）
 
-> 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）、r79（告警冷却修复 `3288327`）与 r82（D48 口径/采样收口 + D49 回滚安全网），未操作/重启/关机 Switch，未替换生产设备 token。
+> 对应 `docs/17` §E5。基线 HEAD `2b98ae8`（E4/r77 已上线，设备 v44；线上 `on_install_done_action=none` 未改）。免重启；代码已部署 r78（E5 `6b45860`）、r79（告警冷却修复 `3288327`）、r82（D49 回滚安全网）与 r85（D48 限流改共享 SQLite 计数，迁移 028），未操作/重启/关机 Switch，未替换生产设备 token。
 
 ### 后端实现（`app/acl.py`、`app/ratelimit.py`、`app/main.py`、`app/devices.py`、`app/audit.py` + 迁移 025）
 
 - **设备 Token 轮换/重置**：`POST /api/devices/{id}/token/rotate` 服务端强制 `confirmed=true` 门禁（缺/假值 400 `TSB_CONFIRM_REQUIRED`）；新 token 明文仅在本次响应返回一次，库内仍只存哈希/提示串；旧 token 立即失效；响应与审计不落明文、不回显旧值；审计动作 `device.token.rotate`。前端重置弹窗确认后携带 `confirmed: true`，新 token 一次性展示（可复制/下载配置，关闭后不回显）。
 - **单设备 ACL**：迁移 `025_device_acl.sql` 新增 `device_acl` 表（身份键 + 设备 + 分级权限 JSON，唯一约束）；`app/acl.py` 提供授权/撤销/查询/权限判定。权限四级：`view/transfer/install/danger`。管理员全权 bypass；身份无任何 ACL 条目时沿用现状（只读可见、不可写）；配置 ACL 后进入最小权限，未授权设备在列表/详情/任务/应用/活动/传输/指标接口 404（防 IDOR）。设备路由统一接入 `_require_device_view` / `_require_device_perm`：`_require_device_perm` 先校验可见性（不可见 404）再校验动作权限（缺权 403 `TSB_FORBIDDEN_DEVICE`；无条目身份沿用只读 403 `TSB_FORBIDDEN_READONLY`）。被授 `transfer/install/danger` 的非 admin 可调用对应设备级写接口（dispatch/传输/重试/磁力/合集）；Token 重置、设备增删、ACL 管理、配置下载仍仅 admin。新增 admin 管理接口 `GET/PUT/DELETE /api/devices/{id}/acl`；`/api/me` 增补 `all_devices/devices/acl_configured`，`can_write` 按是否持有任一写权限计算，`role=device/readonly`。
-- **高风险接口限流**：`app/ratelimit.py` 内存固定窗口，按身份+动作+设备隔离；覆盖登录、dispatch、安装、危险动作、Token 重置、传输写、合集写；超限 429 `TSB_RATE_LIMITED` 并写审计；只读 GET/心跳/轮询不经限流。阈值为模块常量（口径见 `docs/05` §E5）。
+- **高风险接口限流**：`app/ratelimit.py` 按身份+动作+设备隔离；覆盖登录、dispatch、安装、危险动作、Token 重置、传输写、合集写；超限 429 `TSB_RATE_LIMITED` 并写审计；只读 GET/心跳/轮询不经限流。计数落共享 SQLite（迁移 028 `rate_limit_events(bucket, ts)` + 索引 `(bucket, ts)`）：`configure(db_path)` 在 `create_app` lifespan 挂到同一 Volume `app.db`，多进程/多实例共享窗口；清理过期/计数/插入在 `BEGIN IMMEDIATE` 事务内原子完成，连接 WAL + `busy_timeout`，跨线程由模块锁串行化；未 configure 时退回进程内存固定窗口兜底，`reset` 两种模式都清空。阈值为模块常量（口径见 `docs/05` §E5）。
 - **危险操作二次确认 + 审计**：复核设备侧全部危险动作——dispatch 危险动作（reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move）与受保护路径、任务重试、传输创建/取消/清理、合集取消/重试、设备删除、Token 重置均服务端强制 `confirmed=true`；平台侧任务/分享/目录源/游戏库/自建游戏图片/在传上传记录删除同样补服务端 `confirmed=true` 门禁（缺门禁 400 `TSB_CONFIRM_REQUIRED`）。审计脱敏不落 token/密码/URL 凭据。新增审计动作 `device.acl.update` / `device.acl.revoke`。
 - **兼容迁移**：025 空表初始化，不回填授权；既有管理员与生产设备不受影响；`test_db.py` 迁移清单/表名同步。
 
@@ -1382,7 +1382,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 测试与门禁（本机夹具/mock，未触真机）
 
-- 新增 `tests/test_security_acl.py`（9 例：管理员 bypass/默认兼容/授权可见与 IDOR 404/分级权限/校验与未知设备/被授 transfer 可写、缺 install/danger 403、未授权设备 404/无条目只读 403、被授 install+danger 成功调用、管理员全权）；`tests/test_security_ratelimit.py`（5 例：窗口阈值触发 429/按身份设备隔离/窗口恢复/路由 dispatch 429 且只读不受影响/Token 重置限流）；`tests/test_security_tokens.py`（4 例：确认门禁/旧 token 失效新 token 可用/审计不落明文/不回显旧 token）；`tests/test_security_confirmed.py`（2 例：平台记录删除缺 confirmed 400、带 confirmed 放行后服务层 404）。
+- 新增 `tests/test_security_acl.py`（9 例：管理员 bypass/默认兼容/授权可见与 IDOR 404/分级权限/校验与未知设备/被授 transfer 可写、缺 install/danger 403、未授权设备 404/无条目只读 403、被授 install+danger 成功调用、管理员全权）；`tests/test_security_ratelimit.py`（窗口阈值触发 429/按身份设备隔离/窗口恢复/路由 dispatch 429 且只读不受影响/Token 重置限流/未登记动作不限/重启清空/未 configure 内存兜底）；`tests/test_security_ratelimit_shared.py`（6 例：两个独立连接共享同一 db 计数、达阈值互相同步拒绝、过期窗口恢复、reset 清表、按 action/key/device 隔离、未登记动作不限）；`tests/test_security_tokens.py`（4 例：确认门禁/旧 token 失效新 token 可用/审计不落明文/不回显旧 token）；`tests/test_security_confirmed.py`（2 例：平台记录删除缺 confirmed 400、带 confirmed 放行后服务层 404）。
 - 既有测试同步：`/api/me` 权限结构断言、Token 轮换携带 `confirmed: true`、平台记录删除携带 `confirmed: true`、迁移清单 025。
 - 门禁证据：`cd service && .venv/bin/python -m pytest -q` **394 passed**（E5 完成时）；r79 告警冷却补测后 **395 passed**；`.venv/bin/ruff check app tests` 通过；`cd service/web && npm run build` 成功；`node e2e/readonly-audit.mjs` 全部通过（只读无写请求、写按钮隐藏；管理员面板可见）。
 
@@ -1393,7 +1393,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### D48/D49 收口轮（2026-12-23，r82）
 
-- **D48 限流口径与生产采样**：`app/ratelimit.py` 注释写明多副本/多实例计数不汇总、不互通，水平扩容前须改共享存储计数；补单测 `test_unknown_action_is_unlimited`（未登记动作不限）、`test_window_clears_on_restart`（重启/新进程窗口清空）、`test_buckets_are_process_local_memory`（状态仅进程内存字典，无 DB/Redis 句柄）。生产采样（Bearer 管理员会话只读）：审计库最近 130 行无 429 / `TSB_RATE_LIMITED`，状态分布 200×52、201×70、400×3、401×2、403×3；r81 容器启动后 stdout 104 行访问记录无 429；当前单副本部署（placement `nas-agent-d3`），无多实例条件。留债：共享存储全局计数、长周期 429 分布与阈值按真实频率校准待扩缩容/会话复核。
+- **D48 限流共享 SQLite 计数（r85）**：迁移 `028_rate_limit_events.sql` 建 `rate_limit_events(bucket TEXT, ts REAL)` + 索引 `(bucket, ts)`；`app/ratelimit.py` 拆内存/DB 两种 store，`configure(db_path)` 在 lifespan 挂到 `resolved.db_path`，DB 模式 `BEGIN IMMEDIATE` 事务内清理过期事件→计数→插入，连接 WAL + `busy_timeout=5000`，跨线程模块锁串行化；`enforce/remaining/reset` 签名与 429 `TSB_RATE_LIMITED` 语义不变，未 configure 走内存兜底，`reset` 两种模式都清空。共享模式单测 6 例（见上）。生产采样（Bearer 管理员会话只读）：审计库最近 130 行无 429 / `TSB_RATE_LIMITED`，状态分布 200×52、201×70、400×3、401×2、403×3；当前单副本部署（placement `nas-agent-d3`），无多实例条件。留债：未在真实多实例/多进程并发下采样计数一致性与 429 分布；长周期阈值按真实频率校准、未来多副本 SQLite 共享写入口径复核待扩缩容/会话复核。
 - **D49 回滚安全网与本地演练**：迁移 `027_device_token_revert.sql` 新增 `prev_token_enc/prev_token_hash/prev_token_hint/prev_token_rotated_at`；`rotate_token` 把旧一版迁入 `prev_*`（仅最近一版）；新增 `revert_token`（admin/danger/`confirmed=true` 门禁/`device.token_rotate` 限流/审计 `device.token.revert`，无 prev 409 `TSB_NO_PREV_TOKEN`），revert 后被换下新版立即失效、`prev_*` 清空。本地 TestClient 演练用例：回滚恢复旧 token 且新版 401、revert 确认门禁 400、无 prev 409、轮换响应配置与 `GET /config` 一致、审计不落旧/新明文。
 - **真机状态**：本轮 `switch_ctl.py ping` 只读探测 5 次全部不可达（connect timeout / `Network is unreachable`）；`/api/devices/stats` 在线 0/离线 1、`heartbeat_timeout=81`。不具备受控轮换条件，**未替换生产设备当前 token**，未操作/重启/关机 Switch，未删用户正式游戏，未触碰 Boomerang。真机闭环待设备可达窗口：轮换前先备份既有 `remote.conf`，异常时平台 revert + 备份配置写回 SD。
 - **门禁证据**：`cd service && .venv/bin/python -m pytest` **422 passed**；`.venv/bin/ruff check app tests` 全过；`cd service/web && npm run build` 成功；`TMPDIR=$PWD/../.tmp-e2e npm run e2e:readonly` 全部通过。
@@ -1401,7 +1401,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 ### 未闭环项（见 docs/13 §十八）
 
-- D48 单实例口径/单测/生产采样已闭环（closed）；多实例共享存储全局计数与长周期样本待扩缩容/会话复核。D49 回滚安全网与本地演练闭环，真机轮换闭环待设备可达窗口（open）。
+- D48 共享 SQLite 计数 + 单测已闭环（closed）；生产仍单实例，多实例并发计数一致性、长周期 429 分布与阈值校准待扩缩容/会话复核。D49 回滚安全网与本地演练闭环，真机轮换闭环待设备可达窗口（open）。
 - 已闭环：ACL 分级写放行（D47）、平台记录删除二次确认收口（D50）；剩余边界见 `docs/13` §十八对应条目。
 
 ## 十九、2026-12-23 E6 阶段 C 设备端流式解压/边下边装 R&D 评估（评估 done；未实施）

@@ -297,7 +297,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 `/api/me` 响应 `permissions` 增补：`all_devices`（admin 为 true）、`devices`（按设备映射已授权限列表）、`acl_configured`（只读身份是否已配置 ACL）、`can_write`（是否持有任一写权限）、`role`（`admin` / `device`（已授权写）/ `readonly`）。
 
-**高风险接口限流（E5）**：内存固定窗口，按 `身份 + 动作 + 设备` 隔离；只读 GET/心跳/轮询不经过限流。超限返回 429 `TSB_RATE_LIMITED`，拒绝事件随既有审计中间件入账。阈值为 `app/ratelimit.py` 常量：
+**高风险接口限流（E5）**：共享 SQLite 计数（迁移 028 `rate_limit_events`，同一 Volume `app.db` 多进程/多实例共享窗口；`BEGIN IMMEDIATE` 事务内清理过期/计数/插入），按 `身份 + 动作 + 设备` 隔离；只读 GET/心跳/轮询不经过限流。超限返回 429 `TSB_RATE_LIMITED`，拒绝事件随既有审计中间件入账。未 configure 的进程退回进程内存固定窗口兜底（单测隔离/降级）。阈值为 `app/ratelimit.py` 常量：
 
 | 动作键 | 覆盖接口 | 窗口 / 上限 |
 | --- | --- | --- |
