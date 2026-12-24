@@ -2243,3 +2243,17 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - **顺带发现并修掉真实缺陷（commit `8b260aa`，迁移 033，r112）**：整包转换路径从未写 `convert_started_at` 且完成时清空，健康面板只在 `state=done && convert_started_at!=null` 计样本 → 真实任务永远出不了数。现在转换开始写 `convert_started_at`、完成写 `convert_finished_at`，耗时 = finished − started（与后续派发/安装解耦；旧行沿用兜底），`dispatched` 状态也计样本。门禁：pytest **635 passed**、ruff clean、readonly e2e 全过。
 - **r112 发版（23:52–23:54 CST）**：`/healthz` `r112 / 8b260aa / 0.18.0`（rev 251 running / desired 252）commit MATCH；线上 `health-panel` 迁移 33/33 latest `033_device_job_convert_finished` status ok，conversion 空态（生产暂无新转换任务）；settings 四项约束复核不变。证据 `~/.tsb-local-lan/evidence/i2-real-conversion-20261224-234957.json`。
 
+
+### 53. J2 设备通道延迟可观测（2026-12-24，本地门禁通过，待发版）
+
+> 收口 docs/17 §J 的 **J2**（J1/J3 不在本轮）。纯平台侧只读聚合，**0 重启设备**，未碰生产数据与真机。
+
+- **后端实现**（`service/app/observability.py`、`service/app/main.py`）：`/api/health-panel` 新增只读 `device_latency` 块，聚合 `device_tasks` 既有时间字段（`created_at`/`updated_at`/`reported_at`）：
+  - 窗口：`?window_min=` 默认 30、钳制 1–1440 分钟，按任务 `created_at` 计入；非整数参数 400 `TSB_INVALID_REQUEST`。
+  - 三阶段（各出 p50/p95/max/样本数，线性插值分位）：`dispatch_to_pickup`=`updated_at−created_at`（库内未单列 picked_at，`updated_at`=最近一次状态上报，代理拾取锚点；多轮上报任务该值偏晚，仅作粗略参考）、`pickup_to_report`=`reported_at−updated_at`、`total`=`reported_at−created_at`（终态 done/failed；在途任务无 `reported_at`，不计入总耗时）。
+  - 锚点缺失或差值 <0（时钟回拨/重试复位）的行不进入该阶段样本；窗口内无终态任务时 `samples=0`、三阶段 `null` + `note`，不回填历史、不造假、不估算。
+- **前端**（`service/web/src/views/SettingsView.vue`）：健康面板新增「设备通道延迟」小块——三张指标卡（派发→拾取 / 拾取→回包 / 任务总耗时，p50 主值 + p95/最长/样本数），附窗口、样本数与口径 note；空态展示 note；只读身份随整个面板 403 整体隐藏；复用既有 `stats-grid`，窄屏单列堆叠不破版。
+- **单测**（`tests/test_health_panel.py`，5 例）：空态 null + note；三阶段分位计算（样本总耗时 20/30/60 → p50 30.0 / p95 57.0 / max 60.0）；在途任务不计入总耗时；窗口过滤（默认 30 分钟排除 1 小时前样本，`window_min=1440` 纳入）；非法 `window_min` 400；权限矩阵（匿名 401 / 只读 403 / 管理员 200，`device_latency` 仅管理员可见）。
+- **门禁**：pytest **640 passed**（本地 `service/static` 旧构建副本挪开后跑；基线 635 + 5 新增）、ruff clean、`vite build` 成功、readonly e2e `E2E 全部通过`。
+- **边界与未纳入**：纯只读聚合，0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；「v48 后 / 全部」固件口径对比本轮未纳入（task 行未落设备版本字段），留待后续。
+- **待办**：发版后线上 `/api/health-panel` 复核 `device_latency` 出数与空态口径。

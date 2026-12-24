@@ -29,7 +29,7 @@
 
     <div v-if="health" id="settings-health" class="panel ux-section health-panel">
       <h2 class="panel-title">平台与设备健康</h2>
-      <p class="muted" style="margin-top: 4px">只读聚合：版本 / 迁移 / 在线率 / 任务成功率 / 转换耗时与内存 / 存储与日志趋势；无写操作入口。</p>
+      <p class="muted" style="margin-top: 4px">只读聚合：版本 / 迁移 / 在线率 / 任务成功率 / 转换耗时与内存 / 通道延迟 / 存储与日志趋势；无写操作入口。</p>
 
       <div class="stats-grid">
         <div class="stat-item">
@@ -94,6 +94,47 @@
         <span>最长 {{ health.conversion.max_duration_sec == null ? '—' : fmtDuration(health.conversion.max_duration_sec) }}</span>
         <span>转换中 {{ health.conversion.in_flight }} · 转换失败 {{ health.conversion.convert_failed }}</span>
       </div>
+
+      <template v-if="health.device_latency">
+        <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px">
+          <span>设备通道延迟（近 {{ health.device_latency.window_min }} 分钟 · {{ health.device_latency.samples }} 个终态任务）</span>
+        </div>
+        <div v-if="!health.device_latency.samples" class="muted" style="margin-top: 4px">
+          {{ health.device_latency.note }}
+        </div>
+        <div v-else class="stats-grid" style="margin-top: 8px">
+          <div class="stat-item">
+            <span class="stat-label">派发→拾取</span>
+            <span class="stat-value">{{ latencyP50(health.device_latency.phases.dispatch_to_pickup) }}</span>
+            <span class="muted">
+              p95 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'p95_sec') }} ·
+              最长 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'max_sec') }} ·
+              样本 {{ health.device_latency.phases.dispatch_to_pickup?.sample_count ?? 0 }}
+            </span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">拾取→回包</span>
+            <span class="stat-value">{{ latencyP50(health.device_latency.phases.pickup_to_report) }}</span>
+            <span class="muted">
+              p95 {{ latencyField(health.device_latency.phases.pickup_to_report, 'p95_sec') }} ·
+              最长 {{ latencyField(health.device_latency.phases.pickup_to_report, 'max_sec') }} ·
+              样本 {{ health.device_latency.phases.pickup_to_report?.sample_count ?? 0 }}
+            </span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">任务总耗时</span>
+            <span class="stat-value">{{ latencyP50(health.device_latency.phases.total) }}</span>
+            <span class="muted">
+              p95 {{ latencyField(health.device_latency.phases.total, 'p95_sec') }} ·
+              最长 {{ latencyField(health.device_latency.phases.total, 'max_sec') }} ·
+              样本 {{ health.device_latency.phases.total?.sample_count ?? 0 }}
+            </span>
+          </div>
+        </div>
+        <div v-if="health.device_latency.note" class="muted" style="margin-top: 4px">
+          {{ health.device_latency.note }}
+        </div>
+      </template>
 
       <div class="ux-scroll-head" style="margin-top: 12px">
         <span class="muted">设备存储趋势{{ health.storage.daily.length ? `（日聚合，最近 ${health.storage.daily.length} 天）` : "（日聚合尚未生成）" }}</span>
@@ -512,6 +553,15 @@ const sections = [
 
 function dash(value) {
   return value === null || value === undefined ? '—' : value
+}
+
+function latencyField(phase, key) {
+  if (!phase || phase[key] === null || phase[key] === undefined) return '—'
+  return fmtDuration(phase[key])
+}
+
+function latencyP50(phase) {
+  return latencyField(phase, 'p50_sec')
 }
 
 function fmtRatePct(value) {

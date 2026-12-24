@@ -340,7 +340,7 @@ async function main() {
     assert.equal(readonlyHealth.status, 403, `只读访问健康面板应 403：${JSON.stringify(readonlyHealth.data)}`)
     const adminHealth = await api('GET', '/api/health-panel')
     assert.equal(adminHealth.status, 200, `管理员健康面板失败：${JSON.stringify(adminHealth.data)}`)
-    for (const section of ['version', 'migrations', 'devices', 'tasks', 'download_jobs', 'conversion', 'storage', 'logs']) {
+    for (const section of ['version', 'migrations', 'devices', 'tasks', 'download_jobs', 'conversion', 'device_latency', 'storage', 'logs']) {
       assert.ok(adminHealth.data[section] !== undefined, `健康面板缺少段落 ${section}`)
     }
     const anonymousHealthStatus = await fetch(`${baseUrl}/api/health-panel`).then((r) => r.status)

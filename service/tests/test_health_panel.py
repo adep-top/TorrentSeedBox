@@ -96,6 +96,23 @@ def _seed_snapshot(conn, device_id: str, free: int, total: int) -> None:
     )
 
 
+def _seed_latency_task(
+    conn,
+    *,
+    device_id: str,
+    state: str,
+    created_at: int,
+    updated_at: int,
+    reported_at: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+        " created_at, updated_at, reported_at, detail)"
+        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}')",
+        (device_id, state, created_at, updated_at, reported_at),
+    )
+
+
 def _seed_fixture(settings: Settings) -> None:
     initialize_database(settings)
     conn = connect(settings.db_path)
@@ -354,3 +371,152 @@ def test_health_panel_response_excludes_sensitive_fields(settings: Settings, cli
     raw = repr(body)
     assert "secret-token" not in raw
     assert "password" not in raw.lower()
+
+
+# —— J2 设备通道延迟可观测（docs/17 §J J2）——
+
+
+def test_device_latency_empty_state_returns_null_and_note(client: TestClient) -> None:
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+
+    assert latency["window_min"] == 30
+    assert latency["samples"] == 0
+    assert latency["phases"] == {
+        "dispatch_to_pickup": None,
+        "pickup_to_report": None,
+        "total": None,
+    }
+    assert latency["note"]
+    # 空态不伪造任何分位/最大值
+    assert "p50_sec" not in repr(latency["phases"])
+
+
+def test_device_latency_aggregates_percentiles_and_missing_anchor(settings: Settings, client: TestClient) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        # 三条终态任务：总耗时 20 / 30 / 60 秒；updated_at 代理拾取锚点
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 100, updated_at=NOW - 90, reported_at=NOW - 80,
+        )
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 200, updated_at=NOW - 180, reported_at=NOW - 170,
+        )
+        _seed_latency_task(
+            conn, device_id="switch-online", state="failed",
+            created_at=NOW - 300, updated_at=NOW - 240, reported_at=NOW - 240,
+        )
+        # 在途任务：无 reported_at，不计入总耗时/拾取→回包，仅计入派发→拾取
+        _seed_latency_task(
+            conn, device_id="switch-online", state="installing",
+            created_at=NOW - 50, updated_at=NOW - 40, reported_at=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+
+    assert latency["samples"] == 3
+    assert latency["window_min"] == 30
+
+    total = latency["phases"]["total"]
+    assert total["sample_count"] == 3
+    assert total["p50_sec"] == 30.0
+    assert total["p95_sec"] == 57.0
+    assert total["max_sec"] == 60.0
+    assert total["note"]
+
+    pickup = latency["phases"]["dispatch_to_pickup"]
+    # 3 条终态 + 1 条在途，均有 created_at/updated_at
+    assert pickup["sample_count"] == 4
+    assert pickup["p50_sec"] is not None
+    assert pickup["note"]
+
+    pickup_to_report = latency["phases"]["pickup_to_report"]
+    assert pickup_to_report["sample_count"] == 3
+    assert pickup_to_report["max_sec"] == 10.0
+
+    # 在途任务无 reported_at：总耗时口径不出现该样本
+    assert all(t["sample_count"] <= 3 for t in (total, pickup_to_report))
+
+
+def test_device_latency_window_filters_old_tasks(settings: Settings, client: TestClient) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        # 近 60 秒（默认 30 分钟窗口内）
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 60, updated_at=NOW - 50, reported_at=NOW - 40,
+        )
+        # 1 小时前（默认窗口外）
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 3600, updated_at=NOW - 3590, reported_at=NOW - 3580,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 默认窗口 30 分钟：仅近期任务计入
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+    assert latency["samples"] == 1
+    assert latency["phases"]["total"]["sample_count"] == 1
+
+    # 放大到 1440 分钟：两条都计入
+    resp = client.get(
+        "/api/health-panel?window_min=1440",
+        headers=sign_headers(method="GET", path="/api/health-panel?window_min=1440"),
+    )
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+    assert latency["window_min"] == 1440
+    assert latency["samples"] == 2
+    assert latency["phases"]["total"]["sample_count"] == 2
+
+
+def test_device_latency_invalid_window_min_rejected(client: TestClient) -> None:
+    resp = client.get(
+        "/api/health-panel?window_min=abc",
+        headers=sign_headers(method="GET", path="/api/health-panel?window_min=abc"),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_device_latency_permission_matrix(client: TestClient) -> None:
+    # 匿名 401 / 只读 403：延迟块与整个健康面板一致，仅管理员可见
+    anonymous = client.get("/api/health-panel")
+    assert anonymous.status_code == 401
+    readonly = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel", email="readonly@example.com"),
+    )
+    assert readonly.status_code == 403
+
+    admin = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert admin.status_code == 200, admin.text
+    latency = admin.json()["device_latency"]
+    assert latency is not None
+    assert set(latency["phases"].keys()) == {"dispatch_to_pickup", "pickup_to_report", "total"}

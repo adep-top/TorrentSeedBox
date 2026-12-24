@@ -63,6 +63,10 @@ _MAX_REASON_TASKS = 20
 _MAX_TIMELINE = 200
 _MAX_SNAPSHOT_POINTS = 500
 
+# J2 设备通道延迟可观测（docs/17 §J J2）：聚合窗口（分钟），默认 30、上限 1440。
+_LATENCY_DEFAULT_WINDOW_MIN = 30
+_LATENCY_WINDOW_MIN_RANGE = (1, 1440)
+
 
 def _now() -> int:
     return int(time.time())
@@ -94,6 +98,20 @@ def _median(values: list[float]) -> float | None:
     if len(ordered) % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """线性插值分位数（q ∈ [0,1]）；空列表返回 None。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = q * (len(ordered) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
 class ObservabilityService:
@@ -200,29 +218,31 @@ class ObservabilityService:
 
     # —— I2 平台与设备健康面板（只读聚合）——
 
-    def health_panel(self, *, window_hours: int = 24) -> dict[str, Any]:
+    def health_panel(self, *, window_min: int = _LATENCY_DEFAULT_WINDOW_MIN) -> dict[str, Any]:
         """I2 平台与设备健康只读聚合（docs/17 §I I2）。
 
         全部来自既有数据源：版本/build 读包版本与 ``TSB_BUILD_*`` 环境变量；迁移状态读
         ``schema_migrations`` 与代码迁移清单；在线率读 ``devices.status``；任务/Job/转换/存储
-        复用本类既有聚合；日志体积读进程内 ``diag_log_cache`` 缓存。
+        复用本类既有聚合；日志体积读进程内 ``diag_log_cache`` 缓存；J2 设备通道延迟读
+        ``device_tasks`` 既有时间字段（``created_at``/``updated_at``/``reported_at``）。
 
         口径约束：只读、不写 settings、不下发任何设备命令；缺失数据返回 ``null`` + ``reason``，
         不伪造计数 / 比率 / 字节；响应不含 token / secret / 票据 / 密钥字段。
         """
         from . import diag_log_cache
 
-        metrics = self.metrics(window_hours=window_hours)
+        metrics = self.metrics(window_hours=24)
         conn = self._connect()
         try:
             migrations = self._migration_status(conn)
             devices = self._device_online_summary(conn)
+            latency = self._aggregate_device_latency(conn, window_min)
         finally:
             conn.close()
         logs = diag_log_cache.summary()
         return {
             "generated_at": _now(),
-            "window_hours": window_hours,
+            "window_hours": 24,
             "version": {
                 "version": __version__,
                 "build": {
@@ -237,6 +257,7 @@ class ObservabilityService:
             "download_jobs": metrics["download_jobs"],
             "conversion": metrics["conversion"],
             "storage": metrics["storage"],
+            "device_latency": latency,
             "logs": logs,
         }
 
@@ -299,6 +320,104 @@ class ObservabilityService:
             "offline": offline,
             "online_rate": round(online / total, 4),
             "note": "口径：devices.status（心跳上线 / 巡检置离线），非实时 ping",
+        }
+
+    # —— J2 设备通道延迟（docs/17 §J J2，只读聚合）——
+
+    # 拾取锚点口径说明：device_tasks 未单列 picked_at，以 updated_at（最近一次状态上报）代理。
+    _LATENCY_PICKUP_NOTE = (
+        "库内未单列 picked_at：派发→拾取以 updated_at（最近一次状态上报）代理拾取锚点，"
+        "多轮上报任务该值偏晚，仅作粗略参考；拾取→回包=reported_at−updated_at。"
+    )
+
+    def _aggregate_device_latency(self, conn: sqlite3.Connection, window_min: int) -> dict[str, Any]:
+        """聚合 device_tasks 通道延迟：派发→拾取 / 拾取→回包 / 总耗时的 p50/p95/max/样本数。
+
+        口径（不伪造、不回填历史、不估算）：
+        - 窗口按任务 ``created_at`` 计入，``window_min`` 钳制在 1–1440 分钟；
+        - 总耗时 = ``reported_at − created_at``，仅终态（done/failed，``reported_at`` 非空）计入；
+        - 派发→拾取 = ``updated_at − created_at``；拾取→回包 = ``reported_at − updated_at``；
+        - 锚点缺失或差值 <0（时钟回拨/重试复位）的行不进入该阶段样本；
+        - 窗口内无终态任务时整体返回 ``samples=0`` + 说明，各阶段为 ``null``。
+        """
+        lo, hi = _LATENCY_WINDOW_MIN_RANGE
+        try:
+            window_min = _clamp(int(window_min or _LATENCY_DEFAULT_WINDOW_MIN), lo, hi)
+        except (TypeError, ValueError):
+            window_min = _LATENCY_DEFAULT_WINDOW_MIN
+        start = _now() - window_min * 60
+        rows = conn.execute(
+            "SELECT created_at, updated_at, reported_at, state FROM device_tasks WHERE created_at >= ?",
+            (start,),
+        ).fetchall()
+
+        pickup: list[float] = []
+        pickup_to_report: list[float] = []
+        total: list[float] = []
+        terminal = 0
+        for row in rows:
+            created = row["created_at"]
+            updated = row["updated_at"]
+            reported = row["reported_at"]
+            if reported is not None:
+                terminal += 1
+            if created is not None and updated is not None:
+                dt = int(updated) - int(created)
+                if dt >= 0:
+                    pickup.append(float(dt))
+            if reported is not None and updated is not None:
+                dt = int(reported) - int(updated)
+                if dt >= 0:
+                    pickup_to_report.append(float(dt))
+            if reported is not None and created is not None:
+                dt = int(reported) - int(created)
+                if dt >= 0:
+                    total.append(float(dt))
+
+        def _phase(values: list[float]) -> dict[str, Any]:
+            return {
+                "p50_sec": round(_percentile(values, 0.5), 1) if values else None,
+                "p95_sec": round(_percentile(values, 0.95), 1) if values else None,
+                "max_sec": round(max(values), 1) if values else None,
+                "sample_count": len(values),
+            }
+
+        if terminal == 0:
+            return {
+                "window_min": window_min,
+                "samples": 0,
+                "note": (
+                    f"近 {window_min} 分钟无已完成设备任务（终态 done/failed），延迟暂不出数；"
+                    "不回填历史、不造假、不估算。"
+                ),
+                "phases": {
+                    "dispatch_to_pickup": None,
+                    "pickup_to_report": None,
+                    "total": None,
+                },
+            }
+
+        return {
+            "window_min": window_min,
+            "samples": terminal,
+            "note": (
+                "口径：窗口按任务 created_at 计入；总耗时=reported_at−created_at（终态 done/failed，"
+                "在途任务无 reported_at 不计入）；" + self._LATENCY_PICKUP_NOTE
+            ),
+            "phases": {
+                "dispatch_to_pickup": {
+                    **_phase(pickup),
+                    "note": self._LATENCY_PICKUP_NOTE,
+                },
+                "pickup_to_report": {
+                    **_phase(pickup_to_report),
+                    "note": self._LATENCY_PICKUP_NOTE,
+                },
+                "total": {
+                    **_phase(total),
+                    "note": "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。",
+                },
+            },
         }
 
     def _query_tasks(

@@ -616,3 +616,20 @@
 | 线上 r111/r112 复拉（管理员签名会话，仅 GET，2026-12-24 23:06/23:54 CST） | 通过 | `GET /api/devices/onboarding/template` 200：`sd_steps/fields/troubleshooting` 文案 markdown 反引号计数 **0**、仍含 `token=<DEVICE_TOKEN>` 占位、401 排查文案「Token 已被重置或这台设备套用了另一台的配置」；`GET /api/devices/sw-qodznsrvkt/onboarding` 200 键 `device/onboarding/config/bundle`，`onboarding.state=connected, age_sec=0, reasons=["最近心跳正常，设备已连通。"], firmware=v48`、troubleshooting 四项 400/401/404/timeout；`GET …/onboarding/conf` 200 262 B、含 `<DEVICE_TOKEN>`、无 `tsbd_` 真实 token。超时人性化文案（「约 5 小时 2 分钟前，超过 45 秒阈值」）线上路径未出现（设备在线为 connected），由 dev qa4 与单测 `test_self_check_timeout_reason_is_human_readable` 覆盖 ||
 
 **无设备侧变更**：纯平台侧向导与只读状态，不连真机、不重启、不起本地 8099 dev 链路；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删任何游戏/设备原文件。
+## §37 J2 设备通道延迟可观测（2026-12-24，本地门禁通过，待发版）
+
+> 对应 docs/17 §J J2，实现口径见 docs/12 §53、接口口径见 docs/05 §I2 `device_latency`。纯平台侧只读聚合，未发版，线上复核待发版后进行。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 延迟指标来自 `device_tasks` 真实时间字段，只读聚合 | 通过（单测） | `test_health_panel.py` 分位用例：种入 3 条终态 + 1 条在途任务，`total` 样本 3、总耗时 20/30/60 → `p50_sec=30.0`、`p95_sec=57.0`、`max_sec=60.0`；在途任务无 `reported_at` 不计入总耗时 |
+| 空态 null + note，不返 0 / 假值 | 通过（单测） | 空库用例：`samples=0`、`phases={dispatch_to_pickup:null, pickup_to_report:null, total:null}`，`note` 说明近 N 分钟无已完成任务；不回填历史、不估算 |
+| 窗口过滤（`?window_min=`，默认 30，上限 1440） | 通过（单测） | 近 60s 任务 + 1h 前任务：默认 30 分钟窗口 `samples=1`；`window_min=1440` 纳入两条 `samples=2`；非整数 `window_min=abc` 返回 400 `TSB_INVALID_REQUEST` |
+| 锚点缺失口径（在途/差值 <0） | 通过（单测） | 在途任务（`reported_at=NULL`）只计入 `dispatch_to_pickup`；锚点缺失或负差值不进阶段样本；每阶段带口径 `note`（updated_at 代理拾取锚点的局限） |
+| 权限矩阵（匿名 401 / 只读 403 / 管理员 200） | 通过（单测 + e2e） | 单测：匿名 401 `TSB_AUTH_*`、只读 403 `TSB_FORBIDDEN_READONLY`、管理员 200 且 `device_latency` 三阶段键齐全；e2e `readonly-audit.mjs` 段落断言含 `device_latency`，只读身份面板整体 count=0 |
+| 接口只读、不写库、不下发设备命令 | 通过（单测） | 复用 I2 健康面板只读路径；聚合仅 SELECT `device_tasks`，不写 settings/事件/计数表，无设备侧写命令 |
+| 前端小块展示 + 空态 + 只读隐藏 | 通过（e2e） | 管理员 `/settings` 渲染「设备通道延迟」三卡片（p50/p95/最长/样本数 + 窗口 + note）；空态展示 note；只读身份随面板 403 隐藏；复用既有栅格，窄屏不溢出 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **640 passed**（`service/static` 旧构建副本挪开后跑；基线 635 + 5 新增）；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 发版后线上 `/api/health-panel` 复核 `device_latency` 出数/空态 | 待办 | 发版后由主代理在线上只读复核：有终态任务时分位出数、空态 null+note 口径；生产当前无新任务样本属正常空态 |
+
+**无设备侧变更**：纯平台侧只读聚合，0 重启设备；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件；「v48 后 / 全部」固件口径对比本轮未纳入（task 行未落设备版本字段）。

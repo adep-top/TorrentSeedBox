@@ -449,7 +449,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/health-panel` | admin | 平台与设备健康只读聚合；窗口固定近 24h；所有缺失段落返回 `null` + `reason`，不伪造计数/比率/字节 |
+| GET | `/api/health-panel` | admin | 平台与设备健康只读聚合；任务/Job/转换/存储窗口近 24h；`device_latency` 窗口由 `?window_min=` 控制（默认 30、钳制 1–1440 分钟）；所有缺失段落返回 `null` + `reason/note`，不伪造计数/比率/字节 |
 
 **响应结构**：
 
@@ -460,6 +460,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `devices` | `total/online/offline/online_rate`、`reason`、`note` | 读 `devices.status`（心跳上线 / 巡检置离线，非实时 ping）；无设备记录时 `online_rate=null` + `reason` |
 | `tasks` / `download_jobs` | `total/done/failed/other/success_rate/success_rate_denominator/failure_reasons` | 复用 `observability.metrics()` 既有聚合，窗口近 24h；分母为 0 时 `success_rate=null` |
 | `conversion` | `sample_count/avg_duration_sec/median_duration_sec/max_duration_sec/in_flight/convert_failed/peak_memory_rss/memory_sampling` | 复用 `_aggregate_conversion`；`peak_memory_rss` 为进程级 `ru_maxrss` 上界，历史任务无采样 → `null` + `memory_sampling="none"`，不伪造 |
+| `device_latency` | `window_min/samples/note/phases{dispatch_to_pickup,pickup_to_report,total}`；每阶段 `p50_sec/p95_sec/max_sec/sample_count/note` | J2 设备通道延迟（`device_tasks` 既有时间字段，只读）：窗口按 `created_at` 计入；`total`=`reported_at−created_at`（终态 done/failed，在途无 `reported_at` 不计入）；`dispatch_to_pickup`=`updated_at−created_at`（库内未单列 picked_at，`updated_at`=最近一次状态上报，代理拾取锚点，多轮上报偏晚仅供粗略参考）；`pickup_to_report`=`reported_at−updated_at`；锚点缺失或差值 <0 不进该阶段样本；窗口内无终态任务时 `samples=0`、各阶段 `null` + `note`，不回填历史/不估算 |
 | `storage` | `points/latest/sample_count`、`daily[{day,free_avg,free_min,point_count}]` | 复用 `_aggregate_storage` / `_query_storage_daily`；无快照样本时 `points=[]` |
 | `logs` | `cached_devices/available/failed/total_tail_bytes/total_tail_lines/entries[]`、`reason` | 进程内 `diag_log_cache` 缓存汇总（不含日志原文）；缓存随进程重启清空、不落盘；无缓存条目时字节/行数为 `null` + `reason` |
 

@@ -1653,9 +1653,14 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     @app.get("/api/health-panel")
     def api_health_panel(request: Request) -> dict[str, Any]:
         # I2 平台与设备健康只读聚合：仅管理员可见；只读不写库、不改 settings、不下发设备命令
-        # （docs/17 §I I2；口径见 docs/05 §I2）。
+        # （docs/17 §I I2；口径见 docs/05 §I2；J2 设备通道延迟窗口 ?window_min=）。
         _require_admin(request)
-        return request.app.state.observability.health_panel()
+        raw_window = request.query_params.get("window_min")
+        try:
+            window_min = int(raw_window) if raw_window else 30
+        except ValueError as cause:
+            raise ApiError(400, "TSB_INVALID_REQUEST", "window_min 须为整数") from cause
+        return request.app.state.observability.health_panel(window_min=window_min)
 
     @app.get("/api/devices/alerts")
     def api_device_alerts(request: Request) -> dict[str, Any]:
