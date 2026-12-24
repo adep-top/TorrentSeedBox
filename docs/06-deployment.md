@@ -223,6 +223,12 @@ secrets:
 - Phase 0 已完成（2026-12-18）：临时 nft 规则已删除、临时监听/容器已清理、阿里云 `/tmp` 测试文件已清理；结果见 `docs/11-phase0-validation.md`。无需在生产保留 frp/SSH 反向隧道。
 - Mac mini 仅用于本地开发与构建镜像，不长期作为数据面。
 
+### 6. 本机联调环境（Mac 本机服务 + Switch 局域网直连，2026-12-24 验证）
+
+- 本机 dev 服务用独立 `TSB_DATA_ROOT`（仓库外目录，`config/app.db`），standalone 模式 `TSB_AUTH_MODE=standalone` + `TSB_ADMIN_PASSWORD`（环境变量/0600 env 文件，不入仓库/文档），`uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 1`；勿复用任何生产库。
+- 设备侧 `remote.conf` 临时把 `platform_url` 指向 Mac 局域网地址（首选 `http://192.168.2.1:8000`，经 bridge NAT；备选 `http://192.168.20.41:8000`），`tls_verify=off`、去掉 `ca_bundle_path`，`poll_interval_s=2`（设备端下限钳到 5s）；联调结束必须用备份原样还原。
+- 本机 dev 库保持与生产同口径：automation `none/false/3600`，maintenance 三开关 `false/false/false`、`dry_run=true`；生产环境设置与生产库不参与本机联调。链路实测、三项真机闭环与还原核对见 `docs/13 §27`。
+
 ## 网络要求
 
 | 项目 | 默认（Phase 1） | 启用 IPv6 直连（Phase 0 已通过，有条件） | 说明 |

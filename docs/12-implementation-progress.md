@@ -1913,3 +1913,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 生产库只读复核（live 容器 `100.64.0.2` 库 `/var/lib/torrentseedbox/config/app.db`）：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`（代码默认 1800 但生产运行值维持既有约束 3600，未改动）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`。
 - **CI 自动切版说明**：Release 流水线按 Conventional Commits 自 v0.10.0 以来的 G3 `fix` 提交自动 patch 切源码 tag **v0.10.1**（chore 提交 `71cfbe7`，仅三处版本号字符串 + 沿用上版设备端资产；发布说明列的是既有 G3 修复，不含本轮 test 改动）。本仓 workflow 不构建/部署 Hub 容器镜像，生产容器仍 r101/`56a8b8d`，未触发 r102 部署。
 - 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；无 token/secret/密钥落库或打印。
+
+### 38. Mac 本机服务 + Switch 局域网直连联调（2026-12-24，dev 库闭环）
+
+- 承接 §37 / docs/13 §27：在独立 dev 数据目录（仓库外）standalone 起本机服务 `0.0.0.0:8000`，设备经 bridge NAT `192.168.2.2 → 192.168.2.1:8000` 直连，备选 `192.168.20.41:8000` 未用；两地址 `/healthz` 本机自测 200，macOS 防火墙全局关闭。
+- 三项真机闭环：G1 `await_log` 复测 18.37s 成功（11,934 B/200 行）、`log-refresh` 19.35s（13,830 B/200 行）；APP LIST `result_code=0`、26,840 B/703 行、快照 698 条；G3 pinned `subdir=2020/10/17` 归档 1 张 86,163 B jpg，SHA-256 `622fa857…681b730`，重复触发无新传输，cleanup 仅删平台副本、设备源文件仍在。
+- 还原：remote.conf 回读 sha256 与备份一致，设备恢复生产 `https://box.adep.top`、`tls=on`、`hbcode=200`；设备重启 0 次，无测试残留文件；无代码改动，pytest 571 passed、ruff 全过，生产不发版。详细对比与现场留存件见 docs/13 §27。

@@ -376,3 +376,41 @@
 - 生产库只读复核（live 容器 `100.64.0.2` 库 `/var/lib/torrentseedbox/config/app.db`）：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=3600`（代码默认 1800，生产运行值维持既有约束 3600，未改动）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`。
 - **CI 自动切版说明**：Release 流水线自 v0.10.0 以来的 G3 `fix` 提交触发 patch 切源码 tag **v0.10.1**（chore `71cfbe7`，仅版本号字符串 + 沿用设备资产；不含本轮 test 改动）；workflow 不构建/部署 Hub 镜像，生产容器仍 r101/`56a8b8d`，未发 r102。
 - 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；未打印/落库 token/secret/密钥。
+
+## §27 Mac 本机服务 + Switch 局域网直连联调（2026-12-24，dev 库闭环；生产未发版）
+
+> 本次把设备从「线上生产联调」临时切到「Mac 本机 dev 服务 + Switch 局域网直连」，在独立 dev 库上验证 G1 诊断包日志、APP LIST、G3 素材同步三项真机闭环；全程 0 重启、0 关机，结束后原样还原设备配置，生产库/生产设置未改动。详细过程与现场留存件在仓库外本机目录（`<home>/tsb-local-test-20261224/`，0600，未入库/未提交）。
+
+### 27.1 环境与链路
+
+- **本机 dev 服务**：独立 dev 数据目录（仓库外，`dev-local/config/app.db`），standalone 模式，`--host 0.0.0.0 --port 8000 --workers 1`；管理员密码走环境变量（0600 env 文件，不入仓库/文档）。dev 库设置：automation `none/false/3600`；maintenance 三开关 `false/false/false`、`dry_run=true`（与生产口径一致，未动生产库）。
+- **Mac 局域网地址**：`bridge100=192.168.2.1`（首选，Switch 经 NAT `192.168.2.2` 访问）、`en1=192.168.20.41`（备选）；两个地址 `/healthz` 本机自测均 **200**；macOS 防火墙全局关闭（无需放行 python/uvicorn）。
+- **链路**：设备 `10.0.99.229` → `192.168.2.2`（bridge NAT）→ `192.168.2.1:8000`，备选 `192.168.20.41:8000` 本轮未使用；服务日志中心跳源 IP `192.168.2.2`，回包全部 **200**。设备 `sw-qodznsrvkt`（v47，`boot=4cdd`）临时切到本机测试设备 `sw-d6h7ugujak`（仅 dev 库，不影响生产）。
+- **首次心跳与节奏**：配置热重载（5–10s 检测周期 + 设备轮询下限钳制 5s；配置 `poll_interval_s=2` 被设备端钳到 5）后约 15–30s 内首次 200；实测心跳节奏约 5–10s。
+
+### 27.2 三项真机闭环结果（局域网链路，含线上基线对比）
+
+| 项目 | 局域网实测 | 线上基线（既有记录） |
+| --- | --- | --- |
+| G1 `await_log=true` 实时抓取 | 切链路后冷启动首轮 30.1s `timeout`；复测 **18.37s** 成功，11,934 B / 200 行，文件 1,330,670 B，`truncated=true`，`source=device_real_time`，`elapsed_ms=18,353` | 9.5s（收口记录区间 9.5–24.1s） |
+| G1 后台 `log-refresh` | **19.35s** 转 success，13,830 B / 200 行 | 24.1s |
+| G1 快速导出 | JSON 5.4ms / 2,741 B；ZIP 5.1ms / 2,597 B（无既有缓存，降级 `file_not_found`，符合预期） | — |
+| APP LIST | `result_code=0`，26,840 B / 703 行，含 `01179e9b38a60000`，无 PONG；`/apps` 快照 **698** 条，TitleID 在列 | 26,8xx B / 703 行 / 698 条 |
+| G3 素材同步 | pinned `subdir=2020/10/17, limit=2` 归档 1 张真实 jpg，**86,163 B**，SHA-256 `622fa857…681b730`；归档磁盘文件与设备源文件（只读 `get` 回比）哈希一致；下载接口 86,163 B 哈希一致；重复触发无新传输（transfer n=1/max_id=1 不变）；`cleanup confirmed=true` removed=1，仅删平台副本，清理前后只读 LS 设备源文件仍在 86,163 B | 1 张 86,163 B |
+
+- **G1 脱敏与审计**：回包扫描残留 `tsbd_` token / Bearer / 密钥赋值 / 带查询串 URL 四类模式命中 **0**；16 KiB / 200 行上限生效；`device.diagnostic_pack`、`device.diagnostic_log_refresh` 审计落库（actor admin）。
+- **G3 审计**：`device.media_sync.run` / `device.media_sync.download` / `device.media_sync.cleanup` 落库（actor admin）。
+
+### 27.3 还原与现场核对
+
+- **备份**：`/switch/agent/remote.conf` 完整备份到仓库外 0600 文件，sha256 `cf67e821…c74c9a5`（294 B）；切换前后 `/switch/agent` 现场 LS 清单留存对照。
+- **还原**：备份文件 `put` 回设备，回读 sha256 与备份一致；设备恢复 `https://box.adep.top` / `sw-qodznsrvkt` / `poll_interval_s=15` / `tls_verify=on` / ca bundle；复测 `tls=on`、`hbcode=200`。
+- **服务与残留**：dev 服务停止，8000 端口释放、无 uvicorn 进程残留；设备 `/switch/agent` 前后 LS 比对仅 `sys25.log` 自然增长（1,325,476 → 1,335,436 B），无新增测试残留文件。
+- 设备重启 **0** 次；未关机、未删正式游戏/设备原文件、未碰 Boomerang；未打印/落库 token/secret/密钥。
+
+### 27.4 遗留 / 观察项
+
+- **G3 全量枚举在本设备受 60s 枚举预算限制**：`/emuMMC/SD00/Nintendo/Album` 下多个年/月空目录，非 pinned 全量枚举逐目录 LS 耗尽 60s 预算记 `timeout`（0 归档）；须用 `subdir` 锁定日目录。与线上 r101 观察一致，非代码回归。
+- 本机链路 RTT 64–100ms（经 bridge NAT），G1 实时抓取 18.4s 慢于线上 9.5s，主要随设备异步任务通道周期波动；设备轮询钳制 5s 是延迟主因之一。
+- **门禁**：本次无代码改动；基线 `pytest 571 passed`、`ruff check app` All checks passed；生产不部署新版本（本次为联调不是发版）。
+- **建议**：日常真机联调走本机局域网链路，生产仅用于发版与线上复核。
