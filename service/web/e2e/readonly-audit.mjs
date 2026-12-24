@@ -145,6 +145,9 @@ async function main() {
   assert.ok(distJs.includes('/api/device-download-jobs/'), '前端缺少 I1 任务时间线接口调用')
   assert.ok(distJs.includes('/timeline'), '前端缺少任务时间线端点路径')
   assert.ok(distJs.includes('时间线'), '前端缺少时间线面板文案')
+  // I2 平台与设备健康面板：只读聚合接口进 bundle；面板本身无写入口
+  assert.ok(distJs.includes('/api/health-panel'), '前端缺少健康面板接口调用')
+  assert.ok(distJs.includes('平台与设备健康'), '前端缺少健康面板文案')
   // F2 已安装应用库：库查询 / 导出接口进 bundle；导出为只读操作，只读身份可见
   assert.ok(distJs.includes('/apps/library'), '前端缺少应用库查询接口调用')
   assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
@@ -327,6 +330,17 @@ async function main() {
     const missingMedia = await api('GET', '/api/devices/sw-missing/media-sync', undefined, READONLY_EMAIL)
     assert.equal(missingMedia.status, 404, '未知设备素材同步应 404')
 
+    // I2 健康面板：仅管理员。只读 403、匿名 401、管理员 200；响应只含聚合段落
+    const readonlyHealth = await api('GET', '/api/health-panel', undefined, READONLY_EMAIL)
+    assert.equal(readonlyHealth.status, 403, `只读访问健康面板应 403：${JSON.stringify(readonlyHealth.data)}`)
+    const adminHealth = await api('GET', '/api/health-panel')
+    assert.equal(adminHealth.status, 200, `管理员健康面板失败：${JSON.stringify(adminHealth.data)}`)
+    for (const section of ['version', 'migrations', 'devices', 'tasks', 'download_jobs', 'conversion', 'storage', 'logs']) {
+      assert.ok(adminHealth.data[section] !== undefined, `健康面板缺少段落 ${section}`)
+    }
+    const anonymousHealthStatus = await fetch(`${baseUrl}/api/health-panel`).then((r) => r.status)
+    assert.equal(anonymousHealthStatus, 401, '匿名访问健康面板应 401')
+
     // H4 日志刷新：触发抓取为写操作，只读 403；管理员 GET 状态返回 idle/pending/success/failed
     const readonlyLogRefresh = await api(
       'POST', `/api/devices/${fixtureDeviceId}/diagnostic-pack/log-refresh`, {}, READONLY_EMAIL
@@ -485,6 +499,8 @@ async function main() {
     writes = []
     await gotoPage('/settings', '/api/settings')
     assert.equal(await page.locator('.readonly-banner').count(), 1, '/settings 缺少只读横幅')
+    await page.waitForResponse((r) => r.url().includes('/api/health-panel'), { timeout: 3000 }).catch(() => {})
+    assert.equal(await page.locator('.health-panel').count(), 0, '只读身份不应看到健康面板')
     let controls = await collectControls()
     assertOnlyAllowedEnabled(
       controls,
@@ -660,6 +676,17 @@ async function main() {
 
     await gotoPage('/settings', '/api/settings')
     assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /settings 不应出现只读横幅')
+    await page.waitForResponse((r) => r.url().includes('/api/health-panel'), { timeout: 3000 }).catch(() => {})
+    await page.locator('.health-panel').waitFor({ timeout: 5000 })
+    assert.equal(await page.locator('.health-panel').count(), 1, '管理员 /settings 缺少健康面板')
+    assert.ok(
+      (await page.locator('.health-panel').textContent()).includes('平台与设备健康'),
+      '健康面板标题缺失'
+    )
+    assert.ok(
+      (await page.locator('.health-panel').textContent()).includes('迁移'),
+      '健康面板缺少迁移状态段落'
+    )
     controls = await collectControls()
     assert.ok(
       controls.filter((item) => item.role === 'switch').every((item) => !item.disabled),

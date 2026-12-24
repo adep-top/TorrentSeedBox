@@ -149,6 +149,7 @@ def test_anonymous_admin_and_write_endpoints_still_require_auth(client: TestClie
         "/api/system/stats",
         "/api/system/alerts",
         "/api/system/media-health",
+        "/api/health-panel",
         "/api/does-not-exist",
     ]
     for path in protected_gets:

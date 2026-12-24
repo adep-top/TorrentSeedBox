@@ -114,6 +114,63 @@ def is_pending(device_id: str) -> bool:
         return bool(entry and entry.get("status") == "pending")
 
 
+def summary() -> dict[str, Any]:
+    """I2 健康面板：进程内日志缓存只读汇总（不含日志原文）。
+
+    缓存随进程重启清空、不落盘；无任何缓存条目时返回空计数 + ``reason``，
+    不伪造字节 / 行数。成功条目透出 ``tail_bytes`` / ``tail_lines``（脱敏后体量），
+    失败条目只带状态与原因。
+    """
+    with _LOCK:
+        entries: list[dict[str, Any]] = []
+        total_tail_bytes = 0
+        total_tail_lines = 0
+        available = 0
+        failed = 0
+        for device_id, entry in _CACHE.items():
+            result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+            tail_bytes = result.get("tail_bytes")
+            tail_lines = result.get("tail_lines")
+            entry_out: dict[str, Any] = {
+                "device_id": str(device_id),
+                "status": entry.get("status"),
+                "available": bool(entry.get("available", False)),
+                "fetched_at": entry.get("fetched_at"),
+                "stale": entry.get("stale", False),
+            }
+            if isinstance(tail_bytes, int):
+                entry_out["tail_bytes"] = tail_bytes
+                total_tail_bytes += tail_bytes
+            if isinstance(tail_lines, int):
+                entry_out["tail_lines"] = tail_lines
+                total_tail_lines += tail_lines
+            if entry.get("status") == "success":
+                available += 1
+            elif entry.get("status") == "failed":
+                failed += 1
+                entry_out["reason"] = str(result.get("reason") or "")
+            entries.append(entry_out)
+        if not entries:
+            return {
+                "cached_devices": 0,
+                "available": 0,
+                "failed": 0,
+                "total_tail_bytes": None,
+                "total_tail_lines": None,
+                "entries": [],
+                "reason": "进程内日志缓存为空（最近没有设备刷新过日志；缓存重启后清空，不落盘）",
+            }
+        return {
+            "cached_devices": len(entries),
+            "available": available,
+            "failed": failed,
+            "total_tail_bytes": total_tail_bytes,
+            "total_tail_lines": total_tail_lines,
+            "entries": entries,
+            "reason": None,
+        }
+
+
 def clear(device_id: str | None = None) -> None:
     """清空缓存（测试 / 进程重启兜底用）；不传设备则清空全部。"""
     with _LOCK:

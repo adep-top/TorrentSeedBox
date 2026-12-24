@@ -2213,6 +2213,29 @@ code {
   color: var(--muted);
 }
 
+.ux-health-table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.ux-health-table th,
+.ux-health-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border, #2a3644);
+  text-align: left;
+}
+.ux-health-table th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.reason-chip-ok {
+  color: var(--success, #389e63);
+}
+.reason-chip-warn {
+  color: var(--warning, #d48806);
+}
+
 /* E4 可观测性与告警面板 */
 .alert-row {
   display: flex;

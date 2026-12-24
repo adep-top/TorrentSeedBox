@@ -27,6 +27,99 @@
       </div>
     </div>
 
+    <div v-if="health" id="settings-health" class="panel ux-section health-panel">
+      <h2 class="panel-title">平台与设备健康</h2>
+      <p class="muted" style="margin-top: 4px">只读聚合：版本 / 迁移 / 在线率 / 任务成功率 / 转换耗时与内存 / 存储与日志趋势；无写操作入口。</p>
+
+      <div class="stats-grid">
+        <div class="stat-item">
+          <span class="stat-label">服务版本</span>
+          <span class="stat-value">{{ health.version.version }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">镜像 Ref</span>
+          <span class="stat-value ux-hash">{{ health.version.build.ref }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Commit</span>
+          <span class="stat-value ux-hash">{{ health.version.build.commit }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">构建时间</span>
+          <span class="stat-value">{{ dash(health.version.build.time) }}</span>
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px">
+        <span>迁移：已应用 {{ health.migrations.applied_count }} 条 / 代码 {{ health.migrations.code_count }} 条</span>
+        <span class="reason-chip" :class="migrationChipClass(health.migrations.status)">{{ migrationStatusLabel(health.migrations.status) }}</span>
+        <span v-if="health.migrations.latest_applied" class="muted">最新：{{ health.migrations.latest_applied }}</span>
+        <span v-if="health.migrations.reason" class="muted">{{ health.migrations.reason }}</span>
+      </div>
+      <div v-if="health.migrations.missing_in_db.length" class="meta-row muted">
+        未应用：{{ health.migrations.missing_in_db.join('、') }}
+      </div>
+      <div v-if="health.migrations.extra_in_db.length" class="meta-row muted">
+        库内多余：{{ health.migrations.extra_in_db.join('、') }}
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-item">
+          <span class="stat-label">设备在线率</span>
+          <span class="stat-value">{{ fmtRatePct(health.devices.online_rate) }}</span>
+          <span class="muted">{{ health.devices.online }}/{{ health.devices.total }} 在线 · {{ health.devices.offline }} 离线</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">任务成功率（{{ health.window_hours }}h）</span>
+          <span class="stat-value">{{ fmtRatePct(health.tasks.success_rate) }}</span>
+          <span class="muted">{{ health.tasks.done }}/{{ health.tasks.success_rate_denominator }} 终态 · 失败 {{ health.tasks.failed }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Job 成功率（{{ health.window_hours }}h）</span>
+          <span class="stat-value">{{ fmtRatePct(health.download_jobs.success_rate) }}</span>
+          <span class="muted">{{ health.download_jobs.done }}/{{ health.download_jobs.success_rate_denominator }} 终态 · 失败 {{ health.download_jobs.failed }}</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">平均转换耗时</span>
+          <span class="stat-value">{{ health.conversion.avg_duration_sec == null ? '—' : fmtDuration(health.conversion.avg_duration_sec) }}</span>
+          <span class="muted">
+            样本 {{ health.conversion.sample_count }} ·
+            峰值内存 {{ health.conversion.peak_memory_rss == null ? '暂无采样' : fmtBytes(health.conversion.peak_memory_rss) }}
+          </span>
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px">
+        <span>转换中位 {{ health.conversion.median_duration_sec == null ? '—' : fmtDuration(health.conversion.median_duration_sec) }}</span>
+        <span>最长 {{ health.conversion.max_duration_sec == null ? '—' : fmtDuration(health.conversion.max_duration_sec) }}</span>
+        <span>转换中 {{ health.conversion.in_flight }} · 转换失败 {{ health.conversion.convert_failed }}</span>
+      </div>
+
+      <div class="ux-scroll-head" style="margin-top: 12px">
+        <span class="muted">设备存储趋势（日聚合，最近 {{ health.storage.daily.length }} 天）</span>
+      </div>
+      <div v-if="!health.storage.daily.length" class="empty-inline">暂无存储快照样本。</div>
+      <table v-else class="ux-health-table">
+        <thead>
+          <tr><th>日期</th><th>剩余均值</th><th>剩余下限</th><th>快照点</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="day in health.storage.daily.slice(-14)" :key="day.day">
+            <td>{{ day.day }}</td>
+            <td>{{ day.free_avg == null ? '—' : fmtBytes(day.free_avg) }}</td>
+            <td>{{ day.free_min == null ? '—' : fmtBytes(day.free_min) }}</td>
+            <td>{{ day.point_count }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px">
+        <span>日志缓存：{{ health.logs.cached_devices }} 台 · 成功 {{ health.logs.available }} · 失败 {{ health.logs.failed }}</span>
+        <span v-if="health.logs.total_tail_bytes != null">合计尾部 {{ fmtBytes(health.logs.total_tail_bytes) }} / {{ health.logs.total_tail_lines }} 行</span>
+        <span v-if="health.logs.reason" class="muted">{{ health.logs.reason }}</span>
+      </div>
+    </div>
+
     <div id="settings-download" class="panel ux-section">
       <h2 class="panel-title">下载 / 做种与存储</h2>
       <div class="form-grid">
@@ -383,6 +476,9 @@ import {
   apiGet,
   apiPost,
   apiPut,
+  fmtBytes,
+  fmtDuration,
+  fmtPct,
   fmtTime,
   getMaintenanceStatus,
   previewMaintenanceCleanup,
@@ -399,6 +495,7 @@ const alertsEventsOpen = ref(false)
 const maintenanceReportOpen = ref(false)
 const savedFormJson = ref('')
 const sections = [
+  { id: 'settings-health', label: '健康面板' },
   { id: 'settings-download', label: '下载与存储' },
   { id: 'settings-sync', label: '目录与分享' },
   { id: 'settings-alerts', label: '运行告警' },
@@ -406,12 +503,33 @@ const sections = [
   { id: 'settings-maintenance', label: '定时维护' },
 ]
 
+function dash(value) {
+  return value === null || value === undefined ? '—' : value
+}
+
+function fmtRatePct(value) {
+  return value === null || value === undefined ? '—' : fmtPct(value)
+}
+
+function migrationStatusLabel(status) {
+  if (status === 'ok') return '已对齐'
+  if (status === 'behind') return '落后'
+  if (status === 'ahead') return '超前'
+  return status || '未知'
+}
+
+function migrationChipClass(status) {
+  return status === 'ok' ? 'reason-chip-ok' : 'reason-chip-warn'
+}
+
 function scrollToSection(id) {
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 const checkingAlerts = ref(false)
 const testingNotify = ref(false)
 const alertsStatus = ref({})
+const health = ref(null)
+const healthLoading = ref(false)
 const notifyConfig = ref({})
 const loadedSettings = ref({})
 const maintenanceStatus = ref({})
@@ -569,12 +687,27 @@ async function loadNotify() {
   }
 }
 
+async function loadHealth() {
+  healthLoading.value = true
+  try {
+    health.value = await apiGet('/api/health-panel')
+  } catch (cause) {
+    // 401/403：匿名或只读身份无权访问健康面板，面板整体隐藏，不弹错误打扰
+    if (cause.status !== 401 && cause.status !== 403) {
+      message.error(cause.message || '加载健康面板失败')
+    }
+    health.value = null
+  } finally {
+    healthLoading.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance()])
+    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance(), loadHealth()])
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {

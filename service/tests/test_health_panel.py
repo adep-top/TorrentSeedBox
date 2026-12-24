@@ -1,0 +1,328 @@
+"""I2 平台与设备健康面板单测（docs/17 §I I2）。
+
+覆盖：聚合字段来自真实数据库 / 进程实测值、空态 null+reason、权限三档矩阵、
+只读接口不写库、迁移差异口径、响应不含 token/secret/票据字段。
+不连真机、不写生产库，全部用 tmp_path 本地夹具。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import __version__
+from app.config import Settings
+from app.db import connect, initialize_database
+from app.main import create_app
+from app.observability import ObservabilityService
+from tests.conftest import sign_headers
+
+NOW = int(time.time())
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_root=tmp_path / "data",
+        gateway_secret="test-gateway-secret-0123456789",
+    )
+
+
+@pytest.fixture()
+def settings(tmp_path: Path) -> Settings:
+    return _make_settings(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_diag_cache() -> Iterator[None]:
+    # diag_log_cache 是进程内单例；隔离前后清空，避免其他用例残留的日志缓存污染断言
+    from app import diag_log_cache
+
+    diag_log_cache.clear()
+    yield
+    diag_log_cache.clear()
+
+
+@pytest.fixture()
+def client(settings: Settings) -> TestClient:
+    with TestClient(create_app(settings)) as test_client:
+        yield test_client
+
+
+def _seed_device(conn, device_id: str, status: str, last_seen: int) -> None:
+    conn.execute(
+        "INSERT INTO devices (device_id, token_hash, token_hint, name, source, created_at,"
+        " last_seen_at, status) VALUES (?, ?, '', '', 'self', ?, ?, ?)",
+        (device_id, "hash", NOW, last_seen, status),
+    )
+
+
+def _seed_task(conn, *, device_id: str, state: str, result_code: int = 0, result_msg: str = "") -> None:
+    conn.execute(
+        "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+        " created_at, updated_at, detail) VALUES (?, 'install', ?, ?, ?, 0, ?, ?, '{}')",
+        (device_id, state, result_code, result_msg, NOW, NOW),
+    )
+
+
+def _seed_job(
+    conn,
+    *,
+    device_id: str,
+    state: str,
+    convert_state: str = "done",
+    error: str = "",
+    started_at: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO device_download_jobs (device_id, torrent_task_id, title, file_name, source_format,"
+        " converted_format, convert_state, convert_error, convert_mode, state, error, convert_bytes,"
+        " convert_progress, created_at, updated_at, convert_started_at) VALUES (?, 1, 't',"
+        " 'f.nsp', 'nsp', 'nsp', ?, ?, 'after_download', ?, ?, 0, 0, ?, ?, ?)",
+        (device_id, convert_state, error, state, error, NOW, NOW, started_at),
+    )
+
+
+def _seed_snapshot(conn, device_id: str, free: int, total: int) -> None:
+    conn.execute(
+        "INSERT INTO device_storage_snapshots (device_id, captured_at, sd_free, sd_total, sd_mounted, source)"
+        " VALUES (?, ?, ?, ?, 1, 'heartbeat')",
+        (device_id, NOW, free, total),
+    )
+
+
+def _seed_fixture(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-online", "online", NOW)
+        _seed_device(conn, "switch-offline", "offline", NOW - 600)
+        _seed_task(conn, device_id="switch-online", state="done")
+        _seed_task(conn, device_id="switch-online", state="done")
+        _seed_task(conn, device_id="switch-online", state="failed", result_code=56, result_msg="timeout 超时")
+        _seed_job(conn, device_id="switch-online", state="done", started_at=NOW - 120)
+        _seed_job(conn, device_id="switch-online", state="done", started_at=NOW - 60)
+        _seed_job(conn, device_id="switch-online", state="failed", convert_state="convert_failed", error="hash mismatch")
+        _seed_snapshot(conn, "switch-online", 100 * 1024 * 1024, 32 * 1024**3)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _walk_keys(node: Any) -> set[str]:
+    if isinstance(node, dict):
+        return set(node.keys()) | {k for v in node.values() for k in _walk_keys(v)}
+    if isinstance(node, list):
+        return {k for v in node for k in _walk_keys(v)}
+    return set()
+
+
+# —— 权限矩阵 ——
+
+
+def test_health_panel_permission_matrix(client: TestClient) -> None:
+    # 匿名：无网关身份头 → 401
+    anonymous = client.get("/api/health-panel")
+    assert anonymous.status_code == 401
+    assert anonymous.json()["error"]["code"].startswith("TSB_AUTH_")
+
+    # 只读身份：非管理员 → 403
+    readonly = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel", email="readonly@example.com"),
+    )
+    assert readonly.status_code == 403
+    assert readonly.json()["error"]["code"] == "TSB_FORBIDDEN_READONLY"
+
+    # 管理员：200
+    admin = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert admin.status_code == 200, admin.text
+
+
+# —— 聚合字段完整性 / 真实数据源 ——
+
+
+def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClient) -> None:
+    _seed_fixture(settings)
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    # 版本 / 构建：来自包版本与 TSB_BUILD_* 环境变量（夹具未设 → 缺省值）
+    assert body["version"]["version"] == __version__
+    assert set(body["version"]["build"].keys()) == {"ref", "commit", "time"}
+    assert body["version"]["build"]["ref"] == "dev"
+    assert body["version"]["build"]["commit"] == "unknown"
+
+    # 迁移状态：代码清单 vs 已应用
+    migrations = body["migrations"]
+    assert migrations["applied_count"] == migrations["code_count"]
+    assert migrations["latest_applied"] == "032_device_job_stage_events"
+    assert migrations["status"] == "ok"
+    assert migrations["missing_in_db"] == []
+    assert migrations["extra_in_db"] == []
+    assert migrations["reason"] is None
+
+    # 在线率：来自 devices.status
+    devices = body["devices"]
+    assert devices["total"] == 2
+    assert devices["online"] == 1
+    assert devices["offline"] == 1
+    assert devices["online_rate"] == 0.5
+
+    # 任务 / Job 成功率：复用既有聚合
+    assert body["tasks"]["done"] == 2
+    assert body["tasks"]["failed"] == 1
+    assert body["tasks"]["success_rate"] == pytest.approx(2 / 3, abs=1e-4)
+    assert body["download_jobs"]["done"] == 2
+    assert body["download_jobs"]["failed"] == 1
+
+    # 转换耗时来自真实时间戳；历史无 RSS 采样 → 峰值内存 null，不伪造
+    conversion = body["conversion"]
+    assert conversion["sample_count"] == 2
+    assert conversion["avg_duration_sec"] == 90.0
+    assert conversion["peak_memory_rss"] is None
+    assert conversion["memory_sampling"] == "none"
+
+    # 存储快照来自 device_storage_snapshots
+    assert body["storage"]["sample_count"] == 1
+    assert body["storage"]["latest"]["sd_free"] == 100 * 1024 * 1024
+
+    # 日志缓存：夹具无缓存 → 空计数 + reason，不伪造字节
+    logs = body["logs"]
+    assert logs["cached_devices"] == 0
+    assert logs["total_tail_bytes"] is None
+    assert logs["total_tail_lines"] is None
+    assert logs["reason"]
+
+
+# —— 空态：null + reason，不用 0 / 假值填充 ——
+
+
+def test_health_panel_empty_state_returns_null_and_reason(client: TestClient) -> None:
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["devices"]["total"] == 0
+    assert body["devices"]["online_rate"] is None
+    assert body["devices"]["reason"]
+
+    assert body["tasks"]["total"] == 0
+    assert body["tasks"]["success_rate"] is None
+    assert body["download_jobs"]["total"] == 0
+    assert body["download_jobs"]["success_rate"] is None
+
+    assert body["conversion"]["sample_count"] == 0
+    assert body["conversion"]["avg_duration_sec"] is None
+    assert body["conversion"]["peak_memory_rss"] is None
+
+    assert body["storage"]["points"] == []
+    assert body["logs"]["reason"]
+
+
+# —— 只读：接口不写库 ——
+
+
+def _db_snapshot(settings: Settings) -> dict[str, Any]:
+    conn = connect(settings.db_path)
+    try:
+        settings_rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
+        migrations = conn.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall()
+        counts = {
+            "devices": int(conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"]),
+            "tasks": int(conn.execute("SELECT COUNT(*) AS c FROM device_tasks").fetchone()["c"]),
+            "jobs": int(conn.execute("SELECT COUNT(*) AS c FROM device_download_jobs").fetchone()["c"]),
+        }
+        return {
+            "settings": [(r["key"], r["value"]) for r in settings_rows],
+            "migrations": [(r["version"], r["applied_at"]) for r in migrations],
+            "counts": counts,
+        }
+    finally:
+        conn.close()
+
+
+def test_health_panel_does_not_write_database(settings: Settings) -> None:
+    # 服务层直调（绕过 HTTP 与后台告警巡检线程），聚合方法只发 SELECT，不写 settings / 事件 / 计数表。
+    _seed_fixture(settings)
+    svc = ObservabilityService(settings)
+    before = _db_snapshot(settings)
+    svc.health_panel()
+    svc.health_panel()
+    after = _db_snapshot(settings)
+    assert after == before
+
+
+# —— 迁移差异口径 ——
+
+
+def _in_memory_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)")
+    return conn
+
+
+def test_migration_status_behind_when_code_has_unapplied(settings: Settings) -> None:
+    initialize_database(settings)
+    svc = ObservabilityService(settings)
+    conn = _in_memory_conn()
+    try:
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", ("001_init", NOW))
+        status = svc._migration_status(conn)
+    finally:
+        conn.close()
+    assert status["status"] == "behind"
+    assert status["applied_count"] == 1
+    assert len(status["missing_in_db"]) == status["code_count"] - 1
+    assert status["extra_in_db"] == []
+    assert status["reason"]
+
+
+def test_migration_status_ahead_when_db_has_unknown_version(settings: Settings) -> None:
+    initialize_database(settings)
+    svc = ObservabilityService(settings)
+    conn = _in_memory_conn()
+    try:
+        for version in svc._code_migration_versions():
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", (version, NOW))
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", ("999_fake_future", NOW))
+        status = svc._migration_status(conn)
+    finally:
+        conn.close()
+    assert status["status"] == "ahead"
+    assert status["extra_in_db"] == ["999_fake_future"]
+    assert status["missing_in_db"] == []
+    assert status["reason"]
+
+
+# —— 脱敏：响应不泄露 token / secret / 票据 / 密钥字段 ——
+
+
+def test_health_panel_response_excludes_sensitive_fields(settings: Settings, client: TestClient) -> None:
+    _seed_fixture(settings)
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    body = resp.json()
+    keys = _walk_keys(body)
+    assert not {"token", "token_hash", "token_hint", "secret", "password", "ticket", "ticket_hash"} & keys
+    raw = repr(body)
+    assert "secret-token" not in raw
+    assert "password" not in raw.lower()

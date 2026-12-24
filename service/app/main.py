@@ -376,6 +376,15 @@ def _error_response(
     )
 
 
+def _build_info() -> dict[str, str]:
+    """镜像构建信息：来自 ``TSB_BUILD_*`` 环境变量（Dockerfile ARG 注入），缺省给 dev/unknown。"""
+    return {
+        "ref": os.environ.get("TSB_BUILD_REF", "").strip() or "dev",
+        "commit": os.environ.get("TSB_BUILD_COMMIT", "").strip() or "unknown",
+        "time": os.environ.get("TSB_BUILD_TIME", "").strip() or "unknown",
+    }
+
+
 async def _json_body(request: Request) -> dict[str, Any]:
     try:
         payload = await request.json()
@@ -690,14 +699,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             conn.execute("SELECT 1").fetchone()
         finally:
             conn.close()
-        build_ref = os.environ.get("TSB_BUILD_REF", "").strip() or "dev"
-        build_commit = os.environ.get("TSB_BUILD_COMMIT", "").strip() or "unknown"
-        build_time = os.environ.get("TSB_BUILD_TIME", "").strip() or "unknown"
+        build = _build_info()
         return {
             "status": "ok",
             "service": "torrentseedbox",
             "version": __version__,
-            "build": {"ref": build_ref, "commit": build_commit, "time": build_time},
+            "build": {"ref": build["ref"], "commit": build["commit"], "time": build["time"]},
         }
 
     @app.get("/api/me")
@@ -1641,6 +1648,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         except ValueError as cause:
             raise ApiError(400, "TSB_INVALID_REQUEST", "window_hours/limit 须为整数") from cause
         return svc.metrics(device_id=device_id, window_hours=window_hours, limit=limit)
+
+    @app.get("/api/health-panel")
+    def api_health_panel(request: Request) -> dict[str, Any]:
+        # I2 平台与设备健康只读聚合：仅管理员可见；只读不写库、不改 settings、不下发设备命令
+        # （docs/17 §I I2；口径见 docs/05 §I2）。
+        _require_admin(request)
+        return request.app.state.observability.health_panel()
 
     @app.get("/api/devices/alerts")
     def api_device_alerts(request: Request) -> dict[str, Any]:

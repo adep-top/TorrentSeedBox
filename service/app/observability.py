@@ -20,15 +20,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
 import time
 from typing import Any
 
+from . import __version__
 from .config import Settings
 from .crash_reports import redact
-from .db import connect, read_setting, write_settings
+from .db import MIGRATIONS_DIR, connect, read_setting, write_settings
 from .retry_policy import classify_failure
 
 # 事件时间线纳入的设备状态/崩溃类型。
@@ -194,6 +196,109 @@ class ObservabilityService:
                 "未采样的传输无快照点不插值。转换峰值内存仅聚合真实采样 RSS，历史空窗为 null。"
                 "存储趋势来自心跳快照与日聚合；回填点之前无历史序列。"
             ),
+        }
+
+    # —— I2 平台与设备健康面板（只读聚合）——
+
+    def health_panel(self, *, window_hours: int = 24) -> dict[str, Any]:
+        """I2 平台与设备健康只读聚合（docs/17 §I I2）。
+
+        全部来自既有数据源：版本/build 读包版本与 ``TSB_BUILD_*`` 环境变量；迁移状态读
+        ``schema_migrations`` 与代码迁移清单；在线率读 ``devices.status``；任务/Job/转换/存储
+        复用本类既有聚合；日志体积读进程内 ``diag_log_cache`` 缓存。
+
+        口径约束：只读、不写 settings、不下发任何设备命令；缺失数据返回 ``null`` + ``reason``，
+        不伪造计数 / 比率 / 字节；响应不含 token / secret / 票据 / 密钥字段。
+        """
+        from . import diag_log_cache
+
+        metrics = self.metrics(window_hours=window_hours)
+        conn = self._connect()
+        try:
+            migrations = self._migration_status(conn)
+            devices = self._device_online_summary(conn)
+        finally:
+            conn.close()
+        logs = diag_log_cache.summary()
+        return {
+            "generated_at": _now(),
+            "window_hours": window_hours,
+            "version": {
+                "version": __version__,
+                "build": {
+                    "ref": os.environ.get("TSB_BUILD_REF", "").strip() or "dev",
+                    "commit": os.environ.get("TSB_BUILD_COMMIT", "").strip() or "unknown",
+                    "time": os.environ.get("TSB_BUILD_TIME", "").strip() or "unknown",
+                },
+            },
+            "migrations": migrations,
+            "devices": devices,
+            "tasks": metrics["tasks"],
+            "download_jobs": metrics["download_jobs"],
+            "conversion": metrics["conversion"],
+            "storage": metrics["storage"],
+            "logs": logs,
+        }
+
+    @staticmethod
+    def _code_migration_versions() -> list[str]:
+        return sorted(
+            path.stem for path in MIGRATIONS_DIR.glob("*.sql") if not path.name.startswith("._")
+        )
+
+    def _migration_status(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        applied_rows = conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version ASC"
+        ).fetchall()
+        applied = [str(row["version"]) for row in applied_rows]
+        applied_set = set(applied)
+        code = self._code_migration_versions()
+        code_set = set(code)
+        missing = sorted(code_set - applied_set)
+        extra = sorted(applied_set - code_set)
+        if not missing and not extra:
+            status = "ok"
+            reason: str | None = None
+        elif missing:
+            status = "behind"
+            reason = f"代码包含 {len(missing)} 条迁移未在数据库应用"
+        else:
+            status = "ahead"
+            reason = f"数据库有 {len(extra)} 条迁移在代码包中已无对应文件"
+        return {
+            "applied_count": len(applied),
+            "latest_applied": applied[-1] if applied else None,
+            "applied_versions": applied,
+            "code_count": len(code),
+            "missing_in_db": missing,
+            "extra_in_db": extra,
+            "status": status,
+            "reason": reason,
+        }
+
+    def _device_online_summary(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        total = int(conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"])
+        online = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM devices WHERE status = 'online'"
+            ).fetchone()["c"]
+        )
+        offline = total - online
+        if total == 0:
+            return {
+                "total": 0,
+                "online": 0,
+                "offline": 0,
+                "online_rate": None,
+                "reason": "暂无设备记录",
+                "note": "口径：devices.status（心跳上线 / 巡检置离线），非实时 ping",
+            }
+        return {
+            "total": total,
+            "online": online,
+            "offline": offline,
+            "online_rate": round(online / total, 4),
+            "note": "口径：devices.status（心跳上线 / 巡检置离线），非实时 ping",
         }
 
     def _query_tasks(
