@@ -2330,3 +2330,18 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **结果**：dev 链路（`sw-pddupufl5c`，#81–83）真实纯拾取延迟 `real p50 0.0s / max 1.0s`（对比 §37 代理口径 16.0s 端到端），`poll_gap` p50 4.0s / p95 29.6s；生产 v48 组（#92–94，发版前）3 样本 `dispatch_to_pickup` p50 0.0 / p95 1.8s，`unknown` 26 条单列；发版后生产 #95/#96 拿到真实锚点（`real_anchor_count=2`），但设备 idle/休眠使 `poll_gap` 达 1848s，属现场证据而非延迟指标。
 
 **发版**：r115 / 0.21.0 / commit `3a61f41`，commit MATCH；镜像 `sha256:92570903…330338c`（tar 3,205,120 B，未带 `service/static` 本地副本）。线上只读复核：迁移 35/35 latest 035、`/api/device-assets` sysmodule v49、设备 online/v49、三项 automation 与 maintenance/J1 默认关闭未变。门禁：pytest 661 passed（含 4 时区）、ruff clean、`vite build` 成功、readonly e2e 全过。0 关机、未改生产设置、未删正式游戏。详见 docs/13 §43、docs/17 §L。
+
+## 三十九、§M M1 通道异常识别与告警（2026-12-25，r116 / 0.22.0）
+
+**需求**：把 v49 才有的 `poll_gap`（上次取任务回包 → 本次取任务）与心跳/任务时间结合，区分三类真实成因，避免把「主机休眠」「链路故障」「服务端积压」混成一个「延迟大」；给出可执行处置建议，并在前端一眼看懂。
+
+**实现**
+- `service/app/observability.py`：`_CFG_DEFAULTS` 增 8 个 `channel.*` 阈值并在 `_config()` 内 clamp；新增 `_channel_poll_gaps()`（窗口内最近 50 个 `poll_gap_sec`，迁移前库缺列返回 `[]`）、`_channel_pending()`（`dispatched` 数量 + 最老等待秒）、`_classify_channel_state()`（纯函数：`online/last_seen_age/gaps/pickup_p50/report_p50/report_samples/pending/cfg` → `state/explain/reason/suggestion/consecutive_anomalies/poll_gap`）、`_aggregate_channel_health()`（每设备条目 + `thresholds` 短键 + `summary` + `note`）、`_device_latency_phase_summary()`；`health_panel()` 多算 `channel_health` 并作顶层键。
+- 分类规则（写进 `_CHANNEL_NOTE`，面板可见）：`sleeping` = 心跳不新鲜（`status≠online` 或 `last_seen_age>90s`）**且**有停摆证据（`gap_max≥300s` 或派发任务已等 ≥5min）；心跳不新鲜但无停摆证据 → 保守 `suspect`；`backlog` = 心跳新鲜且回包 p50 超 60s（真实锚点样本 ≥3、拾取 ≤84s）或派发任务等待 >3×预算；`suspect` = 心跳新鲜但 gap p50/max 超 84s（3×预算）或连续 ≥3 个超预算样本；其余 `ok`。
+- 告警：`_evaluate_rules()` 加 `heartbeat_fresh` 门（心跳过期交给既有 `device_offline`，不重复告警），`suspect/backlog` 入 issues，key `channel_health:{device_id}:{state}`、type `channel_suspect`/`channel_backlog`，`_cooldown_for()` 走 `channel.alert_cooldown_minutes`（默认 360），resolved 文案「设备通道恢复（心跳与轮询间隔回到预算内）」。仅站内/既有渠道，未新增外部推送。
+- 阈值键三处同步：`service/app/observability.py`（`_CFG_DEFAULTS`）、`service/app/settings.py`（`EDITABLE_SETTINGS` + `SETTING_DEFAULTS`）、`service/app/db.py`（`default_settings`）。
+- 前端：`SettingsView.vue` 延迟卡后加「通道健康（近 N 分钟 · 预算 Xs）」块（summary 计数 + 每设备状态标签 + reason + suggestion + poll_gap 统计 + note，`channelDevices` computed、`channelStateLabel/channelTagType`）；`DevicesView.vue` 加 `channelHealth` ref + `loadChannelHealth()`（仅 admin，403/失败静默）与状态行下 `.device-channel-hint` 短提示（仅非 ok 显示）；`styles.css` 加 `.channel-health-*`/`.device-channel-hint`（flex-wrap + word-break 适配窄屏），无按钮堆叠。
+
+**排障记录（值得记一笔）**：M1 前端写完 `vite build` 通过，但 `e2e/readonly-audit.mjs` 卡在管理员 `/settings` 的 `.health-panel` 5s 不可见，而 `/api/health-panel` 是 200。临时给 e2e 加 `page.on('console')` 抓浏览器侧日志，定位到 `TypeError: Cannot read properties of undefined (reading 'gap_budget_sec')`——服务端 `thresholds` 是带 `channel.` 前缀的平铺键（`thresholds["channel.gap_budget_sec"]`），模板却按 `thresholds.channel.gap_budget_sec` 读，运行时抛错打断整段渲染。修法：服务端把键剥掉 `channel.` 前缀（对外短键），前端按短键读，并加单测「`thresholds` 不含点号键」防回归。教训：Vue 渲染期异常不走 `pageerror`，只进 console，e2e 断言超时时先抓 console 比猜模板更快。
+
+**验证**：pytest 670 passed、ruff clean、vite build 通过、e2e 全通过；生产只读复核 `sleeping` 分类命中（`last_seen_age 204s` + `poll_gap 1848s` + v49），阈值逐项等于默认；发版 r116 / 0.22.0 / `c46c83f4…`，镜像 `sha256:0cadffce…39cf5c`。**本轮 0 次设备重启**（累计仍 11），生产未派发任何任务，`automation`/maintenance/J1 未动。

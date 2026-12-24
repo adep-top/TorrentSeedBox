@@ -732,3 +732,17 @@
 | 设备重启次数 | **2**（预授权 1，累计 11） | 第一次 deploy v49（`7346354f…50eaa`，532,295 B，`PONG v49`、boot `6c5d→531c`）；真机样本暴露上述 16s 时钟偏差后重建（`6bfdd0d6…d38e3`，532,313 B）第二次 deploy（boot `486a`）。不补 `device_now` 则真实锚点永远被判不可信、L1 形同虚设，故多花一次重启。v48（`f84f3e93…340dfe`）回滚包保留 |
 | 收尾 | 通过 | `restore` 回写生产 conf sha `cf67e821…74c9a5`（`tls=on`、`hbcode=200`）；dev 服务 stop、8000 已释放；未删设备原文件 |
 | 剩余 | 观察项 | ① 毫秒级拾取延迟需再加字段（当前秒级分辨率下限 0/1s），未做；② 生产 v48/迁移 034 之前的旧行 `picked_at` 永远 NULL、永久按代理锚点计，不回填；③ 生产 idle/休眠导致 `poll_gap` 达 1848s 属现场证据，是否做前端提示/告警待评估；④ `readonly-audit.mjs` D46 重试链路 `waitForResponse` 偶发 10s 超时（本轮重跑即过，属既有 flake 观察项） |
+
+## §44 §M M1 通道异常识别与告警（2026-12-25，r116 / 0.22.0）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| 分类器单测（三类成因边界矩阵） | **通过** | `service/tests/test_health_panel.py` +7：`ok`（心跳新鲜、gap 在预算内）、`sleeping`（用生产的 1848s gap 回放 + 心跳超 90s）、`suspect` 超 3× 预算（84s）、`suspect` 靠连续 3 次超预算样本、`backlog`（回包 p50 超 60s 且拾取正常）、心跳过期但无停摆证据 → 保守 `suspect`、阈值来自 settings（`suspect_gap_sec=120`/`min_samples=5` 放宽后转 `ok`、收紧回 `suspect`）；断言 `thresholds` 用短键（无 `channel.` 前缀），锁死前后端口径 |
+| 告警去重 / 冷却 / 恢复 / 开关 | **通过** | `service/tests/test_observability.py` +2：suspect 首轮 triggered → 冷却内不外发 → 过冷却且窗口内样本补齐后 reminder；心跳恢复 + 样本换新后 resolved 且文案含「通道恢复」；backlog 告警 + `channel.alert_enabled=False` 后不再 active。语义确认：心跳过期时不发通道告警（交给既有 `device_offline`），resolve 同样受冷却约束，窗口外样本自然让状态回 `ok` |
+| 前端渲染（Settings 卡片 + Devices 短提示） | **通过** | `npm run build` 通过；`node e2e/readonly-audit.mjs` 全通过（管理员 `/settings` 看到 `.health-panel`/迁移段、开关与输入可用；只读身份 403 后面板整体隐藏） |
+| 定位并修掉的一处真实缺陷 | **已修** | e2e 首跑卡在 `.health-panel` 5s 不可见：`/api/health-panel` 返回 200，但模板里 `thresholds?.channel.gap_budget_sec` 取的是 `channel` 子对象，而服务端 `thresholds` 是**带 `channel.` 前缀的平铺键** → 运行时 `TypeError: Cannot read properties of undefined (reading 'gap_budget_sec')` 打断整段渲染。改为服务端输出**短键**（`gap_budget_sec/…`）+ 前端同名读取，并加单测断言「thresholds 无点号键」防回归 |
+| 门禁 | **通过** | `pytest` **670 passed**（`service/static` 移开后跑）、`ruff check app tests` clean、`vite build` 通过、`e2e/readonly-audit.mjs` 全通过（D46 重试链路本轮一次过） |
+| 生产只读分类复核（真实样本，非造数） | **通过** | `GET /api/health-panel?window_min=1440`（容器内签名只读）：`thresholds` 逐项等于默认（28/84/300/90/60/3/true/360）；`summary{ok:0,sleeping:1,suspect:0,backlog:0}`；唯一设备 `sw-qodznsrvkt` = **`sleeping`**，`last_seen_age_sec=204`、`poll_gap{p50 1848, p95 1848, max 1848, last 1848, sample_count 2, budget 28}`、`consecutive_anomalies=2`、`dispatch_to_pickup_p50=8.0s`、`pickup_to_report_p50=0.0s`、无在途派发；文案「主机休眠/空闲中：心跳与任务轮询已暂停，唤醒后自动恢复」 |
+| 发版 | **通过** | `/healthz` `{"version":"0.22.0","build":{"ref":"r116","commit":"c46c83f4f0d5e448f4a45a96b0cd72002b271230","time":"2026-12-25T04:05:57+0800"}}` commit MATCH；镜像 `sha256:0cadffce54cce504ddab67266db7bfaee85627a6a2d7c040b984901e6f39cf5c`（tar 3,225,600 B）、build id `cfc017a4-2b62-4f3d-82d9-37a7a349b5b1` |
+| 硬约束遵守 | **通过** | **0 设备重启**（未 deploy 固件，累计仍 11）；生产只做只读查询、**未派发任何任务**（含只读）；`automation` 三项 / maintenance 三开关 + `dry_run=true` / J1 `media.auto_sync_enabled` 未改；未删设备文件、未开外部推送 |
+| 剩余（观察） | — | ① `sleeping` 不单独发通知（由 `device_offline` 覆盖），如需「休眠也给一条」待确认；② 心跳不新鲜但无停摆证据保守判 `suspect`；③ 迁移 035 前旧行 `poll_gap_sec` 永久 NULL、不回填；④ M2 毫秒级延迟/服务端时间对比字段未做；⑤ 生产设备长期休眠，`sleeping` 是常态 |

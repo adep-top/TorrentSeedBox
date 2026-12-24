@@ -387,3 +387,23 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 | 发版与文档 | P1 | 合并发版核对 `/healthz` ref/commit/version、生产只读确认迁移 35/35 与 assets v49、回填 docs/05/12/13/17/README、双远端同步 | **完成**（r115 / 0.21.0 / `3a61f41` commit MATCH、镜像 `sha256:92570903…`；迁移 35/35；assets sysmodule v49） |
 
 **§L 剩余项（观察/记债）**：① 毫秒级拾取延迟未做——当前 `picked_at` 为秒级，真实拾取延迟下限 0/1s，若需亚秒需再加毫秒字段（设备端 + 迁移）；② 迁移 034/035 之前的旧任务 `picked_at` 永远 NULL、永久按 `updated_at` 代理锚点计，不回填不造假；③ 生产 v49 样本 #95/#96 因主机 idle/休眠出现 `poll_gap` 1848s、`dispatch_to_pickup` 284–287s，属「轮询暂停」现场证据，可考虑做成健康面板提示/告警（未做）；④ `readonly-audit.mjs` D46 重试链路 `waitForResponse` 偶发 10s 超时（重跑即过，既有 flake）。
+
+
+## §M M1 通道异常识别与告警 / M2 延迟诊断字段（2026-12-25，r116 / 0.22.0）
+
+约束：**0 重启设备**（本轮未 deploy 固件、未动 Switch）；不改 `automation` 三项、maintenance 三开关 + `dry_run=true`、J1 `media.auto_sync_enabled` 保持关闭；不改生产默认强告警（`channel.alert_enabled=true` 但只对 suspect/backlog 生效、冷却 6h）；生产只派发只读任务（本轮未派发）。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| M1 通道异常分类 | P1 | `/api/health-panel` 新增 `channel_health`：每设备 `state ∈ ok/sleeping/suspect/backlog` + `reason/explain/suggestion` + `poll_gap` 窗口统计（p50/p95/max/last/样本数/预算）+ `last_seen_age_sec` + `consecutive_anomalies`；阈值落 8 个 `channel.*` settings（预算 28s、可疑 84s=3×、休眠 300s、心跳新鲜 90s、回包积压 60s、最小样本 3、开关、冷却 360min）全部可调 | **完成**（`channel.gap_budget_sec=28` 等 8 键三处登记 + clamp；`_classify_channel_state()` 纯函数；`thresholds` 对外用短键无 `channel.` 前缀） |
+| M1 告警去重与恢复 | P1 | 走既有 notifications，去重键 `channel_health:{device_id}:{state}`，冷却可配（默认 6h），恢复发一条 resolved；默认只走站内/既有渠道，不新增外部推送 | **完成**（`_evaluate_rules()` 加 `heartbeat_fresh` 门：心跳过期交给既有 `device_offline`，避免同一现场两条告警；`channel_suspect`/`channel_backlog` 两类；resolve 同样受冷却约束） |
+| M1 前端提示 | P1 | Settings 健康面板「通道健康」卡片（summary 计数 + 每设备状态标签/人话解释/建议/poll_gap 统计），Devices 设备页状态旁同款短提示，窄屏换行，禁止 demo 式按钮堆叠 | **完成**（`n-tag` 四色：ok=success、sleeping=default、suspect=warning、backlog=error；仅非 ok 在设备页显示） |
+| M1 门禁与发版 | P1 | 单测覆盖三类分类边界（心跳新鲜度 × gap 阈值矩阵）、阈值来自 settings、告警去重/冷却/恢复/开关；pytest/ruff/vite/e2e 全过；发版 r116 并核对 `/healthz` | **完成**（pytest **670 passed**、ruff clean、`vite build` 通过、`e2e/readonly-audit.mjs` 全通过；r116 / 0.22.0） |
+| M2 延迟诊断字段 | P2 | 健康面板补 `device_latency` 与服务端时间对比诊断 | **未做（余量项，按用户要求本轮不做）**：毫秒级延迟留到下次固件版本一起做 |
+
+**§M 剩余项**：
+1. `sleeping` 刻意不单独发通知——主机休眠由既有 `device_offline` 覆盖，避免同一现场重复告警；如后续希望「休眠也给一条」需明确（改 `_evaluate_rules()` 一处即可）。
+2. 心跳不新鲜但无停摆证据（≤5min、`gap_max<300s`）保守判 `suspect` 而非 `sleeping`，面板可能先把短时离线显示为可疑，属刻意保守。
+3. 生产 v48/迁移 035 之前的旧行 `poll_gap_sec` 永久 NULL，`poll_gap` 统计只覆盖 v49+ 样本，不回填。
+4. 毫秒级拾取延迟（M2）与 `device_latency` 对服务端时间偏移的诊断字段未做。
+5. 生产唯一设备长期处于控制台休眠/idle，`sleeping` 是常态而非故障；若后续接了常在线主机需重新校准 `stale_last_seen_sec`。
