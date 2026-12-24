@@ -76,7 +76,7 @@ service/
 | `GET/HEAD` | `/media/custom/{file}`、`/t/{btih}.torrent` | 公开 | 自建游戏封面/截图与 `.torrent` 种子下载 |
 | `WS` | `/api/ws` | 登录 | 每秒快照（`system` / `tasks` / `catalog` / `publish`） |
 | `GET/POST` | `/api/devices/{device_id}/bundles`、`/preview`、`/{id}`、`/{id}/cancel`、`/{id}/retry`、`/{id}/items/{item_id}/retry` | admin（GET 只读可看） | 合集一键安装（base→patch→DLC）：解析预览、创建、明细时间线、取消、整体/单项重试；详见 `docs/05-api-design.md` §三合集表；迁移 023 |
-| `GET` | `/api/devices/{device_id}/diagnostic-pack` | admin / 写权限 | 设备一键诊断包：默认脱敏 ZIP，`?format=json` 返回 JSON；汇总状态/APP LIST 快照/任务/事件/告警/审计/日志尾部，脱敏 token/票据/密钥/密码；`?await_log=true` 实时抓取放宽到 60s 预算，默认快速导出不阻塞设备链路、优先携带后台刷新脱敏缓存；只读、不下发设备命令；见 `docs/12` §28、§35 |
+| `GET` | `/api/devices/{device_id}/diagnostic-pack` | admin / 写权限 | 设备一键诊断包：默认脱敏 ZIP，`?format=json` 返回 JSON；汇总状态/APP LIST 快照/任务/事件/告警/审计/日志尾部，脱敏 token/票据/密钥/密码；`?await_log=true` 实时抓取放宽到 60s 预算，首轮瞬态失败在总预算内补跑一轮（`retried` 标记），默认快速导出不阻塞设备链路、优先携带后台刷新脱敏缓存；只读、不下发设备命令；见 `docs/12` §41、`docs/13` §30 |
 | `POST` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | admin / 写权限 | 后台异步刷新 `sys25.log` 脱敏缓存（202；后台线程只读 LS→GET，60s 预算；成功脱敏入进程内缓存；在途 409；只读 403；审计 `device.diagnostic_log_refresh`） |
 | `GET` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | admin / 写权限 | 查询后台刷新状态（idle/pending/success/failed + 脱敏结果与元数据）；只读 403 |
 | `GET` | `/api/devices/{device_id}/media-sync` | view（只读可看） | G3 素材同步状态：游标/清单/已归档字节/错误/`subdir`/`limit`/`progress`（H2 分片进度：stage/已枚举目录/队列剩余/当前子目录/已见·已拉文件与字节/游标/耗时/死目录·失败目录计数）；只读可查 |

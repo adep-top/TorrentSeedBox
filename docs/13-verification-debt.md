@@ -456,3 +456,26 @@
 | r103 发版与 `/healthz` commit MATCH | **未做（随真机一并收口）** | 生产仍 r102 / `ff0c6f4` |
 
 **待稳定窗口续跑**：见 `~/tsb-local-test-20261224/H2-handoff.md`（启 dev 服务 → 备份并切 `remote.conf` → 全量分片 + `2020` 同步取证 → 还原 conf 并确认回生产 `hbcode=200` online → 构建 r103 部署 → `/healthz` 与 settings 基线核对 → 回填本节真机证据表并把 docs/17 §H H2 标 done → 双远端推送）。
+
+
+## §30 H3 G1 冷启动：总预算内重试一轮（2026-12-24，代码验收通过；真机证据待补）
+
+> 对应 docs/17 §H H3（代码+单测完成，r103 随附；真机冷启动实测待设备稳定窗口）。诊断结论与实现口径见 docs/12 §41。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 冷启动诊断：设备侧拾取/回包延迟为主因，首轮失败即放弃、预算内无二次机会 | 已定位（代码 + 历史实测） | docs/12 §41「冷启动慢/超时诊断」；历史数值 v47 30.1s timeout、v48 37.25s/inner 56.57s、复测 18.37s |
+| 首轮可重试原因失败后，总预算内自动补跑一轮；总预算不放大（await_log 60s / 快速路径 10s） | 通过（单测） | `service/tests/test_device_log_fetch.py`：`test_first_ls_timeout_retries_once_and_succeeds`、`test_retry_stays_within_total_budget` |
+| 两轮都失败仍如实降级 warning，不阻塞整包 | 通过（单测） | `test_two_rounds_both_fail_degrades_without_blocking` |
+| 重试不下发写命令；内部任务回包读取后脱敏覆盖，库内不留存原文 | 通过（单测） | `test_retry_does_not_dispatch_write_command`、`test_first_ls_timeout_retries_once_and_succeeds`（动作仅 `fs_list`/`fs_read`，`redacted` 占位） |
+| 16 KiB / 200 行上限、四类脱敏、审计落库、`source=device_real_time`、`cached/stale` 语义不变 | 通过（回归单测） | 既有 G1 用例（成功尾部/截断/离线/权限/文件不存在/回包异常/落库脱敏）不回退 |
+| pytest / ruff / 前端 build / readonly e2e | 通过 | 596 passed（基线 592 +4）；ruff clean；build OK；E2E 全过 |
+| **局域网真机冷启动实测**：清空 diag 缓存后首轮 `await_log=true` 即 `available=true`，记录一次成功率、尾部字节/行数、截断、脱敏命中 0 | **未取得（阻塞）** | 开工探针 `192.168.2.2:8099`、`10.0.99.229:8099` 均 TCP `TimeoutError`（ICMP ping ~1ms 通）；设备休眠/flap 窗口，与 §28.2 / §29 记录一致；按约束不重启、不唤醒设备 |
+| r103 发版与 `/healthz` commit MATCH | **随 H3 代码一轮上线** | 生产基线 r102 / `ff0c6f4`；r103 发版记录回填 docs/06 |
+
+**待稳定窗口复测步骤**（与 H2 同环境、勿跳步）：
+1. 启 dev 服务：`cd service && set -a && source ~/tsb-local-test-20261224/.env.local && set +a && .venv/bin/uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 1`（dev 库已应用迁移 031；device_id `sw-d6h7ugujak`）。
+2. 清 diag 进程内缓存（重启服务即清），管理员会话 `GET /api/devices/{id}/diagnostic-pack?await_log=true&format=json` 冷启动一次；记录 `available`/`reason`/`elapsed_ms`/`tail_bytes`/`tail_lines`/`truncated`/`retried`/`source`，四类脱敏命中须为 0；失败再跑一次后台 `log-refresh` 对照。
+3. 顺带复核：库内动作仅 `fs_list`/`fs_read`，回包 `result_msg` 均为 `[internal diagnostic log fetch; redacted]` 占位；审计 `device.diagnostic_pack` 落库。
+4. 结束后停 dev 服务释放 8000；若本轮顺带切过 `remote.conf`，按 H2-handoff 还原并确认回生产 `hbcode=200` online；设备 0 重启、无测试残留。
+

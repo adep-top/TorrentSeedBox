@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -101,6 +102,14 @@ def test_offline_device_degrades_without_dispatching(client: TestClient) -> None
     assert rows["n"] == 0  # 离线未派发任何内部任务
 
 
+def _ls_ok() -> dict[str, Any]:
+    return {"id": 0, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
+
+
+def _get_ok(secret: str) -> dict[str, Any]:
+    return {"id": 0, "state": "done", "result_msg": f"OK 83616 16384\nboot line 1\n{secret}", "result_code": 0}
+
+
 def test_ls_missing_file_degrades_to_file_not_found(
     client: TestClient, monkeypatch: Any
 ) -> None:
@@ -121,19 +130,19 @@ def test_get_timeout_degrades_without_blocking(
 ) -> None:
     device_id, _ = _online_device(client)
     svc = client.app.state.devices
-    calls: list[int] = []
+    # 调用顺序：首轮 LS → 首轮 GET(超时) → 第二轮复用大小跳过 LS → GET(超时)。
+    queue: list[dict[str, Any] | None] = [_ls_ok(), None, None]
+    calls: list[str] = []
 
     def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
-        calls.append(tid)
-        if tid % 2 == 1:  # LS 终态
-            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
-        return None  # GET 超时
+        calls.append("ls" if len(calls) == 0 else "get")
+        return queue.pop(0)
 
     monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
     result = svc.read_device_log_tail(device_id)
     assert result["available"] is False
     assert result["reason"] == "timeout"
-    assert len(calls) == 2
+    assert calls == ["ls", "get", "get"]  # 第二轮复用大小未重跑 LS
 
 
 def test_get_bad_response_degrades_to_device_error(
@@ -141,19 +150,140 @@ def test_get_bad_response_degrades_to_device_error(
 ) -> None:
     device_id, _ = _online_device(client)
     svc = client.app.state.devices
+    bad = {"id": 0, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
+    queue: list[dict[str, Any] | None] = [_ls_ok(), bad, bad]
+    calls: list[str] = []
 
-    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
-        if tid % 2 == 1:
-            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
-        return {"id": tid, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        calls.append("ls" if len(calls) == 0 else "get")
+        return queue.pop(0)
 
     monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
     result = svc.read_device_log_tail(device_id)
     assert result["available"] is False
     assert result["reason"] == "device_error"
+    assert calls == ["ls", "get", "get"]
 
 
 # —— 服务级：成功路径 + 脱敏覆盖 ——
+
+
+def _stored_tasks(svc: Any, device_id: str) -> list[dict[str, Any]]:
+    conn = connect(svc.settings.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT action, result_msg FROM device_tasks WHERE device_id = ? ORDER BY id ASC",
+            (device_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"action": r["action"], "result_msg": r["result_msg"]} for r in rows]
+
+
+# —— H3：冷启动预算内重试 ——
+
+
+def test_first_ls_timeout_retries_once_and_succeeds(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    secret = "sys25-retry-secret-zx98765"
+    # 调用顺序：首轮 LS(超时) → 第二轮 LS(成功) → 第二轮 GET(成功)。
+    queue: list[dict[str, Any] | None] = [None, _ls_ok(), _get_ok(secret)]
+    calls: list[str] = []
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        calls.append("ls" if len(calls) < 2 else "get")
+        return queue.pop(0)
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id, timeout_sec=10, ls_budget_sec=3)
+
+    assert result["available"] is True
+    assert result["source"] == "device_real_time"
+    assert result["retried"] is True
+    assert calls == ["ls", "ls", "get"]
+    assert secret in result["tail_lines"][-1]
+
+    # 重试不产生写命令；平台库不留存日志原文（回包读取后即脱敏覆盖）。
+    rows = _stored_tasks(svc, device_id)
+    assert [r["action"] for r in rows] == ["fs_list", "fs_list", "fs_read"]
+    for row in rows:
+        assert secret not in str(row["result_msg"])
+        assert "redacted" in str(row["result_msg"])
+
+
+def test_two_rounds_both_fail_degrades_without_blocking(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    # 两轮 LS 均超时；GET 未被派发。
+    queue: list[dict[str, Any] | None] = [None, None]
+    calls: list[str] = []
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        calls.append("ls")
+        return queue.pop(0)
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id, timeout_sec=10, ls_budget_sec=3)
+
+    assert result["available"] is False
+    assert result["reason"] == "timeout"
+    assert result["retried"] is True
+    assert calls == ["ls", "ls"]
+    rows = _stored_tasks(svc, device_id)
+    assert len(rows) == 2  # 两轮 LS 内部任务；均已脱敏覆盖
+    for row in rows:
+        assert "redacted" in str(row["result_msg"])
+
+
+def test_retry_stays_within_total_budget(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+
+    deadlines: list[float] = []
+    total_budget = 6.0
+    started = time.monotonic()
+    queue: list[dict[str, Any] | None] = [None, _ls_ok(), _get_ok("x")]
+
+    def _wait(tid: int, deadline: float, _poll: float) -> dict[str, Any] | None:
+        deadlines.append(deadline)
+        return queue.pop(0)
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(
+        device_id, timeout_sec=total_budget, ls_budget_sec=3.0
+    )
+
+    assert result["available"] is True
+    # 每一跳截止线都不超出总预算（秒级余量覆盖测试夹具与内部 started 的微秒差）；总耗时不放大到预算之外。
+    for deadline in deadlines:
+        assert deadline - started <= total_budget + 1.0
+    assert result["elapsed_ms"] <= int(total_budget * 1000) + 500
+
+
+def test_retry_does_not_dispatch_write_command(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    queue: list[dict[str, Any] | None] = [None, _ls_ok(), _get_ok("x")]
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        return queue.pop(0)
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    svc.read_device_log_tail(device_id, timeout_sec=10, ls_budget_sec=3)
+
+    rows = _stored_tasks(svc, device_id)
+    write_actions = {"install", "note", "reboot", "shutdown", "app_uninstall", "app_exit",
+                     "fs_delete", "fs_mkdir", "fs_move"}
+    assert not {r["action"] for r in rows} & write_actions
 
 
 def test_success_path_parses_tail_and_scrubs_stored_result(

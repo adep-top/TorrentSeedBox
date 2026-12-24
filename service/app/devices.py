@@ -63,6 +63,10 @@ _LOG_FETCH_AWAIT_TIMEOUT_SEC = 60
 _LOG_FETCH_AWAIT_LS_BUDGET_SEC = 30
 _LOG_FETCH_MAX_BYTES = 16 * 1024  # 与诊断包 log_tail_bytes 对齐
 _LOG_FETCH_MAX_LINES = 200
+# H3 冷启动消缺：首轮 LS/GET 未在预算内到终态后，在**总预算内**自动补跑一轮（不放大总预算）。
+# 离线 / 设备不可用属于前置判定，不重试；超时 / 回包拒绝 / 设备错误 / 未上报条目视为可重试瞬态。
+_LOG_FETCH_MAX_RETRIES = 1
+_LOG_FETCH_RETRYABLE_REASONS = frozenset({"timeout", "device_error", "response_rejected", "file_not_found"})
 # 存储原始心跳快照保留期：超过后按天聚合进 device_storage_daily 并清理原始点（D45 归档口径）。
 _STORAGE_SNAPSHOT_RETENTION_SEC = 30 * 24 * 3600
 
@@ -3396,6 +3400,60 @@ class DeviceService:
         finally:
             conn.close()
 
+    def _attempt_log_fetch(
+        self,
+        device_id: str,
+        *,
+        max_bytes: int,
+        max_lines: int,
+        ls_budget_sec: float,
+        total_deadline: float,
+        poll_sec: float,
+        known_size: int | None,
+    ) -> tuple[dict[str, Any], list[int], int | None]:
+        """单轮只读 LS→GET 尝试；返回 ``(结果, 本轮内部任务 id, 解析到的文件大小)``。
+
+        失败不抛异常；任务 id 交回外层统一脱敏覆盖（``_scrub_internal_tasks``）。
+        ``known_size`` 非空时跳过 LS（上一轮已拿到文件大小），仅补跑 GET。
+        """
+        task_ids: list[int] = []
+        if known_size is None:
+            ls_id = self._insert_internal_task(
+                device_id, "fs_list", {"path": _DIAG_LOG_DIR}, "诊断包日志目录读取"
+            )
+            task_ids.append(ls_id)
+            ls_row = self._wait_task_terminal(ls_id, time.monotonic() + ls_budget_sec, poll_sec)
+            if ls_row is None:
+                return {"available": False, "reason": "timeout", "message": "目录列举任务超时，未读取日志。"}, task_ids, None
+            size = _parse_ls_entry_size(ls_row["result_msg"], "sys25.log")
+            if size is None:
+                return {"available": False, "reason": "file_not_found", "message": "设备未上报 sys25.log 条目。"}, task_ids, None
+        else:
+            size = known_size
+
+        remaining = total_deadline - time.monotonic()
+        if remaining <= 0.2:
+            return {"available": False, "reason": "timeout", "message": "剩余预算不足，未读取日志尾部。"}, task_ids, size
+        offset = max(0, size - max_bytes)
+        get_id = self._insert_internal_task(
+            device_id,
+            "fs_read",
+            {"path": _DIAG_LOG_PATH, "offset": offset, "want": max_bytes},
+            "诊断包日志尾部读取",
+        )
+        task_ids.append(get_id)
+        get_row = self._wait_task_terminal(get_id, time.monotonic() + remaining, poll_sec)
+        if get_row is None:
+            return {"available": False, "reason": "timeout", "message": "日志读取任务超时。"}, task_ids, size
+        parsed = _parse_get_result(get_row["result_msg"], max_bytes=max_bytes, max_lines=max_lines)
+        if parsed is None:
+            reason = self._reason_for_row(get_row)
+            return {"available": False, "reason": reason, "message": "设备回包不含日志内容。"}, task_ids, size
+        parsed["file_bytes"] = size
+        parsed["truncated"] = size > max_bytes
+        parsed["source"] = "device_real_time"
+        return parsed, task_ids, size
+
     def read_device_log_tail(
         self,
         device_id: str,
@@ -3405,6 +3463,7 @@ class DeviceService:
         timeout_sec: float = _LOG_FETCH_TIMEOUT_SEC,
         ls_budget_sec: float | None = None,
         poll_sec: float = _LOG_FETCH_POLL_SEC,
+        max_retries: int = _LOG_FETCH_MAX_RETRIES,
     ) -> dict[str, Any]:
         """经既有只读任务协议（v47 `LS`/`GET`）实时抓取设备 sys25.log 尾部。
 
@@ -3414,6 +3473,8 @@ class DeviceService:
 
         ``timeout_sec`` 为总预算；``ls_budget_sec`` 为 LS 阶段预算（默认按总预算的三分之一、
         且不超过默认快速 LS 上限）。异步链路较慢的 await_log / 后台刷新调用方传入放宽预算。
+        H3：首轮可重试原因（超时 / 回包拒绝 / 设备错误 / 未上报条目）失败后，在**总预算内**
+        自动补跑一轮（``max_retries``）；总预算不放大，两轮都失败仍如实降级 warning。
         """
         started = time.monotonic()
         total_timeout = float(timeout_sec)
@@ -3426,41 +3487,46 @@ class DeviceService:
         if self._is_offline(row, _now()):
             return {"available": False, "reason": "offline", "message": "设备离线（心跳超时），未发起读取。"}
 
-        ls_id = self._insert_internal_task(
-            device_id, "fs_list", {"path": _DIAG_LOG_DIR}, "诊断包日志目录读取"
-        )
-        ls_row = self._wait_task_terminal(ls_id, started + min(float(ls_budget_sec), total_timeout), float(poll_sec))
-        if ls_row is None:
-            self._scrub_internal_tasks([ls_id])
-            return {"available": False, "reason": "timeout", "message": "目录列举任务超时，未读取日志。"}
-        size = _parse_ls_entry_size(ls_row["result_msg"], "sys25.log")
-        if size is None:
-            self._scrub_internal_tasks([ls_id])
-            return {"available": False, "reason": "file_not_found", "message": "设备未上报 sys25.log 条目。"}
+        all_task_ids: list[int] = []
+        last_result: dict[str, Any] | None = None
+        known_size: int | None = None
+        retries_used = 0
+        for attempt in range(max_retries + 1):
+            remaining = total_timeout - (time.monotonic() - started)
+            if remaining <= 0.2:
+                self._scrub_internal_tasks(all_task_ids)
+                return {"available": False, "reason": "timeout", "message": "总预算耗尽，未读取日志尾部。"}
+            result, task_ids, size = self._attempt_log_fetch(
+                device_id,
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+                ls_budget_sec=min(float(ls_budget_sec), remaining),
+                total_deadline=started + total_timeout,
+                poll_sec=poll_sec,
+                known_size=known_size,
+            )
+            all_task_ids.extend(task_ids)
+            if result.get("available"):
+                self._scrub_internal_tasks(all_task_ids)
+                result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                result["retried"] = retries_used > 0
+                return result
+            last_result = result
+            reason = str(result.get("reason") or "")
+            if size is not None:
+                known_size = size
+            if reason not in _LOG_FETCH_RETRYABLE_REASONS or attempt >= max_retries:
+                break
+            # 清理本轮失败任务回包后再补跑；两轮均为只读 fs_list/fs_read，不重复下发写命令。
+            self._scrub_internal_tasks(task_ids)
+            retries_used += 1
 
-        remaining = max(0.0, float(timeout_sec) - (time.monotonic() - started))
-        if remaining <= 0.2:
-            self._scrub_internal_tasks([ls_id])
-            return {"available": False, "reason": "timeout", "message": "剩余预算不足，未读取日志尾部。"}
-        offset = max(0, size - max_bytes)
-        get_id = self._insert_internal_task(
-            device_id,
-            "fs_read",
-            {"path": _DIAG_LOG_PATH, "offset": offset, "want": max_bytes},
-            "诊断包日志尾部读取",
-        )
-        get_row = self._wait_task_terminal(get_id, time.monotonic() + remaining, float(poll_sec))
-        self._scrub_internal_tasks([ls_id, get_id])
-        if get_row is None:
-            return {"available": False, "reason": "timeout", "message": "日志读取任务超时。"}
-        parsed = _parse_get_result(get_row["result_msg"], max_bytes=max_bytes, max_lines=max_lines)
-        if parsed is None:
-            return {"available": False, "reason": self._reason_for_row(get_row), "message": "设备回包不含日志内容。"}
-        parsed["file_bytes"] = size
-        parsed["truncated"] = size > max_bytes
-        parsed["source"] = "device_real_time"
-        parsed["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-        return parsed
+        self._scrub_internal_tasks(all_task_ids)
+        if last_result is None:
+            last_result = {"available": False, "reason": "unavailable", "message": "未发起读取。"}
+        last_result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        last_result["retried"] = retries_used > 0
+        return last_result
 
     def refresh_diag_log_cache(self, device_id: str) -> dict[str, Any]:
         """后台线程入口：放宽预算跑只读 LS→GET 抓取，成功结果脱敏后写入进程内缓存。
