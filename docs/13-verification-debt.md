@@ -335,9 +335,43 @@
 - **生产实测（r99/`6732e07`）**：迁移 030 已应用、两表存在；管理员 GET 200、匿名 401、只读 POST/清理 403；automation 三项不变、maintenance 三开关仍 false、dry_run=true。真机 `sw-qodznsrvkt` 在线触发一轮后按 `timeout` 降级（0 文件/0 字节/无归档残留），内部任务 #69/#70/#71 均为只读 `fs_list`，审计 `device.media_sync.run` id 187；设备重启 0 次、未删设备原文件。
 - **r101 收口（2026-12-24，commit `56a8b8d`，真机闭环）**：触发接口改后台异步（202 受理，不阻塞 HTTP）；枚举总预算 60s 共享、单次 LS 35s，适配设备通道 13–41s 回包；新增 `subdir`/`limit` 小范围参数与死根缓存。真机 `sw-qodznsrvkt`（v47 在线）小范围 `subdir=2020/10, limit=5` 归档 1 张真实历史 jpg（86,163 B，SHA-256 `622fa857…681b730`，transfer 11）；平台归档磁盘哈希与清单一致；下载接口 200/86,163 B/哈希一致；幂等复跑无新传输（n=2/max_id=11 不变）、游标推进；cleanup 缺 confirmed 返 400（false/缺 body 双验证），confirmed=true 后仅删平台副本（1→0、清单清空、cleared），清理前后只读 LS 确认设备原文件仍在 86,163 B；审计 run/download/cleanup 落库 actor admin。门禁 pytest **570 passed**（1 例既有 observability UTC 跨天 flake，见下）、ruff 全过、vite build、readonly e2e 全过；生产 r101 rev228、`/healthz` commit MATCH、automation 三项与 maintenance 三开关不变、0 重启。
 - **遗留/边界（open，如实标注）**：
-  - **既有时间性 flake（与 G3 无关）**：`tests/test_observability.py::test_storage_snapshot_rollup_archives_old_points` 在 UTC 跨天窗口不稳定——两张快照 `old` 与 `old+3600` 落在不同 UTC 日导致日分组 `point_count=1≠2`；clean HEAD 同现，非本轮回归。按约束不动 F 系列观测代码，待后续按固定基准时间重写该夹具。
+  - ~~**既有时间性 flake（与 G3 无关）**：`tests/test_observability.py::test_storage_snapshot_rollup_archives_old_points` 在 UTC 跨天窗口不稳定——两张快照 `old` 与 `old+3600` 落在不同 UTC 日导致日分组 `point_count=1≠2`；clean HEAD 同现，非本轮回归。~~ **已于 2026-12-24 收口（见 §26）**：两例 observability 时间性 flake 根因定位并修复，固定基准时刻/可控时钟解耦，全量多轮 + 多 TZ 复测通过。
   - **通道预算仍受设备异步链路影响**：总预算 60s/单次 35s 适配实测 13–41s 回包；若设备 WLAN flap 导致单根 LS 回包超过 35s，该根仍会记 timeout，但其他根成功时不阻塞整体 done；极端慢通道下全量相册枚举（非 pinned subdir）仍可能受限，小范围 pinned 已真机验证。
   - **判重粒度**：协议无 mtime/版本字段，变更检测仅靠大小；同路径同大小的内容替换不会被判为变更（已知限制，待设备端回包扩展字段后再评估）。
   - **限流常量未上 settings**：单文件 64 MiB、单轮 50 文件、总 512 MiB、目录深度 20 为代码常量；如需按设备/用户可调，另立配置项设计。
   - **真机素材覆盖样本有限**：本轮仅归档到 1 张真实 jpg（设备相册其余条目在 `2020/10` 之外的年/月/日层）；未在真机验证大图/多文件并发归档与超长目录树，本地夹具覆盖其边界口径。
   - **死根缓存**：仅缓存「目录不存在/权限拒绝」的根目录，清理后失效；若设备后续在曾判不存在的路径产生素材，需重新一轮（或清理后）再枚举识别。
+
+## §26 CI 时间性 flake 收口：observability 两例去抖（2026-12-24，done）
+
+> 背景：近期多次 GitHub Release / CI 后端测试门在 `test_observability.py` 偶发失败；本轮独立子代理只定位并修复测试夹具的时间性/竞态 flake，未改生产运行代码、未回退 G1/G3 既有功能与测试。
+
+### 26.1 根因（两例，均为测试夹具混合时钟/跨日界，非生产逻辑缺陷）
+
+- **flake A — 告警去重/恢复用例偶发 `events=[]`**（`test_alert_dedup_then_resolve_when_condition_clears`）：
+  - 前两次评估用真实 `time.time()` 盖章 `last_sent`，第三次评估前才 `monkeypatch` 注入时钟，而注入时钟锚定模块导入时刻的 `NOW + 361*60`。模块导入到首轮评估之间的墙钟漂移 δ（全量套件排序靠后运行时可达数十秒）会吃掉离线冷却 360 min 与推进 361 min 之间仅 1 min 的余量：`now - last_sent < 360*60` → 重离线被冷却抑制，`again.events=[]`。
+  - CI 证据：run `51444099564` / `51433815516`，`FAILED … test_alert_dedup_then_resolve_when_condition_clears - assert ([])``，断言行 `assert again["events"] and again["events"][0]["transition"] == "triggered"`。
+- **flake B — 快照滚动归档用例偶发 `point_count=1≠2`**（`test_storage_snapshot_rollup_archives_old_points`）：
+  - 两张快照 `old` 与 `old+3600` 取自真实墙钟，可能跨 UTC 午夜；`_rollup_storage_snapshots` 按 UTC 日（`time.gmtime`）分组，跨日被拆成两行 daily，`fetchone()` 取到 `point_count=1`。
+  - CI 证据：run `51467778406` / `51467778349`，`FAILED … test_storage_snapshot_rollup_archives_old_points - assert 1 == 2`。
+- **maintenance 跨用例污染排查（未发现共享全局/DB 泄漏）**：`conftest` 每个测试独立 `tmp_path` 库（`data_root/<tmp>/data/config/app.db`）；`MaintenanceService`/`NotificationService` 实例状态（`_rate_buckets`、`sent`/`active`）随实例销毁；`maintenance.inspect.state` 走 settings 表且每用例 fresh DB。未发现模块级可变缓存跨用例泄漏；既有 maintenance 用例均为短间隔真实时钟评估、无跨时钟推进断言，本轮未复现跨用例污染。
+
+### 26.2 修复（仅测试夹具，生产代码/前端零改动）
+
+- **flake A**：在首轮评估之前就 patch `obs_mod._now`，全程使用固定基准 epoch（`1_700_000_000`）的可控时钟；`last_seen`/`last_sent` 与冷却比较全部走同一时钟，显式 `+361*60` 推进；保留全部既有断言（`active_count`、`ev_count==1`、`second`/`in_cooldown` `events==[]`、`again` triggered、`third` resolved）。
+- **flake B**：快照时刻与 `now` 取固定基准（2023-11-15 12:00 / 12:30 UTC 同一日，`now = +31d`），两张快照同 UTC 日；与真实墙钟、UTC 日界、运行时区解耦；保留 `point_count==2`、`free_min/avg/max`、`remaining==0` 全部断言。
+- 约束遵守：未用 `skip`/`xfail` 掩盖主路径测试，未删减核心断言，未改 `app/` 生产运行代码与前端；既有测试全部保留。
+
+### 26.3 复现与复测证据（本地）
+
+- 全量 pytest：3 轮 **571 passed**（26.88s / 26.83s / 27.02s）。
+- 目标两用例循环 20 轮：**20×2 passed**（UTC）。
+- 多 TZ：`UTC` / `Asia/Shanghai` / `America/Los_Angeles` 全量各 **571 passed**；目标两用例 + maintenance 套件各 **48 passed**。
+- `ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过。
+
+### 26.4 生产核对（测试夹具改动，未发版）
+
+- 改动仅限 `service/tests/test_observability.py`，不改变生产运行代码 → **不构建、不发新镜像**，生产保持 r101/`56a8b8d`。
+- `/healthz`：`status=ok`、`ref=r101`、`commit=56a8b8d` MATCH。
+- 生产库只读复核：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=1800`（库内持久值，与代码默认 1800 及单测断言一致）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled` 未持久化（默认 false）、`dry_run=true`。
+- 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；未打印/落库 token/secret/密钥。

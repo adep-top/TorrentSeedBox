@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import time
 from pathlib import Path
@@ -298,12 +299,20 @@ def test_alert_rules_offline_storage_consecutive_failures(settings: Settings) ->
 
 
 def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings, monkeypatch) -> None:
+    """去重/冷却/恢复状态机。
+
+    全程注入可控时钟：触发时间戳与冷却比较都走同一时钟，不依赖真实 `time.time()`，
+    避免模块导入到首轮评估之间的墙钟漂移吃掉 360 分钟离线冷却的 1 分钟余量（既有 flake 回归）。
+    """
     from app import observability as obs_mod
+
+    clock = {"v": 1_700_000_000}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
 
     initialize_database(settings)
     conn = connect(settings.db_path)
     try:
-        _seed_device(conn, "switch-01", status="offline", last_seen=NOW - 300)
+        _seed_device(conn, "switch-01", status="offline", last_seen=clock["v"] - 300)
         conn.commit()
     finally:
         conn.close()
@@ -328,7 +337,7 @@ def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings, monk
     # 设备回到在线 → 告警恢复
     conn = connect(settings.db_path)
     try:
-        conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (NOW, "switch-01"))
+        conn.execute("UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = ?", (clock["v"], "switch-01"))
         conn.commit()
     finally:
         conn.close()
@@ -337,19 +346,19 @@ def test_alert_dedup_then_resolve_when_condition_clears(settings: Settings, monk
     assert in_cooldown["active_count"] == 0
     assert in_cooldown["events"] == []
 
-    # 设备重新离线再恢复：冷却内不重复告警；冷却到期后恢复正常发出 resolved
+    # 设备重新离线：跨过 360 分钟离线冷却后再次 triggered
     conn = connect(settings.db_path)
     try:
-        conn.execute("UPDATE devices SET status = 'offline', last_seen_at = ? WHERE device_id = ?", (NOW - 300, "switch-01"))
+        conn.execute("UPDATE devices SET status = 'offline', last_seen_at = ? WHERE device_id = ?", (clock["v"] - 300, "switch-01"))
         conn.commit()
     finally:
         conn.close()
-    clock = {"v": NOW + 361 * 60}
-    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+    clock["v"] += 361 * 60
     again = svc.evaluate_alerts()
     assert again["active_count"] == 1
     assert again["events"] and again["events"][0]["transition"] == "triggered"
 
+    # 再次跨过冷却窗口后恢复，发出 resolved
     clock["v"] += 361 * 60
     conn = connect(settings.db_path)
     try:
@@ -781,7 +790,12 @@ def test_transfer_samples_empty_when_unsampled(settings: Settings) -> None:
 
 def test_storage_snapshot_rollup_archives_old_points(settings: Settings) -> None:
     initialize_database(settings)
-    old = NOW - 31 * 24 * 3600
+    # 固定基准时刻：两张快照落在同一个 UTC 日（正午前后 30 分钟），`now` 也取固定基准，
+    # 不依赖真实墙钟/UTC 日界——避免两点跨午夜被日分组拆到两行导致 point_count=1≠2（既有 flake 回归）。
+    base_day = _dt.datetime(2023, 11, 15, 12, 0, 0, tzinfo=_dt.UTC)
+    old_a = int(base_day.timestamp())
+    old_b = old_a + 1800
+    now = int((base_day + _dt.timedelta(days=31)).timestamp())
     conn = connect(settings.db_path)
     try:
         _seed_device(conn, "switch-01")
@@ -789,8 +803,8 @@ def test_storage_snapshot_rollup_archives_old_points(settings: Settings) -> None
             "INSERT INTO device_storage_snapshots (device_id, captured_at, sd_free, sd_total, sd_mounted, source)"
             " VALUES (?, ?, ?, ?, 1, 'heartbeat'), (?, ?, ?, ?, 1, 'heartbeat')",
             (
-                "switch-01", old, 100 * 1024**2, 32 * 1024**3,
-                "switch-01", old + 3600, 120 * 1024**2, 32 * 1024**3,
+                "switch-01", old_a, 100 * 1024**2, 32 * 1024**3,
+                "switch-01", old_b, 120 * 1024**2, 32 * 1024**3,
             ),
         )
         conn.commit()
@@ -800,7 +814,7 @@ def test_storage_snapshot_rollup_archives_old_points(settings: Settings) -> None
     devices = DeviceService(settings)
     conn = connect(settings.db_path)
     try:
-        rolled = devices._rollup_storage_snapshots(conn, NOW)
+        rolled = devices._rollup_storage_snapshots(conn, now)
         conn.commit()
         assert rolled == 2
         daily = conn.execute(

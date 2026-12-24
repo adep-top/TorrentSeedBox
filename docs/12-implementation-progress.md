@@ -1883,3 +1883,32 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
   - 设备侧核对（清理前后各一次只读 `LS` 内部任务，未下发写/删命令）：`/Nintendo/Album/2020/10/17` 下该 jpg **仍在、86,163 B**，设备原文件未被改动或删除。
 - **审计落库**：`device.media_sync.run`（POST 202）、`device.media_sync.download`（GET 200）、`device.media_sync.cleanup`（POST 200；另有两条 400 门禁记录）均记录 actor `adep@foxmail.com` / role admin；无 token/secret/密钥落库或打印。
 - **最终状态**：本轮真机验证用平台归档副本已按确认流程清理；设备原文件保留；清单与游标已随清理复位。未保留展示用平台副本（如需后续展示，可在授权窗口重新触发小范围同步归档）。
+
+## 三十七、2026-12-24 CI 时间性 flake 收口：observability 两例去抖（测试夹具确定性时钟/固定基准；未改生产代码、未发版）
+
+### 37.1 背景与根因
+
+近期多次 GitHub Release / CI 后端测试门在 `test_observability.py` 偶发失败。本轮只定位并修复测试夹具的时间性/竞态 flake，不动 G1/G3 既有功能与测试，不回退既有改动。
+
+- **flake A（告警去重/恢复偶发 `events=[]`）** `test_alert_dedup_then_resolve_when_condition_clears`：前两次评估用真实 `time.time()` 盖章 `last_sent`，第三次评估前才注入时钟，注入时钟又锚定模块导入时刻的 `NOW + 361*60`；模块导入到首轮评估之间的墙钟漂移 δ 吃掉离线冷却 360 min 与推进 361 min 之间 1 min 余量，重离线被冷却抑制，`again.events=[]`。CI 证据：run `51444099564` / `51433815516` `FAILED … assert ([])``。
+- **flake B（快照归档偶发 `point_count=1≠2`）** `test_storage_snapshot_rollup_archives_old_points`：两张快照取自真实墙钟、可能跨 UTC 午夜；生产滚动归档按 UTC 日（`gmtime`）分组，跨日拆成两行 daily，`fetchone()` 取到 `point_count=1`。CI 证据：run `51467778406` / `51467778349` `FAILED … assert 1 == 2`。
+- **maintenance 跨用例污染排查**：`conftest` 每用例独立 `tmp_path` 库；`MaintenanceService`/`NotificationService` 实例状态随实例销毁；未发现模块级可变缓存跨用例泄漏，未复现跨用例污染。
+
+### 37.2 修复（仅 `service/tests/test_observability.py`）
+
+- flake A：首轮评估前即 patch `obs_mod._now`，全程固定基准 epoch（`1_700_000_000`）可控时钟；`last_seen`/`last_sent`/冷却比较同走一时钟，显式 `+361*60` 推进；全部既有断言保留。
+- flake B：快照时刻与 `now` 固定到同一 UTC 日（2023-11-15 12:00 / 12:30，`now=+31d`），与真实墙钟/UTC 日界/时区解耦；`point_count/min/avg/max/remaining` 断言保留。
+- 未用 `skip`/`xfail`，未删减核心断言，未改 `app/` 生产代码与前端。
+
+### 37.3 门禁与复现证据
+
+- 全量 pytest：3 轮 **571 passed**（26.88s / 26.83s / 27.02s）；目标两用例 20 轮循环 **20×2 passed**。
+- 多 TZ：`UTC` / `Asia/Shanghai` / `America/Los_Angeles` 全量各 **571 passed**；目标两用例 + maintenance 套件各 **48 passed**。
+- `ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e 全部通过。
+
+### 37.4 生产核对与部署判断
+
+- 改动仅限测试夹具，不改变生产运行代码 → **不构建、不发新镜像**，生产保持 r101/`56a8b8d`。
+- `/healthz`：`status=ok`、`version=0.10.0`、`ref=r101`、`commit=56a8b8d` MATCH。
+- 生产库只读复核：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=1800`（持久值，与代码默认/单测一致）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled` 未持久化（默认 false）、`dry_run=true`。
+- 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；无 token/secret/密钥落库或打印。
