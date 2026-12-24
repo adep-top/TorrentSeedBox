@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import time
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.db import connect, write_settings
 from app.engine import FakeTorrentEngine
+from app.errors import ApiError
 from app.main import create_app
 from tests.conftest import sign_headers
 from tests.nsz_fixture import NCA_HEADER_SIZE, write_nsz
@@ -2719,3 +2721,129 @@ def test_streaming_pipeline_progress_and_hash_during_incomplete_download(
         if thread is not None:
             thread.join(timeout=5.0)
         engine.supports_streaming = False
+
+
+# —— H1 任务通道长轮询（docs/17 §H H1）——
+
+
+def _dispatch_app_list(client: TestClient, device_id: str) -> dict[str, Any]:
+    path = f"/api/devices/{device_id}/dispatch"
+    resp = client.post(path, json={"action": "app_list"}, headers=_signed("POST", path))
+    assert resp.status_code == 201, resp.text
+    return resp.json()["task"]
+
+
+def test_long_poll_returns_immediately_when_task_present(client: TestClient) -> None:
+    reg = _register(client, "sw-lp-1")
+    token = reg["token"]
+    _dispatch_app_list(client, "sw-lp-1")
+
+    t0 = time.monotonic()
+    poll = client.get("/api/devices/me/tasks?wait=5", headers={"X-Device-Token": token})
+    elapsed = time.monotonic() - t0
+    assert poll.status_code == 200
+    items = poll.json()["items"]
+    assert len(items) == 1
+    assert items[0]["action"] == "app_list"
+    # 有任务立即返回，不挂起到 wait 超时
+    assert elapsed < 1.0
+
+
+def test_long_poll_old_client_returns_immediate_empty(client: TestClient) -> None:
+    reg = _register(client, "sw-lp-2")
+    token = reg["token"]
+    t0 = time.monotonic()
+    poll = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token})
+    elapsed = time.monotonic() - t0
+    assert poll.status_code == 200
+    assert poll.json()["items"] == []
+    assert elapsed < 1.0
+
+
+def test_long_poll_waits_until_timeout_when_empty(client: TestClient) -> None:
+    reg = _register(client, "sw-lp-3")
+    token = reg["token"]
+    t0 = time.monotonic()
+    poll = client.get("/api/devices/me/tasks?wait=0.4", headers={"X-Device-Token": token})
+    elapsed = time.monotonic() - t0
+    assert poll.status_code == 200
+    assert poll.json()["items"] == []
+    assert 0.35 <= elapsed < 1.5
+
+
+def test_long_poll_invalid_wait_returns_400(client: TestClient) -> None:
+    reg = _register(client, "sw-lp-3b")
+    token = reg["token"]
+    bad = client.get("/api/devices/me/tasks?wait=abc", headers={"X-Device-Token": token})
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "TSB_INVALID_REQUEST"
+
+
+def test_wait_param_is_clamped() -> None:
+    from app.devices import MAX_TASK_WAIT_SEC, _clamp_task_wait
+
+    assert _clamp_task_wait(None) == 0.0
+    assert _clamp_task_wait("") == 0.0
+    assert _clamp_task_wait("0") == 0.0
+    assert _clamp_task_wait("-3") == 0.0
+    assert _clamp_task_wait("100") == MAX_TASK_WAIT_SEC
+    assert _clamp_task_wait("12.5") == 12.5
+    with pytest.raises(ApiError) as exc:
+        _clamp_task_wait("abc")
+    assert exc.value.status == 400
+
+
+def test_long_poll_woken_by_dispatch_and_registry_cleared(client: TestClient) -> None:
+    _register(client, "sw-lp-4")
+    device_id = "sw-lp-4"
+    svc: Any = client.app.state.devices
+
+    async def scenario() -> list[dict[str, Any]]:
+        task = asyncio.create_task(svc.wait_for_tasks(device_id, 5))
+        await asyncio.sleep(0.3)
+        # 在途长轮询已注册
+        assert svc.waiter_count(device_id) == 1
+        # 派发任务应唤醒在途等待
+        svc.dispatch(device_id, action="app_list")
+        items = await asyncio.wait_for(task, timeout=2.0)
+        return items
+
+    items = asyncio.run(scenario())
+    assert len(items) == 1
+    assert items[0]["action"] == "app_list"
+    # 唤醒/返回后注册表清理，不堆积在途事件
+    assert svc.waiter_count(device_id) == 0
+
+
+def test_long_poll_isolated_per_device(client: TestClient) -> None:
+    a = _register(client, "sw-lp-a")
+    b = _register(client, "sw-lp-b")
+    _dispatch_app_list(client, "sw-lp-a")
+
+    # B 的短长轮询看不到 A 的任务（设备隔离，不串任务）
+    poll_b = client.get("/api/devices/me/tasks?wait=0.3", headers={"X-Device-Token": b["token"]})
+    assert poll_b.status_code == 200
+    assert poll_b.json()["items"] == []
+
+    poll_a = client.get("/api/devices/me/tasks", headers={"X-Device-Token": a["token"]})
+    assert len(poll_a.json()["items"]) == 1
+
+
+def test_task_not_repeated_until_reported(client: TestClient) -> None:
+    reg = _register(client, "sw-lp-5")
+    token = reg["token"]
+    task = _dispatch_app_list(client, "sw-lp-5")
+
+    first = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    second = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    assert [item["id"] for item in first] == [task["id"]]
+    assert [item["id"] for item in second] == [task["id"]]
+
+    rep = client.post(
+        f"/api/devices/me/tasks/{task['id']}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "APP LIST ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200
+    third = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
+    assert third == []

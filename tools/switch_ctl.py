@@ -45,6 +45,7 @@ AUDIT_PATH = os.path.join(BACKUP_DIR, "audit.jsonl")
 
 # 保留回滚产物（相对 sysmodule 目录），供 rollback 与文档核对。
 ROLLBACK_ARTIFACTS = {
+    "v47": "tseed-sys-v47.nsp",
     "v46": "tseed-sys-v46.nsp",
     "v43": "tseed-sys-v43.nsp",
     "v41": "tseed-sys-v41.nsp",

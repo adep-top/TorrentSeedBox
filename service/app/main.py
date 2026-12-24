@@ -1591,9 +1591,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         )
 
     @app.get("/api/devices/me/tasks")
-    def api_device_pending(request: Request) -> dict[str, Any]:
+    async def api_device_pending(request: Request) -> dict[str, Any]:
         svc, dev = _authenticate_device(request)
-        return {"items": svc.pending_tasks(dev["device_id"])}
+        # H1：wait=<秒> 触发服务端长轮询；缺省/空值保持旧语义立即返回（旧设备兼容）。
+        return {"items": await svc.wait_for_tasks(dev["device_id"], request.query_params.get("wait"))}
 
     @app.post("/api/devices/me/tasks/{task_id}/report")
     async def api_device_report(task_id: int, request: Request) -> dict[str, Any]:

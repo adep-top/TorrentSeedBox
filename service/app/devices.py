@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import io
@@ -323,6 +324,23 @@ _PROTECTED_PATH_PREFIXES = (
 # sysmodule 在 SD 卡上的 TitleID 目录名（部署包按此结构生成卡上的最终目录）
 _SD_SYS_ID = "010000000000bda2"
 
+# H1（docs/17 §H）：任务通道长轮询挂起上限（秒）。客户端 wait 超此值被夹紧；
+# wait 缺省/空/0 保持旧语义立即返回，不挂起。
+MAX_TASK_WAIT_SEC = 25.0
+
+
+def _clamp_task_wait(raw: Any) -> float:
+    """把客户端 wait 参数解析并夹紧到 [0, MAX_TASK_WAIT_SEC]；非法值抛 ApiError 400。"""
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        wait = float(raw)
+    except (TypeError, ValueError) as cause:
+        raise ApiError(400, "TSB_INVALID_REQUEST", "wait 须为秒数") from cause
+    if wait < 0:
+        wait = 0.0
+    return min(wait, MAX_TASK_WAIT_SEC)
+
 # 平台侧可下载的设备端文件白名单：文件名 → (展示名, MIME)
 ASSET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("tseed-sysmodule.nsp", "后台 sysmodule（部署为卡上 exefs.nsp）", "application/octet-stream"),
@@ -599,6 +617,12 @@ class DeviceService:
         self._stream_threads: dict[int, threading.Thread] = {}
         self._stream_cancel: dict[int, threading.Event] = {}
         self._stream_result: dict[int, dict[str, Any]] = {}
+        # H1 长轮询注册表（docs/17 §H H1）：device_id -> 在途等待事件集合。
+        # 事件挂在 asyncio 事件循环上，派发/回写经 notify_tasks 唤醒；注册与清理受
+        # 锁保护，跨线程唤醒走 loop.call_soon_threadsafe。不忙等轮询 DB。
+        self._wait_lock = threading.Lock()
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+        self._wait_loop: asyncio.AbstractEventLoop | None = None
 
     def _connect(self):  # type: ignore[no-untyped-def]
         return connect(self.settings.db_path)
@@ -1163,6 +1187,8 @@ class DeviceService:
                     (device_id, action, title_id, title, nsp_url, params_text, command, now, now),
                 )
             conn.commit()
+            # H1：新派发任务唤醒挂在该设备任务通道上的在途长轮询（无等待者时空操作）。
+            self.notify_tasks(device_id)
             return self._task_view(conn.execute("SELECT * FROM device_tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
         finally:
             conn.close()
@@ -1177,6 +1203,60 @@ class DeviceService:
             return [self._task_view(r) for r in rows]
         finally:
             conn.close()
+
+    # —— H1 任务通道长轮询（docs/17 §H H1）——
+
+    def notify_tasks(self, device_id: str) -> None:
+        """任务派发后唤醒挂在该设备任务通道上的在途长轮询。线程安全；无等待者时空操作。"""
+        with self._wait_lock:
+            events = list(self._waiters.get(device_id, ()))
+            loop = self._wait_loop
+        for event in events:
+            if loop is not None:
+                loop.call_soon_threadsafe(event.set)
+            else:
+                event.set()
+
+    async def wait_for_tasks(self, device_id: str, wait: Any) -> list[dict[str, Any]]:
+        """长轮询领取待派发任务。
+
+        - 先查一轮：有任务立即返回；旧客户端不带 wait（wait=0）不挂起，保持立即返回兼容；
+        - 无任务且 wait>0：注册等待事件后挂起到「派发唤醒」或「wait 超时」，再查一轮返回；
+        - 等待者按 device_id 隔离，并发多设备/多请求互不串任务；任务是否派发由 DB 状态机保证，
+          不会重复派发；客户端断开（协程被取消）在 finally 中清理注册表，不堆积在途事件。
+        """
+        clamped = _clamp_task_wait(wait)
+        items = self.pending_tasks(device_id)
+        if items or clamped <= 0:
+            return items
+        loop = asyncio.get_running_loop()
+        self._wait_loop = loop
+        event = asyncio.Event()
+        with self._wait_lock:
+            self._waiters.setdefault(device_id, set()).add(event)
+        try:
+            # 注册后再查一轮，闭合「首轮查空 → 派发 → 注册」之间的漏唤醒窗口；
+            # 此时事件已在注册表内，派发会经 notify_tasks 唤醒在途协程。
+            items = self.pending_tasks(device_id)
+            if items:
+                return items
+            try:
+                await asyncio.wait_for(event.wait(), timeout=clamped)
+            except TimeoutError:
+                pass
+            return self.pending_tasks(device_id)
+        finally:
+            with self._wait_lock:
+                waiters = self._waiters.get(device_id)
+                if waiters is not None:
+                    waiters.discard(event)
+                    if not waiters:
+                        self._waiters.pop(device_id, None)
+
+    def waiter_count(self, device_id: str) -> int:
+        """测试/观测用：当前挂在该设备任务通道上的在途长轮询数量。"""
+        with self._wait_lock:
+            return len(self._waiters.get(device_id, ()))
 
     def report_task(
         self,

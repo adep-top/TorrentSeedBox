@@ -1,4 +1,4 @@
-"""E3 静态回归：安全 RMDIR 边界、v47 版本串与任务回包缓冲扩容、v46 热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
+"""E3 静态回归：安全 RMDIR 边界、v48 版本串与任务通道长轮询/退避、v47 回包缓冲扩容、v46 热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
 
 真机 RMDIR 与升级回滚需主代理授权后部署验证；本文件只做源码级静态断言。
 """
@@ -49,13 +49,16 @@ def test_rmdir_scope_and_escape_guards_present() -> None:
     assert "Recursively" not in text
 
 
-def test_sysmodule_version_bumped_to_v47() -> None:
+def test_sysmodule_version_bumped_to_v48() -> None:
     text = MAIN.read_text()
-    assert "PONG v47 sd=" in text
-    assert text.count('\\"firmware\\":\\"v47\\"') == 3
-    assert "tseed-sys/v47" in text
-    assert "==== tseed-sys v47 boot ====" in text
-    # 功能串不得残留旧版（历史注释里的 v43/v44/v45/v46 描述除外）
+    assert "PONG v48 sd=" in text
+    assert text.count('\\"firmware\\":\\"v48\\"') == 3
+    assert "tseed-sys/v48" in text
+    assert "==== tseed-sys v48 boot ====" in text
+    # 功能串不得残留旧版（历史注释里的 v43/v44/v45/v46/v47 描述除外）
+    assert "PONG v47" not in text
+    assert '\\"firmware\\":\\"v47\\"' not in text
+    assert "tseed-sys/v47" not in text
     assert "PONG v46" not in text
     assert '\\"firmware\\":\\"v46\\"' not in text
     assert "tseed-sys/v46" not in text
@@ -66,6 +69,21 @@ def test_sysmodule_version_bumped_to_v47() -> None:
     assert '\\"firmware\\":\\"v44\\"' not in text
     assert "PONG v43" not in text
     assert '\\"firmware\\":\\"v43\\"' not in text
+
+
+def test_v48_task_channel_long_poll_and_backoff() -> None:
+    """H1（docs/17 §H）：任务通道长轮询 + 退避收紧的源码静态断言。"""
+    text = MAIN.read_text()
+    # 任务请求带 wait 长轮询参数；总超时大于 wait
+    assert "/api/devices/me/tasks?wait=" in text
+    assert "#define TASK_LONGPOLL_WAIT 18u" in text
+    # 空闲退避收紧：base 2s / cap 10s（旧 v47 base 4 / cap 60 不得残留在宏定义里）
+    assert "#define TASK_POLL_BASE 2u" in text
+    assert "#define TASK_POLL_CAP 10u" in text
+    assert "#define TASK_POLL_BASE 4u" not in text
+    assert "#define TASK_POLL_CAP 60u" not in text
+    # 退避纯函数存在，忙时立即连拉
+    assert "static u32 taskNextInterval(bool busy, bool activity, u32 prev)" in text
 
 
 def test_v47_response_buffers_expanded() -> None:
