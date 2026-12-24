@@ -96,9 +96,16 @@
       </div>
 
       <div class="ux-scroll-head" style="margin-top: 12px">
-        <span class="muted">设备存储趋势（日聚合，最近 {{ health.storage.daily.length }} 天）</span>
+        <span class="muted">设备存储趋势{{ health.storage.daily.length ? `（日聚合，最近 ${health.storage.daily.length} 天）` : "（日聚合尚未生成）" }}</span>
       </div>
-      <div v-if="!health.storage.daily.length" class="empty-inline">暂无存储快照样本。</div>
+      <div v-if="!health.storage.daily.length && health.storage.points.length" class="muted" style="margin-top: 4px">
+        原始快照 {{ health.storage.points.length }} 点 ·
+        最新 {{ health.storage.latest ? fmtTime(health.storage.latest.captured_at) : '—' }} ·
+        剩余 {{ health.storage.latest && health.storage.latest.sd_free != null ? fmtBytes(health.storage.latest.sd_free) : '—' }}
+        / 总 {{ health.storage.latest && health.storage.latest.sd_total != null ? fmtBytes(health.storage.latest.sd_total) : '—' }}；
+        日聚合在原始快照超过保留期后生成。
+      </div>
+      <div v-else-if="!health.storage.daily.length" class="empty-inline">暂无存储快照样本。</div>
       <table v-else class="ux-health-table">
         <thead>
           <tr><th>日期</th><th>剩余均值</th><th>剩余下限</th><th>快照点</th></tr>

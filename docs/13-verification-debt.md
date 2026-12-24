@@ -560,9 +560,10 @@
 | 前端时间线面板（五阶段状态点/起止/耗时/字节/速率/原因/重试；汇总行） | 通过（e2e） | 管理员流展开种子任务时间线，五阶段 label（下载/转换/派发/安装/清理）与「总耗时」汇总行渲染；完成任务无重试按钮 |
 | 只读身份隐藏重试按钮、不发起写请求 | 通过（e2e） | 只读流既有白名单断言：无「重试」按钮、`writes` 为空；重试入口复用既有 retry 端点（INSTALL + 限流 + confirmed），无新增写路径 |
 | 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **615 passed**（基线 610 + 5）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
-| 线上接口实拉（r110 容器内 `127.0.0.1:8080`，仅 GET，未触达设备） | 通过 | `GET /api/devices/onboarding/template` → 200（键 `conf_template/fields/sd_files/sd_steps/token_note/troubleshooting`），模板含 `token=<DEVICE_TOKEN>` 占位、`platform_url=https://box.adep.top`、`poll_interval_s=<POLL_INTERVAL_S>`、`tls_verify=on`、`ca_bundle_path=/switch/agent/...`，**无真实 token**；`GET /api/devices/sw-qodznsrvkt/onboarding` → 200（键 `device/onboarding/config/bundle`）；`GET /api/devices/sw-qodznsrvkt/onboarding/conf` → 200、262 B、仅占位符；全响应 `tsbd_` 真实 token 扫描 0 命中。**口径说明**：模板接口在网关模式下按公开只读路径放行（匿名亦 200），响应只含占位与说明、不含任何凭据；生成专属 conf 走 admin（只读身份 403，单测覆盖） |
+| 线上接口实拉（管理员签名会话，只读 GET，未触达设备） | 通过 | r108 容器内 `127.0.0.1:8080`：`GET /api/device-download-jobs` 200 / 12 条真实历史 job；`GET /api/device-download-jobs/{15,14,13}/timeline` 均 200、五阶段齐全 `derived=true`——#15 下载 2,464,679 B / 5,000 ms（492,935 B/s）+ 派发 36,000 ms + install `retries=0`；#14 下载 306,371,320 B / 8,000 ms（38,296,415 B/s）+ 转换产物 303,362,830 B + 派发 918,000 ms；#13 下载 306,371,320 B / 9,000 ms + 派发 1,100,000 ms + install `retries=1`；install 起点 / cleanup 按口径 `null`+说明（未编造） |
 | 线上迁移与门禁 | 通过 | 容器 `schema_migrations` **32 条**、最新 `032_device_job_stage_events`、表已建 0 行（部署后无新任务）；`/healthz` 200 `r108/afcf5c3` commit MATCH；pytest 615 / ruff clean / vite build / readonly e2e 全过 |
-| 前端页面人工复核（任务行展开/重试按钮显隐） | 由 e2e 断言覆盖，未做浏览器人工目检 | `readonly-audit.mjs` 已断言五阶段 label、总耗时汇总行、只读流无「重试」按钮且 `writes` 为空；浏览器人工目检留作下次 GUI 会话顺带确认 |
+| 真实浏览器视觉 QA（桌面 1440×1000 + 窄屏 390×844） | 通过（2026-12-24，Playwright chromium headless 管理员会话打本机 dev `http://127.0.0.1:8000`，截图 `~/.tsb-local-lan/qa/shots/qa4/`） | 展开两个种子任务时间线：五阶段 5 个状态点、各阶段起止/耗时/字节/速率、失败 job `convert_failed` + 「重试 1」+ `重试` 按钮、完成 job 无重试按钮；汇总行「总耗时 1m00s · 下载 — · 安装 rc=— · 重试 1」；仅剩 GitHub star 代理 403（外网，静默隐藏数字）console 噪声 |
+| 视觉 QA 修复（2026-12-24，r111） | 通过（dev 复跑 qa4 截图确认） | ① 任务筛选下拉初始显英文「Please Select」→ 默认选中「全部任务」（`:value` 兜底 `all` + `setJobFilter`）；② `totals.download_bytes` 为 null 显示「0 B」→ 显示「—」；③ 展开时间线被 `.device-log-scroll` 260px 内框截断 → 有展开时间线时 `.timeline-open` 放大到 `min(70vh,720px)`，单条时间线不用内滚 |
 
 **无设备侧变更**：纯平台侧，不改设备协议、不新增设备写命令、0 重启；cleanup 阶段由维护任务按保留期统一清理，时间线统一标 `skipped`。
 
@@ -582,8 +583,8 @@
 | 响应不泄露 token/secret/票据/密钥 | 通过（单测） | 用例 ⑦ 遍历响应键集排除 `token/token_hash/secret/password/ticket`，原文不含敏感串 |
 | 前端只读面板零写入口、只读身份隐藏 | 通过（e2e） | 管理员 /settings 渲染 `.health-panel`（标题「平台与设备健康」+ 迁移段落）；只读身份面板 count=0；面板无按钮/表单控件；只读流 `writes` 为空 |
 | 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **622 passed**（基线 615 + 7）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
-| 线上接口实拉（r110 容器内 `127.0.0.1:8080`，仅 GET，未触达设备） | 通过 | `GET /api/devices/onboarding/template` → 200（键 `conf_template/fields/sd_files/sd_steps/token_note/troubleshooting`），模板含 `token=<DEVICE_TOKEN>` 占位、`platform_url=https://box.adep.top`、`poll_interval_s=<POLL_INTERVAL_S>`、`tls_verify=on`、`ca_bundle_path=/switch/agent/...`，**无真实 token**；`GET /api/devices/sw-qodznsrvkt/onboarding` → 200（键 `device/onboarding/config/bundle`）；`GET /api/devices/sw-qodznsrvkt/onboarding/conf` → 200、262 B、仅占位符；全响应 `tsbd_` 真实 token 扫描 0 命中。**口径说明**：模板接口在网关模式下按公开只读路径放行（匿名亦 200），响应只含占位与说明、不含任何凭据；生成专属 conf 走 admin（只读身份 403，单测覆盖） |
-| 前端页面人工复核（面板字段显隐、缺失值「—」） | 由 e2e 断言覆盖，未做浏览器人工目检 | `readonly-audit.mjs` 已断言管理员面板渲染、只读隐藏；人工目检留作下次 GUI 会话顺带确认 |
+| 真实浏览器视觉 QA（桌面 1440×1000 + 窄屏 390×844） | 通过（2026-12-24，同上 dev 链路，截图 `~/.tsb-local-lan/qa/shots/qa4/`） | `#settings-health` 面板渲染：版本 0.17.0 / 迁移 32 条已对齐 / 在线率 0.0% · 1 台离线 / 任务成功率 98.2% / Job 成功率 50.0% / 转换均值 1m07s · 峰值内存 187 MiB（seed 样本）/ 存储趋势日聚合未生成时展示「原始快照 8 点 · 最新时间 · 剩余 33.3 GiB / 总 928 GiB」；窄屏单列堆叠不溢出；面板无写入口 |
+| 视觉 QA 修复（2026-12-24，r111） | 通过 | 日聚合为空但 `storage.points` 非空时不再显示「暂无存储快照样本」：标题改「（日聚合尚未生成）」，改列原始快照点数 / 最新时间 / 剩余·总容量，并注明日聚合在快照超过保留期后生成 |
 
 **无设备侧变更**：纯平台侧只读聚合，不改设备协议、不新增设备写命令、0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三个开关与 dry_run 口径。
 
@@ -601,7 +602,6 @@
 | 只读身份可见向导说明、无写/下载按钮 | 通过（e2e） | 只读 `/devices` 可见「接入新设备」入口；向导内「下载配置模板」「下载 remote.conf（含 Token）」count=0；向导浏览全程 `writes` 为空 |
 | 前端四步向导、自检等待态轮询不伪造成功 | 通过（e2e + 单测口径） | 向导四步 chip 渲染；等待态 5s 轮询、120s 超时给排查建议；connected/failed 停止轮询；状态来自 `last_seen_at`，不本地置成功 |
 | 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **632 passed**（基线 622 + 10）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
-| 线上接口实拉（r110 容器内 `127.0.0.1:8080`，仅 GET，未触达设备） | 通过 | `GET /api/devices/onboarding/template` → 200（键 `conf_template/fields/sd_files/sd_steps/token_note/troubleshooting`），模板含 `token=<DEVICE_TOKEN>` 占位、`platform_url=https://box.adep.top`、`poll_interval_s=<POLL_INTERVAL_S>`、`tls_verify=on`、`ca_bundle_path=/switch/agent/...`，**无真实 token**；`GET /api/devices/sw-qodznsrvkt/onboarding` → 200（键 `device/onboarding/config/bundle`）；`GET /api/devices/sw-qodznsrvkt/onboarding/conf` → 200、262 B、仅占位符；全响应 `tsbd_` 真实 token 扫描 0 命中。**口径说明**：模板接口在网关模式下按公开只读路径放行（匿名亦 200），响应只含占位与说明、不含任何凭据；生成专属 conf 走 admin（只读身份 403，单测覆盖） |
 | 线上接口实拉（r110 容器内 `127.0.0.1:8080`，仅 GET，未触达设备） | 通过 | `GET /api/devices/onboarding/template` → 200（键 `conf_template/fields/sd_files/sd_steps/token_note/troubleshooting`），模板含 `token=<DEVICE_TOKEN>` 占位、`platform_url=https://box.adep.top`、`poll_interval_s=<POLL_INTERVAL_S>`、`tls_verify=on`、`ca_bundle_path=/switch/agent/...`，**无真实 token**；`GET /api/devices/sw-qodznsrvkt/onboarding` → 200（键 `device/onboarding/config/bundle`）；`GET /api/devices/sw-qodznsrvkt/onboarding/conf` → 200、262 B、仅占位符；全响应 `tsbd_` 真实 token 扫描 0 命中。**口径说明**：模板接口在网关模式下按公开只读路径放行（匿名亦 200），响应只含占位与说明、不含任何凭据；生成专属 conf 走 admin（只读身份 403，单测覆盖） |
 
 **无设备侧变更**：纯平台侧向导与只读状态，不连真机、不重启、不起本地 8099 dev 链路；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删任何游戏/设备原文件。

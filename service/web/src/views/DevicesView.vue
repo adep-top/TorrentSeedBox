@@ -203,11 +203,11 @@
         </div>
         <div v-if="jobsExpanded[dev.device_id]" class="device-subpanel-body">
           <div class="device-subpanel-filter">
-            <n-select v-model:value="jobFilter[dev.device_id]" size="tiny" :options="jobFilterOptions" style="width: 120px" />
+            <n-select :value="jobFilter[dev.device_id] || 'all'" size="tiny" :options="jobFilterOptions" style="width: 120px" @update:value="(value) => setJobFilter(dev.device_id, value)" />
             <span class="muted">显示 {{ visibleJobsOf(dev.device_id).length }} / {{ filteredJobsOf(dev.device_id).length }} 条</span>
           </div>
           <div v-if="!filteredJobsOf(dev.device_id).length" class="empty-inline">该状态下暂无任务。</div>
-          <div v-else class="device-log-scroll">
+          <div v-else class="device-log-scroll" :class="{ 'timeline-open': hasOpenJobTimeline(dev.device_id) }">
             <div
               v-for="job in visibleJobsOf(dev.device_id)"
               :key="job.id"
@@ -273,7 +273,7 @@
                   </div>
                   <div class="meta-row job-timeline-totals muted">
                     总耗时 {{ fmtDuration(Math.round((jobTimelines[job.id].totals.total_duration_ms || 0) / 1000)) }}
-                    · 下载 {{ fmtBytes(jobTimelines[job.id].totals.download_bytes) }}
+                    · 下载 {{ jobTimelines[job.id].totals.download_bytes == null ? '—' : fmtBytes(jobTimelines[job.id].totals.download_bytes) }}
                     · 安装 rc={{ jobTimelines[job.id].totals.install_rc ?? '—' }}
                     · 重试 {{ jobTimelines[job.id].totals.retries_total }}
                   </div>
@@ -502,7 +502,7 @@
             <div class="obs-section">
               <h3 class="obs-subtitle">近期传输速率快照</h3>
               <div v-if="!sampledTransfers.length" class="muted">窗口内无有效速率采样；终态速率按字节/耗时估算，未采样传输不插值。</div>
-              <div v-else class="device-log-scroll">
+              <div v-else class="device-log-scroll" :class="{ 'timeline-open': hasOpenJobTimeline(dev.device_id) }">
                 <div v-for="s in sampledTransfers" :key="s.transfer_id" class="reason-row">
                   <span class="reason-text">{{ s.direction === 'upload' ? '设备→平台' : '平台→设备' }} · 传输 #{{ s.transfer_id }}</span>
                   <span class="reason-count">{{ fmtBytes(latestRate(s)) }}/s</span>
@@ -913,14 +913,14 @@ const onboardingSteps = [
 const onboardingDeviceOptions = computed(() =>
   devices.value.map((d) => ({ label: d.display_name, value: d.device_id }))
 )
-function onboardingStateLabel() {
+const onboardingStateLabel = computed(() => {
   const map = { waiting: '等待心跳中', connected: '已连通', failed: '自检失败' }
   return map[onboardingState.value?.state] || '等待中'
-}
-function onboardingStateTagType() {
+})
+const onboardingStateTagType = computed(() => {
   const map = { waiting: 'warning', connected: 'success', failed: 'error' }
   return map[onboardingState.value?.state] || 'default'
-}
+})
 function stopOnboardingPoll() {
   if (onboardingPollTimer) {
     clearTimeout(onboardingPollTimer)
@@ -1005,6 +1005,12 @@ const JOB_FILTER_OPTIONS = [
   { label: '已完成', value: 'done' },
 ]
 const jobFilterOptions = JOB_FILTER_OPTIONS
+function setJobFilter(deviceId, value) {
+  jobFilter.value = { ...jobFilter.value, [deviceId]: value || 'all' }
+}
+function hasOpenJobTimeline(deviceId) {
+  return jobsOf(deviceId).some((job) => jobTimelineOpen.value[job.id])
+}
 function toggleDeviceDetail(kind, deviceId) {
   if (kind === 'jobs') jobsExpanded.value = { ...jobsExpanded.value, [deviceId]: !jobsExpanded.value[deviceId] }
   else activityExpanded.value = { ...activityExpanded.value, [deviceId]: !activityExpanded.value[deviceId] }
@@ -2098,6 +2104,9 @@ onBeforeUnmount(() => {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
   padding-right: 4px;
+}
+.device-log-scroll.timeline-open {
+  max-height: min(70vh, 720px);
 }
 .device-log-scroll::-webkit-scrollbar {
   width: 6px;

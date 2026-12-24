@@ -119,6 +119,27 @@ def test_self_check_failed_after_timeout() -> None:
     assert "timeout" in advice
 
 
+def test_self_check_timeout_reason_is_human_readable() -> None:
+    now = int(time.time())
+    row = {"last_seen_at": now - 17669, "firmware": "v48", "machine_state": "idle", "status": "offline"}
+    result = self_check(row, now=now)
+    assert result["state"] == "failed"
+    reason = result["reasons"][0]
+    assert "4 小时 54 分钟前" in reason
+    assert "秒前" not in reason
+    assert str(result["timeout_sec"]) in reason
+
+
+def test_wizard_texts_have_no_markdown_backticks() -> None:
+    payload = wizard_template(platform_url="https://box.adep.top")
+    for step in payload["sd_steps"]:
+        assert "`" not in step["detail"], step["title"]
+    for field in payload["fields"]:
+        assert "`" not in field["description"], field["key"]
+    for item in payload["troubleshooting"]:
+        assert "`" not in item["advice"], item["code"]
+
+
 # —— 设备向导状态接口：权限矩阵 + 三态 ——
 
 

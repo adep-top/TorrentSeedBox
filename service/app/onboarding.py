@@ -52,7 +52,7 @@ CONF_FIELDS: list[dict[str, str]] = [
     {
         "key": "tls_verify",
         "label": "TLS 证书校验",
-        "description": "`on` 校验平台证书链；`off` 关闭校验（不推荐）；未填按自动处理。",
+        "description": "'on' 校验平台证书链；'off' 关闭校验（不推荐）；未填按自动处理。",
         "placeholder": "on",
     },
     {
@@ -67,19 +67,19 @@ CONF_FIELDS: list[dict[str, str]] = [
 SD_WRITE_STEPS: list[dict[str, str]] = [
     {
         "title": "取出 SD 卡并接入电脑",
-        "detail": "关机后取出 Switch SD 卡，通过读卡器接入电脑；在卡根目录（能看到 Nintendo 文件夹的一层）找到或新建 `switch/agent/` 目录。",
+        "detail": "关机后取出 Switch SD 卡，通过读卡器接入电脑；在卡根目录（能看到 Nintendo 文件夹的一层）找到或新建 switch/agent/ 目录。",
     },
     {
         "title": "写入 remote.conf",
-        "detail": "把配置模板内容保存为 `switch/agent/remote.conf`：UTF-8 编码、无 BOM；每行 `key=value`，`#` 开头为注释；按说明替换占位符，其余字段保持不变。",
+        "detail": "把配置模板内容保存为 switch/agent/remote.conf：UTF-8 编码、无 BOM；每行 key=value，# 开头为注释；按说明替换占位符，其余字段保持不变。",
     },
     {
         "title": "部署包文件就位",
-        "detail": "部署包 ZIP 内已是 SD 卡最终目录结构：sysmodule 放在 `atmosphere/contents/<sys-id>/exefs.nsp`，bridge 放在 `switch/tseed-bridge.nro`，并含空文件 `flags/boot2.flag` 与 `switch/agent/awake.flag`；解压后把 `atmosphere`、`switch` 两个文件夹整体合并到卡根目录，同名目录选「合并」。",
+        "detail": "部署包 ZIP 内已是 SD 卡最终目录结构：sysmodule 放在 atmosphere/contents/<sys-id>/exefs.nsp，bridge 放在 switch/tseed-bridge.nro，并含空文件 flags/boot2.flag 与 switch/agent/awake.flag；解压后把 atmosphere、switch 两个文件夹整体合并到卡根目录，同名目录选「合并」。",
     },
     {
         "title": "核对后插回 Switch",
-        "detail": "确认 `remote.conf` 字段齐全、占位符已按说明替换；安全弹出 SD 卡，插回 Switch 后重启。",
+        "detail": "确认 remote.conf 字段齐全、占位符已按说明替换；安全弹出 SD 卡，插回 Switch 后重启。",
     },
     {
         "title": "回到向导等待上线",
@@ -175,6 +175,21 @@ def wizard_template(*, platform_url: str) -> dict[str, Any]:
     }
 
 
+def _humanize_age(age_sec: int) -> str:
+    """把心跳超时秒数转成易读文案（只用于提示，不改变阈值判断）。"""
+    age = max(0, int(age_sec))
+    if age < 90:
+        return f"{age} 秒"
+    if age < 3600:
+        return f"{age // 60} 分钟"
+    if age < 86400:
+        hours, minutes = age // 3600, (age % 3600) // 60
+        return f"{hours} 小时 {minutes} 分钟" if minutes else f"{hours} 小时"
+    days, rem = age // 86400, age % 86400
+    hours = rem // 3600
+    return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+
+
 def self_check(row: Mapping[str, Any], *, now: int) -> dict[str, Any]:
     """基于 devices 真实心跳字段派生自检状态；不触达设备、不伪造成功。
 
@@ -197,7 +212,7 @@ def self_check(row: Mapping[str, Any], *, now: int) -> dict[str, Any]:
         else:
             state = "failed"
             reasons = [
-                f"心跳已超时：最后心跳约 {age_sec} 秒前，超过 {DEVICE_ONLINE_TTL_SEC} 秒阈值。"
+                f"心跳已超时：最后心跳约 {_humanize_age(age_sec)}前，超过 {DEVICE_ONLINE_TTL_SEC} 秒阈值。"
             ]
     return {
         "state": state,
