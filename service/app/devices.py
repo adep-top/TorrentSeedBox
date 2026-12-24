@@ -1185,22 +1185,25 @@ class DeviceService:
         params_text = json.dumps(norm_params, ensure_ascii=False)
         conn = self._connect()
         try:
-            exists = conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (device_id,)).fetchone()
-            if exists is None:
+            dev_row = conn.execute(
+                "SELECT firmware FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if dev_row is None:
                 raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备未注册")
+            device_firmware = str(dev_row["firmware"] or "")
             now = _now()
             if action == "note":
                 cur = conn.execute(
                     "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
-                    " state, result_msg, created_at, updated_at, reported_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, '', 'done', ?, ?, ?, ?)",
-                    (device_id, action, title_id, title, nsp_url, params_text, nsp_url or title, now, now, now),
+                    " state, result_msg, created_at, updated_at, reported_at, device_firmware)"
+                    " VALUES (?, ?, ?, ?, ?, ?, '', 'done', ?, ?, ?, ?, ?)",
+                    (device_id, action, title_id, title, nsp_url, params_text, nsp_url or title, now, now, now, device_firmware),
                 )
             else:
                 cur = conn.execute(
                     "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
-                    " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?)",
-                    (device_id, action, title_id, title, nsp_url, params_text, command, now, now),
+                    " state, created_at, updated_at, device_firmware) VALUES (?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?, ?)",
+                    (device_id, action, title_id, title, nsp_url, params_text, command, now, now, device_firmware),
                 )
             conn.commit()
             # H1：新派发任务唤醒挂在该设备任务通道上的在途长轮询（无等待者时空操作）。
@@ -1479,10 +1482,15 @@ class DeviceService:
             now = _now()
             conn = self._connect()
             try:
+                fw_row = conn.execute(
+                    "SELECT firmware FROM devices WHERE device_id = ?", (device_id,)
+                ).fetchone()
+                device_firmware = str(fw_row["firmware"] or "") if fw_row is not None else ""
                 cur = conn.execute(
                     "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, command,"
-                    " state, created_at, updated_at) VALUES (?, 'shutdown', '', '', '', ?, ?, 'dispatched', ?, ?)",
-                    (device_id, params_text, command, now, now),
+                    " state, created_at, updated_at, device_firmware)"
+                    " VALUES (?, 'shutdown', '', '', '', ?, ?, 'dispatched', ?, ?, ?)",
+                    (device_id, params_text, command, now, now, device_firmware),
                 )
                 conn.commit()
                 auto_id = int(cur.lastrowid)
@@ -3792,10 +3800,14 @@ class DeviceService:
         conn = self._connect()
         try:
             now = _now()
+            fw_row = conn.execute(
+                "SELECT firmware FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            device_firmware = str(fw_row["firmware"] or "") if fw_row is not None else ""
             cur = conn.execute(
                 "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params,"
-                " command, state, detail, created_at, updated_at) VALUES (?, ?, '', ?, '', ?, ?,"
-                " 'dispatched', ?, ?, ?)",
+                " command, state, detail, created_at, updated_at, device_firmware)"
+                " VALUES (?, ?, '', ?, '', ?, ?, 'dispatched', ?, ?, ?, ?)",
                 (
                     device_id,
                     action,
@@ -3805,6 +3817,7 @@ class DeviceService:
                     json.dumps({"internal": internal}, ensure_ascii=False),
                     now,
                     now,
+                    device_firmware,
                 ),
             )
             conn.commit()

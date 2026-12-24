@@ -69,11 +69,11 @@ def client(settings: Settings) -> TestClient:
         yield test_client
 
 
-def _seed_device(conn, device_id: str, status: str, last_seen: int) -> None:
+def _seed_device(conn, device_id: str, status: str, last_seen: int, firmware: str = "") -> None:
     conn.execute(
         "INSERT INTO devices (device_id, token_hash, token_hint, name, source, created_at,"
-        " last_seen_at, status) VALUES (?, ?, '', '', 'self', ?, ?, ?)",
-        (device_id, "hash", NOW, last_seen, status),
+        " last_seen_at, status, firmware) VALUES (?, ?, '', '', 'self', ?, ?, ?, ?)",
+        (device_id, "hash", NOW, last_seen, status, firmware),
     )
 
 
@@ -119,12 +119,13 @@ def _seed_latency_task(
     created_at: int,
     updated_at: int,
     reported_at: int | None = None,
+    device_firmware: str | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
-        " created_at, updated_at, reported_at, detail)"
-        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}')",
-        (device_id, state, created_at, updated_at, reported_at),
+        " created_at, updated_at, reported_at, detail, device_firmware)"
+        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}', ?)",
+        (device_id, state, created_at, updated_at, reported_at, device_firmware),
     )
 
 
@@ -200,7 +201,7 @@ def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClien
     # 迁移状态：代码清单 vs 已应用
     migrations = body["migrations"]
     assert migrations["applied_count"] == migrations["code_count"]
-    assert migrations["latest_applied"] == "033_device_job_convert_finished"
+    assert migrations["latest_applied"] == "034_device_task_firmware"
     assert migrations["status"] == "ok"
     assert migrations["missing_in_db"] == []
     assert migrations["extra_in_db"] == []
@@ -416,6 +417,9 @@ def test_device_latency_empty_state_returns_null_and_note(client: TestClient) ->
         "total": None,
     }
     assert latency["note"]
+    # K1：空态同样返回 current_firmware/by_firmware 字段，不伪造分组
+    assert latency["current_firmware"] is None
+    assert latency["by_firmware"] == {}
     # 空态不伪造任何分位/最大值
     assert "p50_sec" not in repr(latency["phases"])
 
@@ -475,6 +479,52 @@ def test_device_latency_aggregates_percentiles_and_missing_anchor(settings: Sett
 
     # 在途任务无 reported_at：总耗时口径不出现该样本
     assert all(t["sample_count"] <= 3 for t in (total, pickup_to_report))
+
+
+def test_device_latency_groups_by_firmware_and_isolates_unknown(
+    settings: Settings, client: TestClient
+) -> None:
+    """K1（迁移 034）：按 device_tasks.device_firmware 分组；旧行 NULL 归 unknown，不混入当前固件。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-fw", "online", NOW, firmware="v48")
+        _seed_latency_task(
+            conn, device_id="switch-fw", state="done",
+            created_at=NOW - 100, updated_at=NOW - 95, reported_at=NOW - 90, device_firmware="v48",
+        )
+        _seed_latency_task(
+            conn, device_id="switch-fw", state="done",
+            created_at=NOW - 200, updated_at=NOW - 190, reported_at=NOW - 180, device_firmware="v48",
+        )
+        _seed_latency_task(
+            conn, device_id="switch-fw", state="done",
+            created_at=NOW - 150, updated_at=NOW - 120, reported_at=NOW - 50, device_firmware=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = client.get("/api/health-panel", headers=sign_headers(method="GET", path="/api/health-panel"))
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+
+    assert latency["samples"] == 3
+    assert latency["phases"]["total"]["p50_sec"] == 20.0
+    assert latency["phases"]["total"]["max_sec"] == 100.0
+    assert latency["current_firmware"] == "v48"
+
+    by = latency["by_firmware"]
+    assert set(by.keys()) == {"v48", "unknown"}
+    v48 = by["v48"]
+    assert v48["samples"] == 2 and v48["is_current"] is True and v48["unknown"] is False
+    assert v48["phases"]["total"]["p50_sec"] == 15.0
+    assert v48["phases"]["total"]["max_sec"] == 20.0
+    assert v48["phases"]["total"]["sample_count"] == 2
+    unk = by["unknown"]
+    assert unk["samples"] == 1 and unk["is_current"] is False and unk["unknown"] is True
+    assert unk["phases"]["total"]["p50_sec"] == 100.0
+    assert unk["note"]
 
 
 def test_device_latency_window_filters_old_tasks(settings: Settings, client: TestClient) -> None:

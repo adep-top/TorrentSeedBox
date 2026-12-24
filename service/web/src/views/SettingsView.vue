@@ -131,6 +131,18 @@
             </span>
           </div>
         </div>
+        <div class="meta-row" style="margin-top: 8px; flex-wrap: wrap; gap: 8px">
+          <span>当前固件 {{ health.device_latency.current_firmware || '—' }}</span>
+          <template v-for="g in latencyFirmwareGroups" :key="g.key">
+            <span>
+              {{ g.label }} · 样本 {{ g.samples }} · 派发→拾取 {{ latencyP50(g.phases.dispatch_to_pickup) }} ·
+              拾取→回包 {{ latencyP50(g.phases.pickup_to_report) }} · 总耗时 {{ latencyP50(g.phases.total) }}
+            </span>
+          </template>
+        </div>
+        <div v-if="health.device_latency.by_firmware?.unknown?.note" class="muted" style="margin-top: 4px">
+          {{ health.device_latency.by_firmware.unknown.note }}
+        </div>
         <div v-if="health.device_latency.note" class="muted" style="margin-top: 4px">
           {{ health.device_latency.note }}
         </div>
@@ -606,6 +618,28 @@ function latencyField(phase, key) {
 function latencyP50(phase) {
   return latencyField(phase, 'p50_sec')
 }
+
+// K1：设备通道延迟按固件分组（迁移 034 起任务派发时快照固件；旧行 unknown 单列不回填）
+const latencyFirmwareGroups = computed(() => {
+  const by = health.value?.device_latency?.by_firmware || {}
+  return Object.entries(by)
+    .map(([key, g]) => ({
+      key,
+      label:
+        key === 'unknown'
+          ? '历史未知固件（无快照）'
+          : g?.is_current
+            ? `${key}（当前固件）`
+            : key,
+      samples: g?.samples ?? 0,
+      phases: g?.phases || {},
+    }))
+    .sort((a, b) => {
+      if (a.key === 'unknown') return 1
+      if (b.key === 'unknown') return -1
+      return a.key.localeCompare(b.key)
+    })
+})
 
 function fmtRatePct(value) {
   return value === null || value === undefined ? '—' : fmtPct(value)

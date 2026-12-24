@@ -45,6 +45,26 @@ def test_register_issues_token_and_reuses_on_reregister(client: TestClient) -> N
     assert second["token"] is None  # 已存在不回显原 token
 
 
+def test_dispatch_snapshots_device_firmware(client: TestClient, settings: Any) -> None:
+    """K1（迁移 034）：派发任务时 device_tasks.device_firmware 快照 devices.firmware。"""
+    from app.db import connect
+
+    _register(client, "switch-fw", firmware="v48")
+    path = "/api/devices/switch-fw/dispatch"
+    resp = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    assert resp.status_code == 201, resp.text
+    task_id = resp.json()["task"]["id"]
+
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT device_firmware FROM device_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None and row["device_firmware"] == "v48"
+
+
 def test_pending_requires_device_token(client: TestClient) -> None:
     _register(client)
     no_token = client.get("/api/devices/me/tasks")

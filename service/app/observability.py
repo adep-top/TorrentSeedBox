@@ -330,27 +330,14 @@ class ObservabilityService:
         "多轮上报任务该值偏晚，仅作粗略参考；拾取→回包=reported_at−updated_at。"
     )
 
-    def _aggregate_device_latency(self, conn: sqlite3.Connection, window_min: int) -> dict[str, Any]:
-        """聚合 device_tasks 通道延迟：派发→拾取 / 拾取→回包 / 总耗时的 p50/p95/max/样本数。
+    _LATENCY_FIRMWARE_UNKNOWN_NOTE = (
+        "历史任务（迁移 034 之前）无固件快照，归入 unknown 单列，不回填、不造假；"
+        "新任务在派发时从 devices.firmware 快照设备固件版本。"
+    )
 
-        口径（不伪造、不回填历史、不估算）：
-        - 窗口按任务 ``created_at`` 计入，``window_min`` 钳制在 1–1440 分钟；
-        - 总耗时 = ``reported_at − created_at``，仅终态（done/failed，``reported_at`` 非空）计入；
-        - 派发→拾取 = ``updated_at − created_at``；拾取→回包 = ``reported_at − updated_at``；
-        - 锚点缺失或差值 <0（时钟回拨/重试复位）的行不进入该阶段样本；
-        - 窗口内无终态任务时整体返回 ``samples=0`` + 说明，各阶段为 ``null``。
-        """
-        lo, hi = _LATENCY_WINDOW_MIN_RANGE
-        try:
-            window_min = _clamp(int(window_min or _LATENCY_DEFAULT_WINDOW_MIN), lo, hi)
-        except (TypeError, ValueError):
-            window_min = _LATENCY_DEFAULT_WINDOW_MIN
-        start = _now() - window_min * 60
-        rows = conn.execute(
-            "SELECT created_at, updated_at, reported_at, state FROM device_tasks WHERE created_at >= ?",
-            (start,),
-        ).fetchall()
-
+    @staticmethod
+    def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any]]:
+        """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数）。"""
         pickup: list[float] = []
         pickup_to_report: list[float] = []
         total: list[float] = []
@@ -374,18 +361,57 @@ class ObservabilityService:
                 if dt >= 0:
                     total.append(float(dt))
 
-        def _phase(values: list[float]) -> dict[str, Any]:
+        def _phase(values: list[float], note: str) -> dict[str, Any]:
             return {
                 "p50_sec": round(_percentile(values, 0.5), 1) if values else None,
                 "p95_sec": round(_percentile(values, 0.95), 1) if values else None,
                 "max_sec": round(max(values), 1) if values else None,
                 "sample_count": len(values),
+                "note": note,
             }
 
+        phases = {
+            "dispatch_to_pickup": _phase(pickup, ObservabilityService._LATENCY_PICKUP_NOTE),
+            "pickup_to_report": _phase(pickup_to_report, ObservabilityService._LATENCY_PICKUP_NOTE),
+            "total": _phase(total, "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。"),
+        }
+        return terminal, phases
+
+    def _aggregate_device_latency(self, conn: sqlite3.Connection, window_min: int) -> dict[str, Any]:
+        """聚合 device_tasks 通道延迟：总览 + 按设备固件分组（K1，迁移 034）。
+
+        口径（不伪造、不回填历史、不估算）：
+        - 窗口按任务 ``created_at`` 计入，``window_min`` 钳制在 1–1440 分钟；
+        - 总耗时 = ``reported_at − created_at``，仅终态（done/failed，``reported_at`` 非空）计入；
+        - 派发→拾取 = ``updated_at − created_at``；拾取→回包 = ``reported_at − updated_at``；
+        - 锚点缺失或差值 <0（时钟回拨/重试复位）的行不进入该阶段样本；
+        - 按 ``device_tasks.device_firmware`` 分组（任务派发时快照）；旧行为 NULL，归入
+          ``unknown`` 单列且不混入当前固件；``current_firmware`` 取最近有心跳的设备固件；
+        - 窗口内无终态任务时整体返回 ``samples=0`` + 说明，各阶段为 ``null``，``by_firmware`` 为空。
+        """
+        lo, hi = _LATENCY_WINDOW_MIN_RANGE
+        try:
+            window_min = _clamp(int(window_min or _LATENCY_DEFAULT_WINDOW_MIN), lo, hi)
+        except (TypeError, ValueError):
+            window_min = _LATENCY_DEFAULT_WINDOW_MIN
+        start = _now() - window_min * 60
+        rows = conn.execute(
+            "SELECT created_at, updated_at, reported_at, state, device_firmware"
+            " FROM device_tasks WHERE created_at >= ?",
+            (start,),
+        ).fetchall()
+        cur_row = conn.execute(
+            "SELECT firmware FROM devices WHERE firmware IS NOT NULL AND firmware != ''"
+            " ORDER BY last_seen_at DESC LIMIT 1"
+        ).fetchone()
+        current_firmware = str(cur_row["firmware"]) if cur_row is not None and cur_row["firmware"] else None
+
+        terminal, phases = self._latency_summarize(rows)
         if terminal == 0:
             return {
                 "window_min": window_min,
                 "samples": 0,
+                "current_firmware": current_firmware,
                 "note": (
                     f"近 {window_min} 分钟无已完成设备任务（终态 done/failed），延迟暂不出数；"
                     "不回填历史、不造假、不估算。"
@@ -395,29 +421,40 @@ class ObservabilityService:
                     "pickup_to_report": None,
                     "total": None,
                 },
+                "by_firmware": {},
             }
+
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            fw = str(row["device_firmware"] or "").strip() or "unknown"
+            groups.setdefault(fw, []).append(row)
+        by_firmware: dict[str, Any] = {}
+        for fw in sorted(groups, key=lambda k: (k == "unknown", k)):
+            g_terminal, g_phases = self._latency_summarize(groups[fw])
+            if g_terminal == 0:
+                continue
+            entry: dict[str, Any] = {
+                "firmware": fw,
+                "samples": g_terminal,
+                "is_current": bool(current_firmware is not None and fw == current_firmware),
+                "unknown": fw == "unknown",
+                "phases": g_phases,
+            }
+            if fw == "unknown":
+                entry["note"] = self._LATENCY_FIRMWARE_UNKNOWN_NOTE
+            by_firmware[fw] = entry
 
         return {
             "window_min": window_min,
             "samples": terminal,
+            "current_firmware": current_firmware,
             "note": (
                 "口径：窗口按任务 created_at 计入；总耗时=reported_at−created_at（终态 done/failed，"
                 "在途任务无 reported_at 不计入）；" + self._LATENCY_PICKUP_NOTE
+                + " 按固件分组来自任务派发时的固件快照，旧行无快照归入 unknown（不回填）。"
             ),
-            "phases": {
-                "dispatch_to_pickup": {
-                    **_phase(pickup),
-                    "note": self._LATENCY_PICKUP_NOTE,
-                },
-                "pickup_to_report": {
-                    **_phase(pickup_to_report),
-                    "note": self._LATENCY_PICKUP_NOTE,
-                },
-                "total": {
-                    **_phase(total),
-                    "note": "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。",
-                },
-            },
+            "phases": phases,
+            "by_firmware": by_firmware,
         }
 
     def _query_tasks(
