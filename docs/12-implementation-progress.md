@@ -2302,3 +2302,10 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **r113 发版**：build `r113` / commit `292e019`（含 github v0.18.2 版本号提交）/ version `0.18.2`，`/healthz` commit MATCH。线上只读复核：迁移 33/33；`device_latency` 空态 null+note；`/api/media-auto-sync/status` 默认关闭（enabled=false、last_run_at=null）；生产 settings 约束未变。0 重启设备。
 - **push**：origin + github 均到 `292e019`（github 侧合并 release bot `v0.18.2` 后推送）。
 
+### 57. §J 遗留收口：flake 根因修复 + J2 真机延迟 + J1 定时触发实跑（2026-12-25 01:10 CST，未发版，仅测试改动）
+
+- **flake 根因修复 `bff19e1`**：`test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 偶发 `sample_count=0` 真实根因是 TestClient 后台 `sync_download_jobs` 把 `device_task_id` 为空的 dispatched 行判失败（`_set_job_failed` 清 `convert_started_at`）。修复：挂 `state='installing'` 在途 `device_tasks` 行 + autouse `_freeze_obs_clock`（`NOW` 与 `observability._now()` 同源）。30/30 单测通过，4 时区全量 653 passed，ruff clean。无生产代码改动，无需发版。
+- **J2 真机延迟**：dev 链路 3 个只读 `APP LIST` 任务 → `device_latency.samples=3`：`dispatch_to_pickup` p50/p95/max 16.0s（task65 3s、task66/67 16s）、`pickup_to_report` 0.0s、`total` 16.0s；证实 `updated_at` 与 `reported_at` 同秒的口径局限（`updated_at` 代理拾取锚点吸收端到端耗时）。证据 `~/.tsb-local-lan/evidence/j2-device-latency-20261225-010704.json`。
+- **J1 定时触发实跑**：dev 库开启 `enabled=true, interval=5, subdir=2020, limit=1` 并拨旧 `last_run_at`：5s 循环两轮到点触发（`actor=scheduled`），`media-sync` `done`（`files_seen=1, files_pulled=1, bytes_pulled=86163, dead_dirs=0, cursor=1798132177`），第二轮重复触发 transfers 保持 5（新增 0，游标去重），审计 `media.auto_sync_enabled/config` 落库；跑完 disable。证据 `~/.tsb-local-lan/evidence/j1-auto-sync-live-20261225-010939.json`。
+- **收尾**：`restore` 生产 conf sha `cf67e821…`、`boot=6c5d` 不变（0 重启）、`tls=on hbcode=200`；dev stop，8000 释放。固件维度对比保留记债（见 docs/13 §41 取舍）。
+
