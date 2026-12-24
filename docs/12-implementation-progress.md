@@ -1911,4 +1911,5 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 改动仅限测试夹具，不改变生产运行代码 → **不构建、不发新镜像**，生产保持 r101/`56a8b8d`。
 - `/healthz`：`status=ok`、`version=0.10.0`、`ref=r101`、`commit=56a8b8d` MATCH。
 - 生产库只读复核：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=1800`（持久值，与代码默认/单测一致）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled` 未持久化（默认 false）、`dry_run=true`。
+- **CI 自动切版说明**：Release 流水线按 Conventional Commits 自 v0.10.0 以来的 G3 `fix` 提交自动 patch 切源码 tag **v0.10.1**（chore 提交 `71cfbe7`，仅三处版本号字符串 + 沿用上版设备端资产；发布说明列的是既有 G3 修复，不含本轮 test 改动）。本仓 workflow 不构建/部署 Hub 容器镜像，生产容器仍 r101/`56a8b8d`，未触发 r102 部署。
 - 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；无 token/secret/密钥落库或打印。

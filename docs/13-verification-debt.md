@@ -374,4 +374,5 @@
 - 改动仅限 `service/tests/test_observability.py`，不改变生产运行代码 → **不构建、不发新镜像**，生产保持 r101/`56a8b8d`。
 - `/healthz`：`status=ok`、`ref=r101`、`commit=56a8b8d` MATCH。
 - 生产库只读复核：`automation.on_install_done_action="none"`、`automation.retry_failed=false`、`automation.timeout_cleanup_sec=1800`（库内持久值，与代码默认 1800 及单测断言一致）；`maintenance.cleanup_enabled/storage_enabled/offline_enabled` 未持久化（默认 false）、`dry_run=true`。
+- **CI 自动切版说明**：Release 流水线自 v0.10.0 以来的 G3 `fix` 提交触发 patch 切源码 tag **v0.10.1**（chore `71cfbe7`，仅版本号字符串 + 沿用设备资产；不含本轮 test 改动）；workflow 不构建/部署 Hub 镜像，生产容器仍 r101/`56a8b8d`，未发 r102。
 - 设备重启 0 次、未关机、未删正式游戏/设备原文件、未碰 Boomerang；未打印/落库 token/secret/密钥。
