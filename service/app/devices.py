@@ -2481,7 +2481,7 @@ class DeviceService:
                     "UPDATE device_download_jobs SET source_format = 'nsz', convert_mode = 'streaming',"
                     " convert_state = 'done', converted_format = 'nsp', product_path = ?, product_sha256 = ?,"
                     " source_sha256 = ?, file_name = ?, convert_progress = 1.0, convert_bytes = ?,"
-                    " convert_total = ?, convert_started_at = NULL, convert_error = '', error = '',"
+                    " convert_total = ?, convert_finished_at = ?, convert_error = '', error = '',"
                     " peak_memory_rss = ?, memory_sampled_at = ?, updated_at = ? WHERE id = ?",
                     (
                         result.product_rel,
@@ -2490,6 +2490,7 @@ class DeviceService:
                         result.product_path.name,
                         result.product_size,
                         result.product_size,
+                        now,
                         peak_rss,
                         now,
                         now,
@@ -2528,7 +2529,7 @@ class DeviceService:
             conn.execute(
                 "UPDATE device_download_jobs SET convert_mode = 'after_download', convert_state = 'pending',"
                 " convert_error = ?, convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
-                " convert_started_at = NULL, updated_at = ? WHERE id = ?",
+                " convert_started_at = NULL, convert_finished_at = NULL, updated_at = ? WHERE id = ?",
                 (summary, _now(), job_id),
             )
             conn.commit()
@@ -2575,17 +2576,28 @@ class DeviceService:
             size = (self.settings.data_root / src_rel).stat().st_size
             return self._stage_ticket_for_product(job, src_rel, Path(src_rel).name, size, now)
 
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE device_download_jobs SET convert_state = 'converting',"
+                " convert_started_at = COALESCE(convert_started_at, ?), updated_at = ? WHERE id = ?",
+                (now, now, job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         sampler = MemorySampler()
         sampler.start()
         result = convert_nsz_to_nsp(src_abs, self._product_dir(job_id), self.settings.data_root, job_id=job_id)
         peak_rss = sampler.sample()
+        finished_at = _now()
         conn = self._connect()
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'dispatching', convert_state = 'done',"
                 " convert_mode = 'after_download', converted_format = 'nsp', product_path = ?,"
                 " product_sha256 = ?, source_sha256 = ?, file_name = ?, convert_progress = 1.0,"
-                " convert_bytes = ?, convert_total = ?, convert_started_at = NULL, error = '',"
+                " convert_bytes = ?, convert_total = ?, convert_finished_at = ?, error = '',"
                 " peak_memory_rss = ?, memory_sampled_at = ?, updated_at = ? WHERE id = ?",
                 (
                     result.product_rel,
@@ -2594,9 +2606,10 @@ class DeviceService:
                     result.product_path.name,
                     result.product_size,
                     result.product_size,
+                    finished_at,
                     peak_rss,
-                    now,
-                    now,
+                    finished_at,
+                    finished_at,
                     job_id,
                 ),
             )
@@ -2618,7 +2631,7 @@ class DeviceService:
         try:
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'failed', convert_state = 'convert_failed',"
-                " convert_error = ?, error = ?, convert_started_at = NULL, updated_at = ? WHERE id = ?",
+                " convert_error = ?, error = ?, convert_started_at = NULL, convert_finished_at = NULL, updated_at = ? WHERE id = ?",
                 (summary, exc.message[:_MAX_TEXT], _now(), job_id),
             )
             conn.commit()
@@ -2664,7 +2677,7 @@ class DeviceService:
                 "UPDATE device_download_jobs SET state = 'converting', convert_state = 'pending',"
                 " convert_mode = 'after_download', convert_error = '', error = '', product_path = '',"
                 " product_sha256 = '', convert_progress = 0.0, convert_bytes = 0, convert_total = 0,"
-                " convert_started_at = NULL, updated_at = ? WHERE id = ?",
+                " convert_started_at = NULL, convert_finished_at = NULL, updated_at = ? WHERE id = ?",
                 (_now(), job_id),
             )
             conn.commit()

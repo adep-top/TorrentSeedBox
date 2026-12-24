@@ -168,7 +168,7 @@ def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClien
     # 迁移状态：代码清单 vs 已应用
     migrations = body["migrations"]
     assert migrations["applied_count"] == migrations["code_count"]
-    assert migrations["latest_applied"] == "032_device_job_stage_events"
+    assert migrations["latest_applied"] == "033_device_job_convert_finished"
     assert migrations["status"] == "ok"
     assert migrations["missing_in_db"] == []
     assert migrations["extra_in_db"] == []
@@ -208,6 +208,34 @@ def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClien
 
 
 # —— 空态：null + reason，不用 0 / 假值填充 ——
+
+
+def test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done(
+    settings: Settings, client: TestClient
+) -> None:
+    """迁移 033：转换完成即可计入耗时/峰值内存，不要求 job 已 done（已派发/安装中同样统计）。"""
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO device_download_jobs (device_id, torrent_task_id, title, file_name, source_format,"
+            " converted_format, convert_state, convert_mode, state, convert_bytes, convert_progress,"
+            " created_at, updated_at, convert_started_at, convert_finished_at, peak_memory_rss)"
+            " VALUES (?, 1, 'real', 'real.nsp', 'nsz', 'nsp', 'done', 'after_download', 'dispatched',"
+            " 100, 1.0, ?, ?, ?, ?, ?)",
+            ("switch-online", NOW, NOW + 500, NOW, NOW + 42, 123 * 1024 * 1024),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    resp = client.get("/api/health-panel", headers=sign_headers(method="GET", path="/api/health-panel"))
+    assert resp.status_code == 200, resp.text
+    conv = resp.json()["conversion"]
+    assert conv["sample_count"] == 1
+    assert conv["avg_duration_sec"] == 42.0
+    assert conv["median_duration_sec"] == 42
+    assert conv["max_duration_sec"] == 42.0
+    assert conv["peak_memory_rss"] == 123 * 1024 * 1024
+    assert conv["memory_sampling"] == "rss"
 
 
 def test_health_panel_empty_state_returns_null_and_reason(client: TestClient) -> None:

@@ -319,7 +319,7 @@ class ObservabilityService:
     ) -> list[sqlite3.Row]:
         sql = (
             "SELECT id, state, convert_state, convert_error, error, created_at, updated_at,"
-            " convert_started_at, title, file_name, peak_memory_rss"
+            " convert_started_at, convert_finished_at, title, file_name, peak_memory_rss"
             " FROM device_download_jobs WHERE created_at >= ?"
         )
         params: list[Any] = [start]
@@ -560,10 +560,16 @@ class ObservabilityService:
             if str(row["convert_state"]) == "convert_failed":
                 convert_failed += 1
             started = row["convert_started_at"]
-            if state == "done" and started is not None:
+            finished = row["convert_finished_at"]
+            duration: int | None = None
+            if started is not None and finished is not None:
+                # 迁移 033 口径：转换完成时间 - 转换开始时间，与后续派发/安装耗时解耦。
+                duration = int(finished) - int(started)
+            elif state == "done" and started is not None:
+                # 旧行兜底（无 convert_finished_at）：沿用 updated_at - convert_started_at。
                 duration = int(row["updated_at"] or 0) - int(started)
-                if duration >= 0:
-                    durations.append(float(duration))
+            if duration is not None and duration >= 0:
+                durations.append(float(duration))
             peak = row["peak_memory_rss"]
             if peak is not None:
                 sampled_rss.append(int(peak))

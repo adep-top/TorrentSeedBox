@@ -678,6 +678,15 @@ def test_magnet_job_converts_nsz_then_dispatch(client: TestClient, settings: Set
     assert job["converted_format"] == "nsp"
     assert job["product_sha256"]
     assert job["file_name"].endswith(".nsp")
+    # I2 收口（迁移 033）：真实整包转换需留下起止锚点与 RSS 采样，健康面板才能出样本。
+    row = connect(settings.db_path).execute(
+        "SELECT convert_started_at, convert_finished_at, peak_memory_rss FROM device_download_jobs WHERE id = ?",
+        (job_id,),
+    ).fetchone()
+    assert row["convert_started_at"] is not None
+    assert row["convert_finished_at"] is not None
+    assert int(row["convert_finished_at"]) >= int(row["convert_started_at"])
+    assert row["peak_memory_rss"] is not None and int(row["peak_memory_rss"]) > 0
 
     pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
     install = next(item for item in pending if item["action"] == "install")
