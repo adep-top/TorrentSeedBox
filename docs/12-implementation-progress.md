@@ -1992,3 +1992,31 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **发版**：随 r103 上线（commit `f05f763`，rev 232，version 0.11.0，`/healthz` commit MATCH；镜像 `adep/torrentseedbox:r103`，imageId `sha256:2334ac96…18a18d67`）；生产 settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 `sw-qodznsrvkt` offline（age 1558s、uptime 8163 冻结、v48），本轮 0 重启。详见 docs/06 r103 记录。
 
 **真机（阻塞，待稳定窗口）**：开工短探针 `192.168.2.2` / `10.0.99.229:8099` 均 TCP `TimeoutError`（ICMP ping ~1ms 通），设备处于休眠/flap 窗口；按约束不重启、不唤醒设备。冷启动一次成功率、尾部字节/行数、截断与脱敏命中 0 待窗口复测；复测步骤见 docs/13 §30 与 `~/tsb-local-test-20261224/H2-handoff.md`。
+
+### 42. H4 前端等待态与进度补全（素材同步进度面板 + 日志抓取等待态/重试；2026-12-24，r104 上线；未改后端生产代码、未触碰设备）
+
+> 收口 docs/17 §H 的 **H4**。背景：素材同步与日志刷新在后台异步跑，旧前端点完按钮只有一次性 toast，长时间无反馈；失败后也没有显式重试入口。本轮只改前端与 e2e，后端进度/状态字段沿用 H2（`media-sync` 的 `progress` 12 字段）与 H3（`log-refresh` 状态机），未改后端生产代码。
+
+**素材同步面板（`service/web/src/components/SwitchRemotePanel.vue`）**
+- 等待态与进度：`state=running` 或 `progress.stage ∈ {enumerating, dispatching}` 视为运行中，面板展示阶段文案（枚举目录/拉取文件/已完成/失败/未开始）、已枚举目录数 `dirs_enumerated`、待展开队列 `dirs_queued`、当前子目录 `current_subdir`、已发现文件 `files_seen`、已拉文件 `files_pulled`、已拉字节 `bytes_pulled`（`fmtBytes`）、已用时 `elapsed_sec`（`fmtDuration`）、空目录跳过 `dead_dirs` / 失败目录 `failed_dirs` 计数，以及游标 `cursor` 分片续跑说明。
+- 轮询生命周期：弹窗打开即拉一次状态；运行中 2s 间隔轮询；弹窗关闭、组件卸载（`onBeforeUnmount`）或进入终态（done/failed/cleared/idle）自动停止定时器，避免泄漏；「手动刷新」按钮在运行中禁用。
+- 失败与重试：`failed` 态展示 `error` 原因，提供「重试（同参数）」按钮（复用当前子目录/单轮上限重新发起）；发起同步按钮带 loading、运行中禁用，文案在「正在发起…」与主文案间切换。
+- 参数说明：子目录留空 = 全量分片同步，UI 文案说明单轮上限只约束本轮批次、后台自动续跑；空态/已清理态保留。
+- 只读身份：发起同步、清理平台副本、子目录/上限输入框继续按 `canTransfer` 能力位隐藏，只读身份仅可查看状态/清单/下载。
+
+**刷新日志（`service/web/src/views/DevicesView.vue`）**
+- 等待态：POST `log-refresh` 后按钮 loading/禁用，卡片展示「后台抓取中…已等待 Ns」1s 计时；409 pending（任务在途）按在途继续轮询，不报错。
+- 轮询生命周期：1.5s 链式 `setTimeout` 轮询 `GET .../log-refresh`，直到 success/failed 或 70s 截止；组件卸载（`onBeforeUnmount` 统一清理）与终态停止；单拍读取失败不中止轮询。
+- 结果展示：success 展示行数（`tail_lines` 长度）/字节（`tail_bytes`，`fmtBytes`）/耗时（`elapsed_ms`）/缓存过期（`stale`）；failed 展示 `reason`/`message` 与「重试」按钮；超时未收口展示「仍在后台进行」提示。
+- 只读身份：刷新日志/导出诊断包按钮继续按 `isAdmin || canWrite` 隐藏，本轮未放宽。
+
+**e2e（`service/web/e2e/readonly-audit.mjs`）**
+- bundle 断言：9 个素材进度字段（`dirs_enumerated/dirs_queued/current_subdir/files_seen/files_pulled/bytes_pulled/elapsed_sec/dead_dirs/failed_dirs`）、等待态文案「后台抓取中…已等待」、重试文案「重试（同参数）」均进产物。
+- API 断言：只读 POST `media-sync`/`cleanup`/`log-refresh` 均 403（既有两条 + 本轮补日志刷新）；管理员 GET `log-refresh` 200，状态 ∈ idle/pending/success/failed。
+- 浏览器断言：只读 `/devices` 不渲染「拉取新相册素材 / 增量同步」「清理平台副本」「刷新日志」「导出诊断包」写入口；无写请求。
+
+**门禁**：pytest **596 passed**（后端无改动，沿用基线）；`ruff check app tests` All checks passed；前端 `vite build` 成功；readonly e2e `E2E 全部通过`。未 skip 主路径；前端消费字段名与后端 `progress`/`result` 完全一致。
+
+**发版 r104**：commit `deb3f84`；`tools/package_service_tar.py -o /tmp/tsb-r104.tar` 打包 **3,031,040 B**（103 文件，assets=6；Dockerfile 两阶段在镜像内 `bun run build`，tar 只收前端源码，不带 `web/dist`/`node_modules`）；Hub build succeeded，imageId `sha256:7c2223fdf6e16b3425a0bb20a8410c26796074f60d37d622df8177fb7dd5f6cf`（`BUILD_REF=r104`、`BUILD_COMMIT=deb3f84`）；`services deploy` baseline rev 231/r103 → declared rev 233 → **running desiredRevision 234**。线上复核：`/healthz` 200 **version 0.13.0 / ref r104 / commit `deb3f84`**，commit MATCH；生产库只读复核 `automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变，`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。设备 `sw-qodznsrvkt` offline（age 388s、uptime 10868、v48），本轮**未触碰设备、0 重启**、未切 `remote.conf`。
+
+**约束遵守**：未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；未打印/落库 token/secret/密钥；进度面板不展示设备敏感绝对路径之外的信息（仅相对子目录名）。

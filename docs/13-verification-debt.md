@@ -479,3 +479,21 @@
 3. 顺带复核：库内动作仅 `fs_list`/`fs_read`，回包 `result_msg` 均为 `[internal diagnostic log fetch; redacted]` 占位；审计 `device.diagnostic_pack` 落库。
 4. 结束后停 dev 服务释放 8000；若本轮顺带切过 `remote.conf`，按 H2-handoff 还原并确认回生产 `hbcode=200` online；设备 0 重启、无测试残留。
 
+## §31 H4 前端等待态与进度补全（2026-12-24，代码+发版通过；纯前端，无真机验收项）
+
+> 对应 docs/17 §H H4（done：前端 + e2e + 发版，r104 / `deb3f84` 上线；后端字段沿用 H2/H3，未改后端生产代码）。实现口径见 docs/12 §42。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 素材进度字段消费（stage/dirs_enumerated/dirs_queued/current_subdir/files_seen/files_pulled/bytes_pulled/elapsed_sec/dead_dirs/failed_dirs/cursor） | 通过（bundle + 代码） | e2e bundle 断言 9 字段进产物；`SwitchRemotePanel.vue` 进度面板逐项消费，字段名与后端 `media_sync._status_view` 完全一致 |
+| 等待态：阶段文案 + 已用时 + 计数/字节/当前子目录展示 | 通过（代码 + build） | 阶段映射 enumerating→枚举目录 / dispatching→拉取文件 / done→已完成 / failed→失败；`fmtBytes`/`fmtDuration` 复用既有格式化 |
+| 轮询生命周期：弹窗打开拉取、运行中 2s 轮询、关闭/卸载/终态停止，无泄漏 | 通过（代码） | `watch(mediaShow)` + `onBeforeUnmount(stopMediaPoll)`；终态分支自停定时器 |
+| 失败原因展示 + 同参数重试入口 | 通过（代码） | failed 态展示 `error`，「重试（同参数）」复用当前 subdir/limit 重发 POST |
+| 刷新日志等待态：按钮 loading/禁用 + 已等待 Ns 计时；409 在途继续轮询 | 通过（代码 + e2e） | `diagLogState` 状态机 + 1s 计时；409 不抛错继续 GET；1.5s 链式 setTimeout，70s 截止 |
+| 日志刷新结果：成功行数/字节/耗时/过期态；失败 reason/message + 重试 | 通过（代码） | success 读 `tail_lines` 长度/`tail_bytes`/`elapsed_ms`/`stale`；failed 读 `reason`/`message`/`elapsed_ms` |
+| 只读身份隐藏写操作：发起同步/清理/刷新日志/导出诊断包不渲染 | 通过（e2e） | 只读 API：POST `media-sync`/`cleanup`/`log-refresh` 均 403；浏览器 `/devices` 断言上述写按钮文案不出现、无写请求；素材写入口按 `canTransfer`、日志入口按 `isAdmin||canWrite` 隐藏 |
+| pytest / ruff / 前端 build / readonly e2e | 通过 | 596 passed（后端无改动沿用基线）；ruff clean；`vite build` OK；`E2E 全部通过` |
+| r104 发版与 `/healthz` commit MATCH | **通过** | commit `deb3f84`，rev 233 / desiredRevision 234，version 0.13.0；`/healthz` ref r104 / commit `deb3f84` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 offline（age 388s、uptime 10868、v48），本轮 0 重启、未切 conf；记录见 docs/06 r104、docs/12 §42 |
+
+**无真机验收项**：H4 为纯前端展示收口，进度/等待态在夹具与单测层验收；不新增设备侧行为。H2/H3 真机证据仍待设备稳定窗口（见 §29、§30 与 `~/tsb-local-test-20261224/H2-handoff.md`）。
+
