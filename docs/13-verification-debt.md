@@ -586,3 +586,22 @@
 | 前端页面人工复核（面板字段显隐、缺失值「—」） | 由 e2e 断言覆盖，未做浏览器人工目检 | `readonly-audit.mjs` 已断言管理员面板渲染、只读隐藏；人工目检留作下次 GUI 会话顺带确认 |
 
 **无设备侧变更**：纯平台侧只读聚合，不改设备协议、不新增设备写命令、0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三个开关与 dry_run 口径。
+
+## §36 I3 多设备接入向导（2026-12-24，本地门禁通过 → 待发版）
+
+> 对应 docs/17 §I I3，实现口径见 docs/12 §50、需求见 docs/01「I3 多设备接入向导」、接口见 docs/05 I3 小节。代码在工作区提交后由主代理统一发版；以下验收基于本地 tmp_path 夹具单测与 e2e，**未触达生产设备**。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| conf 模板字段齐全且为占位符，无真实 token/哈希 | 通过（单测） | `test_onboarding.py`：模板含 `platform_url/device_id/token/poll_interval_s/tls_verify/ca_bundle_path`；`token=<DEVICE_TOKEN>`；`tsbd_` 前缀、真实 token 串在模板响应与审计 detail 扫描均不命中 |
+| 自检三态（等待心跳 / 已连通 / 超时失败）来自真实心跳字段 | 通过（单测） | 服务层纯函数用例：`last_seen_at=null` → `waiting`；TTL 内 10s → `connected`；600s 前 → `failed`；接口用例经真实心跳上线后由 waiting 转 connected，人为推旧时间转 failed |
+| 失败排查含 400 / 401 / 404 / timeout 错误码与建议 | 通过（单测 + e2e） | `troubleshooting` 四项齐全；401 文案含 Token 排查；e2e API 断言 `401` 排查项存在 |
+| 权限矩阵三档（匿名 401 / 只读拒绝 / 管理员允许） | 通过（单测 + e2e） | 模板：匿名 401、只读 200、管理员 200；状态：匿名 401、只读 200、未知 404；conf 模板下载：匿名 401、只读 403 `TSB_FORBIDDEN_READONLY`、管理员 200、未知 404；e2e 同口径 API 断言 |
+| 下载/生成动作落审计，detail 不含 token | 通过（单测） | 管理员下载向导 conf 后 `audit-logs` 含 `device.onboarding_conf_download`，`target=device_id`、`result=ok`，detail 与整行 repr 不含真实 token |
+| 只读身份可见向导说明、无写/下载按钮 | 通过（e2e） | 只读 `/devices` 可见「接入新设备」入口；向导内「下载配置模板」「下载 remote.conf（含 Token）」count=0；向导浏览全程 `writes` 为空 |
+| 前端四步向导、自检等待态轮询不伪造成功 | 通过（e2e + 单测口径） | 向导四步 chip 渲染；等待态 5s 轮询、120s 超时给排查建议；connected/failed 停止轮询；状态来自 `last_seen_at`，不本地置成功 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **632 passed**（基线 622 + 10）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 线上三个向导接口实拉（管理员签名会话，只读 GET） | 线上复核待发版 | 发版后补：模板/状态/conf 三档实拉、占位符与无 token 扫描 |
+| 浏览器向导四步人工目检（选设备 → 下载 → SD 步骤 → 自检） | 线上复核待发版 | e2e 已覆盖只读无写入口与 API 门禁；管理员向导下载按钮、模板预览、自检状态展示留作发版后 GUI 会话顺带确认 |
+
+**无设备侧变更**：纯平台侧向导与只读状态，不连真机、不重启、不起本地 8099 dev 链路；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删任何游戏/设备原文件。

@@ -7,6 +7,7 @@
       </div>
       <div class="toolbar">
         <n-button v-if="isAdmin" type="primary" @click="openCreate">添加 Switch 设备</n-button>
+        <n-button secondary @click="openOnboarding">接入新设备</n-button>
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
       </div>
     </div>
@@ -744,6 +745,106 @@
         <n-button @click="aclShow = false">关闭</n-button>
       </div>
     </n-modal>
+    <!-- I3 接入新设备向导：选择设备 → 下载模板/部署包 → SD 写入步骤 → 连通性自检 -->
+    <n-modal v-model:show="onboardingShow" preset="card" title="接入新设备向导" style="width: 720px; max-width: 94vw">
+      <div class="onb-steps">
+        <div
+          v-for="step in onboardingSteps"
+          :key="step.n"
+          class="onb-step-chip"
+          :class="{ active: onboardingStep === step.n, done: onboardingStep > step.n }"
+        >
+          {{ step.n }}. {{ step.label }}
+        </div>
+      </div>
+
+      <!-- ① 选择 / 创建设备 -->
+      <div v-if="onboardingStep === 1" class="onb-body">
+        <div class="form-row full">
+          <span class="form-label">选择要接入的 Switch 设备</span>
+          <n-select v-model:value="onboardingDeviceId" :options="onboardingDeviceOptions" placeholder="选择已有设备" />
+        </div>
+        <p class="muted" style="margin: 10px 0 0">
+          还没有设备？{{ isAdmin ? '点「添加 Switch 设备」先创建一台，平台会生成 device_id 与专属 token。' : '请联系管理员创建设备后再继续。' }}
+        </p>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button v-if="isAdmin" secondary @click="openCreate">添加 Switch 设备</n-button>
+          <n-button type="primary" :disabled="!onboardingDeviceId" @click="onboardingNext">下一步</n-button>
+        </div>
+      </div>
+
+      <!-- ② 下载 conf 模板与部署包 -->
+      <div v-if="onboardingStep === 2" class="onb-body">
+        <p class="muted" style="margin-top: 0">
+          向导配置为<strong>占位模板</strong>，不含真实 token；真实凭据仍走既有配置 / 部署包下载入口。
+        </p>
+        <div class="device-action-group">
+          <template v-if="isAdmin">
+            <n-button size="small" secondary @click="downloadOnboardingConf">下载配置模板</n-button>
+            <n-button size="small" secondary @click="downloadOnboardingBundle">下载部署包</n-button>
+            <n-button size="small" secondary @click="downloadOnboardingRealConfig">下载 remote.conf（含 Token）</n-button>
+          </template>
+          <span v-else class="muted">当前为只读账号：配置模板与部署包下载入口仅管理员可见。</span>
+        </div>
+        <div class="panel" style="margin-top: 12px">
+          <span class="form-label">配置模板预览（占位符）</span>
+          <pre class="onb-pre">{{ onboardingTemplate.conf_template }}</pre>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button @click="onboardingStep = 1">上一步</n-button>
+          <n-button type="primary" @click="onboardingNext">下一步</n-button>
+        </div>
+      </div>
+
+      <!-- ③ SD 卡写入步骤 -->
+      <div v-if="onboardingStep === 3" class="onb-body">
+        <ol class="guide-steps">
+          <li v-for="(step, idx) in onboardingTemplate.sd_steps" :key="idx">
+            <strong>{{ step.title }}</strong>：{{ step.detail }}
+          </li>
+        </ol>
+        <div class="panel" style="margin-top: 12px">
+          <span class="form-label">SD 卡文件清单</span>
+          <div v-for="file in onboardingTemplate.sd_files" :key="file.path" class="meta-row onb-file-row">
+            <code>{{ file.path }}</code>
+            <span class="muted">{{ file.encoding }}</span>
+            <span class="muted">{{ file.description }}</span>
+          </div>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button @click="onboardingStep = 2">上一步</n-button>
+          <n-button type="primary" @click="onboardingNext">下一步</n-button>
+        </div>
+      </div>
+
+      <!-- ④ 连通性自检 -->
+      <div v-if="onboardingStep === 4" class="onb-body">
+        <div v-if="onboardingLoading" class="muted">正在读取设备状态…</div>
+        <template v-else-if="onboardingState">
+          <div class="meta-row">
+            <n-tag :type="onboardingStateTagType" size="small" :bordered="false">{{ onboardingStateLabel }}</n-tag>
+            <span v-if="onboardingState.last_seen_at">最近心跳 {{ relTime(onboardingState.last_seen_at) }}</span>
+            <span v-if="onboardingState.firmware">固件 {{ onboardingState.firmware }}</span>
+          </div>
+          <div v-for="reason in onboardingState.reasons" :key="reason" class="onb-reason">{{ reason }}</div>
+          <div v-if="onboardingTimedOut" class="onb-reason">等待超时：仍未收到心跳，请按下方错误码逐项排查后重试。</div>
+          <div class="panel" style="margin-top: 12px">
+            <span class="form-label">常见错误码排查</span>
+            <div v-for="item in onboardingState.troubleshooting" :key="item.code" class="onb-trouble">
+              <div class="meta-row">
+                <n-tag size="small" :bordered="false">{{ item.code }}</n-tag>
+                <strong>{{ item.title }}</strong>
+              </div>
+              <div class="muted">{{ item.advice }}</div>
+            </div>
+          </div>
+        </template>
+        <div class="actions-row" style="margin-top: 16px">
+          <n-button @click="onboardingStep = 3">上一步</n-button>
+          <n-button @click="onboardingShow = false">完成</n-button>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 
@@ -783,6 +884,119 @@ const showAllJobs = ref({})
 const showAllActivity = ref({})
 const showAllTimeline = ref(false)
 const showAllRetry = ref(false)
+
+// I3 接入新设备向导（docs/17 §I I3）：只读轮询真实心跳状态，不触发设备写命令
+const onboardingShow = ref(false)
+const onboardingStep = ref(1)
+const onboardingDeviceId = ref(null)
+const onboardingTemplate = ref({
+  conf_template: '',
+  fields: [],
+  sd_steps: [],
+  sd_files: [],
+  troubleshooting: [],
+  token_note: '',
+})
+const onboardingState = ref(null)
+const onboardingLoading = ref(false)
+const onboardingTimedOut = ref(false)
+const ONBOARDING_POLL_SEC = 5
+const ONBOARDING_TIMEOUT_SEC = 120
+let onboardingPollTimer = null
+let onboardingElapsed = 0
+const onboardingSteps = [
+  { n: 1, label: '选择设备' },
+  { n: 2, label: '下载模板 / 部署包' },
+  { n: 3, label: '写入 SD 卡' },
+  { n: 4, label: '连通性自检' },
+]
+const onboardingDeviceOptions = computed(() =>
+  devices.value.map((d) => ({ label: d.display_name, value: d.device_id }))
+)
+function onboardingStateLabel() {
+  const map = { waiting: '等待心跳中', connected: '已连通', failed: '自检失败' }
+  return map[onboardingState.value?.state] || '等待中'
+}
+function onboardingStateTagType() {
+  const map = { waiting: 'warning', connected: 'success', failed: 'error' }
+  return map[onboardingState.value?.state] || 'default'
+}
+function stopOnboardingPoll() {
+  if (onboardingPollTimer) {
+    clearTimeout(onboardingPollTimer)
+    onboardingPollTimer = null
+  }
+}
+async function openOnboarding() {
+  onboardingStep.value = 1
+  onboardingState.value = null
+  onboardingTimedOut.value = false
+  onboardingElapsed = 0
+  onboardingShow.value = true
+  if (!onboardingTemplate.value.sd_steps.length) {
+    try {
+      onboardingTemplate.value = await apiGet('/api/devices/onboarding/template')
+    } catch (cause) {
+      if (cause.status !== 401) message.error(cause.message || '向导说明加载失败')
+    }
+  }
+  onboardingDeviceId.value = devices.value[0]?.device_id || null
+  if (onboardingDeviceId.value) await loadOnboardingState()
+}
+async function loadOnboardingState() {
+  if (!onboardingDeviceId.value) return
+  onboardingLoading.value = true
+  try {
+    const data = await apiGet(`/api/devices/${encodeURIComponent(onboardingDeviceId.value)}/onboarding`)
+    onboardingState.value = data.onboarding
+    if (data.onboarding.state === 'waiting') {
+      scheduleOnboardingPoll()
+    } else {
+      stopOnboardingPoll()
+    }
+  } catch (cause) {
+    if (cause.status !== 401) message.error(cause.message || '读取设备状态失败')
+    stopOnboardingPoll()
+  } finally {
+    onboardingLoading.value = false
+  }
+}
+function scheduleOnboardingPoll() {
+  stopOnboardingPoll()
+  onboardingPollTimer = setTimeout(async () => {
+    onboardingElapsed += ONBOARDING_POLL_SEC
+    if (onboardingElapsed >= ONBOARDING_TIMEOUT_SEC) {
+      onboardingTimedOut.value = true
+      stopOnboardingPoll()
+      return
+    }
+    await loadOnboardingState()
+  }, ONBOARDING_POLL_SEC * 1000)
+}
+function onboardingNext() {
+  if (onboardingStep.value < 4) onboardingStep.value += 1
+  if (onboardingStep.value === 4) loadOnboardingState()
+}
+async function downloadOnboardingConf() {
+  if (!onboardingDeviceId.value) return
+  try {
+    const resp = await fetch(`/api/devices/${encodeURIComponent(onboardingDeviceId.value)}/onboarding/conf`, {
+      credentials: 'same-origin',
+    })
+    if (!resp.ok) throw new Error(`下载失败（HTTP ${resp.status}）`)
+    downloadText(await resp.text(), 'remote.conf.template')
+  } catch (cause) {
+    message.error(cause.message || '下载配置模板失败')
+  }
+}
+function downloadOnboardingBundle() {
+  if (!onboardingDeviceId.value) return
+  downloadDeviceFile(onboardingDeviceId.value, 'bundle')
+}
+function downloadOnboardingRealConfig() {
+  if (!onboardingDeviceId.value) return
+  downloadConfig({ device_id: onboardingDeviceId.value })
+}
 
 const JOB_FILTER_OPTIONS = [
   { label: '全部任务', value: 'all' },
@@ -1741,6 +1955,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
   stopAllDiagPoll()
+  stopOnboardingPoll()
 })
 </script>
 
@@ -2028,5 +2243,59 @@ onBeforeUnmount(() => {
 }
 .diag-log-status.failed {
   color: #ffb3b3;
+}
+
+/* I3 接入新设备向导 */
+.onb-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+.onb-step-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.onb-step-chip.active {
+  color: var(--text);
+  border-color: #8fb8ff;
+  background: rgba(143, 184, 255, 0.12);
+}
+.onb-step-chip.done {
+  color: #9de8bd;
+}
+.onb-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.onb-pre {
+  margin: 8px  0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+.onb-file-row {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 6px 0;
+}
+.onb-reason {
+  font-size: 13px;
+  color: var(--text);
+}
+.onb-trouble {
+  padding: 8px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.onb-trouble:first-of-type {
+  border-top: none;
 }
 </style>

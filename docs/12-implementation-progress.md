@@ -2210,3 +2210,15 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：pytest **622 passed**（基线 615 + 7）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
 
 **剩余项**：未发版（待主代理统一上线）；线上管理员签名会话实拉 `/api/health-panel` 与浏览器人工目检待发版后补；日志体积仅反映进程内诊断缓存（非设备全量日志），口径已在面板与接口文档标注。
+
+### 50. I3 多设备接入向导（docs/17 §I I3，2026-12-24）
+
+- **目标**：设备页「接入新设备」向导，覆盖①选择/创建设备 ②下载 conf 占位模板与部署包入口 ③SD 卡写入步骤 ④连通性自检（等待心跳轮询 + 错误码排查），为第二台及后续 Switch 预配提供只读引导，不新增设备侧写命令。
+- **后端**：新增 `app/onboarding.py`（纯函数：占位 conf 模板、字段/步骤/排查清单、三态自检）；`app/main.py` 新增 `GET /api/devices/onboarding/template`（已登录只读可见）、`GET /api/devices/{id}/onboarding`（设备 `view`）、`GET /api/devices/{id}/onboarding/conf`（admin，下载占位模板）；`app/audit.py` 登记动作 `device.onboarding_conf_download`。
+- **安全口径**：conf 模板 token 恒为 `<DEVICE_TOKEN>` 占位，`platform_url/device_id` 等非机密字段回填；响应、审计 detail、日志均不含真实 token / token 哈希；部署包复用既有 `/bundle`，含真实 token 的既有配置仍走 `/config`（admin 门禁不变）。
+- **自检口径**：基于 `devices.last_seen_at` 派生 `waiting / connected / failed`（TTL 45s），附 `last_seen_at/age_sec/firmware/machine_state/reasons` 与 `400/401/404/timeout` 排查建议；等待态按 5s 轮询至 120s 超时给排查建议，不伪造成功。
+- **前端**：`DevicesView.vue` 新增向导 `n-modal` 四步流程；复用 `api.js`/`ux-*` 样式；只读身份隐藏模板/部署包/真实配置下载按钮，仅保留说明、步骤与自检状态；模板步骤与排查文案由后端结构化下发，不写死前端。
+- **测试**：新增 `tests/test_onboarding.py`（10 例）：模板占位齐全、响应/审计无真实 token、自检三态与错误码文案、权限矩阵三档（匿名 401 / 只读 403 / 管理员 200）、审计落库断言、未知设备 404；e2e `readonly-audit.mjs` 补充向导静态断言、API 三档门禁与只读浏览器无写按钮/无写请求断言。
+- **门禁**：pytest **632 passed**（基线 622 + 10）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
+
+**剩余项**：未发版（待主代理统一上线）；线上管理员签名会话实拉三个向导接口、浏览器向导四步人工目检与真机首台上线自检待发版后补；本轮 0 设备侧动作（不连真机、不重启、不起本地 8099 链路）。

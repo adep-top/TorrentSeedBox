@@ -148,6 +148,11 @@ async function main() {
   // I2 平台与设备健康面板：只读聚合接口进 bundle；面板本身无写入口
   assert.ok(distJs.includes('/api/health-panel'), '前端缺少健康面板接口调用')
   assert.ok(distJs.includes('平台与设备健康'), '前端缺少健康面板文案')
+  // I3 多设备接入向导：模板/状态/模板 conf 接口进 bundle；向导下载入口按权限显隐
+  assert.ok(distJs.includes('/api/devices/onboarding/template'), '前端缺少向导模板接口调用')
+  assert.ok(distJs.includes('/onboarding/conf'), '前端缺少向导 conf 模板下载接口调用')
+  assert.ok(distJs.includes('接入新设备向导'), '前端缺少向导标题文案')
+  assert.ok(distJs.includes('连通性自检'), '前端缺少连通性自检文案')
   // F2 已安装应用库：库查询 / 导出接口进 bundle；导出为只读操作，只读身份可见
   assert.ok(distJs.includes('/apps/library'), '前端缺少应用库查询接口调用')
   assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
@@ -340,6 +345,40 @@ async function main() {
     }
     const anonymousHealthStatus = await fetch(`${baseUrl}/api/health-panel`).then((r) => r.status)
     assert.equal(anonymousHealthStatus, 401, '匿名访问健康面板应 401')
+
+    // I3 接入向导：模板只读（匿名 401 / 只读 200 / 管理员 200），模板为占位符不含真实 token
+    const anonTemplate = await fetch(`${baseUrl}/api/devices/onboarding/template`).then((r) => r.status)
+    assert.equal(anonTemplate, 401, '匿名访问向导模板应 401')
+    const readonlyTemplate = await api('GET', '/api/devices/onboarding/template', undefined, READONLY_EMAIL)
+    assert.equal(readonlyTemplate.status, 200, `只读向导模板失败：${JSON.stringify(readonlyTemplate.data)}`)
+    assert.ok(readonlyTemplate.data.conf_template.includes('<DEVICE_TOKEN>'), '向导模板缺少 token 占位符')
+    assert.ok(readonlyTemplate.data.sd_steps.length >= 1, '向导缺少 SD 写入步骤')
+    assert.ok(readonlyTemplate.data.troubleshooting.some((item) => item.code === '401'), '向导缺少 401 排查项')
+    const adminTemplate = await api('GET', '/api/devices/onboarding/template')
+    assert.equal(adminTemplate.status, 200, `管理员向导模板失败：${JSON.stringify(adminTemplate.data)}`)
+
+    // I3 向导状态：只读可看（200）、匿名 401、未知设备 404；状态来自真实心跳
+    const onboardPath = `/api/devices/${fixtureDeviceId}/onboarding`
+    const readonlyOnboard = await api('GET', onboardPath, undefined, READONLY_EMAIL)
+    assert.equal(readonlyOnboard.status, 200, `只读向导状态失败：${JSON.stringify(readonlyOnboard.data)}`)
+    assert.ok(['waiting', 'connected', 'failed'].includes(readonlyOnboard.data.onboarding.state), '向导自检状态异常')
+    const anonOnboard = await fetch(`${baseUrl}${onboardPath}`).then((r) => r.status)
+    assert.equal(anonOnboard, 401, '匿名访问向导状态应 401')
+    const missingOnboard = await api('GET', '/api/devices/sw-missing/onboarding', undefined, READONLY_EMAIL)
+    assert.equal(missingOnboard.status, 404, '未知设备向导状态应 404')
+
+    // I3 向导 conf 模板下载：匿名 401 / 只读 403 / 管理员 200；内容为占位符，不落真实 token
+    const onboardConfPath = `/api/devices/${fixtureDeviceId}/onboarding/conf`
+    const anonOnboardConf = await fetch(`${baseUrl}${onboardConfPath}`).then((r) => r.status)
+    assert.equal(anonOnboardConf, 401, '匿名下载向导 conf 应 401')
+    const readonlyOnboardConf = await api('GET', onboardConfPath, undefined, READONLY_EMAIL)
+    assert.equal(readonlyOnboardConf.status, 403, `只读下载向导 conf 应 403：${JSON.stringify(readonlyOnboardConf.data)}`)
+    const adminOnboardConf = await api('GET', onboardConfPath)
+    assert.equal(adminOnboardConf.status, 200, `管理员下载向导 conf 失败：${JSON.stringify(adminOnboardConf.data)}`)
+    assert.ok(adminOnboardConf.data.includes('<DEVICE_TOKEN>'), '向导 conf 缺少 token 占位符')
+    assert.ok(!adminOnboardConf.data.includes(device.data.token), '向导 conf 泄露真实 token')
+    const missingOnboardConf = await api('GET', '/api/devices/sw-missing/onboarding/conf', undefined, ADMIN_EMAIL)
+    assert.equal(missingOnboardConf.status, 404, '未知设备向导 conf 应 404')
 
     // H4 日志刷新：触发抓取为写操作，只读 403；管理员 GET 状态返回 idle/pending/success/failed
     const readonlyLogRefresh = await api(
@@ -616,12 +655,15 @@ async function main() {
         '刷新日志',
         '拉取新相册素材 / 增量同步',
         '清理平台副本',
+        '下载配置模板',
+        '下载 remote.conf（含 Token）',
       ],
       '/devices'
     )
     assert.ok((await page.locator('.share-card').count()) >= 1, '/devices 未加载到夹具设备')
     assert.ok((await page.locator('text=待接入').count()) >= 1, '/devices 未显示预配设备状态')
     assert.ok((await page.locator('text=接入教程').count()) >= 1, '/devices 缺少接入教程')
+    assert.ok(await page.getByRole('button', { name: '接入新设备' }).isVisible(), '只读 /devices 缺少向导入口')
     assert.ok((await page.locator('.stats-panel').count()) === 1, '/devices 缺少运维统计面板')
     assert.ok((await page.locator('.obs-panel').count()) === 1, '/devices 缺少 E4 可观测性面板')
     assert.ok((await page.locator('text=在线率').count()) >= 1, '/devices 统计面板缺少在线率')
@@ -635,6 +677,20 @@ async function main() {
       '/devices 设备卡片应排在运维统计与日志面板之前'
     )
     assert.ok(await page.getByRole('button', { name: '展开运维面板' }).isVisible(), '/devices 运维日志默认应折叠')
+    // I3 向导：只读可打开，可见步骤与说明；下载/生成入口全部隐藏
+    await page.getByRole('button', { name: '接入新设备' }).click()
+    await page.waitForTimeout(300)
+    assert.ok((await page.locator('.onb-step-chip').count()) === 4, '向导步骤数量异常')
+    await page.getByRole('button', { name: '下一步', exact: true }).click()
+    await page.waitForTimeout(200)
+    assert.ok((await page.getByRole('button', { name: '下载配置模板' }).count()) === 0, '只读向导不应显示配置模板下载')
+    assert.ok((await page.getByRole('button', { name: '下载 remote.conf（含 Token）' }).count()) === 0, '只读向导不应显示真实配置下载')
+    await page.getByRole('button', { name: '下一步', exact: true }).click()
+    await page.waitForTimeout(200)
+    await page.getByRole('button', { name: '下一步', exact: true }).click()
+    await page.waitForTimeout(300)
+    await page.getByRole('button', { name: '完成' }).click()
+    await page.waitForTimeout(200)
     assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
     log('只读 /devices：添加入口/配置下载/重置/删除/下发全部隐藏，无写请求')
 
@@ -744,6 +800,7 @@ async function main() {
     assert.equal(await page.locator('.readonly-banner').count(), 0, '管理员 /devices 不应出现只读横幅')
     assert.ok((await page.locator('.obs-panel').count()) === 1, '管理员 /devices 缺少 E4 可观测性面板')
     assert.ok(await page.getByRole('button', { name: '添加 Switch 设备' }).isVisible(), '管理员 /devices 缺少添加按钮')
+    assert.ok(await page.getByRole('button', { name: '接入新设备' }).isVisible(), '管理员 /devices 缺少向导入口')
     assert.ok((await page.getByRole('button', { name: '复制配置' }).count()) > 0, '管理员 /devices 缺少复制配置按钮')
     assert.ok((await page.getByRole('button', { name: '下载配置' }).count()) > 0, '管理员 /devices 缺少下载配置按钮')
     assert.ok((await page.getByRole('button', { name: '下载部署包' }).count()) > 0, '管理员 /devices 缺少下载部署包按钮')

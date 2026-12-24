@@ -77,6 +77,7 @@ from .media import MediaError, MediaProxy
 from .media_sync import MediaSyncService
 from .notifications import NotificationService
 from .observability import ObservabilityService
+from .onboarding import render_conf_template, self_check, wizard_template
 from .passwords import verify_password
 from .publish import PublishService
 from .settings import SettingsService
@@ -1792,6 +1793,65 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             media_type="application/zip",
             headers={
                 "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    # —— I3 多设备接入向导（docs/17 §I I3）：只读向导说明 + 设备自检 + 占位 conf 模板 ——
+
+    @app.get("/api/devices/onboarding/template")
+    def api_device_onboarding_template(request: Request) -> dict[str, Any]:
+        # 通用向导载荷（设备无关、不含凭据）：字段说明、SD 写入步骤、错误码排查；只读身份可查看。
+        return wizard_template(platform_url=resolved.public_base_url.rstrip("/"))
+
+    @app.get("/api/devices/{device_id}/onboarding")
+    def api_device_onboarding(device_id: str, request: Request) -> dict[str, Any]:
+        # 设备接入向导状态：只读视图权限；自检基于 devices 真实心跳字段，不下发命令、不写库。
+        _require_device_view(request, device_id)
+        svc: DeviceService = request.app.state.devices
+        row = svc.get_device(device_id)  # 不存在 → 404
+        now = int(time.time())
+        check = self_check(row, now=now)
+        device_summary = {
+            "device_id": device_id,
+            "name": str(row["name"] or ""),
+            "display_name": str(row["name"] or row["hostname"] or device_id),
+            "hostname": str(row["hostname"] or ""),
+            "firmware": str(row["firmware"] or ""),
+            "source": str(row["source"] or "self"),
+            "has_config": bool(str(row["token_enc"] or "").strip()),
+        }
+        return {
+            "device": device_summary,
+            "onboarding": check,
+            "bundle": {
+                "download_url": f"/api/devices/{device_id}/bundle",
+                "filename": f"tsb-switch-{device_id}.zip",
+                "note": "部署包复用既有 bundle 接口（门禁与审计 device.bundle.download 沿用）；文件大小/哈希在下载后可得。",
+            },
+            "config": {
+                "has_config": device_summary["has_config"],
+                "real_config_url": f"/api/devices/{device_id}/config",
+                "note": "含真实 token 的既有配置仅管理员可下载；向导模板不回显 token 或 token 哈希。",
+            },
+        }
+
+    @app.get("/api/devices/{device_id}/onboarding/conf")
+    def api_device_onboarding_conf(device_id: str, request: Request) -> Response:
+        # 向导占位 conf 模板下载：管理员门禁；内容只含占位 token，不输出真实凭据；留痕审计。
+        _require_admin(request)
+        svc: DeviceService = request.app.state.devices
+        svc.get_device(device_id)  # 不存在 → 404
+        conf_text = render_conf_template(
+            platform_url=resolved.public_base_url.rstrip("/"),
+            device_id=device_id,
+        )
+        _audit_device_download(request, "device.onboarding_conf_download", device_id)
+        return Response(
+            content=conf_text,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="remote.conf.template"',
                 "Cache-Control": "no-store",
             },
         )

@@ -484,6 +484,20 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **一键重试（复用既有路由，不新增重试入口）**：任务重试沿用 `POST /api/devices/{device_id}/tasks/{task_id}/retry`（`{confirmed:true}`，缺确认 400 `TSB_CONFIRM_REQUIRED`；非失败 400 `TSB_INVALID_REQUEST`；达上限 400 `TSB_RETRY_LIMIT_REACHED`；确定性失败 400 `TSB_TASK_NOT_RETRYABLE`）；下载 Job 重试沿用 `POST /api/device-download-jobs/{job_id}/retry`。仅可重试失败项可触发；`reboot/shutdown/app_uninstall/app_exit/fs_delete/fs_move` 等危险动作不在自动/一键重试白名单内，服务端强制校验，不信任前端。
 
+### I3 多设备接入向导（2026-12-24；本地门禁通过，待发版）
+
+> 设备页「接入新设备」向导：专属 conf 占位模板、部署包下载入口、SD 写入步骤、连通性自检。模板/响应/审计/日志均不回显真实 token 或 token 哈希；只读身份可看向导说明，不可下载写产物。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/devices/onboarding/template` | 已登录（只读可见） | 设备无关向导载荷：conf 占位模板、字段说明、SD 步骤/文件清单、错误码排查、Token 获取说明；不含凭据 |
+| GET | `/api/devices/{id}/onboarding` | 设备 `view`（只读可见） | 设备接入向导状态：`device` 摘要 + `onboarding` 自检（`waiting/connected/failed`、`last_seen_at/age_sec/firmware/machine_state/reasons/troubleshooting`）+ `bundle` 下载入口 + `config` 说明；只读，不下发命令 |
+| GET | `/api/devices/{id}/onboarding/conf` | admin | 向导占位 conf 模板下载（`remote.conf.template`，token 恒为 `<DEVICE_TOKEN>`）；审计 `device.onboarding_conf_download`；匿名 401 `TSB_AUTH_*`、只读 403 `TSB_FORBIDDEN_READONLY`、未知设备 404 |
+
+- **conf 字段**（与 sysmodule 实际解析 `confParseText` 对齐）：`platform_url / device_id / token / poll_interval_s / tls_verify / ca_bundle_path`；通用模板内 `platform_url=<PLATFORM_URL>`、`device_id=<DEVICE_ID>`、`token=<DEVICE_TOKEN>`、`poll_interval_s=<POLL_INTERVAL_S>` 占位；设备专属模板仅回填非机密的 `platform_url / device_id` 与默认 `poll_interval_s=15`，token 仍为占位符。
+- **自检口径**：`last_seen_at` 为空 → `waiting`（等待心跳中）；在 TTL（45s）内 → `connected`；超时 → `failed`；`troubleshooting` 为 advisory 清单，错误码 `400`（参数/配置）/ `401`（token 无效或未生效）/ `404`（设备未注册）/ `timeout`（网络不可达 / TLS 校验失败），平台观测不到具体错误码，仅作排查指引。
+- **下载复用**：部署包复用既有 `GET /api/devices/{id}/bundle`（门禁与审计 `device.bundle.download` 沿用，不新建打包逻辑）；含真实 token 的既有配置仍走 `GET /api/devices/{id}/config`（admin，审计 `device.config.download`）。向导不新增设备侧写命令。
+
 ### 定时维护与存储巡检（F3，2026-12-24；实现见 `docs/17` §F F3）
 
 > 平台侧安全临时产物的定期清理（白名单 + 终态/过期判定 + dry-run 优先 + 二次确认门禁 + 审计），以及设备存储水位/离线巡检告警（复用既有通知/去重/冷却/审计框架，默认关闭或保守阈值）。**绝不扫描/删除**：种子源 `data/<btih>/`、`state/transfers/` 中转、`exports/` 发布产物、`state/*.fastresume`、`config/`、用户正式游戏与在途任务文件；符号链接不跟随、越界/非白名单路径拒绝并记录。全部状态落 settings（`maintenance.last_run` / `maintenance.inspect.state`），不新增 SQL 迁移（启动 `INSERT OR IGNORE` 补默认键）。

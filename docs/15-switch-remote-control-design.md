@@ -1226,6 +1226,13 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **口径/D31 复现**：D30 的「唯一路径 + 自动清理」已单测 + 部署 + 真机验证，D30 标 done；重装同版本补丁失败不作为安装成功证据。任务 #45 期间普通 PING 回包混入 `result_msg`（两段 `PONG v41…`），平台把实际 `install rc=-1` 误记 done，属 D31 v41 捕获缺陷复现；D31 仍 open，v42 未部署，部署需重启设备并经用户明确授权。
 - **清理**：job #12/#13/#14 转换产物均删除；保留 torrent #38 seeding 源与 `precheck_main`；`data/_backup` 空；设备无 `push.nsp`/`tsb_push_*`；未做关机/重启。
 
+### 13.32 I3 多设备接入向导（2026-12-24，本地门禁通过，待发版）
+
+- **背景**：§13.1 的三步教程与既有单设备配置/部署包下载只覆盖首台；第二台及后续 Switch 需要一个分步向导，把「选设备 → 模板/部署包入口 → SD 写入 → 自检」串成产品内流程，且不把真实 token 透到向导页面。
+- **接入流程口径**：向导后端三个只读/受限接口（见 docs/05 I3）：`/api/devices/onboarding/template`（字段说明、SD 步骤/文件清单、错误码排查，设备无关、只读可见）、`/api/devices/{id}/onboarding`（基于 `last_seen_at` 的三态自检 `waiting/connected/failed` 与设备摘要、bundle 入口）、`/api/devices/{id}/onboarding/conf`（admin 下载占位 conf 模板，审计 `device.onboarding_conf_download`）。
+- **conf 占位口径**：模板内 `token=<DEVICE_TOKEN>`、`device_id=<DEVICE_ID>`、`platform_url=<PLATFORM_URL>`、`poll_interval_s=<POLL_INTERVAL_S>`；设备专属模板只回填非机密的 `platform_url/device_id` 与默认 `poll_interval_s=15`，token 恒为占位符。字段与 sysmodule `confParseText` 对齐：`platform_url / device_id / token / poll_interval_s / tls_verify / ca_bundle_path`（`device_name` 为平台侧展示名，不参与设备端解析）。
+- **自检与排查**：等待态 5s 轮询、120s 超时给排查建议；失败排查清单为 advisory：`400` 参数/配置、`401` token 无效或未生效、`404` 设备未注册、`timeout` 网络不可达/TLS 校验失败。部署包仍走既有 `/bundle`，含真实 token 的配置仍走既有 `/config`（admin 门禁与审计不变）；向导不新增设备侧写命令。
+
 ## 14. NSZ/NCZ 格式调研与边下边装路线 ADR（2026-12-22，本步不改业务代码）
 
 > 本章回答 B5/B6 阻塞点：「平台 `PUSH`/内置安装器为何只能吃标准 PFS0 NSP，NSZ 怎么落地」。
