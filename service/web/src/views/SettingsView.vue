@@ -12,7 +12,22 @@
 
     <ReadonlyBanner text="当前账号为只读账号：以下配置仅可查看，不能修改或保存；如需调整请联系管理员。" />
 
-    <div class="panel">
+    <div class="ux-sticky-bar">
+      <div class="ux-anchor-row">
+        <a v-for="sec in sections" :key="sec.id" class="ux-anchor" :href="`#${sec.id}`" @click.prevent="scrollToSection(sec.id)">
+          {{ sec.label }}
+        </a>
+      </div>
+      <div class="ux-save-row">
+        <span :class="dirtyCount ? 'ux-dirty' : 'ux-clean'">
+          {{ !canWrite ? '只读模式 · 仅可查看' : dirtyCount ? `有 ${dirtyCount} 项未保存更改` : '设置已同步' }}
+        </span>
+        <n-button v-if="canWrite && dirtyCount" size="small" tertiary @click="discardChanges">放弃修改</n-button>
+        <n-button v-if="canWrite" type="primary" size="small" :loading="saving" @click="save">保存设置</n-button>
+      </div>
+    </div>
+
+    <div id="settings-download" class="panel ux-section">
       <h2 class="panel-title">下载 / 做种与存储</h2>
       <div class="form-grid">
         <div class="form-row">
@@ -83,7 +98,7 @@
       </div>
     </div>
 
-    <div class="panel">
+    <div id="settings-sync" class="panel ux-section">
       <h2 class="panel-title">目录同步与分享默认项</h2>
       <div class="form-grid">
         <div class="form-row">
@@ -109,7 +124,7 @@
       </div>
     </div>
 
-    <div class="panel">
+    <div id="settings-alerts" class="panel ux-section">
       <h2 class="panel-title">运行告警（飞书机器人）</h2>
       <div class="form-grid">
         <div class="form-row">
@@ -129,22 +144,28 @@
       <div v-if="alertsStatus.active && Object.keys(alertsStatus.active).length" class="error-text" style="margin-top: 8px">
         <div v-for="(issue, key) in alertsStatus.active" :key="key">· [{{ issue.level }}] {{ key }}：{{ issue.message }}</div>
       </div>
-      <div v-if="alertsStatus.events && alertsStatus.events.length" class="meta-row" style="margin-top: 10px; flex-direction: column; align-items: flex-start; gap: 4px">
-        <span class="muted">最近告警事件</span>
-        <span v-for="ev in alertsStatus.events.slice(0, 8)" :key="ev.created_at + ev.key + ev.kind">
-          {{ fmtTime(ev.created_at) }} · {{ ev.kind }} · {{ ev.key }} · {{ ev.delivery }} · {{ ev.message }}
-        </span>
+      <div v-if="alertsStatus.events && alertsStatus.events.length" style="margin-top: 10px">
+        <div class="ux-scroll-head">
+          <span class="muted">最近告警事件（{{ alertsStatus.events.length }} 条）</span>
+          <n-button size="tiny" quaternary @click="alertsEventsOpen = !alertsEventsOpen">
+            {{ alertsEventsOpen ? '收起告警事件' : '展开告警事件' }}
+          </n-button>
+        </div>
+        <div v-show="alertsEventsOpen" class="ux-log-scroll meta-row" style="flex-direction: column; align-items: flex-start; gap: 4px">
+          <span v-for="ev in alertsStatus.events.slice(0, 20)" :key="ev.created_at + ev.key + ev.kind" class="muted">
+            {{ fmtTime(ev.created_at) }} · {{ ev.kind }} · {{ ev.key }} · {{ ev.delivery }} · {{ ev.message }}
+          </span>
+        </div>
       </div>
       <div class="actions-row" style="margin-top: 12px">
         <n-button v-if="canWrite" size="small" secondary :loading="checkingAlerts" @click="checkAlerts">立即检查并通知</n-button>
       </div>
       <div class="actions-row" style="margin-top: 14px">
-        <n-button v-if="canWrite" type="primary" :loading="saving" @click="save">保存设置</n-button>
         <span class="muted">限速与下载/做种并发上限会立即应用到当前会话/任务槽位（调低时较新任务自动暂停排队，槽位释放或调高后按加入顺序恢复）；做种开关与磁盘阈值对后续新任务生效；监听端口等需在部署配置中修改。</span>
       </div>
     </div>
 
-    <div class="panel">
+    <div id="settings-notify" class="panel ux-section">
       <h2 class="panel-title">通知与自动化</h2>
       <div class="form-grid">
         <div class="form-row">
@@ -254,7 +275,7 @@
       </div>
     </div>
 
-    <div class="panel">
+    <div id="settings-maintenance" class="panel ux-section">
       <h2 class="panel-title">定时维护与存储巡检</h2>
       <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
         维护清理仅作用于平台白名单暂存目录中的终态 / 过期临时产物；种子源、用户正式游戏、在途任务与发布产物不在清理范围。默认 dry-run 预演，真实删除须管理员二次确认。
@@ -325,13 +346,25 @@
         <div v-for="(issue, key) in maintenanceStatus.inspection.active" :key="key">· [{{ issue.level }}] {{ issue.message }}</div>
       </div>
 
-      <div v-if="maintenanceReport" class="meta-row" style="margin-top: 10px; flex-direction: column; align-items: flex-start; gap: 4px">
-        <span class="muted">
-          预演报告（{{ maintenanceReport.mode }}）：候选 {{ maintenanceReport.summary.eligible }} 项 /
-          {{ maintenanceReport.summary.bytes_eligible }} B，跳过 {{ maintenanceReport.summary.skipped }} 项
-        </span>
-        <div v-for="item in (maintenanceReport.items || []).slice(0, 20)" :key="item.rel_path" class="muted">
-          · {{ item.status === 'eligible' ? '候选' : '跳过' }} · {{ item.rel_path }} · {{ item.size_bytes }} B · {{ item.reason }}
+      <div v-if="maintenanceReport" style="margin-top: 10px">
+        <div class="ux-scroll-head">
+          <span class="muted">
+            预演报告（{{ maintenanceReport.mode }}）：候选 {{ maintenanceReport.summary.eligible }} 项 /
+            {{ maintenanceReport.summary.bytes_eligible }} B，跳过 {{ maintenanceReport.summary.skipped }} 项
+          </span>
+          <n-button
+            v-if="(maintenanceReport.items || []).length"
+            size="tiny"
+            quaternary
+            @click="maintenanceReportOpen = !maintenanceReportOpen"
+          >
+            {{ maintenanceReportOpen ? '收起维护报告' : '展开维护报告' }}
+          </n-button>
+        </div>
+        <div v-show="maintenanceReportOpen" class="ux-log-scroll meta-row" style="flex-direction: column; align-items: flex-start; gap: 4px">
+          <div v-for="item in (maintenanceReport.items || []).slice(0, 40)" :key="item.rel_path" class="muted">
+            · {{ item.status === 'eligible' ? '候选' : '跳过' }} · {{ item.rel_path }} · {{ item.size_bytes }} B · {{ item.reason }}
+          </div>
         </div>
       </div>
 
@@ -345,7 +378,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import {
   apiGet,
   apiPost,
@@ -362,6 +395,20 @@ import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const loading = ref(false)
 const saving = ref(false)
+const alertsEventsOpen = ref(false)
+const maintenanceReportOpen = ref(false)
+const savedFormJson = ref('')
+const sections = [
+  { id: 'settings-download', label: '下载与存储' },
+  { id: 'settings-sync', label: '目录与分享' },
+  { id: 'settings-alerts', label: '运行告警' },
+  { id: 'settings-notify', label: '通知与自动化' },
+  { id: 'settings-maintenance', label: '定时维护' },
+]
+
+function scrollToSection(id) {
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 const checkingAlerts = ref(false)
 const testingNotify = ref(false)
 const alertsStatus = ref({})
@@ -493,6 +540,17 @@ function apply(settings) {
   form.mOfflineAfterSec = Number(settings['maintenance.offline_after_sec'] ?? 90)
   form.mAlertCooldownMinutes = Number(settings['maintenance.alert_cooldown_minutes'] ?? 30)
   loadedSettings.value = settings
+  savedFormJson.value = JSON.stringify(form)
+}
+
+const dirtyCount = computed(() => {
+  if (!savedFormJson.value) return 0
+  const saved = JSON.parse(savedFormJson.value)
+  return Object.keys(form).filter((key) => JSON.stringify(form[key]) !== JSON.stringify(saved[key])).length
+})
+
+function discardChanges() {
+  if (savedFormJson.value) Object.assign(form, JSON.parse(savedFormJson.value))
 }
 
 async function loadAlerts() {

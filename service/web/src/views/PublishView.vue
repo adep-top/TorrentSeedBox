@@ -101,8 +101,11 @@
           </div>
         </div>
         <div v-if="item.published" class="meta-row" style="margin-top: 6px">
-          <span>整包 ETag：<code>{{ item.etag }}</code></span>
-          <span>diff ETag：<code>{{ item.diff_etag }}</code></span>
+          <span>整包 ETag：<code>{{ etagExpanded ? item.etag : shortEtag(item.etag) }}</code></span>
+          <span>diff ETag：<code>{{ etagExpanded ? item.diff_etag : shortEtag(item.diff_etag) }}</code></span>
+          <a class="ux-hash" href="#" @click.prevent="etagExpanded = !etagExpanded">
+            {{ etagExpanded ? '收起 ETag' : '展开 ETag' }}
+          </a>
         </div>
         <div class="url-row">
           <span class="form-label" style="min-width: 64px">整包地址</span>
@@ -184,6 +187,12 @@ import ReadonlyBanner from '../components/ReadonlyBanner.vue'
 
 const publish = ref(null)
 const loading = ref(false)
+const etagExpanded = ref(false)
+
+function shortEtag(value) {
+  const text = String(value || '').replace(/"/g, '')
+  return text.length > 18 ? `${text.slice(0, 18)}…` : text || '—'
+}
 const saving = ref(false)
 const rebuilding = ref(false)
 const rotating = ref(false)

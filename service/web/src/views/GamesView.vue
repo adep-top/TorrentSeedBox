@@ -33,12 +33,20 @@
 
         <div class="side-section">
           <div class="side-title">分类精选</div>
+          <n-input
+            v-model:value="genreQuery"
+            size="tiny"
+            clearable
+            placeholder="筛选分类名称"
+            class="genre-filter"
+          />
           <div class="side-list">
             <button
               v-for="section in genreSections"
               :key="section.id"
               type="button"
               class="side-item"
+              :title="section.name"
               :class="{ active: activeCollection === section.id }"
               @click="switchCollection(section.id)"
             >
@@ -46,6 +54,7 @@
               <span class="side-label">{{ section.name }}</span>
               <span class="side-count">{{ section.count ?? 0 }}</span>
             </button>
+            <div v-if="!genreSections.length" class="side-empty">无匹配分类</div>
           </div>
         </div>
 
@@ -142,6 +151,15 @@
             <span class="muted">共 {{ total }} 款 · 第 {{ page }} / {{ Math.max(totalPages, 1) }} 页</span>
           </div>
           <div class="toolbar">
+            <n-pagination
+              v-if="totalPages > 1"
+              :page="page"
+              :page-count="totalPages"
+              :page-slot="3"
+              :show-quick-jumper="false"
+              size="small"
+              @update:page="onPage"
+            />
             <span class="muted">每页</span>
             <n-select v-model:value="filters.pageSize" :options="pageSizeOptions" size="small" style="width: 100px" />
           </div>
@@ -558,6 +576,7 @@ const items = ref([])
 const total = ref(0)
 const totalPages = ref(0)
 const page = ref(1)
+const genreQuery = ref('')
 const loading = ref(false)
 const error = ref('')
 const addingId = ref(null)
@@ -665,11 +684,12 @@ const mainSections = computed(() => {
   return ordered
 })
 
-const genreSections = computed(() =>
-  (collectionState.value.items || [])
-    .filter((item) => item.group === 'genre')
+const genreSections = computed(() => {
+  const q = String(genreQuery.value || '').trim().toLowerCase()
+  return (collectionState.value.items || [])
+    .filter((item) => item.group === 'genre' && (!q || String(item.name || '').toLowerCase().includes(q)))
     .map(decorateSection)
-)
+})
 
 const activeMeta = computed(() => collectionMap.value[activeCollection.value] || null)
 

@@ -10,7 +10,10 @@
       </div>
     </div>
 
-    <div v-if="items.length === 0 && !loading" class="empty">暂无分享，可在「任务」中为任务创建分享链接。</div>
+    <div v-if="items.length === 0 && !loading" class="empty">
+      暂无分享，可在「任务」中为任务创建分享链接。
+      <a href="/tasks" class="ux-anchor is-active" style="margin-left: 8px">去任务页创建分享</a>
+    </div>
 
     <div v-for="share in items" :key="share.id" class="share-card">
       <div class="share-head">
@@ -27,7 +30,7 @@
           <n-tag :type="statusType(share.status)" size="small" :bordered="false">{{ statusLabel(share.status) }}</n-tag>
           <n-tag v-if="share.password_required" type="warning" size="small" :bordered="false">密码保护</n-tag>
           <n-tag v-if="share.download_limit" size="small" :bordered="false">限速 {{ fmtRate(share.download_limit) }}</n-tag>
-          <n-button v-if="canWrite && share.enabled" size="small" type="error" secondary @click="revoke(share)">撤销</n-button>
+          <n-button v-if="canWrite && share.enabled" size="small" type="error" secondary class="ux-danger-gap" @click="revoke(share)">撤销</n-button>
         </div>
       </div>
       <div class="url-row">

@@ -55,6 +55,7 @@
             <n-button size="small" secondary :loading="testingId === source.id" @click="testOne(source)">测试</n-button>
             <n-button size="small" type="primary" :loading="syncingId === source.id" @click="syncOne(source)">同步</n-button>
             <n-button size="small" secondary @click="openEdit(source)">编辑</n-button>
+            <span class="ux-divider" />
             <n-button size="small" type="error" secondary @click="remove(source)">删除</n-button>
           </template>
         </div>

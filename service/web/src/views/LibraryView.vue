@@ -168,7 +168,8 @@
           </div>
         </div>
         <p class="muted" style="margin: 4px 0 10px">
-          制种完成后会自动写入游戏目录（匿名可读，并随「目录发布」导出）；封面与截图可在保存后到「自建游戏」里上传编辑。
+          制种完成后会自动写入游戏目录（匿名可读，并随「目录发布」导出）；封面与截图可在保存后到
+          <a href="#" class="ux-hash" @click.prevent="switchGamesTab">自建游戏</a>里上传编辑。
         </p>
         <div class="actions-row" style="margin-top: 0">
           <n-button type="primary" :loading="publishing" :disabled="publishing" @click="startPublish">

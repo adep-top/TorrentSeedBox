@@ -482,7 +482,12 @@ async function main() {
     await gotoPage('/settings', '/api/settings')
     assert.equal(await page.locator('.readonly-banner').count(), 1, '/settings 缺少只读横幅')
     let controls = await collectControls()
-    assertOnlyAllowedEnabled(controls, [/^(重新读取|刷新)$/], '/settings')
+    assertOnlyAllowedEnabled(
+      controls,
+      [/^(重新读取|刷新|展开告警事件|收起告警事件|展开维护报告|收起维护报告)$/],
+      '/settings'
+    )
+    assert.equal(await page.locator('.ux-sticky-bar').count(), 1, '/settings 缺少操作优先粘性保存条')
     const settingsSwitches = controls.filter((item) => item.role === 'switch')
     assert.ok(settingsSwitches.length >= 3, '/settings 开关数量异常')
     assert.ok(settingsSwitches.every((item) => item.disabled), '/settings 存在未禁用开关')
@@ -544,7 +549,12 @@ async function main() {
     writes = []
     await gotoPage('/tasks', '/api/tasks')
     controls = await collectControls()
-    assertOnlyAllowedEnabled(controls, [/^刷新$/, /^复制磁力$/], '/tasks')
+    assertOnlyAllowedEnabled(
+      controls,
+      [/^刷新$/, /^复制磁力$/, /^(停止自动刷新|开启自动刷新)$/, /^搜索任务标题或 btih$/],
+      '/tasks'
+    )
+    assert.ok((await page.locator('.ux-anchor.is-active').count()) >= 1, '/tasks 缺少状态筛选条')
     assertNoWriteButtons(
       controls,
       ['导入已有数据', '添加任务', '暂停', '取消排队', '恢复', '重校验', '限速 / 做种', '创建分享', '删除'],
@@ -631,7 +641,7 @@ async function main() {
       (item) =>
         !item.disabled &&
         !(
-          /^(刷新|查询)$/.test(item.text) ||
+          /^(刷新|查询|仅看失败|显示全部)$/.test(item.text) ||
           /^全部(操作类型|结果)$/.test(item.text) ||
           item.tag === 'input'
         )

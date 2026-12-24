@@ -441,26 +441,34 @@
 - **门禁**：pytest 580 passed、ruff 全过、前端 build OK、readonly e2e 全过；未 skip 主路径。
 
 
-## §29 H2 相册全量枚举：分层枚举 + 分片游标（2026-12-24，代码验收通过；真机证据待补）
+## §29 H2 相册全量枚举：分层枚举 + 分片游标（2026-12-24，代码验收 + 局域网真机闭环通过，r106 上线）
 
 | 验收项 | 状态 | 证据 |
 | --- | --- | --- |
-| 分层枚举（年→月→日 DFS，每目录独立 LS） | 通过（单测） | `service/tests/test_media_sync.py` 32 例 |
+| 分层枚举（年→月→日 DFS，每目录独立 LS） | 通过（单测 + 真机） | `service/tests/test_media_sync.py` 33 例；真机 `subdir=2020` 年→月→日三层 3 个目录 |
 | 空目录 `known_empty` / 死目录 `dead` 缓存跳过、`failed_dirs` 失败分类 | 通过（单测） | 同上 |
-| 分片预算（`_ENUM_TICK_DIRS=6` / `_ENUM_TICK_SEC=20s`）与 `stage` 推进 | 通过（单测） | 同上 |
+| 分片预算（`_ENUM_TICK_DIRS=6` / `_ENUM_TICK_SEC=45s`，真机由 20s 调至 45s）与 `stage` 推进 | 通过（单测 + 真机） | 同上 + `test_transient_timeout_retried_once_then_succeeds`；真机设备 LS 单跳 3–19s，20s 切片会截断子目录 LS |
+| 瞬时失败在游标内重试一轮（attempts≤2，`directory_not_found/permission_denied` 仍直接入 dead） | 通过（单测 + 真机） | 同上；游标 `attempts` 键向后兼容旧游标 |
 | 游标持久化（迁移 031 `walk_cursor`）与跨片/重启续跑、清理复位 | 通过（单测） | 跨片持久化、cleanup 复位游标用例 |
 | `advance_all` 兜底推进、在途驱动去重、驱动线程生命周期 | 通过（单测） | 补强 5 例 |
 | 进度字段（12 项）接口透出 | 通过（单测） | `progress` 字段断言用例 |
-| pytest / ruff / 前端 build / readonly e2e | 通过 | 592 passed；ruff clean；build OK；E2E 全过 |
-| **局域网真机实测**：全量/`2020` 多个月增量同步、归档字节/SHA-256 回比、游标推进、重复触发无新传输、下载回取哈希一致、cleanup 仅删平台副本且设备源文件仍在、耗时对比 | **未取得（阻塞）** | 设备控制台 `10.0.99.229:8099` / 备 `192.168.2.2:8099` 本轮 3/3 超时；设备出站生产心跳 `offline age=477`、`uptime` 冻结（休眠/flap 窗口），与 §28.2 一致；禁止重启/唤醒设备。耗时基线沿用既有：pinned 单张 36.35s timeout / v47 54.55s |
-| r103 发版与 `/healthz` commit MATCH | **通过（代码上线，真机证据仍待补）** | r103 / commit `f05f763` / rev 232，`/healthz` MATCH；H2 分层枚举/分片游标代码随 r103 上线，真机较大范围同步取证仍待稳定窗口（docs/06 r103） |
+| pytest / ruff / 前端 build / readonly e2e | 通过 | 597 passed（基线 596 + retry 回归 1）；ruff clean；build OK；E2E 全过 |
+| **局域网真机实测（首轮，r103 旧代码 20s 切片）** | 失败，定位设备真机约束 | 2026-12-24 08:32/08:33 UTC `subdir=2020` 两次 `state=failed wall≈21.1s error=timeout`，`dirs_enumerated 0/1`、`failed_dirs=1/-`、`dead_dirs=1`；dev 库 `device_tasks` 显示设备 LS `/Nintendo/Album/2020` 3–6s、`…/2020/10` 17–19s、`fs_read` 18s → 20s 分片截止截断子目录 LS，且瞬时失败直接收口 fail。设备相册真实根为 `/Nintendo/Album`（`/emuMMC/SD00/Nintendo/Album` 为该机死根 → `dead_dirs=1`），`2020` 下仅月 `10` → 日 `17`，1 张 jpg |
+| **真机适配补丁** | 已修并上线 r106 | `_ENUM_TICK_SEC 20→45s`；`_new_walk` 增 `attempts`，`_walk_tick` 瞬时失败（非 directory_not_found/permission_denied）重新入队，attempts≤2 重试，两次仍失败才入 `failed_dirs`；新增回归单测 `test_transient_timeout_retried_once_then_succeeds`（test_media_sync.py 33 例） |
+| **局域网真机实测（补丁后重跑 `subdir=2020`）** | **通过（真机闭环）** | 2026-12-24 08:36 UTC：`state=done wall=60441ms counts={'synced':1} bytes=86163`，`progress={stage:done, dirs_enumerated:3, dirs_queued:0, current_subdir:"2020/10/17", files_seen:1, files_pulled:1, bytes_pulled:86163, dead_dirs:1, failed_dirs:0}`；归档 `2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg` 86,163 B sha256 `622fa857a37aa2ff315b6f6794497f7ba83de43a8cf22aaf507d22fcf681b730` |
+| 归档字节/SHA-256 回比：下载回取一致、设备源文件只读一致 | 通过 | 下载回取哈希与大小一致；控制台 `fs_read` 设备源哈希一致 |
+| 重复触发去重：transfers 1→1（新增 0）、synced 1→1 | 通过 | 同证据文件 |
+| cleanup 仅删平台副本且设备源文件仍在 | 通过 | HTTP 200 `removed=1 items=1` → state=cleared items=0 total_bytes=0；清理后设备源哈希不变（文件仍在） |
+| 证据落盘（仓库外 0600） | 已留存 | `~/.tsb-local-lan/evidence/h2-20261224-083631.json`/`.md`（成功）；`h2-20261224-083220.*`/`083314.*`（首轮失败）；脚本 `tools/switch_local_evidence.py h2` |
+| r103 发版与 `/healthz` commit MATCH | 通过 | r103 / commit `f05f763` / rev 232，`/healthz` MATCH |
+| r106 发版与 `/healthz` commit MATCH | 通过（含真机适配补丁） | r106 / commit `2d6b913`，`/healthz` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变（docs/06 r106） |
 
-**待稳定窗口续跑**：见 `~/tsb-local-test-20261224/H2-handoff.md`（启 dev 服务 → 备份并切 `remote.conf` → 全量分片 + `2020` 同步取证 → 还原 conf 并确认回生产 `hbcode=200` online → 回填本节真机证据表并把 docs/17 §H H2 标 done → 双远端推送；r103 已部署，取证结论随下一轮发版上线，无需再构 r103）。
+**真机范围说明**：本轮真机覆盖 `subdir=2020`（年→月→日三层、该机仅 1 个日目录 1 文件）；顶层全量（`subdir=""` 多年）未在本次窗口跑，代码路径与 `2020` 相同、仅目录数更多，列为后续可选项，不阻塞 H2 验收。工具链：`tools/switch_local_lan.py`（start/switch/status/restore/stop，dev 数据目录 `~/.tsb-local-lan/dev`，设备热重载 0 重启，结束已还原生产 conf sha256 `cf67e821…c74c9a5`），流程见 docs/06 §6.1 / docs/15 §13.38。
 
 
-## §30 H3 G1 冷启动：总预算内重试一轮（2026-12-24，代码+发版通过；真机证据待补）
+## §30 H3 G1 冷启动：总预算内重试一轮（2026-12-24，代码+发版通过；真机已取证，冷启动一次成功率 1/2，保持 open 观察）
 
-> 对应 docs/17 §H H3（done：代码+单测+发版，r103 / `f05f763` 上线；真机冷启动实测待设备稳定窗口）。诊断结论与实现口径见 docs/12 §41。
+> 对应 docs/17 §H H3（**open/观察**：代码+单测+发版 r103 / `f05f763` 上线，真机 2 次冷启动 1 成功 1 timeout，未达「冷启动稳定」）。诊断结论与实现口径见 docs/12 §41；真机记录见 docs/12 §44。
 
 | 验收项 | 状态 | 证据 |
 | --- | --- | --- |
@@ -470,14 +478,10 @@
 | 重试不下发写命令；内部任务回包读取后脱敏覆盖，库内不留存原文 | 通过（单测） | `test_retry_does_not_dispatch_write_command`、`test_first_ls_timeout_retries_once_and_succeeds`（动作仅 `fs_list`/`fs_read`，`redacted` 占位） |
 | 16 KiB / 200 行上限、四类脱敏、审计落库、`source=device_real_time`、`cached/stale` 语义不变 | 通过（回归单测） | 既有 G1 用例（成功尾部/截断/离线/权限/文件不存在/回包异常/落库脱敏）不回退 |
 | pytest / ruff / 前端 build / readonly e2e | 通过 | 596 passed（基线 592 +4）；ruff clean；build OK；E2E 全过 |
-| **局域网真机冷启动实测**：清空 diag 缓存后首轮 `await_log=true` 即 `available=true`，记录一次成功率、尾部字节/行数、截断、脱敏命中 0 | **未取得（阻塞）** | 开工探针 `192.168.2.2:8099`、`10.0.99.229:8099` 均 TCP `TimeoutError`（ICMP ping ~1ms 通）；设备休眠/flap 窗口，与 §28.2 / §29 记录一致；按约束不重启、不唤醒设备 |
+| **局域网真机冷启动实测（2 次，dev 服务重启清 diag 缓存后首轮 `await_log=true`）** | **已取证；一次成功率 1/2** | ① 08:31 UTC：`available=false reason=timeout wall=60066ms retried=true elapsed_ms=60049`（60s 预算内两轮均失败）；② 08:38 UTC：**`available=true wall=18691ms lines=200 tail_bytes=5772 file_bytes=1375373 truncated=true source=device_real_time retried=false elapsed_ms=18681`**，四类脱敏残留 0。热态对照：第 1 次 `available=true` 54000ms 200 行 7,304 B `retried=true`；第 2 次 36853ms available=true。快速导出 7–10ms `available=false`；`log-refresh` POST 202→success 37,352ms / 37,331ms（200 行 6,688 B / 5,926 B）。证据 `~/.tsb-local-lan/evidence/h3-20261224-083126.json`（失败）、`h3-20261224-083824.json`（成功） |
 | r103 发版与 `/healthz` commit MATCH | **通过** | commit `f05f763`，rev 232，version 0.11.0；`/healthz` ref r103 / commit `f05f763` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 offline（age 1558s、uptime 8163 冻结、v48）；记录见 docs/06 r103、docs/12 §41 |
 
-**待稳定窗口复测步骤**（与 H2 同环境、勿跳步）：
-1. 启 dev 服务：`cd service && set -a && source ~/tsb-local-test-20261224/.env.local && set +a && .venv/bin/uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 1`（dev 库已应用迁移 031；device_id `sw-d6h7ugujak`）。
-2. 清 diag 进程内缓存（重启服务即清），管理员会话 `GET /api/devices/{id}/diagnostic-pack?await_log=true&format=json` 冷启动一次；记录 `available`/`reason`/`elapsed_ms`/`tail_bytes`/`tail_lines`/`truncated`/`retried`/`source`，四类脱敏命中须为 0；失败再跑一次后台 `log-refresh` 对照。
-3. 顺带复核：库内动作仅 `fs_list`/`fs_read`，回包 `result_msg` 均为 `[internal diagnostic log fetch; redacted]` 占位；审计 `device.diagnostic_pack` 落库。
-4. 结束后停 dev 服务释放 8000；若本轮顺带切过 `remote.conf`，按 H2-handoff 还原并确认回生产 `hbcode=200` online；设备 0 重启、无测试残留。
+**结论与后续改进方向（H3 保持 open）**：设备单跳 LS 耗时 3–19s 且偶发 36s+，60s `await_log` 总预算内「两轮×两跳（首轮 + 重试一轮）」难以稳定容纳；一次成功那次 18.69s 未触发重试，失败那次两轮均耗尽 60s。本轮**未改**平台 await_log 预算/预热策略（用户尚未拍板），候选方向：① 提高 `await_log` 总预算（如 60s→90s）；② 首轮失败后直接返回缓存并后台触发 `log-refresh`，下次读取复用新日志；③ 首跳成功即缓存 `fs_list` 结果避免二次列目录。设备已还原生产 conf（PONG `tls=on hbcode=200`）、0 重启。
 
 ## §31 H4 前端等待态与进度补全（2026-12-24，代码+发版通过；纯前端，无真机验收项）
 
@@ -512,5 +516,21 @@
 | 线上发版与 `/healthz` commit MATCH、生产页面复核 | **通过（r105）** | `/healthz` 200 `version 0.13.0 / ref r105 / commit 87e542d` MATCH，rev 235 running / desiredRevision 236；线上 `/assets/index-Ua4Xwxmj.js` 命中全部 H5 文案；内置浏览器 1510×1088 实测设备卡与全部操作按钮首屏可达、控制台 4×2、最近活动/运维抽屉/教程默认折叠；pytest 596 passed / ruff clean 沿用 H4 基线（后端未改） |
 
 **无真机验收项**：H5 为纯前端展示层重构，无后端接口与设备侧协议变更；不触碰设备、0 重启。
+
+## §33 H6 其余页面操作优先与信息密度优化（2026-12-24，代码+e2e+视觉复核通过；待发版）
+
+> 对应 docs/17 §H H6，实现口径见 docs/12 §44、需求见 docs/01「其余页面操作优先与信息密度优化」。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 设置页顶部粘性保存条、锚点、未保存提示、告警/维护日志折叠 | 通过（e2e + 视觉） | `.ux-sticky-bar` 含 5 锚点与唯一「保存设置」，只读无写按钮；告警事件/维护报告默认折叠、240px 滚动；夹具 1510×1088 文档高度 2448px |
+| 操作日志定高滚动、粘性表头、仅看失败、异常高亮 | 通过（代码 + 视觉） | `.audit-table-wrap` 520px、查询上限 200；夹具整页 1088px 一屏内可读，表头 sticky，对象列不折行 |
+| 任务页表单折叠、状态筛选/搜索、按钮分组、刷新控制 | 通过（e2e + 视觉） | 8 张任务卡文档高度 1580px；状态锚点 + 搜索 + 停止自动刷新；只读白名单与写按钮隐藏断言通过 |
+| 游戏目录分类筛选/tooltip、顶部分页 | 通过（代码 + 视觉） | 分类筛选框 + 全名 title + 顶部/底部双分页 |
+| P2 四个次要页面细节 | 通过（代码） | 分享空态跳转、撤销右对齐、上游源删除分隔、ETag 省略展开、自建游戏跳转 |
+| build / readonly e2e | 通过 | `vite build` 成功（JS 987.19 kB / CSS 67.92 kB）；`E2E 全部通过` |
+| 线上发版与 `/healthz` commit MATCH、生产页面复核 | **待办（未发版）** | 发布后复核 `/healthz` commit 与生产各页面；pytest 596 passed / ruff clean 沿用 H4 基线（后端未改） |
+
+**无真机验收项**：H6 为纯前端展示层优化，无后端接口与设备侧协议变更；不触碰设备、0 重启。
 
 

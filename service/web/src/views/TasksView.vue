@@ -3,9 +3,12 @@
     <div class="page-head">
       <div>
         <h1 class="page-title">任务</h1>
-        <p class="page-sub">下载 / 做种任务实时状态（WebSocket 每秒刷新，断线自动回退轮询）</p>
+        <p class="page-sub">下载 / 做种任务实时状态 · {{ autoRefresh ? (live.connected ? '实时更新中' : '轮询中') : '已暂停自动刷新' }}（更新于 {{ lastUpdated ? fmtTime(lastUpdated) : '—' }}）</p>
       </div>
       <div class="toolbar">
+        <n-button size="small" tertiary @click="toggleAutoRefresh">
+          {{ autoRefresh ? '停止自动刷新' : '开启自动刷新' }}
+        </n-button>
         <n-button v-if="canWrite" size="small" type="primary" secondary @click="openImport">导入已有数据</n-button>
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
       </div>
@@ -38,8 +41,13 @@
     </div>
 
     <div v-if="canWrite" class="panel">
-      <h2 class="panel-title">添加磁力任务</h2>
-      <div class="form-grid">
+      <div class="ux-scroll-head" style="margin: 0">
+        <h2 class="panel-title" style="margin: 0">添加磁力任务</h2>
+        <n-button size="tiny" quaternary @click="addFormOpen = !addFormOpen">
+          {{ addFormOpen ? '收起表单' : '展开表单' }}
+        </n-button>
+      </div>
+      <div v-show="addFormOpen" class="form-grid" style="margin-top: 12px">
         <div class="form-row full">
           <span class="form-label">磁力链接（magnet:?xt=urn:btih:...）</span>
           <n-input v-model:value="magnet" type="textarea" :rows="2" placeholder="粘贴磁力链接" />
@@ -63,7 +71,27 @@
       暂无任务，可在「游戏目录」选择游戏或上方粘贴磁力创建。
     </div>
 
-    <div v-for="task in tasks" :key="task.id" class="task-card">
+    <div v-if="tasks.length > 0" class="ux-scroll-head" style="flex-wrap: wrap">
+      <div class="ux-anchor-row">
+        <a
+          v-for="tab in stateTabs"
+          :key="tab.value"
+          class="ux-anchor"
+          :class="{ 'is-active': stateTab === tab.value }"
+          :href="`#tasks-${tab.value}`"
+          @click.prevent="stateTab = tab.value"
+        >
+          {{ tab.label }} {{ tab.count }}
+        </a>
+      </div>
+      <n-input v-model:value="taskQuery" size="small" clearable placeholder="搜索任务标题或 btih" style="width: 240px" />
+    </div>
+
+    <div v-if="tasks.length > 0 && visibleTasks.length === 0" class="empty">
+      当前筛选下没有匹配的任务。
+    </div>
+
+    <div v-for="task in visibleTasks" :key="task.id" class="task-card">
       <div class="task-head">
         <div class="task-title">{{ taskTitle(task) }}</div>
         <div class="tag-row">
@@ -119,14 +147,17 @@
           <n-button v-if="task.state === 'queued'" size="small" secondary @click="action(task, 'pause')">取消排队</n-button>
           <n-button v-else-if="task.state === 'paused'" size="small" type="primary" @click="action(task, 'resume')">恢复</n-button>
           <n-button v-else size="small" secondary @click="action(task, 'pause')">暂停</n-button>
-          <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
-          <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
           <n-button size="small" type="primary" @click="openShare(task)">创建分享</n-button>
           <n-button size="small" type="primary" secondary @click="openPush(task)">推送至 Switch</n-button>
+          <span class="ux-divider" />
+          <n-button size="small" secondary @click="action(task, 'recheck')">重校验</n-button>
+          <n-button size="small" secondary @click="openLimits(task)">限速 / 做种</n-button>
         </template>
         <n-button size="small" secondary @click="copy(taskMagnet(task))">复制磁力</n-button>
-        <n-button v-if="canWrite" size="small" type="error" secondary @click="openDelete(task)">删除</n-button>
-        <span class="muted mono">{{ task.btih }}</span>
+        <n-button v-if="canWrite" size="small" type="error" secondary class="ux-danger-gap" @click="openDelete(task)">删除</n-button>
+        <span class="ux-hash mono" :title="expandedHashes.has(task.id) ? task.btih : '点击展开完整 btih'" @click="toggleHash(task.id)">
+          {{ expandedHashes.has(task.id) ? task.btih : `${String(task.btih || '').slice(0, 10)}…` }}
+        </span>
       </div>
     </div>
 
@@ -270,7 +301,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   TASK_STATE_LABELS,
   apiDelete,
@@ -294,6 +325,50 @@ const tasks = ref([])
 const system = ref({})
 const loading = ref(false)
 const adding = ref(false)
+const addFormOpen = ref(false)
+const autoRefresh = ref(true)
+const lastUpdated = ref(null)
+const stateTab = ref('all')
+const taskQuery = ref('')
+const expandedHashes = ref(new Set())
+
+const stateTabs = computed(() => {
+  const all = tasks.value
+  const count = (fn) => all.filter(fn).length
+  return [
+    { value: 'all', label: '全部', count: all.length },
+    { value: 'active', label: '下载中', count: count((t) => ['downloading', 'fetching_metadata', 'checking'].includes(t.state)) },
+    { value: 'seeding', label: '做种中', count: count((t) => t.state === 'seeding') },
+    { value: 'queued', label: '排队', count: count((t) => t.state === 'queued') },
+    { value: 'paused', label: '已暂停', count: count((t) => t.state === 'paused') },
+    { value: 'error', label: '异常', count: count((t) => t.state === 'error' || t.error) },
+  ]
+})
+
+const visibleTasks = computed(() => {
+  const q = String(taskQuery.value || '').trim().toLowerCase()
+  return tasks.value.filter((t) => {
+    if (stateTab.value === 'active' && !['downloading', 'fetching_metadata', 'checking'].includes(t.state)) return false
+    if (stateTab.value === 'seeding' && t.state !== 'seeding') return false
+    if (stateTab.value === 'queued' && t.state !== 'queued') return false
+    if (stateTab.value === 'paused' && t.state !== 'paused') return false
+    if (stateTab.value === 'error' && t.state !== 'error' && !t.error) return false
+    if (q && !`${t.title || ''} ${t.btih || ''}`.toLowerCase().includes(q)) return false
+    return true
+  })
+})
+
+function toggleAutoRefresh() {
+  autoRefresh.value = !autoRefresh.value
+  if (autoRefresh.value) load(true)
+}
+
+function toggleHash(id) {
+  const next = new Set(expandedHashes.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedHashes.value = next
+}
 const magnet = ref('')
 const title = ref('')
 const addPriority = ref(1)
@@ -352,6 +427,7 @@ async function load(silent = false) {
     const [list, stats] = await Promise.all([apiGet('/api/tasks'), apiGet('/api/system/stats')])
     tasks.value = list.items || []
     system.value = stats || {}
+    lastUpdated.value = Math.floor(Date.now() / 1000)
   } catch (cause) {
     if (!silent && cause.status !== 401) message.error(cause.message || '加载任务失败')
   } finally {
@@ -547,15 +623,17 @@ async function copy(text) {
 watch(
   () => live.snapshot,
   (snapshot) => {
-    if (!snapshot) return
+    if (!snapshot || !autoRefresh.value || document.visibilityState !== 'visible') return
     tasks.value = Array.isArray(snapshot.tasks) ? snapshot.tasks : []
     if (snapshot.system) system.value = snapshot.system
+    lastUpdated.value = Math.floor(Date.now() / 1000)
   }
 )
 
 onMounted(() => {
   load()
   pollTimer = setInterval(() => {
+    if (!autoRefresh.value || document.visibilityState !== 'visible') return
     if (!live.connected) load(true)
   }, 4000)
 })

@@ -2050,3 +2050,21 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 本地夹具 + Playwright 视觉复核（1510×1088，种入在线设备与失败活动）：设备卡片顶部 `y≈177px`、运维抽屉 `y≈617px`、折叠教程 `y≈689px`，首屏直接触达全部设备操作按钮；展开运维面板后时间线与失败重试均在 260px 滚动容器内且带展开按钮。对照原线上版（设备卡片在第 3 屏底部）核心操作可达性显著提升。
 - **发版 r105**：commit `87e542d`；`tools/package_service_tar.py -o /tmp/tsb-r105.tar` 打包 **3,051,520 B**（103 文件，assets=6 仍 v48）；Hub build `47d2e290-29ba-4926-9b50-c96f3486d864`（`BUILD_REF=r105`、`BUILD_COMMIT=87e542d`）52 s succeeded，imageId `sha256:3f383b0fcd9eccd2c0d2da3835d521b157f1dd4b5833c157ee04894675ce77cd`；`services deploy` baseline rev 233/r104 → declared rev 235 → **running desiredRevision 236**。线上复核：`/healthz` 200 **version 0.13.0 / ref r105 / commit `87e542d`**，commit MATCH；`/assets/index-Ua4Xwxmj.js`（980,485 B）命中全部 H5 新文案；内置浏览器 1510×1088 实测设备卡与操作按钮首屏可达、控制台 4×2、长日志默认折叠。仅前端源码、e2e 与文档改动，后端未改（沿用 pytest 596 passed / ruff 基线）；未触碰设备、0 重启，未改 automation/maintenance 设置与 `remote.conf`。
 
+### 44. H6 其余页面操作优先与信息密度优化（2026-12-24，前端代码 + e2e 完成；待发版）
+
+> 收口 docs/17 §H 的 **H6** 与 docs/01「其余页面操作优先与信息密度优化」。在 H5 之后逐页截图与代码核对，按 P0/P1/P2 处理设置、操作日志、任务、游戏目录与四个次要页面。纯前端展示层改动，不改后端 API、权限口径与设备侧。
+
+**逐页优化**
+1. `SettingsView.vue`（P0）：新增顶部粘性操作条（5 个板块锚点 + 「有 N 项未保存更改」/「设置已同步」+「放弃修改」+ 唯一「保存设置」按钮）；移除夹在第 3 块面板中的旧保存按钮，避免改完第 4/5 块需往回滚保存；5 块面板加锚点 id 与 `scroll-margin-top`；最近告警事件与维护预演报告默认折叠、展开后在 240px 容器内滚动（最多 20/40 条）。
+2. `AuditView.vue`（P0）：查询上限 100→200；表格定高 520px 滚动 + 粘性表头；新增「仅看失败」快捷筛选与异常行高亮；对象列单行省略并挂 title。
+3. `TasksView.vue`（P1）：添加磁力表单默认折叠；新增状态筛选锚点（全部/下载中/做种中/排队/已暂停/异常）与标题/btih 搜索；按钮分组（主操作/次操作/删除右对齐），btih 省略可点击展开；显示更新时间与「停止自动刷新 / 开启自动刷新」，暂停时忽略 WebSocket 快照与 4s 轮询，后台标签页停止更新。
+4. `GamesView.vue`（P1）：分类精选增加名称筛选框与无匹配提示、分类项全名 tooltip；列表顶部工具栏与底部均提供分页控件。
+5. P2：`SharesView.vue` 空态跳转任务页 + 撤销右对齐；`SourcesView.vue` 删除与常规操作分隔；`PublishView.vue` ETag 默认省略、点击展开/收起；`LibraryView.vue` 制种提示中「自建游戏」可直接跳转该 Tab。
+6. `styles.css`：新增跨页面通用 `ux-*` 样式（粘性条、锚点、滚动日志容器、按钮分隔、危险操作右对齐、hash 展开等），审计表容器与粘性表头样式。
+7. `e2e/readonly-audit.mjs`：同步只读白名单（新增筛选/展开控件），新增 `/settings` 粘性条、`/tasks` 状态筛选断言。
+
+**验证结论**
+- `npm run build` 成功（JS 987.19 kB / CSS 67.92 kB）；`npm run e2e:readonly` **E2E 全部通过**（只读无写请求与管理员重试链路）。
+- 本地夹具 + Playwright 视觉复核（1510×1088）：`/settings` 顶部粘性保存条首屏可见、文档高度 2448px；`/audit` 整页一屏（1088px）且表格在 520px 内滚动；`/tasks` 8 张卡片文档高度 1580px、表单折叠、筛选/搜索/按钮分组与短 hash 生效；`/games` 分类筛选与 tooltip 就绪。
+- **待发版**：仅前端源码、e2e 与文档，后端沿用 pytest 596 passed / ruff 基线；未触碰设备、0 重启。
+

@@ -37,7 +37,12 @@
           @keyup.enter="load"
         />
         <n-button secondary :loading="loading" @click="load">查询</n-button>
-        <span class="muted">共 {{ total }} 条，显示最近 {{ items.length }} 条</span>
+        <n-button size="small" tertiary @click="toggleAbnormal">
+          {{ filters.result === 'error' ? '显示全部' : '仅看失败' }}
+        </n-button>
+        <span class="muted">
+          共 {{ total }} 条，显示最近 {{ items.length }} 条<template v-if="abnormalCount"> · 异常 {{ abnormalCount }} 条</template>
+        </span>
       </div>
 
       <div v-if="!items.length && !loading" class="empty">暂无符合条件的操作记录。</div>
@@ -55,7 +60,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in items" :key="row.id">
+            <tr v-for="row in items" :key="row.id" :class="{ 'audit-row-issue': row.result !== 'ok' }">
               <td class="audit-time">{{ fmtTime(row.created_at) }}</td>
               <td>
                 <div class="audit-actor">{{ row.actor_email || '（未认证）' }}</div>
@@ -74,7 +79,9 @@
                 <div>{{ row.action_label }}</div>
                 <div class="audit-sub mono">{{ row.detail || row.path }}</div>
               </td>
-              <td class="mono">{{ row.target ? `#${row.target}` : '—' }}</td>
+              <td class="mono audit-target" :title="row.target ? `#${row.target}` : ''">
+                {{ row.target ? `#${row.target}` : '—' }}
+              </td>
               <td>
                 <n-tag size="small" :bordered="false" :type="resultType(row.result)">
                   {{ resultLabel(row.result) }}
@@ -131,10 +138,17 @@ function resultType(result) {
   return 'error'
 }
 
+const abnormalCount = computed(() => items.value.filter((row) => row.result !== 'ok').length)
+
+function toggleAbnormal() {
+  filters.result = filters.result === 'error' ? null : 'error'
+  load()
+}
+
 async function load() {
   loading.value = true
   try {
-    const params = new URLSearchParams({ limit: '100' })
+    const params = new URLSearchParams({ limit: '200' })
     if (filters.action) params.set('action', filters.action)
     if (filters.result) params.set('result', filters.result)
     const actor = String(filters.actor || '').trim()
