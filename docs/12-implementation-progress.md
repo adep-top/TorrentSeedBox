@@ -1959,3 +1959,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **发版核对**：r102 镜像 `adep/torrentseedbox:r102`（imageId `sha256:a46321c44e94bb78ae4de60916a879e57d1ef16207345d914c62455a70ebba6a`）；`/healthz` `ref=r102 commit=ff0c6f4` **commit MATCH**，version 0.10.1；settings 保持 `on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，maintenance 三开关 `false` / `dry_run=true` 不变；内嵌 assets 为 v48（NSP f84f3e93…）。`/api/device-assets` 端点对 readonly 会话 403，与 r58/r60 口径一致，以镜像内嵌 tar 资产哈希核对为准。
 
 **约束遵守**：本轮设备有效重启 **1 次**（累计有效重启 **9 次**）；未关机、未二次 reboot、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；全程未打印/落库 token/secret/密钥；dev 库在仓库外，生产库/生产设置未改动。
+
+
+### 40. H2 相册全量枚举可完成（分层枚举 + 分片游标，2026-12-24，代码+单测完成；真机/发版待窗口）
+
+- **实现**（`service/app/media_sync.py`）：`_walk_tick` 分层异步枚举——DFS 队列按 年→月→日 逐目录展开，每目录一次独立 `LS`（`_ls_dir`）；真实空目录记 `known_empty`、不存在/无权限目录记 `dead`，与 `visited` 一起在出队时跳过；非基目录失败记 `failed_dirs` 续跑。单片双预算 `_ENUM_TICK_DIRS=6` 目录数 + `_ENUM_TICK_SEC=20.0` 墙钟，超出留待下一片；`stage` 推进 enumerating→dispatching→done。遍历队列/已访问/dead/known_empty/failed_dirs/阶段/计数持久化在 `walk_cursor`（迁移 `031_device_media_walk_cursor.sql`，`TEXT NOT NULL DEFAULT '{}'`），进程重启经 `_load_walk` 断点续跑，不重复枚举/不重复下载（既有 `source_path+size` 幂等去重保留）。驱动线程 `_kick_driver` 终态自行摘除，`advance_all` 由 5s 后台循环兜底且在途驱动去重不双抢占；`cleanup` 清空游标。既有 `subdir`/`limit` 校验夹紧与穿越拒绝保持不变。
+- **进度字段**（`GET /api/devices/{id}/media-sync` 的 `progress`，H4 前端直接消费）：`stage / dirs_enumerated / dirs_queued / current_subdir / files_seen / files_pulled / bytes_pulled / cursor / started_at / elapsed_sec / dead_dirs / failed_dirs`。
+- **门禁**：pytest **592 passed**（基线 580 + media_sync 12 例，含补强 5 例：advance_all 兜底推进、在途驱动去重、驱动线程起止摘除、跨片游标持久化、清理复位游标）；ruff All checks passed；前端 build OK；readonly e2e 全过。
+- **未完成（阻塞）**：真机局域网实测（全量/`2020` 多个月同步、归档字节/SHA-256 回比、游标推进、去重、下载回取、清理仅平台副本、耗时对比）、r103 发版与 `/healthz` 核对、docs/13 §29 真机证据表——本轮设备控制台与出站心跳处于休眠/flap 窗口（控制台 3/3 超时、prod 心跳 age 477s 冻结，与 docs/13 §28.2 记录一致），未能取得稳定数分钟链路；按约束不重启/不唤醒设备。交接步骤见仓库外 `~/tsb-local-test-20261224/H2-handoff.md`。
+- **安全边界**：本轮对设备仅只读 ping/get/ls，未发写/删命令，`remote.conf` 未改（备份 sha256 `cf67e821…c74c9a5` 一致），设备 **0 重启**；生产仍 r102/`ff0c6f4`，settings 三项与 maintenance 开关未变。

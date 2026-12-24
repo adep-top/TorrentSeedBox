@@ -8,6 +8,15 @@
 - **清理仅限平台归档副本**：须 ``confirmed=true`` 门禁并写审计；绝不删除设备原文件。
 - **保守限流**：单文件大小、单同步文件数、总字节、枚举超时都有上限常量；同步运行中拒绝重复触发。
 
+H2（docs/17 §H H2）：**分层异步枚举 + 后台分片推进**。相册为 ``年/月/日`` 多层结构，旧版一次性
+递归全量 LS 在 60s 预算内被多年/月空目录拖到 timeout。现改为：
+- 分层遍历：先只列顶层年目录，再按需逐月、逐日展开；每个目录一次独立 LS 请求；空目录列举一次
+  即记入 visited 跳过，已确认不存在/无权限的目录记入 dead 缓存跳过。
+- 分片推进：全量同步（不指定 subdir）在后台按片推进，每片（一次 ``advance_device`` tick）有独立
+  墙钟预算与目录数上限；遍历队列/已访问/死目录/阶段与进度计数持久化在 ``walk_cursor``，可中断续跑，
+  进程重启后凭游标恢复，不重复枚举、不重复下载（既有路径 + 大小判重保持）。
+- 进度可观测：状态接口返回阶段、已枚举目录数、当前子目录、已见/已拉文件数与字节、游标，供前端消费。
+
 状态机（``device_media_sync.state``）：``idle → running → done / failed``；清理后为 ``cleared``。
 触发接口只落库 `running` 并起后台守护线程驱动，HTTP 立即返回（202），不阻塞在设备等待上；
 后台线程随终态退出；``advance_all`` 作为进程重启/线程异常后的兜底恢复路径。
@@ -44,8 +53,10 @@ _MAX_FILES_PER_SYNC = 50
 _MAX_FILE_BYTES = 64 * 1024 * 1024  # 单文件 64 MiB
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 单同步总字节 512 MiB
 _MAX_LIMIT = 50  # 请求 limit 参数硬上限（与单轮文件数上限同口径）
-_ENUM_TIMEOUT_SEC = 60.0  # 枚举总预算（45–60s 区间）；墙钟共享，单次 LS 不再各自重置预算
-_ENUM_PER_CALL_SEC = 35.0  # 单次 LS 等待上限（设备异步通道实测 13–41s 回包）；总预算优先
+_ENUM_TIMEOUT_SEC = 60.0  # 整轮枚举参考预算（45–60s 区间，保守口径，门禁常量保留）
+_ENUM_PER_CALL_SEC = 35.0  # 单次 LS 等待上限（设备异步通道实测 13–41s 回包）；片预算优先
+_ENUM_TICK_SEC = 20.0  # 单分片（一次推进 tick）枚举墙钟预算；每片独立，不跨片累加
+_ENUM_TICK_DIRS = 6  # 单分片最多展开的目录层数（超出留到下一片，游标续跑）
 _ENUM_POLL_SEC = 1.0
 # 确认目录不存在/无权限的根目录记入摘要缓存，后续枚举不再慢速探测（清理后失效）。
 _DEAD_ROOT_REASONS = ("directory_not_found", "permission_denied")
@@ -132,6 +143,38 @@ def _safe_rel_path(source_path: str, root: str) -> str | None:
     return rel
 
 
+def _rel_of_path(path: str) -> str:
+    """绝对路径折算为相对相册根的展示路径（当前子目录进度文案用）。"""
+    for root in _ALBUM_ROOTS:
+        prefix = root.rstrip("/") + "/"
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
+def _new_walk(mode: str, bases: list[str], started_at: int) -> dict[str, Any]:
+    """初始化分层遍历游标（H2）：queue 待展开目录，visited/dead/failed_dirs 为跳过/失败集合。"""
+    return {
+        "initialized": True,
+        "mode": mode,
+        "bases": list(bases),
+        "queue": list(bases),
+        "visited": [],
+        "dead": [],
+        "known_empty": [],
+        "failed_dirs": [],
+        "stage": "enumerating",
+        "dirs_enumerated": 0,
+        "current_subdir": "",
+        "files_seen": 0,
+        "started_at": started_at,
+        "last_reason": "",
+    }
+
+
+_WALK_KEYS = tuple(_new_walk("full", [], 0).keys())
+
+
 class MediaSyncService:
     """设备媒体素材增量同步：枚举 → 去重规划 → 复用传输通道拉取 → 归档落清单。"""
 
@@ -183,6 +226,28 @@ class MediaSyncService:
             (json.dumps(summary, ensure_ascii=False), _now(), device_id),
         )
 
+    # —— 分层遍历游标（H2：队列 / 已访问 / 死目录 / 阶段与进度计数，持久化可续跑） ——
+
+    def _load_walk(self, row: Any) -> dict[str, Any]:
+        if row is None:
+            return _new_walk("full", [], 0)
+        try:
+            raw = json.loads(str(row["walk_cursor"] or "{}"))
+        except (ValueError, KeyError):
+            raw = {}
+        walk = _new_walk("full", [], 0)
+        if isinstance(raw, dict):
+            for key in _WALK_KEYS:
+                if key in raw:
+                    walk[key] = raw[key]
+        return walk
+
+    def _save_walk(self, conn: sqlite3.Connection, device_id: str, walk: dict[str, Any]) -> None:
+        conn.execute(
+            "UPDATE device_media_sync SET walk_cursor = ?, updated_at = ? WHERE device_id = ?",
+            (json.dumps(walk, ensure_ascii=False), _now(), device_id),
+        )
+
     def _is_running(self, device_id: str) -> bool:
         conn = self._connect()
         try:
@@ -225,10 +290,31 @@ class MediaSyncService:
                 summary = dict(json.loads(str(row["last_summary"] or "{}")))
             except ValueError:
                 summary = {}
+        walk = self._load_walk(row)
+        state = "idle" if row is None else str(row["state"])
+        started_at = int(walk.get("started_at") or 0)
+        elapsed_sec = max(0, _now() - started_at) if state == "running" and started_at else 0
+        stage = "idle" if row is None else (walk.get("stage") or state)
+        progress = {
+            "stage": stage,
+            "dirs_enumerated": int(walk.get("dirs_enumerated") or 0),
+            "dirs_queued": len(walk.get("queue") or []),
+            "current_subdir": str(walk.get("current_subdir") or ""),
+            "files_seen": int(walk.get("files_seen") or 0),
+            "files_pulled": counts["synced"],
+            "bytes_pulled": total_bytes,
+            "cursor": 0 if row is None else int(row["last_cursor"] or 0),
+            "started_at": started_at,
+            "elapsed_sec": elapsed_sec,
+            "dead_dirs": len(walk.get("dead") or []),
+            "failed_dirs": len(walk.get("failed_dirs") or []),
+        }
         return {
             "device_id": "" if row is None else row["device_id"],
-            "state": "idle" if row is None else row["state"],
+            "state": state,
             "queued": row is not None and str(row["state"]) == "running",
+            "stage": stage,
+            "progress": progress,
             "last_cursor": 0 if row is None else int(row["last_cursor"] or 0),
             "last_sync_at": 0 if row is None else int(row["last_sync_at"] or 0),
             "pending_count": 0 if row is None else int(row["pending_count"] or 0),
@@ -294,12 +380,23 @@ class MediaSyncService:
                 if prev_dead:
                     summary["dead_roots"] = prev_dead
                 summary_json = json.dumps(summary, ensure_ascii=False)
+                bases = [
+                    f"{root}/{subdir_norm}".rstrip("/") if subdir_norm else root
+                    for root in _ALBUM_ROOTS
+                ]
+                walk = _new_walk("pinned" if subdir_norm else "full", bases, now)
+                walk["dead"] = list(prev_dead)
+                prev_empty = self._summary(row).get("known_empty")
+                walk["known_empty"] = [str(x) for x in prev_empty] if isinstance(prev_empty, list) else []
+                walk_json = json.dumps(walk, ensure_ascii=False)
                 conn.execute(
                     "INSERT INTO device_media_sync (device_id, state, last_cursor, last_sync_at, last_summary,"
-                    " pending_count, error, updated_at) VALUES (?, 'running', ?, ?, ?, 0, '', ?)"
+                    " walk_cursor, pending_count, error, updated_at)"
+                    " VALUES (?, 'running', ?, ?, ?, ?, 0, '', ?)"
                     " ON CONFLICT(device_id) DO UPDATE SET state = 'running', error = '',"
-                    " last_summary = ?, pending_count = 0, updated_at = ?",
-                    (device_id, now, now, summary_json, now, summary_json, now),
+                    " last_summary = ?, walk_cursor = ?, pending_count = 0, updated_at = ?",
+                    (device_id, now, now, summary_json, walk_json, now,
+                     summary_json, walk_json, now),
                 )
                 conn.commit()
             finally:
@@ -365,17 +462,17 @@ class MediaSyncService:
                 if row is None or row["state"] != "running":
                     return
                 params = self._params(row)
-                # 阶段 A：枚举（尚未在本轮列出过）。
-                listing, reason = self._enumerate(conn, device_id, params)
-                if reason == "empty_album":
-                    # 目录真实存在但无素材：正常完成（0 归档），不算失败。
-                    self._complete(conn, device_id, {"pending": 0, "skipped": 0}, {"active": 0, "failed": 0})
+                walk = self._load_walk(row)
+                if not walk.get("initialized"):
+                    walk = self._init_walk(conn, device_id, params, row)
+                # 阶段 A：分层异步枚举（本分片独立预算，游标续跑）。
+                outcome = self._walk_tick(conn, device_id, row, params, walk)
+                if outcome == "fail":
+                    self._fail(conn, device_id, walk["last_reason"])
                     return
-                if reason is not None:
-                    self._fail(conn, device_id, reason)
+                if outcome == "empty":
+                    self._complete(conn, device_id, {"active": 0, "failed": 0})
                     return
-                # 阶段 B：增量规划（去重 / 超限跳过）。
-                plan = self._plan(conn, device_id, listing, int(params["limit"]))
                 # 阶段 C：为待拉取项创建上传传输（受上限保护）。
                 self._dispatch_pending(conn, device_id)
                 # 阶段 D：在途传输终态归档 / 失败收口。
@@ -386,85 +483,122 @@ class MediaSyncService:
                     (pending, device_id),
                 )
                 conn.commit()
-                # 还有在途传输或待拉取项时保持 running；全部收口后完成并推进游标。
-                if pending == 0 and settled["active"] == 0:
-                    self._complete(conn, device_id, plan, settled)
+                # 队列排空且在途/待拉取全部收口后完成并推进游标。
+                if pending == 0 and settled["active"] == 0 and not walk["queue"]:
+                    self._complete(conn, device_id, settled)
             finally:
                 conn.close()
 
-    # —— 阶段 A：枚举（只读 LS，内部任务） ——
+    # —— 阶段 A：分层遍历（年 → 月 → 日；每目录独立 LS，分片预算 + 游标持久化） ——
 
-    def _enumerate(
+    def _init_walk(
         self,
         conn: sqlite3.Connection,
         device_id: str,
         params: dict[str, Any],
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        # 已在本轮持久化过清单（重启恢复后不重复枚举）——由 summary 中 enumerated 标记判定。
-        row = self._row(conn, device_id)
-        if row is not None and bool(json.loads(str(row["last_summary"] or "{}")).get("enumerated")):
-            stored = conn.execute(
-                "SELECT source_path, size FROM device_media_items WHERE device_id = ?", (device_id,)
-            ).fetchall()
-            return [{"source_path": r["source_path"], "size": int(r["size"] or 0)} for r in stored], None
-
+        row: Any,
+    ) -> dict[str, Any]:
         subdir = str(params.get("subdir") or "")
-        candidates = [f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS]
-        enum_deadline = time.monotonic() + _ENUM_TIMEOUT_SEC
-        dead_roots = self._dead_roots(row)
-        dead_set = set(dead_roots)
-        listing: list[dict[str, Any]] = []
-        last_reason: str | None = None
-        for base in candidates:
-            if base in dead_set:
-                continue  # 已确认不存在/无权限：跳过慢速探测
-            entries, root_reason = self._ls_dir(conn, device_id, base, enum_deadline)
-            if root_reason is not None:
-                last_reason = root_reason
-                if root_reason in _DEAD_ROOT_REASONS and base not in dead_set:
-                    dead_roots.append(base)
-                    dead_set.add(base)
+        bases = [
+            f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS
+        ]
+        walk = _new_walk("pinned" if subdir else "full", bases, _now())
+        walk["dead"] = self._dead_roots(row)
+        known_empty = self._summary(row).get("known_empty")
+        walk["known_empty"] = [str(x) for x in known_empty] if isinstance(known_empty, list) else []
+        self._save_walk(conn, device_id, walk)
+        return walk
+
+    def _walk_tick(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        row: Any,
+        params: dict[str, Any],
+        walk: dict[str, Any],
+    ) -> str:
+        """展开本分片预算内的目录；返回 ``continue`` / ``empty`` / ``fail``。
+
+        - 每目录一次独立 LS；空目录列举一次即入 visited，不再回扫；死目录入 dead 缓存跳过。
+        - 本分片受 ``_ENUM_TICK_DIRS`` 目录数与 ``_ENUM_TICK_SEC`` 墙钟双预算限制；超出留到下一片。
+        - 基目录（相册根 / pinned 子目录）失败直接收口失败；其余目录失败记入 failed_dirs 续跑。
+        """
+        if walk["stage"] != "enumerating":
+            return "continue"
+        limit = int(params["limit"])
+        dead_set = set(walk["dead"])
+        visited_set = set(walk["visited"])
+        empty_set = set(walk["known_empty"])
+        bases = set(walk.get("bases") or [])
+        tick_deadline = time.monotonic() + _ENUM_TICK_SEC
+        expanded = 0
+        new_entries: list[dict[str, Any]] = []
+        transient_reason = str(walk.get("last_reason") or "")
+        while walk["queue"] and expanded < _ENUM_TICK_DIRS and time.monotonic() < tick_deadline:
+            path = walk["queue"].pop(0)
+            if path in visited_set or path in dead_set or path in empty_set:
                 continue
-            collected: list[tuple[str, int]] = []
-            collected += [(f"{base}/{e['name']}", e["size"]) for e in entries if e["kind"] == "file"]
+            entries, reason = self._ls_dir(conn, device_id, path, tick_deadline)
+            if reason in _DEAD_ROOT_REASONS:
+                walk["dead"].append(path)
+                dead_set.add(path)
+            if reason is not None:
+                # 基目录失败先记原因并继续探测备选根；全部排空仍无素材时再如实收口失败。
+                if path not in bases:
+                    walk["failed_dirs"].append(path)
+                transient_reason = reason
+                walk["last_reason"] = reason
+                continue
+            visited_set.add(path)
+            walk["visited"].append(path)
+            walk["dirs_enumerated"] += 1
+            files = [e for e in entries if e["kind"] == "file"]
+            if files:
+                walk["current_subdir"] = _rel_of_path(path)
             dirs = [e for e in entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
-            for d in dirs:
-                sub_entries, sub_reason = self._ls_dir(conn, device_id, f"{base}/{d['name']}", enum_deadline)
-                if sub_reason is not None:
-                    continue
-                collected += [
-                    (f"{base}/{d['name']}/{e['name']}", e["size"])
-                    for e in sub_entries if e["kind"] == "file"
-                ]
-                if subdir:
-                    # pinned：再下钻一级（年/月/日），仅取当前子目录一层内的素材。
-                    sub_dirs = [e for e in sub_entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
-                    for sd in sub_dirs:
-                        deep_entries, deep_reason = self._ls_dir(
-                            conn, device_id, f"{base}/{d['name']}/{sd['name']}", enum_deadline
-                        )
-                        if deep_reason is not None:
-                            continue
-                        collected += [
-                            (f"{base}/{d['name']}/{sd['name']}/{e['name']}", e["size"])
-                            for e in deep_entries if e["kind"] == "file"
-                        ]
-            if collected or dirs:
-                listing = [{"source_path": source, "size": size} for source, size in collected]
-                break
-        if dead_roots:
-            # 持久化已确认不存在/无权限的根；清理后该缓存失效。
-            summary = self._summary(self._row(conn, device_id))
-            summary["dead_roots"] = dead_roots
+            for entry in files:
+                new_entries.append(
+                    {"source_path": f"{path}/{entry['name']}", "size": entry["size"]}
+                )
+            if not files and not dirs:
+                # 真实空目录：记入 known_empty 缓存，后续轮次不再慢速回扫。
+                walk["known_empty"].append(path)
+                empty_set.add(path)
+            if path in bases:
+                # 主基目录有回应后，其余备选相册根不再探测（旧口径：首个 productive 基目录收口）。
+                walk["queue"] = [q for q in walk["queue"] if q not in bases]
+            for child_dir in reversed(dirs):
+                child = f"{path}/{child_dir['name']}"
+                if child not in visited_set and child not in dead_set and child not in empty_set:
+                    walk["queue"].insert(0, child)  # DFS：先深入年/月/日，再回退到兄弟目录
+            expanded += 1
+        if new_entries:
+            self._plan(conn, device_id, new_entries, limit)
+        walk["files_seen"] = self._count_items(conn, device_id)
+        if walk["dead"] or walk["known_empty"]:
+            summary = self._summary(row)
+            summary["dead_roots"] = walk["dead"]
+            summary["known_empty"] = walk["known_empty"]
             self._persist_summary(conn, device_id, summary)
-        if not listing:
-            # 枚举不到条目：如实降级。只有真实超时/离线/权限/目录不存在才记 failed；
-            # 目录真实存在但为空视为正常完成（0 素材），不伪造文件。
-            if last_reason is not None:
-                return [], last_reason
-            return [], "empty_album"
-        self._mark_enumerated(conn, device_id)
-        return listing, None
+        self._save_walk(conn, device_id, walk)
+        if walk["queue"]:
+            return "continue"
+        # 枚举排空：区分真实空目录（0 素材正常完成）与目录全部失败（如实降级）。
+        if walk["files_seen"] == 0:
+            if transient_reason or walk["failed_dirs"]:
+                walk["last_reason"] = transient_reason or "device_error"
+                self._save_walk(conn, device_id, walk)
+                return "fail"
+            return "empty"
+        walk["stage"] = "dispatching"
+        self._save_walk(conn, device_id, walk)
+        return "continue"
+
+    def _count_items(self, conn: sqlite3.Connection, device_id: str) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM device_media_items WHERE device_id = ?", (device_id,)
+        ).fetchone()
+        return int(row["n"])
 
     def _ls_dir(
         self,
@@ -692,51 +826,51 @@ class MediaSyncService:
         ).fetchone()
         return int(row["n"])
 
-    def _complete(self, conn: sqlite3.Connection, device_id: str, plan: dict[str, int], settled: dict[str, int]) -> None:
+    def _complete(self, conn: sqlite3.Connection, device_id: str, settled: dict[str, int]) -> None:
         now = _now()
         items = conn.execute(
             "SELECT state, size FROM device_media_items WHERE device_id = ?", (device_id,)
         ).fetchall()
-        synced = sum(1 for i in items if i["state"] == "synced")
-        bytes_total = sum(int(i["size"] or 0) for i in items if i["state"] == "synced")
+        by_state = {state: 0 for state in _ITEM_STATES}
+        bytes_total = 0
+        for item in items:
+            by_state[item["state"]] += 1
+            if item["state"] == "synced":
+                bytes_total += int(item["size"] or 0)
         prev = self._row(conn, device_id)
         summary = self._summary(prev)
         summary.setdefault("subdir", "")
         summary.setdefault("limit", _MAX_FILES_PER_SYNC)
         summary.update({
             "enumerated": True,
-            "synced": synced,
-            "pending": plan["pending"],
-            "skipped": plan["skipped"],
-            "failed": settled["failed"],
+            "synced": by_state["synced"],
+            "pending": by_state["pending"],
+            "skipped": by_state["skipped"],
+            "failed": by_state["failed"],
             "total_bytes": bytes_total,
             "finished_at": now,
         })
+        walk = self._load_walk(prev)
+        walk["stage"] = "done"
+        walk["files_seen"] = len(items)
         conn.execute(
             "UPDATE device_media_sync SET state = 'done', last_cursor = ?, last_sync_at = ?,"
-            " last_summary = ?, pending_count = 0, error = '', updated_at = ? WHERE device_id = ?",
-            (now, now, json.dumps(summary, ensure_ascii=False), now, device_id),
+            " last_summary = ?, walk_cursor = ?, pending_count = 0, error = '', updated_at = ?"
+            " WHERE device_id = ?",
+            (now, now, json.dumps(summary, ensure_ascii=False),
+             json.dumps(walk, ensure_ascii=False), now, device_id),
         )
         conn.commit()
 
     def _fail(self, conn: sqlite3.Connection, device_id: str, reason: str) -> None:
+        prev = self._row(conn, device_id)
+        walk = self._load_walk(prev)
+        walk["stage"] = "failed"
+        walk["last_reason"] = reason
         conn.execute(
-            "UPDATE device_media_sync SET state = 'failed', error = ?, pending_count = 0, updated_at = ?"
-            " WHERE device_id = ?",
-            (reason, _now(), device_id),
-        )
-        conn.commit()
-
-    def _mark_enumerated(self, conn: sqlite3.Connection, device_id: str) -> None:
-        row = self._row(conn, device_id)
-        try:
-            summary = dict(json.loads(str(row["last_summary"] or "{}")))
-        except ValueError:
-            summary = {}
-        summary["enumerated"] = True
-        conn.execute(
-            "UPDATE device_media_sync SET last_summary = ?, updated_at = ? WHERE device_id = ?",
-            (json.dumps(summary, ensure_ascii=False), _now(), device_id),
+            "UPDATE device_media_sync SET state = 'failed', error = ?, walk_cursor = ?, pending_count = 0,"
+            " updated_at = ? WHERE device_id = ?",
+            (reason, json.dumps(walk, ensure_ascii=False), _now(), device_id),
         )
         conn.commit()
 
@@ -762,9 +896,11 @@ class MediaSyncService:
                 now = _now()
                 conn.execute(
                     "INSERT INTO device_media_sync (device_id, state, last_cursor, last_sync_at, last_summary,"
-                    " pending_count, error, updated_at) VALUES (?, 'cleared', 0, 0, '{}', 0, '', ?)"
+                    " walk_cursor, pending_count, error, updated_at)"
+                    " VALUES (?, 'cleared', 0, 0, '{}', '{}', 0, '', ?)"
                     " ON CONFLICT(device_id) DO UPDATE SET state = 'cleared', last_cursor = 0,"
-                    " last_sync_at = 0, last_summary = '{}', pending_count = 0, error = '', updated_at = ?",
+                    " last_sync_at = 0, last_summary = '{}', walk_cursor = '{}', pending_count = 0,"
+                    " error = '', updated_at = ?",
                     (device_id, now, now),
                 )
                 conn.commit()

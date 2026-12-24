@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -751,3 +752,427 @@ def test_audit_labels_recorded(client: TestClient, monkeypatch: Any) -> None:
     assert "device.media_sync.run" in actions
     assert "device.media_sync.download" in actions
     assert "device.media_sync.cleanup" in actions
+
+
+# —— H2：分层异步枚举 / 分片游标 / 断点续跑 / 进度字段 ——
+
+
+def _capture_ls_paths(monkeypatch: Any, svc: Any) -> list[str]:
+    """记录 fs_list 内部任务的目标路径（按下发顺序）。"""
+    called: list[str] = []
+    orig_insert = svc._insert_internal_task
+
+    def _insert(
+        dev: str, action: str, params: dict[str, Any], title: str,
+        internal: str = "media_sync",
+    ) -> int:
+        called.append(str(params.get("path") or ""))
+        return orig_insert(dev, action, params, title, internal=internal)
+
+    monkeypatch.setattr(svc, "_insert_internal_task", _insert)
+    return called
+
+
+_TREE_REPLIES = {
+    _ALBUM_ROOT: "D 2020\nD 2021\nEND",
+    f"{_ALBUM_ROOT}/2020": "D 10\nEND",
+    f"{_ALBUM_ROOT}/2020/10": "D 17\nEND",
+    f"{_ALBUM_ROOT}/2020/10/17": "F a.jpg 80\nEND",
+    f"{_ALBUM_ROOT}/2021": "END",
+}
+
+
+def test_full_sync_layered_walk_year_month_day(client: TestClient, monkeypatch: Any) -> None:
+    """全量模式按 根 → 年 → 月 → 日 分层展开，每目录独立 LS，空年目录 visited 跳过。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, _TREE_REPLIES)
+    called = _capture_ls_paths(monkeypatch, svc)
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    item = status["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"a" * 80)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+
+    assert called == [
+        _ALBUM_ROOT,
+        f"{_ALBUM_ROOT}/2020",
+        f"{_ALBUM_ROOT}/2020/10",
+        f"{_ALBUM_ROOT}/2020/10/17",
+        f"{_ALBUM_ROOT}/2021",
+    ]
+    prog = status["progress"]
+    assert prog["stage"] == "done"
+    assert prog["dirs_enumerated"] == 5
+    assert prog["files_seen"] == 1
+    assert prog["files_pulled"] == 1
+    assert prog["bytes_pulled"] == 80
+    assert prog["current_subdir"] == "2020/10/17"
+    assert prog["cursor"] > 0
+
+
+def test_shard_budget_persisted_cursor_resumes(client: TestClient, monkeypatch: Any) -> None:
+    """单分片目录数受限：队列持久化在 DB，跨片续跑，已访问目录不重复枚举。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, _TREE_REPLIES)
+    called = _capture_ls_paths(monkeypatch, svc)
+
+    orig_limit = media_sync_mod._ENUM_TICK_DIRS
+    media_sync_mod._ENUM_TICK_DIRS = 1  # 每片只展开 1 个目录，强制跨多片推进
+    try:
+        client.post(
+            f"/api/devices/{device_id}/media-sync",
+            headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+        )
+        terminal = None
+        for _ in range(16):
+            media.advance_device(device_id)
+            terminal = _media_status(client, device_id)
+            for item in terminal["items"]:
+                if item["state"] == "pending" and item["transfer_id"] > 0:
+                    _upload_done(client, token, item["transfer_id"], b"a" * 80)
+            if terminal["state"] in ("done", "failed") and terminal["pending_count"] == 0:
+                break
+        assert terminal["state"] == "done"
+        # visited 目录不重复下发 LS；队列在游标中排空。
+        assert len(called) == len(set(called))
+        assert terminal["progress"]["dirs_queued"] == 0
+
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute(
+                "SELECT walk_cursor FROM device_media_sync WHERE device_id = ?", (device_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        walk = json.loads(str(row["walk_cursor"] or "{}"))
+        assert walk["queue"] == []
+        assert walk["stage"] == "done"
+        assert walk["dirs_enumerated"] == 5
+    finally:
+        media_sync_mod._ENUM_TICK_DIRS = orig_limit
+
+
+def test_restart_resumes_walk_without_re_enumeration(client: TestClient, monkeypatch: Any) -> None:
+    """进程重启后凭 walk 游标续跑：已访问目录不重复 LS，在途传输继续收口。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, _TREE_REPLIES)
+    called = _capture_ls_paths(monkeypatch, svc)
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    after_first = len(called)
+    assert after_first > 0
+
+    # 模拟进程重启：新建服务复用同一 SQLite 与归档目录，游标从 walk_cursor 恢复。
+    from app.media_sync import MediaSyncService
+
+    media2 = MediaSyncService(media.settings, devices=svc)
+    media2.advance_device(device_id)
+    status = _media_status(client, device_id)
+    # 重启后不重复枚举已访问目录（新 LS 只可能来自尚未访问的队列）。
+    assert len(called) == after_first or set(called[after_first:]).isdisjoint(set(called[:after_first]))
+
+    item = next(i for i in status["items"] if i["state"] != "synced")
+    _upload_done(client, token, item["transfer_id"], b"a" * 80)
+    media2.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["progress"]["files_pulled"] == 1
+
+
+def test_empty_dirs_visited_not_re_probed_next_round(client: TestClient, monkeypatch: Any) -> None:
+    """空目录列举一次即入 visited；第二轮再次触发不回扫空目录。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, {
+        _ALBUM_ROOT: "D empty_year\nEND",
+        f"{_ALBUM_ROOT}/empty_year": "END",
+    })
+    called = _capture_ls_paths(monkeypatch, svc)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["summary"]["synced"] == 0
+
+    # 第二轮：已知空目录进入缓存，不再下发 LS（仅回扫相册根本身）。
+    called.clear()
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    assert f"{_ALBUM_ROOT}/empty_year" not in called
+    assert _ALBUM_ROOT in called
+
+
+def test_non_base_transient_failure_isolated_and_continues(client: TestClient, monkeypatch: Any) -> None:
+    """非基目录瞬时失败记入 failed_dirs 隔离，不阻塞其余目录素材归档。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    replies = {
+        _ALBUM_ROOT: "D 2020\nEND",
+        f"{_ALBUM_ROOT}/2020": "D 10\nD 11\nEND",
+        f"{_ALBUM_ROOT}/2020/10": "ERR 0x00000202 timeout",
+        f"{_ALBUM_ROOT}/2020/11": "F b.jpg 90\nEND",
+    }
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute("SELECT params FROM device_tasks WHERE id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        path = json.loads(row["params"] or "{}").get("path") if row else ""
+        if path == f"{_ALBUM_ROOT}/2020/10":
+            return None  # 超时未终态
+        return {"id": tid, "state": "done", "result_msg": replies.get(path, "END"), "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    item = next(i for i in status["items"] if i["state"] == "pending")
+    _upload_done(client, token, item["transfer_id"], b"b" * 90)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["progress"]["files_pulled"] == 1
+    assert status["progress"]["failed_dirs"] >= 1
+
+
+def test_full_sync_idempotent_no_repeat_transfers(client: TestClient, monkeypatch: Any) -> None:
+    """全量重复触发：已归档且大小一致幂等跳过，不产生新传输。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, _TREE_REPLIES)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    item = _media_status(client, device_id)["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"a" * 80)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+
+    conn = connect(svc.settings.db_path)
+    try:
+        before = conn.execute(
+            "SELECT COUNT(*) AS n FROM device_transfers WHERE device_id = ?", (device_id,)
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    conn = connect(svc.settings.db_path)
+    try:
+        after = conn.execute(
+            "SELECT COUNT(*) AS n FROM device_transfers WHERE device_id = ?", (device_id,)
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert after == before  # 幂等去重：无新传输
+
+
+def test_progress_fields_present_on_idle(client: TestClient) -> None:
+    """空闲态进度字段一次设计到位，供 H4 前端消费。"""
+    device_id, _ = _provision_online(client)
+    status = _media_status(client, device_id)
+    prog = status["progress"]
+    for field in (
+        "stage", "dirs_enumerated", "dirs_queued", "current_subdir",
+        "files_seen", "files_pulled", "bytes_pulled", "cursor",
+        "started_at", "elapsed_sec", "dead_dirs", "failed_dirs",
+    ):
+        assert field in prog, f"缺少进度字段 {field}"
+    assert status["stage"] == "idle"
+    assert prog["files_pulled"] == 0
+    assert prog["bytes_pulled"] == 0
+
+
+# —— H2 补充：兜底推进 / 在途驱动去重 / 线程生命周期 / 游标跨片持久化 / 清理清游标 ——
+
+
+def test_advance_all_drives_running_device_without_driver(client: TestClient, monkeypatch: Any) -> None:
+    """无在途驱动线程时，advance_all 兜底推进一轮 running 设备（重启后恢复路径）。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)  # auto_driver=False
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_all()  # 兜底：应替缺失的驱动线程推进分片
+    status = _media_status(client, device_id)
+    item = status["items"][0]
+    assert item["transfer_id"] > 0
+    assert status["state"] == "running"
+
+    _upload_done(client, token, item["transfer_id"], b"m" * 70)
+    media.advance_all()
+    assert _media_status(client, device_id)["state"] == "done"
+
+
+def test_advance_all_skips_device_with_live_driver(client: TestClient, monkeypatch: Any) -> None:
+    """已有在途驱动线程时，advance_all 不重复抢占推进（避免双驱动并发派发）。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+
+    ev = threading.Event()
+    live = threading.Thread(target=ev.wait)
+    live.start()
+    media._driver_threads[device_id] = live
+    calls: list[str] = []
+    media.advance_device = lambda dev: calls.append(dev)  # type: ignore[method-assign]
+    try:
+        media.advance_all()
+    finally:
+        ev.set()
+        live.join()
+    assert calls == []  # 在途线程未被兜底路径重复推进
+
+
+def test_driver_thread_starts_and_exits_after_done(client: TestClient, monkeypatch: Any) -> None:
+    """start_sync 起后台守护线程；终态后线程自行退出并摘除记录，不留悬挂线程。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = client.app.state.media_sync
+    media._auto_driver = True
+    monkeypatch.setattr(media_sync_mod, "_DRIVER_POLL_SEC", 0.05)
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    assert media._has_live_driver(device_id)
+
+    terminal = None
+    for _ in range(60):
+        terminal = _media_status(client, device_id)
+        for it in terminal["items"]:
+            if it["state"] == "pending" and it["transfer_id"] > 0:
+                _upload_done(client, token, it["transfer_id"], b"m" * 70)
+        media.advance_device(device_id)
+        if terminal["state"] in ("done", "failed") and terminal["pending_count"] == 0:
+            break
+        time.sleep(0.05)
+
+    for _ in range(40):
+        if not media._has_live_driver(device_id):
+            break
+        time.sleep(0.05)
+    assert not media._has_live_driver(device_id)
+    assert terminal is not None and terminal["state"] == "done"
+
+
+def test_walk_cursor_queue_persists_mid_walk(client: TestClient, monkeypatch: Any) -> None:
+    """分片预算内未展开目录持久化在 walk_cursor；进度 dirs_queued 与游标队列一致。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, _TREE_REPLIES)
+    orig_budget = media_sync_mod._ENUM_TICK_DIRS
+    media_sync_mod._ENUM_TICK_DIRS = 1  # 每片仅展开 1 目录，强制队列跨片
+    try:
+        client.post(
+            f"/api/devices/{device_id}/media-sync",
+            headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+        )
+        media.advance_device(device_id)
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute(
+                "SELECT walk_cursor FROM device_media_sync WHERE device_id = ?", (device_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        walk = json.loads(str(row["walk_cursor"] or "{}"))
+        assert walk["queue"], "分片预算内剩余目录应持久化在游标队列中"
+        assert walk["stage"] == "enumerating"
+        prog = _media_status(client, device_id)["progress"]
+        assert prog["stage"] == "enumerating"
+        assert prog["dirs_queued"] == len(walk["queue"])
+        assert prog["dirs_enumerated"] >= 1
+    finally:
+        media_sync_mod._ENUM_TICK_DIRS = orig_budget
+
+
+def test_cleanup_resets_walk_cursor(client: TestClient, monkeypatch: Any) -> None:
+    """清理平台副本后 walk_cursor 一并清零，新一轮重新初始化遍历。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F c.jpg 60\nEND"})
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    item = _media_status(client, device_id)["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"c" * 60)
+    media.advance_device(device_id)
+
+    conn = connect(svc.settings.db_path)
+    try:
+        before = conn.execute(
+            "SELECT walk_cursor FROM device_media_sync WHERE device_id = ?", (device_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert json.loads(str(before["walk_cursor"]))["stage"] == "done"
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync/cleanup",
+        json={"confirmed": True},
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync/cleanup"),
+    )
+    conn = connect(svc.settings.db_path)
+    try:
+        after = conn.execute(
+            "SELECT walk_cursor FROM device_media_sync WHERE device_id = ?", (device_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert str(after["walk_cursor"]) == "{}"
+    assert _media_status(client, device_id)["state"] == "cleared"

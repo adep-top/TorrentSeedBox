@@ -439,3 +439,20 @@
 - **本地 8099 控制台间歇不可达**：部署后观察到 `bridge100` 上 10.0.99.229:8099 周期性 `timed out` / `Errno 51 Network unreachable`，与设备日志 `accept errno=113`、`reopen` 计数上升一致；设备出站生产心跳独立于本地 8099 控制台，PONG 复测 `tls=on hbcode=200`。属环境/本地链路现象，未二次重启；后续联调需在链路稳定窗口复测 G1/G3 端到端。
 - **长轮询连接堆积观察**：单设备在途长轮询由注册表按 device_id 管理，断连/超时 finally 清理；生产单实例下并发在途等待者数未做长期采样，列为后续观测项。
 - **门禁**：pytest 580 passed、ruff 全过、前端 build OK、readonly e2e 全过；未 skip 主路径。
+
+
+## §29 H2 相册全量枚举：分层枚举 + 分片游标（2026-12-24，代码验收通过；真机证据待补）
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 分层枚举（年→月→日 DFS，每目录独立 LS） | 通过（单测） | `service/tests/test_media_sync.py` 32 例 |
+| 空目录 `known_empty` / 死目录 `dead` 缓存跳过、`failed_dirs` 失败分类 | 通过（单测） | 同上 |
+| 分片预算（`_ENUM_TICK_DIRS=6` / `_ENUM_TICK_SEC=20s`）与 `stage` 推进 | 通过（单测） | 同上 |
+| 游标持久化（迁移 031 `walk_cursor`）与跨片/重启续跑、清理复位 | 通过（单测） | 跨片持久化、cleanup 复位游标用例 |
+| `advance_all` 兜底推进、在途驱动去重、驱动线程生命周期 | 通过（单测） | 补强 5 例 |
+| 进度字段（12 项）接口透出 | 通过（单测） | `progress` 字段断言用例 |
+| pytest / ruff / 前端 build / readonly e2e | 通过 | 592 passed；ruff clean；build OK；E2E 全过 |
+| **局域网真机实测**：全量/`2020` 多个月增量同步、归档字节/SHA-256 回比、游标推进、重复触发无新传输、下载回取哈希一致、cleanup 仅删平台副本且设备源文件仍在、耗时对比 | **未取得（阻塞）** | 设备控制台 `10.0.99.229:8099` / 备 `192.168.2.2:8099` 本轮 3/3 超时；设备出站生产心跳 `offline age=477`、`uptime` 冻结（休眠/flap 窗口），与 §28.2 一致；禁止重启/唤醒设备。耗时基线沿用既有：pinned 单张 36.35s timeout / v47 54.55s |
+| r103 发版与 `/healthz` commit MATCH | **未做（随真机一并收口）** | 生产仍 r102 / `ff0c6f4` |
+
+**待稳定窗口续跑**：见 `~/tsb-local-test-20261224/H2-handoff.md`（启 dev 服务 → 备份并切 `remote.conf` → 全量分片 + `2020` 同步取证 → 还原 conf 并确认回生产 `hbcode=200` online → 构建 r103 部署 → `/healthz` 与 settings 基线核对 → 回填本节真机证据表并把 docs/17 §H H2 标 done → 双远端推送）。
