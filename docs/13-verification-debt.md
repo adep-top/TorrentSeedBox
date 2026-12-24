@@ -654,3 +654,24 @@
 | 发版后线上复核默认关闭态与状态接口 | 待办 | 发版后由主代理在线上只读复核：`media.auto_sync_enabled=false` 默认态、`/api/media-auto-sync/status` 回显配置与空态；真机定时触发本轮未要求，如需 dev 链路小目录验证不重启设备 |
 
 **无设备侧变更**：纯平台侧调度，0 重启设备；未连真机、未碰生产数据；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件。
+
+## §39 J3 多设备接入向导实战演练（2026-12-25，隔离 dev 库闭环，无代码变更）
+
+> 对应 docs/17 §J J3，实现口径见 docs/12 §55、接口口径见 docs/05 §I3。本轮为隔离 dev 库向导全链路取证，**未改应用代码/单测**；0 重启设备、未连真机、未碰生产 `sw-qodznsrvkt` 与生产库/生产设置。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 创建测试设备仅落在隔离 dev 库 | 通过（隔离演练） | 独立数据根 `~/.tsb-local-lan/j3-dev`、端口 8010；`POST /api/devices` 201，设备 id 与 token 仅在内存/隔离库，证据 JSON 只留脱敏摘要（长度 48、sha256 前缀） |
+| 模板占位齐全、排查码 400/401/404/timeout、无反引号/无凭据 | 通过（隔离演练 + 单测） | `GET /api/devices/onboarding/template`：`<DEVICE_TOKEN>`/`<DEVICE_ID>`/`<POLL_INTERVAL_S>` 在位，字段 6、SD 步 5、文件 3；排查码集合 `{400,401,404,timeout}`；模板反引号 0、`tsbd_` 0；I3 既有单测 `test_onboarding.py` 回归通过 |
+| 占位 conf 无真实 token，审计 `device.onboarding_conf_download` 落库 | 通过（隔离演练） | `GET /api/devices/{id}/onboarding/conf` 200（349 B，字节随 URL/设备 id 长度变），`token=<DEVICE_TOKEN>`、无真实 token/`tsbd_`、`no-store`；审计末行 target=该设备、result=ok、摘要无 token |
+| 部署包 bundle 为合法压缩包、下载门禁生效 | 通过（隔离演练） | `GET /api/devices/{id}/bundle` 200 `application/zip`，`zipfile` 校验通过、7 条目、510,715 B；匿名 401、只读 403。**口径**：包内 `remote.conf` 按既有设计携带真实 token（admin bundle 复用 `/bundle`），tokenless 的是向导占位 conf；与 docs/05 §I3 一致，非缺陷 |
+| 自检三态 waiting → connected → failed(timeout) | 通过（隔离演练） | 无心跳 `waiting`（`age_sec=null`）；真实 token 心跳后 `connected`（`age_sec=0`、固件 `v48-j3`、reason「最近心跳正常，设备已连通。」）；回拨隔离库 `last_seen_at` 600 s 后 `failed`（`age_sec=600`、「最后心跳约 10 分钟前，超过 45 秒阈值。」，四码排查在位）；响应无 token/哈希回显 |
+| 错误码分支 400/401/404 与排查清单对应 | 通过（隔离演练） | 缺 token/错 token 心跳 401 `TSB_DEVICE_UNAUTHORIZED`；非法 `machine_state` 400 `TSB_INVALID_REQUEST`；未知设备 onboarding/conf 404 `TSB_DEVICE_NOT_FOUND` |
+| 权限矩阵：匿名 401 / 只读 403 写与产物 / 模板状态只读可见 | 通过（隔离演练 + e2e） | 匿名 列表/模板/conf/bundle/写 401；只读 模板/列表/状态 200，conf/bundle/写设备 403 `TSB_FORBIDDEN_READONLY`；管理员全 200；readonly e2e `E2E 全部通过` |
+| 演练后删除/归档测试设备与测试数据 | 通过（隔离演练） | 二次确认删除后隔离库 `devices=0`、`device_tasks=0`；审计历史按设计保留于隔离库；隔离服务 terminate、8010 端口释放 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **653 passed**（`service/static` 旧构建副本挪开后跑，基线一致）；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 浏览器截图：桌面 1440 + 窄屏 390 向导四步 | 通过（隔离演练） | 8 张：`~/.tsb-local-lan/qa/shots/j3/j3-{desktop,mobile}-step{1..4}.png`（选择设备 / 模板与部署包 / 写入 SD 卡 / 连通性自检） |
+
+**观察项（非 J3 缺陷，留作后续收敛）**：全量 pytest 首轮 1 例 `test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 时序敏感未过（`sample_count=0 vs 1`），单独重跑与全量重跑均通过；属既有健康面板样本窗口时序用例，与本轮向导演练无关，待后续判断是否需要放宽样本窗口或固定时钟。
+
+**无设备侧变更**：纯隔离演练，0 重启设备；未连真机、未碰生产数据/生产设置；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件。证据 JSON：`~/.tsb-local-lan/evidence/j3-onboarding-rehearsal-20261225-003758.json`。

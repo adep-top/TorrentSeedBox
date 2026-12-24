@@ -2273,3 +2273,23 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：pytest **653 passed**（本地 `service/static` 旧构建副本挪开后跑；基线 640 + 13 新增）、ruff clean、`vite build` 成功、readonly e2e `E2E 全部通过`。
 - **边界与未纳入**：0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；不删正式游戏与设备原文件；生产库未写任何开启设置；真机联调未纳入本轮。
 - **待办**：发版后线上核对默认关闭态；如需真机验证，走本机局域网 dev 链路小目录，不重启设备。
+
+### 55. J3 多设备接入向导实战演练（2026-12-25，隔离 dev 库闭环，未改代码）
+
+> 收口 docs/17 §J 的 **J3**（J1/J2 已由 §53/§54 收口）。本轮**纯演练取证，未改任何应用代码/单测**；0 重启设备、未连真机、未碰生产 `sw-qodznsrvkt` 与生产库/生产设置。
+
+- **隔离环境**：独立数据根 `~/.tsb-local-lan/j3-dev`（不共用 dev 主库），uvicorn 起在 `127.0.0.1:8010`，gateway 签名模式（随机 secret 仅存 0600 `~/.tsb-local-lan/j3-rehearsal/env`，不落仓库），FakeTorrentEngine；演练脚本与证据均在仓库外（`~/.tsb-local-lan/j3-rehearsal/`、`~/.tsb-local-lan/evidence/`、`~/.tsb-local-lan/qa/shots/j3/`）。
+- **演练链路（9 步全 ok）**：
+  1. 管理员签名 `POST /api/devices` 创建测试设备（仅隔离库）；
+  2. `GET /api/devices/onboarding/template`：占位 `<DEVICE_TOKEN>`/`<DEVICE_ID>`/`<POLL_INTERVAL_S>` 在位，6 个字段、5 步 SD、3 个文件，排查码 `400/401/404/timeout` 齐全，模板文本反引号 0 个、无 `tsbd_` 凭据；匿名 401、只读 200、管理员 200，只读与管理员响应一致；
+  3. `GET /api/devices/{id}/onboarding/conf`：200，占位 conf（本轮 349 B，字节数随 `platform_url`/`device_id` 长度变化，线上旧口径 262 B 级），`token=<DEVICE_TOKEN>`、无真实 token、无 `tsbd_`，`Cache-Control: no-store`；审计 `device.onboarding_conf_download` 落库（target=该设备、result=ok、摘要不含真实 token）；匿名 401、只读 403 `TSB_FORBIDDEN_READONLY`；
+  4. `GET /api/devices/{id}/bundle`：200 `application/zip`，合法 ZIP（7 个条目：说明、`exefs.nsp`、`tseed-bridge.nro`、`boot2.flag`、`awake.flag`、`remote.conf`、`SHA256SUMS.txt`，510,715 B）；匿名 401、只读 403。**口径**：既有 admin 部署包内 `remote.conf` 携带真实 token（复用既有 `/bundle`，与 docs/05 §I3「含真实 token 的既有配置仍走 `/config` 一致）；tokenless 的只是向导占位 conf，这是既有设计而非缺陷；
+  5. 自检三态：无心跳 `waiting`（`age_sec=null`）→ 真实 token 心跳后 `connected`（`age_sec=0`、固件 `v48-j3`、reason「最近心跳正常，设备已连通。」）→ 直接回拨隔离库 `last_seen_at` 600 s 后 `failed`（`age_sec=600`、reason「心跳已超时：最后心跳约 10 分钟前，超过 45 秒阈值。」，四码排查在位）；自检响应不回显 token/哈希；
+  6. 错误码分支：缺 token 心跳 401 `TSB_DEVICE_UNAUTHORIZED`、错 token 心跳 401、非法 `machine_state` 400 `TSB_INVALID_REQUEST`、未知设备 onboarding/conf 404 `TSB_DEVICE_NOT_FOUND`；四码与向导排查清单一一对应；
+  7. 权限矩阵：匿名列表/模板/conf/bundle/写操作 401；只读可看列表与模板/状态，conf/bundle 403、写设备 403 `TSB_FORBIDDEN_READONLY`；管理员全 200；
+  8. 演练收尾：管理员二次确认删除测试设备，隔离库 `devices=0`、`device_tasks=0`（审计历史按设计保留于隔离库）；
+  9. 截图：Playwright headless chromium，桌面 1440×1000 + 窄屏 390×844，向导四步各一张（共 8 张，`~/.tsb-local-lan/qa/shots/j3/`）。
+- **门禁**：pytest **653 passed**（本地 `service/static` 旧构建副本挪开后跑，基线一致）、ruff clean、`vite build` 成功、readonly e2e `E2E 全部通过`。本轮无应用缺陷，未补单测。
+- **观察项（非 J3 缺陷）**：全量 pytest 首轮有 1 例 `test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 时序敏感未过（`sample_count=0 vs 1`），单独重跑与全量重跑均通过；已记 docs/13 §39，留作后续 flaky 收敛观察。
+- **未触碰项**：未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；未删正式游戏与设备原文件；演练结束隔离服务已 terminate、8010 端口释放。
+- **证据**：`~/.tsb-local-lan/evidence/j3-onboarding-rehearsal-20261225-003758.json`（9 步检查项与脱敏摘要）；截图 `~/.tsb-local-lan/qa/shots/j3/j3-{desktop,mobile}-step{1..4}.png`。
