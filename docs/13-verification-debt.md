@@ -567,3 +567,22 @@
 **无设备侧变更**：纯平台侧，不改设备协议、不新增设备写命令、0 重启；cleanup 阶段由维护任务按保留期统一清理，时间线统一标 `skipped`。
 
 
+
+## §35 I2 平台与设备健康面板（2026-12-24，本地门禁通过，**待发版**）
+
+> 对应 docs/17 §I I2，实现口径见 docs/12 §49、需求见 docs/01「I2 平台与设备健康面板」。尚未发版，生产仍是 r108 / commit `afcf5c3` / version 0.15.1；线上复核待发版后由主代理补。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 只读聚合接口字段来自真实数据库 / 进程实测值 | 通过（单测） | `GET /api/health-panel`；`test_health_panel.py` ② 真实行聚合：在线率 1/2=0.5、任务 2 done/1 failed、Job 2 done/1 failed、转换样本 2、存储快照来自 `device_storage_snapshots` |
+| 缺失数据 null + reason，不返 0 / 假值 | 通过（单测） | 用例 ③ 空态：`online_rate/success_rate/avg_duration_sec/peak_memory_rss` 均为 `null`，`devices/logs` 带 `reason`；峰值内存无采样 `memory_sampling="none"` |
+| 权限矩阵三档（匿名 401 / 只读 / 管理员 200） | 通过（单测 + e2e） | 用例 ①：匿名 401 `TSB_AUTH_*`、只读 403 `TSB_FORBIDDEN_READONLY`、管理员 200；e2e `readonly-audit.mjs` 同口径 API 断言（只读 403 / 匿名 401 / 管理员 200） |
+| 接口只读、不写库、不改 settings、不下发命令 | 通过（单测） | 用例 ④ 服务层直调两次前后 `settings` / `schema_migrations` / 计数表快照一致；无设备侧写命令路径 |
+| 迁移差异口径（代码清单 vs 已应用） | 通过（单测） | 用例 ⑤ behind：代码有未应用迁移；⑥ ahead：库有代码包已无文件版本；`missing_in_db/extra_in_db/status/reason` 齐全 |
+| 响应不泄露 token/secret/票据/密钥 | 通过（单测） | 用例 ⑦ 遍历响应键集排除 `token/token_hash/secret/password/ticket`，原文不含敏感串 |
+| 前端只读面板零写入口、只读身份隐藏 | 通过（e2e） | 管理员 /settings 渲染 `.health-panel`（标题「平台与设备健康」+ 迁移段落）；只读身份面板 count=0；面板无按钮/表单控件；只读流 `writes` 为空 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **622 passed**（基线 615 + 7）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 线上接口实拉（管理员签名会话，只读 GET，未触达设备） | 待发版 | 发版后在 r109+ 容器内复核 `GET /api/health-panel` 200：版本/build、迁移 32 条对齐、在线率/成功率/存储日志段落齐全；本轮未连生产、未连真机 |
+| 前端页面人工复核（面板字段显隐、缺失值「—」） | 由 e2e 断言覆盖，未做浏览器人工目检 | `readonly-audit.mjs` 已断言管理员面板渲染、只读隐藏；人工目检留作下次 GUI 会话顺带确认 |
+
+**无设备侧变更**：纯平台侧只读聚合，不改设备协议、不新增设备写命令、0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三个开关与 dry_run 口径。

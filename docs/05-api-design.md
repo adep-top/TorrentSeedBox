@@ -443,6 +443,29 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 - **存储趋势**：`device_storage_snapshots` 表（迁移 024），心跳上报 `sd_free/sd_total/sd_mounted` 时落快照；同值且 10 分钟内不重复灌水。迁移时为历史设备回填一条当前状态快照；回填点之前无历史序列。
 - **事件时间线**：复用 `device_events`，类型含 `device_online/device_offline/device_crash/device_crash_parse_failed`；按时间倒序、`limit` 上限 200，附窗口内总数。
 
+### I2 平台与设备健康面板（2026-12-24；本地门禁通过，待发版）
+
+> 只读聚合视图，集中呈现版本/构建、迁移状态、在线率、任务/Job 成功率、转换耗时与峰值内存、存储与日志体积趋势。**仅管理员可见**（`_require_admin`）：匿名 401 `TSB_AUTH_*`、只读身份 403 `TSB_FORBIDDEN_READONLY`、管理员 200。接口只读：不写库、不改 settings、不向设备下发命令；响应不含 token/secret/票据/密钥字段。
+
+| 方法 | 路径 | 角色 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/health-panel` | admin | 平台与设备健康只读聚合；窗口固定近 24h；所有缺失段落返回 `null` + `reason`，不伪造计数/比率/字节 |
+
+**响应结构**：
+
+| 段落 | 字段 | 口径 |
+| --- | --- | --- |
+| `version` | `version`、`build.ref/commit/time` | `version` = 包版本 `app.__version__`；`build.*` 读 `TSB_BUILD_REF/COMMIT/TIME` 环境变量（Dockerfile ARG 注入），缺省 `dev/unknown`；与 `/healthz` 同源 |
+| `migrations` | `applied_count`、`latest_applied`、`applied_versions`、`code_count`、`missing_in_db`、`extra_in_db`、`status`、`reason` | `schema_migrations` 已应用清单 vs `MIGRATIONS_DIR` 代码内置迁移清单集合差异；`status ∈ ok/behind/ahead`；`behind`=代码有未应用，`ahead`=库有代码包已无文件；落后/超前附 `reason` |
+| `devices` | `total/online/offline/online_rate`、`reason`、`note` | 读 `devices.status`（心跳上线 / 巡检置离线，非实时 ping）；无设备记录时 `online_rate=null` + `reason` |
+| `tasks` / `download_jobs` | `total/done/failed/other/success_rate/success_rate_denominator/failure_reasons` | 复用 `observability.metrics()` 既有聚合，窗口近 24h；分母为 0 时 `success_rate=null` |
+| `conversion` | `sample_count/avg_duration_sec/median_duration_sec/max_duration_sec/in_flight/convert_failed/peak_memory_rss/memory_sampling` | 复用 `_aggregate_conversion`；`peak_memory_rss` 为进程级 `ru_maxrss` 上界，历史任务无采样 → `null` + `memory_sampling="none"`，不伪造 |
+| `storage` | `points/latest/sample_count`、`daily[{day,free_avg,free_min,point_count}]` | 复用 `_aggregate_storage` / `_query_storage_daily`；无快照样本时 `points=[]` |
+| `logs` | `cached_devices/available/failed/total_tail_bytes/total_tail_lines/entries[]`、`reason` | 进程内 `diag_log_cache` 缓存汇总（不含日志原文）；缓存随进程重启清空、不落盘；无缓存条目时字节/行数为 `null` + `reason` |
+
+**口径约束**：不引入新依赖；不返回 settings 敏感键；日志体积仅反映进程内诊断缓存（非设备全量日志）。前端面板在 `/settings`，只读身份 403 后整体隐藏，面板本身无写操作入口。
+
+
 **告警规则与阈值（经 `PUT /api/settings` 写入；默认保守不刷屏）**：
 
 | 键 | 类型 | 默认 | 范围 | 说明 |

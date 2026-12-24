@@ -2182,3 +2182,31 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：pytest **615 passed**（基线 610 + 5）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
 
 **剩余项**：未发版（待 r108 主代理统一上线）；真机/线上页面复核待发版后由主代理补；安装开始时间无独立设备锚点（设备轮询领取时间未上报），当前只显示终点 + note，不回填起点。
+
+### 49. I2 平台与设备健康面板（2026-12-24，本地门禁通过，**待发版**）
+
+> 承接 docs/17 §I I2、docs/01「I2 平台与设备健康面板」。纯平台侧只读聚合：不改设备协议、不新增设备写命令、0 重启；**本轮不发版**（由主代理统一上线）、只 commit 不 push。
+
+**实现口径**
+- **只读聚合接口**：`GET /api/health-panel`，管理员门禁（`_require_admin`）；匿名 401、只读身份 403 `TSB_FORBIDDEN_READONLY`、管理员 200。接口只读：不写库、不改任何 settings、不向设备下发命令；响应不含 token/secret/票据/密钥字段。
+- **版本/构建**：`version` 取包版本（`app.__version__`）；`build.ref/commit/time` 读 `TSB_BUILD_REF/COMMIT/TIME` 环境变量（Dockerfile ARG 注入），缺省 `dev/unknown`，与 `/healthz` 共用同一 `_build_info()` helper。
+- **迁移状态**：`schema_migrations` 已应用条数、最新 version、已应用清单；与代码内置迁移清单（`MIGRATIONS_DIR` 内 `.sql` 文件名 stem）做集合差异——`missing_in_db`（代码有、库未应用）、`extra_in_db`（库有、代码包无文件）；`status ∈ ok/behind/ahead`，落后/超前附中文 `reason`。
+- **在线率**：读 `devices.status`（心跳上线 / 巡检置离线，非实时 ping）；`total/online/offline/online_rate`；无设备记录时 `online_rate=null` + `reason`，不返 0%。
+- **任务 / Job 成功率**：复用 `ObservabilityService.metrics()` 既有聚合（`tasks`/`download_jobs` 的 `total/done/failed/other/success_rate/success_rate_denominator/failure_reasons`），窗口固定近 24h；分母为 0 时成功率 `null`。
+- **转换耗时与峰值内存**：复用 `_aggregate_conversion`（样本数、均值/中位/最大耗时、在途、转换失败）；`peak_memory_rss` 口径同 `memory_sampler.py`——进程级 `ru_maxrss` 上界，历史任务无 RSS 采样 → `null` + `memory_sampling="none"`，不伪造。
+- **存储与日志趋势**：存储复用 `_aggregate_storage`（`points/latest/sample_count` + 日聚合 `daily`）；日志体积取进程内 `diag_log_cache` 缓存汇总（缓存台数、成功/失败、尾部字节/行数、逐条明细），缓存随进程重启清空、不落盘；无缓存条目时返回空计数 + `reason`，不伪造字节。
+- **前端**：`/settings` 顶部新增「平台与设备健康」只读面板（`#settings-health`，`ux-*` 通用样式）：版本/ref/commit/构建时间、迁移状态芯片与差异清单、在线率、任务/Job 成功率、转换耗时与峰值内存、存储日趋势表（最近 14 点）、日志缓存汇总；缺失/失败字段显示「—」+ 说明，不显示假数据。面板本身零写入口；只读身份请求 403 后整体隐藏，管理员可见。
+
+**改动文件**
+- `service/app/observability.py`：`health_panel()` 聚合方法 + 迁移差异 / 在线率辅助方法；复用既有 `metrics()` 聚合。
+- `service/app/diag_log_cache.py`：新增 `summary()` 只读缓存汇总（不含日志原文）。
+- `service/app/main.py`：`GET /api/health-panel` 只读路由；抽出共享 `_build_info()` helper。
+- `service/tests/test_health_panel.py`（新增，7 例）：权限矩阵三档、聚合字段来自真实行、空态 null+reason、服务层不写库、迁移 behind/ahead 差异、敏感字段脱敏。
+- `service/web/src/views/SettingsView.vue`：健康面板模板/脚本/锚点；`service/web/src/styles.css`：健康表格与状态芯片样式。
+- `service/web/e2e/readonly-audit.mjs`：bundle 静态断言 + 匿名 401 / 只读 403 / 管理员 200 API 断言 + 浏览器面板显隐断言；只读流 `writes` 仍为空。
+
+**测试**：后端单测 7 例（① 权限矩阵：匿名 401 / 只读 403 / 管理员 200；② 真实行聚合：在线率 0.5、任务/Job 成功率、转换样本、存储快照、空日志缓存 reason；③ 空态：在线率/成功率/耗时/峰值内存 null + reason；④ 服务层直调两次前后 DB 快照一致（不写库）；⑤ 迁移 behind（代码有未应用）；⑥ 迁移 ahead（库有多余版本）；⑦ 响应键与原文不含 token/secret/password/ticket 字段）。e2e：bundle 含接口路径与面板文案；管理员 /settings 渲染面板与迁移段落；只读身份面板不渲染；只读流无写请求。
+
+**门禁**：pytest **622 passed**（基线 615 + 7）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
+
+**剩余项**：未发版（待主代理统一上线）；线上管理员签名会话实拉 `/api/health-panel` 与浏览器人工目检待发版后补；日志体积仅反映进程内诊断缓存（非设备全量日志），口径已在面板与接口文档标注。
