@@ -115,6 +115,18 @@ def cmd_h3(args: argparse.Namespace) -> int:
         sec["warnings"] = pack.get("manifest", {}).get("warnings")
         return sec
 
+    def _timing_fields(sec: dict) -> dict:
+        """H3 新增：缓存/降级标记、逐轮 LS/GET 耗时与轮数（缺失侧留 None）。"""
+        return {
+            "cached": sec.get("cached"),
+            "stale": sec.get("stale"),
+            "fallback_reason": sec.get("fallback_reason"),
+            "ls_ms": sec.get("ls_ms"),
+            "get_ms": sec.get("get_ms"),
+            "attempt_count": sec.get("attempt_count"),
+            "attempts": sec.get("attempts"),
+        }
+
     # 2) 冷启动 await_log=true
     t0 = time.perf_counter()
     code, body, dt = api.call(f"/api/devices/{device_id}/diagnostic-pack?format=json&await_log=true", timeout=150)
@@ -132,12 +144,15 @@ def cmd_h3(args: argparse.Namespace) -> int:
         "retried": cold.get("retried"),
         "elapsed_ms": cold.get("elapsed_ms"),
         "residual_secrets": cold.get("residual_secrets"),
+        **_timing_fields(cold),
     }
     ev.data["cold_await_log"] = cold_row
     lan.info(f"[h3] 冷启动 await_log=true：HTTP {code} wall={cold_row['wall_ms']}ms available={cold_row['available']} "
              f"reason={cold_row['reason']} lines={cold_row['lines']} tail_bytes={cold_row['tail_bytes']} "
              f"file_bytes={cold_row['file_bytes']} truncated={cold_row['truncated']} source={cold_row['source']} "
-             f"retried={cold_row['retried']} elapsed_ms={cold_row['elapsed_ms']} residual={cold_row['residual_secrets']}")
+             f"retried={cold_row['retried']} cached={cold_row['cached']} stale={cold_row['stale']} "
+             f"fallback_reason={cold_row['fallback_reason']} ls_ms={cold_row['ls_ms']} get_ms={cold_row['get_ms']} "
+             f"attempt_count={cold_row['attempt_count']} elapsed_ms={cold_row['elapsed_ms']} residual={cold_row['residual_secrets']}")
 
     # 3) 热态复测
     code2, body2, dt2 = api.call(f"/api/devices/{device_id}/diagnostic-pack?format=json&await_log=true", timeout=150)
@@ -154,10 +169,13 @@ def cmd_h3(args: argparse.Namespace) -> int:
         "retried": warm.get("retried"),
         "elapsed_ms": warm.get("elapsed_ms"),
         "residual_secrets": warm.get("residual_secrets"),
+        **_timing_fields(warm),
     }
     ev.data["warm_await_log"] = warm_row
     lan.info(f"[h3] 热态 await_log=true：HTTP {code2} wall={warm_row['wall_ms']}ms available={warm_row['available']} "
-             f"lines={warm_row['lines']} retried={warm_row['retried']} elapsed_ms={warm_row['elapsed_ms']}")
+             f"lines={warm_row['lines']} retried={warm_row['retried']} cached={warm_row['cached']} "
+             f"stale={warm_row['stale']} ls_ms={warm_row['ls_ms']} get_ms={warm_row['get_ms']} "
+             f"attempt_count={warm_row['attempt_count']} elapsed_ms={warm_row['elapsed_ms']}")
 
     # 4) 快速导出（走缓存）
     code3, body3, dt3 = api.call(f"/api/devices/{device_id}/diagnostic-pack?format=json", timeout=60)
@@ -166,13 +184,13 @@ def cmd_h3(args: argparse.Namespace) -> int:
         "http": code3,
         "wall_ms": int(dt3 * 1000),
         "available": fast.get("available"),
-        "cached": fast.get("cached"),
         "lines": fast.get("lines"),
         "tail_bytes": fast.get("tail_bytes"),
-        "stale": fast.get("stale"),
+        **_timing_fields(fast),
     }
     ev.data["fast_export"] = fast_row
-    lan.info(f"[h3] 快速导出（无 await）：HTTP {code3} wall={fast_row['wall_ms']}ms available={fast_row['available']} cached={fast_row['cached']} lines={fast_row['lines']}")
+    lan.info(f"[h3] 快速导出（无 await）：HTTP {code3} wall={fast_row['wall_ms']}ms available={fast_row['available']} "
+             f"cached={fast_row['cached']} stale={fast_row['stale']} lines={fast_row['lines']}")
 
     # 5) 后台 log-refresh 202 异步计时
     r0 = time.perf_counter()
@@ -196,10 +214,15 @@ def cmd_h3(args: argparse.Namespace) -> int:
         "elapsed_ms": result.get("elapsed_ms") if isinstance(result, dict) else None,
         "reason": result.get("reason") if isinstance(result, dict) else None,
         "message": result.get("message") if isinstance(result, dict) else None,
+        "ls_ms": result.get("ls_ms") if isinstance(result, dict) else None,
+        "get_ms": result.get("get_ms") if isinstance(result, dict) else None,
+        "attempt_count": result.get("attempt_count") if isinstance(result, dict) else None,
+        "attempts": result.get("attempts") if isinstance(result, dict) else None,
     }
     ev.data["log_refresh"] = refresh_row
     lan.info(f"[h3] log-refresh：POST {code4} → status={refresh_row['status']} wall={refresh_elapsed_ms}ms "
              f"available={refresh_row['available']} lines={refresh_row['lines']} tail_bytes={refresh_row['tail_bytes']} "
+             f"ls_ms={refresh_row['ls_ms']} get_ms={refresh_row['get_ms']} attempt_count={refresh_row['attempt_count']} "
              f"elapsed_ms={refresh_row['elapsed_ms']} reason={refresh_row['reason']}")
 
     ev.data["cold_success_first_try"] = bool(cold_row.get("available"))

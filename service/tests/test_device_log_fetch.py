@@ -214,6 +214,62 @@ def test_first_ls_timeout_retries_once_and_succeeds(
         assert "redacted" in str(row["result_msg"])
 
 
+def test_retry_reuses_ls_size_only_one_fs_list(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    """首轮 LS 成功、GET 可重试失败；第二轮复用首轮大小跳过 LS，仅补 GET。"""
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+    secret = "sys25-reuse-size-secret-987"
+    bad = {"id": 0, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
+    # 调用顺序：首轮 LS → 首轮 GET(失败) → 第二轮 GET(成功，复用大小不重跑 LS)。
+    queue: list[dict[str, Any] | None] = [_ls_ok(), bad, _get_ok(secret)]
+    calls: list[str] = []
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        calls.append("ls" if len(calls) == 0 else "get")
+        return queue.pop(0)
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id, timeout_sec=10, ls_budget_sec=3)
+
+    assert result["available"] is True
+    assert result["retried"] is True
+    assert calls == ["ls", "get", "get"]  # 第二轮未重复 fs_list
+    rows = _stored_tasks(svc, device_id)
+    assert [r["action"] for r in rows] == ["fs_list", "fs_read", "fs_read"]
+    assert result["attempt_count"] == 2
+    assert len(result["attempts"]) == 2
+    assert result["ls_ms"] >= 0
+    assert result["get_ms"] >= 0
+    for attempt in result["attempts"]:
+        assert {"ls_ms", "get_ms", "reason", "available"} <= set(attempt)
+    for row in rows:
+        assert secret not in str(row["result_msg"])
+
+
+def test_success_path_exposes_attempt_timing(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    device_id, _ = _online_device(client)
+    svc = client.app.state.devices
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        if tid % 2 == 1:
+            return {"id": tid, "state": "done", "result_msg": "OK\nF sys25.log 100000\nEND", "result_code": 0}
+        return {"id": tid, "state": "done", "result_msg": "OK 83616 16384\nboot line", "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    result = svc.read_device_log_tail(device_id)
+
+    assert result["available"] is True
+    assert result["attempt_count"] == 1
+    assert len(result["attempts"]) == 1
+    assert result["ls_ms"] >= 0
+    assert result["get_ms"] >= 0
+    assert result["attempts"][0]["reason"] is None
+
+
 def test_two_rounds_both_fail_degrades_without_blocking(
     client: TestClient, monkeypatch: Any
 ) -> None:

@@ -128,11 +128,18 @@ _diag_log_refresh_threads: dict[str, threading.Thread] = {}
 
 
 def _kick_diag_log_refresh(svc: DeviceService, device_id: str) -> None:
-    """后台守护线程跑只读 LS→GET 抓取并沉淀脱敏缓存；同设备已有在途线程则不重复起。"""
+    """后台守护线程跑只读 LS→GET 抓取并沉淀脱敏缓存；在途线程 / pending 状态去重，不重复起。
+
+    非阻塞：仅起守护线程后返回；刷新异常不影响主流程。预热链路直接复用
+    ``refresh_diag_log_cache``，不在本函数内递归二次预热。
+    """
     with _diag_log_refresh_lock:
         existing = _diag_log_refresh_threads.get(device_id)
         if existing is not None and existing.is_alive():
             return
+        if diag_log_cache.is_pending(device_id):
+            return
+        diag_log_cache.mark_pending(device_id)
 
         def _run() -> None:
             try:
@@ -1890,6 +1897,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             log_fetcher=lambda **kwargs: svc.read_device_log_tail(device_id, **kwargs),
             await_log=await_log,
             log_cache=diag_log_cache.status(device_id),
+            log_warmer=lambda dev: _kick_diag_log_refresh(svc, dev),
         )
         if (request.query_params.get("format") or "zip").lower() == "json":
             return JSONResponse(pack)
@@ -1912,7 +1920,6 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc.get_device(device_id)  # 不存在 → 404
         if diag_log_cache.is_pending(device_id):
             return JSONResponse({"status": "pending", "message": "日志刷新任务在途。"}, status_code=409)
-        diag_log_cache.mark_pending(device_id)
         _kick_diag_log_refresh(svc, device_id)
         return JSONResponse({"status": "pending", "message": "后台开始抓取诊断日志。"}, status_code=202)
 

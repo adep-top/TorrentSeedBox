@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -221,8 +222,8 @@ def test_await_log_passes_long_budget(monkeypatch: pytest.MonkeyPatch) -> None:
 
     section = _syslog_section(None, "sw-x", fetcher=_fetcher, await_log=True)
     assert section["available"] is True
-    assert seen["timeout_sec"] == LIMITS["log_fetch_await_timeout_sec"] == 60
-    assert seen["ls_budget_sec"] == LIMITS["log_fetch_await_ls_budget_sec"] == 30
+    assert seen["timeout_sec"] == LIMITS["log_fetch_await_timeout_sec"] == 90
+    assert seen["ls_budget_sec"] == LIMITS["log_fetch_await_ls_budget_sec"] == 45
 
 
 def test_default_path_skips_device_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -258,6 +259,116 @@ def test_syslog_section_prefers_cached_result() -> None:
     assert section["available"] is True
     assert section["cached"] is True
     assert section["tail_lines"] == ["cached line"]
+
+
+def _success_cache(stale: bool = False) -> dict[str, Any]:
+    return {
+        "status": "success",
+        "available": True,
+        "fetched_at": 1_735_000_000,
+        "stale": stale,
+        "result": {
+            "available": True,
+            "source": "device_real_time",
+            "tail_lines": ["cached line"],
+            "tail_bytes": 12,
+            "file_bytes": 100,
+            "truncated": False,
+        },
+    }
+
+
+def test_fallback_to_cache_marks_stale_and_kicks_warmer() -> None:
+    warmer_calls: list[str] = []
+
+    def _warmer(dev: str) -> None:
+        warmer_calls.append(dev)
+
+    fetched = {"available": False, "reason": "timeout", "message": "目录列举任务超时，未读取日志。"}
+    section = _syslog_section(
+        None,
+        "sw-x",
+        fetcher=lambda **kw: fetched,
+        await_log=True,
+        log_cache=_success_cache(),
+        log_warmer=_warmer,
+    )
+    assert section["available"] is True
+    assert section["cached"] is True
+    assert section["stale"] is True  # 实时失败回落缓存：不等 TTL 直接标 stale
+    assert section["fallback_reason"] == "timeout"
+    assert warmer_calls == ["sw-x"]  # 后台预热触发一次
+
+
+def test_fast_export_cache_does_not_kick_warmer() -> None:
+    warmer_calls: list[str] = []
+    section = _syslog_section(
+        None,
+        "sw-x",
+        fetcher=None,
+        await_log=False,
+        log_cache=_success_cache(stale=False),
+        log_warmer=lambda dev: warmer_calls.append(dev),
+    )
+    assert section["available"] is True
+    assert section["cached"] is True
+    assert section["stale"] is False  # 非实时失败回落：stale 仍按 TTL 快照
+    assert warmer_calls == []
+
+
+def test_realtime_success_does_not_kick_warmer() -> None:
+    warmer_calls: list[str] = []
+    fetched = {"available": True, "source": "device_real_time", "tail_lines": ["fresh"], "tail_bytes": 5}
+    section = _syslog_section(
+        None,
+        "sw-x",
+        fetcher=lambda **kw: fetched,
+        await_log=True,
+        log_cache=_success_cache(),
+        log_warmer=lambda dev: warmer_calls.append(dev),
+    )
+    assert section["available"] is True
+    assert section["source"] == "device_real_time"
+    assert "cached" not in section
+    assert warmer_calls == []
+
+
+def test_warmer_failure_does_not_break_section() -> None:
+    def _warmer(_dev: str) -> None:
+        raise RuntimeError("warm-up boom")
+
+    fetched = {"available": False, "reason": "timeout", "message": "超时"}
+    section = _syslog_section(
+        None,
+        "sw-x",
+        fetcher=lambda **kw: fetched,
+        await_log=True,
+        log_cache=_success_cache(),
+        log_warmer=_warmer,
+    )
+    assert section["available"] is True
+    assert section["fallback_reason"] == "timeout"
+
+
+def test_kick_refresh_dedup_pending(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    device_id, _ = _seed(client)
+    svc = client.app.state.devices
+    diag_log_cache.clear()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _fake_fetch(_device_id: str, **kwargs: Any) -> dict[str, Any]:
+        started.set()
+        release.wait(2)
+        return {"available": False, "reason": "offline", "message": "离线"}
+
+    monkeypatch.setattr(svc, "read_device_log_tail", _fake_fetch)
+    main._kick_diag_log_refresh(svc, device_id)
+    assert started.wait(2)
+    main._kick_diag_log_refresh(svc, device_id)  # 在途 / pending 去重，不重复起线程
+    assert len(main._diag_log_refresh_threads) == 1
+    release.set()
+    diag_log_cache.clear()
 
 
 def test_syslog_section_degrades_on_failed_cache() -> None:

@@ -34,8 +34,8 @@ LIMITS: dict[str, int] = {
     "log_tail_bytes": 16 * 1024,  # sys25.log 尾部 16 KiB
     "log_tail_lines": 200,  # sys25.log 尾部 200 行
     "log_fetch_timeout_sec": 10,  # G1 实时抓取总超时 8–10s（默认快速路径）
-    "log_fetch_await_timeout_sec": 60,  # G1 收口：await_log / 后台刷新放宽总预算到 60s
-    "log_fetch_await_ls_budget_sec": 30,  # 放宽预算下 LS 阶段预留 30s
+    "log_fetch_await_timeout_sec": 90,  # G1/H3 收口：await_log / 后台刷新放宽总预算到 90s
+    "log_fetch_await_ls_budget_sec": 45,  # 放宽预算下 LS 阶段预留 45s
     "read_timeout_sec": 3,  # 平台侧既有文件读取超时（本地文件，兜底用）
     "max_tasks": 30,
     "max_events": 30,
@@ -250,8 +250,9 @@ def _syslog_section(
     fetcher: Any = None,
     await_log: bool = False,
     log_cache: dict[str, Any] | None = None,
+    log_warmer: Any = None,
 ) -> dict[str, Any]:
-    # G1：仅 await_log 才在请求内做实时抓取（放宽 60s 预算）；默认快速 export 不阻塞在
+    # G1/H3：仅 await_log 才在请求内做实时抓取（放宽 90s 预算）；默认快速 export 不阻塞在
     # 设备异步任务链路上，直接回落后台刷新脱敏缓存 → 平台既有本地日志缓存 → 降级 warning。
     fetched: dict[str, Any] | None = None
     if fetcher is not None and await_log:
@@ -275,7 +276,18 @@ def _syslog_section(
         result = dict(cached_result)
         result["cached"] = True
         result["fetched_at"] = log_cache.get("fetched_at")
-        result["stale"] = bool(log_cache.get("stale", False))
+        if await_log and fetched is not None:
+            # 实时抓取失败回落缓存：不等 TTL 直接标 stale，附本次失败原因；后台预热一次
+            # （预热走后台刷新链路、不在本分区内递归触发；预热失败不影响本次响应）。
+            result["stale"] = True
+            result["fallback_reason"] = str(fetched.get("reason") or fetched.get("message") or "realtime_fetch_failed")
+            if log_warmer is not None:
+                try:
+                    log_warmer(device_id)
+                except Exception:  # noqa: BLE001 - 预热失败不得拖垮本次诊断包
+                    pass
+        else:
+            result["stale"] = bool(log_cache.get("stale", False))
         return result
 
     local_path = Path(log_dir) / device_id / "sys25.log" if log_dir is not None else None
@@ -322,11 +334,12 @@ def build_pack(
     log_fetcher: Any = None,
     await_log: bool = False,
     log_cache: dict[str, Any] | None = None,
+    log_warmer: Any = None,
 ) -> dict[str, Any]:
     """汇总单台设备诊断包；各分区独立降级，失败记入 ``manifest.warnings``。
 
-    ``await_log=True`` 时实时抓取放宽到 60s 预算；``log_cache`` 为后台刷新接口沉淀的
-    脱敏缓存快照（无缓存时传 None）。
+    ``await_log=True`` 时实时抓取放宽到 90s 预算；``log_cache`` 为后台刷新接口沉淀的
+    脱敏缓存快照（无缓存时传 None）；``log_warmer`` 为实时抓取失败回落缓存时的后台预热回调。
     """
     row = devices.get_device(device_id)  # 不存在 → 404（ApiError 由路由层抛出）
     warnings: list[str] = []
@@ -347,6 +360,7 @@ def build_pack(
             fetcher=log_fetcher,
             await_log=await_log,
             log_cache=log_cache,
+            log_warmer=log_warmer,
         ),
     }
 
