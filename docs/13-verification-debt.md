@@ -633,3 +633,24 @@
 | 发版后线上 `/api/health-panel` 复核 `device_latency` 出数/空态 | 待办 | 发版后由主代理在线上只读复核：有终态任务时分位出数、空态 null+note 口径；生产当前无新任务样本属正常空态 |
 
 **无设备侧变更**：纯平台侧只读聚合，0 重启设备；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件；「v48 后 / 全部」固件口径对比本轮未纳入（task 行未落设备版本字段）。
+
+## §38 J1 相册定时增量自动同步（2026-12-25，本地门禁通过，待发版）
+
+> 对应 docs/17 §J J1，实现口径见 docs/12 §54、接口口径见 docs/05 J1 设置表与 `/api/media-auto-sync/status`。纯平台侧增量调度，未发版；默认关闭，生产未写开启设置，线上复核待发版后进行。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 默认关闭，生产不自动开启 | 通过（单测） | 初始设置 `media.auto_sync_enabled=false`；`run_scheduled` 关闭态返回 `skipped=disabled`，不触发 `start_sync`、不落 `media.auto_sync.state` |
+| 到期判定（`now - last_run_at >= interval`） | 通过（单测） | 上一轮刚跑 → `not_due` 跳过、不触发；越过 360 分钟间隔后到期触发；`next_due_at = last_run_at + interval*60` |
+| 在途跳过不叠加 | 通过（单测） | 库内 `state=running` 设备记 `in_progress`，不第二次调 `start_sync`；既有 `TSB_SYNC_ALREADY_RUNNING` 409 同样归并 `in_progress` |
+| 离线跳过、不阻塞、不双发告警 | 通过（单测） | 离线设备记 `offline`，同轮在线设备正常触发；离线跳过不调 notifier；失败告警去重键 `media_auto_sync:fail:{device_id}` |
+| 失败不阻塞其余设备 + 冷却去重 | 通过（单测） | 单设备 `start_sync` 抛错 → 记 `failed`，其余设备 `triggered`；第二轮失败复用同一去重键，不换键、不另起告警口径；告警走既有 `NotificationService` 冷却/限流/脱敏 |
+| 设置校验（间隔/subdir/limit 边界） | 通过（单测） | 间隔 0 / 1441 / 非整数 400；`../escape`、`a/../../b` 穿越 400；limit 51 / −1 / 非整数 400；空 subdir 表示相册根、limit 0 表示不限 |
+| 开启二次确认 + 审计落库 | 通过（单测） | 未带 `confirmed=true` 开启 → 400 `TSB_CONFIRM_REQUIRED`；确认后 200 落 `media.auto_sync_enabled`；参数变更落 `media.auto_sync_config`；关闭落 `media.auto_sync_disabled`；动作标签已在 `audit.py` 登记 |
+| 权限矩阵（匿名 401 / 只读 403 写 / 管理员 200） | 通过（单测 + e2e） | 只读身份 PUT `/api/settings` 403 `TSB_FORBIDDEN_READONLY`；只读身份可查 `/api/media-auto-sync/status`；e2e bundle 断言含新面板与状态接口，只读流写控件 count=0 |
+| 调度复用既有 5s 循环，不新起线程 | 通过（源码固化单测） | `_device_jobs_loop` 源码含 `auto_sync.run_scheduled`；与 maintenance/observability/media_sync 同轮推进；无新线程/定时器 |
+| 接口只读、不删设备原文件 | 通过（单测 + 口径） | 状态接口仅 SELECT 配置与 state；触发链路复用既有 `start_sync`，只归档平台副本、不产生设备侧写任务、不删设备原文件 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **653 passed**（`service/static` 旧构建副本挪开后跑；基线 640 + 13 新增）；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 发版后线上复核默认关闭态与状态接口 | 待办 | 发版后由主代理在线上只读复核：`media.auto_sync_enabled=false` 默认态、`/api/media-auto-sync/status` 回显配置与空态；真机定时触发本轮未要求，如需 dev 链路小目录验证不重启设备 |
+
+**无设备侧变更**：纯平台侧调度，0 重启设备；未连真机、未碰生产数据；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件。

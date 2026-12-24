@@ -74,6 +74,7 @@ from .library import (
 )
 from .maintenance import MaintenanceService
 from .media import MediaError, MediaProxy
+from .media_auto_sync import MediaAutoSyncService
 from .media_sync import MediaSyncService
 from .notifications import NotificationService
 from .observability import ObservabilityService
@@ -202,6 +203,7 @@ async def _device_jobs_loop(
     observability: ObservabilityService,
     maintenance: MaintenanceService,
     media_sync: MediaSyncService,
+    auto_sync: MediaAutoSyncService,
 ) -> None:
     """设备远程任务循环：推进磁力下载 -> 生成安装任务，同步设备任务终态，并评估设备告警。"""
     while True:
@@ -212,6 +214,7 @@ async def _device_jobs_loop(
             await asyncio.to_thread(observability.evaluate_alerts)
             await asyncio.to_thread(maintenance.run_scheduled)
             await asyncio.to_thread(media_sync.advance_all)
+            await asyncio.to_thread(auto_sync.run_scheduled)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -484,6 +487,12 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.observability = ObservabilityService(resolved, notifier=notify_service)
         app.state.maintenance = MaintenanceService(resolved, notifier=notify_service)
         app.state.media_sync = MediaSyncService(resolved, devices=app.state.devices, notifier=notify_service)
+        app.state.media_auto_sync = MediaAutoSyncService(
+            resolved,
+            devices=app.state.devices,
+            media_sync=app.state.media_sync,
+            notifier=notify_service,
+        )
         app.state.bundles = BundleService(
             resolved, tasks=task_service, devices=app.state.devices, notifier=notify_service
         )
@@ -505,6 +514,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     app.state.observability,
                     app.state.maintenance,
                     app.state.media_sync,
+                    app.state.media_auto_sync,
                 )
             )
         try:
@@ -1428,6 +1438,48 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                 actor_role=actor_role,
                 detail="关闭安装完成后自动关机；恢复默认 none，不再自动下发关机任务",
             )
+        auto_sync_changed = [
+            k for k in new if k.startswith("media.auto_sync_") and old.get(k) != new.get(k)
+        ]
+        if not bool(old["media.auto_sync_enabled"]) and bool(new["media.auto_sync_enabled"]):
+            record_event(
+                resolved.db_path,
+                action="media.auto_sync_enabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="开启定时相册增量自动同步；按既有间隔/子目录/限额触发既有素材同步任务，不删设备原文件",
+            )
+        elif bool(old["media.auto_sync_enabled"]) and not bool(new["media.auto_sync_enabled"]):
+            record_event(
+                resolved.db_path,
+                action="media.auto_sync_disabled",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail="关闭定时相册增量自动同步；不再自动触发素材同步任务",
+            )
+        elif auto_sync_changed and bool(new["media.auto_sync_enabled"]):
+            record_event(
+                resolved.db_path,
+                action="media.auto_sync_config",
+                method=request.method,
+                path=request.url.path,
+                target="",
+                status_code=200,
+                actor_email=actor_email,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                detail=f"调整定时相册同步参数：{', '.join(auto_sync_changed)}",
+            )
         return {"settings": result["settings"]}
 
     @app.get("/api/settings/notify")
@@ -1678,6 +1730,13 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_maintenance_status(request: Request) -> dict[str, Any]:
         # 只读：最近清理执行摘要、巡检状态与阈值；不触发扫描/评估
         return request.app.state.maintenance.status()
+
+    # —— J1 相册定时增量自动同步（docs/17 §J J1）——
+
+    @app.get("/api/media-auto-sync/status")
+    def api_media_auto_sync_status(request: Request) -> dict[str, Any]:
+        # 只读：配置回显 + 最近一轮触发时间/结果/原因/下次预计；不触发同步
+        return request.app.state.media_auto_sync.status()
 
     @app.post("/api/maintenance/cleanup/preview")
     async def api_maintenance_cleanup_preview(request: Request) -> dict[str, Any]:

@@ -20,6 +20,7 @@ service/
 │   ├── publish.py       # 目录整包/增量导出、版本历史与回滚
 │   ├── media.py         # 目录图片受控代理缓存
 │   ├── media_sync.py   # G3 设备相册素材增量同步：后台异步枚举/归档/游标/清单/受控清理
+│   ├── media_auto_sync.py # J1 相册定时增量自动同步：既有 5s 循环内到期判定/在途离线跳过/失败告警去重/状态落库
 │   ├── torrent_builder.py # 纯 Python 制种（bencode/分片 SHA-1/infohash/magnet）
 │   ├── library.py       # 自建游戏库：分片上传、后台制种做种、自建游戏与媒体管理
 │   ├── alerts.py        # 运行告警（日志 + 可选飞书 Webhook）
@@ -83,6 +84,7 @@ service/
 | `POST` | `/api/devices/{device_id}/media-sync` | admin / 写权限 | 后台异步触发一轮增量素材同步（202 受理、HTTP 不阻塞；在途 409）；分层枚举（年→月→日，空目录/死目录缓存跳过）+ 后台分片推进（单片目录数/墙钟双预算，`walk_cursor` 持久化可断点续跑）；body `{"subdir":"年/月/日(可选)","limit":1–50}`；只读 403；审计 `device.media_sync.run` |
 | `POST` | `/api/devices/{device_id}/media-sync/cleanup` | admin / 写权限 | 清理平台归档副本（`confirmed=true` 门禁，否则 400；仅删平台归档与清单、不产生设备写任务；审计 `device.media_sync.cleanup`） |
 | `GET` | `/api/devices/{device_id}/media-sync/items/{item_id}/download` | view（只读可下载） | 下载已归档素材（受控路径校验，拒穿越/符号链接/越界；审计 `device.media_sync.download`） |
+| `GET` | `/api/media-auto-sync/status` | view（只读可看） | J1 定时相册同步只读状态：配置回显 + 最近一轮 `last_run_at/last_result/last_reason/next_due_at/devices`；写操作走既有 `/api/settings`；默认关闭 |
 | `GET` | `/api/devices/{device_id}/apps/library` | view（只读可看） | 已安装应用库：`q` 搜索、`sort=title_id/name/type/version/size_bytes`、`order=asc/desc`、`type=all/base/patch/dlc/unknown`、`page`/`page_size`；目录 TitleID 精确匹配回填名称/封面，未命中 `matched=false` 保留 TitleID；附来源/版本/补丁标记与数据限制；见 `docs/12` §29 |
 | `GET` | `/api/devices/{device_id}/apps/export` | view（只读可导出） | 导出应用清单 `format=json|csv`（CSV 带 UTF-8 BOM），可按 `q`/`type` 筛选；审计 `device.app_library_export`；见 `docs/12` §29 |
 

@@ -515,6 +515,47 @@
         <n-button v-if="canWrite" size="small" secondary :loading="checkingInspection" @click="refreshInspection">立即巡检</n-button>
       </div>
     </div>
+
+    <div id="settings-media-auto-sync" class="panel ux-section">
+      <h2 class="panel-title">定时相册同步（J1）</h2>
+      <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+        按固定间隔自动触发既有相册素材增量同步；复用既有游标去重与死目录跳过，只下载平台归档，
+        不写、不删设备原文件。默认关闭；开启后到点才触发，在途同步不会叠加新一轮。
+      </n-alert>
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">启用定时相册同步（默认关闭）</span>
+          <n-switch v-model:value="form.mAutoSyncEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">同步间隔（分钟，5–1440，默认 360）</span>
+          <n-input-number v-model:value="form.mAutoSyncIntervalMinutes" :min="5" :max="1440" :show-button="false" placeholder="360" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">相册子目录（留空 = 相册根；如 2024/10）</span>
+          <n-input v-model:value="form.mAutoSyncSubdir" placeholder="留空 = 相册根" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">单轮同步文件数上限（0 = 不限，1–50）</span>
+          <n-input-number v-model:value="form.mAutoSyncLimit" :min="0" :max="50" :show-button="false" placeholder="0 = 不限" :disabled="!canWrite" />
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px">
+        <span v-if="autoSyncStatus.last_run_at">
+          上次触发：{{ fmtTime(autoSyncStatus.last_run_at) }} ·
+          {{ autoSyncResultLabel }}
+        </span>
+        <span v-else>上次触发：暂无记录</span>
+        <span v-if="autoSyncStatus.next_due_at">下次预计：{{ fmtTime(autoSyncStatus.next_due_at) }}</span>
+        <span v-if="autoSyncStatus.last_reason">原因：{{ autoSyncReasonLabel(autoSyncStatus.last_reason) }}</span>
+      </div>
+      <div v-if="Object.keys(autoSyncStatus.devices || {}).length" class="meta-row" style="margin-top: 8px; flex-direction: column; align-items: flex-start; gap: 4px">
+        <div v-for="(item, deviceId) in autoSyncStatus.devices" :key="deviceId" class="muted">
+          · {{ deviceId }}：{{ autoSyncDeviceStatusLabel(item) }}<span v-if="item.reason">（{{ autoSyncReasonLabel(item.reason) }}）</span>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -532,6 +573,7 @@ import {
   previewMaintenanceCleanup,
   runMaintenanceCleanup,
   checkMaintenanceInspection,
+  getMediaAutoSyncStatus,
 } from '../api'
 import { message, dialog } from '../ui'
 import { canWrite } from '../auth'
@@ -549,6 +591,7 @@ const sections = [
   { id: 'settings-alerts', label: '运行告警' },
   { id: 'settings-notify', label: '通知与自动化' },
   { id: 'settings-maintenance', label: '定时维护' },
+  { id: 'settings-media-auto-sync', label: '定时相册同步' },
 ]
 
 function dash(value) {
@@ -594,6 +637,7 @@ const maintenanceReport = ref(null)
 const previewingCleanup = ref(false)
 const runningCleanup = ref(false)
 const checkingInspection = ref(false)
+const autoSyncStatus = ref({})
 const cleanupScopeOptions = [
   { label: '转换产物目录（data/convert 终态过期产物）', value: 'convert_products' },
   { label: '缓存临时残留（cache 残留 .tmp/.part 文件）', value: 'cache_temp' },
@@ -659,6 +703,10 @@ const form = reactive({
   mOfflineEnabled: false,
   mOfflineAfterSec: 90,
   mAlertCooldownMinutes: 30,
+  mAutoSyncEnabled: false,
+  mAutoSyncIntervalMinutes: 360,
+  mAutoSyncSubdir: '',
+  mAutoSyncLimit: 0,
 })
 
 function apply(settings) {
@@ -714,6 +762,10 @@ function apply(settings) {
   form.mOfflineEnabled = Boolean(settings['maintenance.offline_enabled'])
   form.mOfflineAfterSec = Number(settings['maintenance.offline_after_sec'] ?? 90)
   form.mAlertCooldownMinutes = Number(settings['maintenance.alert_cooldown_minutes'] ?? 30)
+  form.mAutoSyncEnabled = Boolean(settings['media.auto_sync_enabled'])
+  form.mAutoSyncIntervalMinutes = Number(settings['media.auto_sync_interval_minutes'] ?? 360)
+  form.mAutoSyncSubdir = String(settings['media.auto_sync_subdir'] || '')
+  form.mAutoSyncLimit = Number(settings['media.auto_sync_limit'] ?? 0)
   loadedSettings.value = settings
   savedFormJson.value = JSON.stringify(form)
 }
@@ -764,7 +816,7 @@ async function load() {
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance(), loadHealth()])
+    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance(), loadHealth(), loadMediaAutoSync()])
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {
@@ -780,6 +832,34 @@ async function loadMaintenance() {
   }
 }
 
+async function loadMediaAutoSync() {
+  try {
+    autoSyncStatus.value = await getMediaAutoSyncStatus()
+  } catch (cause) {
+    if (cause.status !== 401) message.error(cause.message || '加载定时相册同步状态失败')
+  }
+}
+
+const autoSyncResultLabel = computed(() => {
+  const map = { ok: '已触发', failed: '存在失败', skipped: '本轮跳过' }
+  return map[autoSyncStatus.value.last_result] || (autoSyncStatus.value.last_result || '—')
+})
+
+function autoSyncReasonLabel(reason) {
+  const map = {
+    disabled: '未开启',
+    not_due: '未到间隔',
+    offline: '设备离线',
+    in_progress: '已有同步在途',
+  }
+  return map[reason] || reason || '—'
+}
+
+function autoSyncDeviceStatusLabel(item) {
+  const map = { triggered: '已触发', skipped: '跳过', failed: '失败' }
+  return map[(item && item.status) || ''] || (item && item.status) || '—'
+}
+
 async function save() {
   if (!canWrite.value) return
   const wasRetryOn = Boolean(loadedSettings.value['automation.retry_failed'])
@@ -792,8 +872,10 @@ async function save() {
       Number(form.autoRetryWindowSec) !== Number(loadedSettings.value['automation.retry_window_sec'] ?? 0) ||
       (form.autoRetryActions || []).join(',') !== (loadedSettings.value['automation.retry_actions'] || []).join(',') ||
       form.autoRetryDevicesText.trim() !== (loadedSettings.value['automation.retry_devices'] || []).join(', '))
+  const wasAutoSyncOn = Boolean(loadedSettings.value['media.auto_sync_enabled'])
+  const autoSyncTurningOn = !wasAutoSyncOn && form.mAutoSyncEnabled
   let confirmed = false
-  if (retryTurningOn || shutdownTurningOn || scopeChanged) {
+  if (retryTurningOn || shutdownTurningOn || scopeChanged || autoSyncTurningOn) {
     const approved = await new Promise((resolve) => {
       dialog.warning({
         title: '确认修改危险自动化开关',
@@ -801,7 +883,9 @@ async function save() {
           ? '即将开启失败任务自动重试：仅限定设备 / 动作白名单内的瞬时错误任务会被重派，且不回放开启前的历史失败任务。确定开启？'
           : shutdownTurningOn
             ? '即将开启安装完成后自动关机：设备安装成功后会自动下发关机指令。确定开启？'
-            : '即将调整失败任务自动重试的范围（设备 / 动作 / 时间窗 / 并发）。确定保存？',
+            : autoSyncTurningOn
+              ? '即将开启定时相册自动同步：到点会自动拉取在线设备的相册素材到平台归档，不删设备原文件。确定开启？'
+              : '即将调整失败任务自动重试的范围（设备 / 动作 / 时间窗 / 并发）。确定保存？',
         positiveText: '确认保存',
         negativeText: '取消',
         onPositiveClick: () => resolve(true),
@@ -867,11 +951,15 @@ async function save() {
         'maintenance.offline_enabled': Boolean(form.mOfflineEnabled),
         'maintenance.offline_after_sec': Math.min(3600, Math.max(30, Math.round(Number(form.mOfflineAfterSec || 90)))),
         'maintenance.alert_cooldown_minutes': Math.min(1440, Math.max(1, Math.round(Number(form.mAlertCooldownMinutes || 30)))),
+        'media.auto_sync_enabled': Boolean(form.mAutoSyncEnabled),
+        'media.auto_sync_interval_minutes': Math.min(1440, Math.max(5, Math.round(Number(form.mAutoSyncIntervalMinutes || 360)))),
+        'media.auto_sync_subdir': String(form.mAutoSyncSubdir || '').trim(),
+        'media.auto_sync_limit': Math.min(50, Math.max(0, Math.round(Number(form.mAutoSyncLimit || 0)))),
       },
     }
     const data = await apiPut('/api/settings', payload)
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadMaintenance()])
+    await Promise.all([loadAlerts(), loadMaintenance(), loadMediaAutoSync()])
     message.success('设置已保存并应用')
   } catch (cause) {
     message.error(cause.message || '保存设置失败')

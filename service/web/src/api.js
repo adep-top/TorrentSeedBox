@@ -67,6 +67,9 @@ export const previewMaintenanceCleanup = () => apiPost('/api/maintenance/cleanup
 export const runMaintenanceCleanup = (body) => apiPost('/api/maintenance/cleanup/run', body)
 export const checkMaintenanceInspection = () => apiPost('/api/maintenance/inspect/check', {})
 
+// J1 相册定时增量自动同步（docs/17 §J J1）
+export const getMediaAutoSyncStatus = () => apiGet('/api/media-auto-sync/status')
+
 function _throwHttp(resp, data) {
   if (resp.ok) return
   if (resp.status === 401) window.dispatchEvent(new CustomEvent('tsb-auth-required'))

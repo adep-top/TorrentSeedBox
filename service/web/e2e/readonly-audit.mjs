@@ -184,6 +184,9 @@ async function main() {
   assert.ok(distJs.includes('/api/maintenance/cleanup/preview'), '前端缺少清理 dry-run 预览接口调用')
   assert.ok(distJs.includes('/api/maintenance/cleanup/run'), '前端缺少清理执行接口调用')
   assert.ok(distJs.includes('/api/maintenance/inspect/check'), '前端缺少巡检评估接口调用')
+  // J1 定时相册同步：状态只读接口进 bundle；写操作仅管理员可见
+  assert.ok(distJs.includes('定时相册同步'), '前端缺少 J1 定时相册同步面板')
+  assert.ok(distJs.includes('/api/media-auto-sync/status'), '前端缺少定时相册同步状态接口调用')
   // D4 重试收口回归：前端须保留限定范围 / 不回放历史 / 并发次数上限的风险提示
   assert.ok(distJs.includes('不会回放开启本开关之前已经失败的历史任务'), '前端缺少重试不回放历史风险提示')
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')

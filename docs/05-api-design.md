@@ -266,6 +266,7 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | POST | `/api/devices/{device_id}/media-sync` | admin/写权限 | 后台异步触发一轮增量素材同步（**202** 受理、后台守护线程驱动、HTTP 不阻塞；在途 409 `TSB_SYNC_ALREADY_RUNNING`；离线 409）；body `{"subdir":"年/月/日(可选)","limit":1–50}`；`subdir` 规范化防穿越、`limit` 夹紧；H2 分层异步枚举：先列顶层年目录再逐月/逐日展开，每目录独立 LS，空目录/死目录缓存跳过；全量模式后台分片推进（单片目录数 `_ENUM_TICK_DIRS` + 墙钟 `_ENUM_TICK_SEC` 双预算），队列/已访问/失败目录与阶段计数持久化在 `walk_cursor`，可中断续跑、进程重启凭游标恢复；单次 LS 35s；只读身份 403；审计 `device.media_sync.run` |
 | POST | `/api/devices/{device_id}/media-sync/cleanup` | admin/写权限 | 清理平台归档副本：`confirmed=true` 门禁，否则 400 `TSB_CONFIRM_REQUIRED`；仅删平台归档目录与清单、游标清零（`cleared`），不产生任何设备侧写任务；审计 `device.media_sync.cleanup` |
 | GET | `/api/devices/{device_id}/media-sync/items/{item_id}/download` | view（只读可下载） | 下载已归档素材（受控路径二次 containment：拒 `..` 穿越/非法段/符号链接/越界；非 synced 409、缺失 404）；审计 `device.media_sync.download` |
+| GET | `/api/media-auto-sync/status` | view（只读可看） | J1 定时相册同步只读状态：配置回显（`enabled/interval_minutes/subdir/limit`）+ 最近一轮 `last_run_at/last_result/last_reason/next_due_at/devices`（分设备 `triggered/skipped/failed` + `reason`）；不触发同步；写操作走既有 `/api/settings` 设置框架 |
 
 > **相册根配置（平台配置，非 Service 写接口）**：候选根清单可经 `config.toml` `[media] album_roots`（字符串列表）或环境变量 `TSB_MEDIA_ALBUM_ROOTS`（逗号分隔）覆盖；默认 `["/Nintendo/Album", "/emuMMC/SD00/Nintendo/Album"]`（`/Nintendo/Album` 为实测有效根、优先，emuMMC 路径为候选）。校验白名单前缀 `/Nintendo/`、`/emuMMC/SD00/`、`/emuMMC/SD01/`；空串/相对路径/`..`/`.` 段/非法字符段/非白名单前缀/类型不符整体回退默认。同步开始按候选顺序只读 `fs_list` 探测，选中第一个存在的根；失效候选记入 `album_unavailable` 且不计入 `progress.dead_dirs`（`dead_dirs` 只统计用户可见真实死子目录）。
 
@@ -526,6 +527,12 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 | `maintenance.offline_enabled` | bool | false | — | 离线巡检开关；默认关闭，复用既有离线判定/通知/冷却 |
 | `maintenance.offline_after_sec` | int | 90 | 30–3600 | 心跳超时判离线阈值（巡检口径） |
 | `maintenance.alert_cooldown_minutes` | int | 30 | 1–1440 | 同巡检告警冷却/提醒窗口；窗口内不重复落库/外发 |
+| `media.auto_sync_enabled` | bool | false | — | J1 定时相册增量自动同步开关；**默认关闭**；开启须管理员二次确认（`confirmed=true`），审计 `media.auto_sync_enabled`/`media.auto_sync_disabled`/`media.auto_sync_config` |
+| `media.auto_sync_interval_minutes` | int | 360 | 5–1440 | 触发间隔（分钟）；后台 5s 循环到期判定，`now - last_run_at >= 间隔` 才触发 |
+| `media.auto_sync_subdir` | str | `""` | 规范化防穿越 | 同步子目录（留空 = 相册根）；与手动同步同口径 `_validate_subdir` |
+| `media.auto_sync_limit` | int | 0 | 0–50 | 单轮同步文件数上限；0 = 不限（传给既有 `start_sync` 为 None） |
+
+**J1 定时相册同步语义**：复用既有 5s `_device_jobs_loop`（不新起线程）；到点逐设备调用既有 `MediaSyncService.start_sync` 异步入口，复用游标去重 / dead_dirs 跳过 / 不删设备原文件。在途 `running` 设备跳过记 `in_progress` 不叠加；离线设备跳过记 `offline`，不另发告警（与既有离线巡检不双发）；触发失败不阻塞其余设备，告警走 `NotificationService` 去重键 `media_auto_sync:fail:{device_id}` 与既有冷却/限流。状态持久化在 settings `media.auto_sync.state`（`last_run_at/last_result/last_reason/devices`）。
 
 **巡检语义**：存储水位基于 `device_storage_snapshots` 最近一条心跳快照（`sd_free/sd_total/sd_mounted`）；未挂载单列 `maintenance_storage_unmounted`；离线问题按设备心跳年龄判定。告警键 `maintenance:storage:{device_id}` / `maintenance:offline:{device_id}`，复用 `NotificationService.notify` 去重键与限流/脱敏；状态持久化在 settings `maintenance.inspect.state`（`active/sent/last_check`），触发/变更/到期提醒/恢复按既有 transition 口径，不与既有观测告警双发。
 

@@ -77,6 +77,11 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "maintenance.offline_enabled": ("bool", None, None),
     "maintenance.offline_after_sec": ("int", 30, 3600),
     "maintenance.alert_cooldown_minutes": ("int", 1, 1440),
+    # J1 相册定时增量自动同步（默认关闭；间隔/子目录/限额保守）
+    "media.auto_sync_enabled": ("bool", None, None),
+    "media.auto_sync_interval_minutes": ("int", 5, 1440),
+    "media.auto_sync_subdir": ("str_opt", None, None),
+    "media.auto_sync_limit": ("int", 0, 50),
 }
 
 # 重试范围限定键：开关开启期间调整这些键同样视为扩大/变更重试范围，须二次确认。
@@ -143,6 +148,10 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "maintenance.offline_enabled": False,
     "maintenance.offline_after_sec": 90,
     "maintenance.alert_cooldown_minutes": 30,
+    "media.auto_sync_enabled": False,
+    "media.auto_sync_interval_minutes": 360,
+    "media.auto_sync_subdir": "",
+    "media.auto_sync_limit": 0,
 }
 
 
@@ -174,6 +183,8 @@ class SettingsService:
                     values[key] = list(SETTING_DEFAULTS[key])
             elif kind == "str":
                 values[key] = str(raw or SETTING_DEFAULTS[key]).strip()
+            elif kind == "str_opt":
+                values[key] = str(raw or "").strip()
             elif kind == "float":
                 try:
                     values[key] = float(raw)
@@ -251,6 +262,18 @@ class SettingsService:
                         400, "TSB_INVALID_REQUEST", "on_install_done_action 须为 none 或 shutdown"
                     )
                 updates[key] = value
+            elif kind == "str_opt":
+                if not isinstance(value, str):
+                    raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为字符串")
+                value = value.strip()
+                if key == "media.auto_sync_subdir":
+                    from .media_sync import _validate_subdir
+
+                    if _validate_subdir(value) is None:
+                        raise ApiError(
+                            400, "TSB_INVALID_REQUEST", "subdir 含非法字符或路径穿越段"
+                        )
+                updates[key] = value
             elif kind == "float":
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise ApiError(400, "TSB_INVALID_REQUEST", f"{key} 须为数字")
@@ -284,11 +307,20 @@ class SettingsService:
                 scope_adjusted = bool(_RETRY_SCOPE_KEYS & updates.keys()) and (
                     bool(old["automation.retry_failed"]) or retry_turned_on
                 )
-                if (retry_turned_on or shutdown_turned_on or scope_adjusted) and not bool(confirmed):
+                auto_sync_turned_on = (
+                    not bool(old["media.auto_sync_enabled"])
+                    and updates.get("media.auto_sync_enabled") is True
+                )
+                if (
+                    retry_turned_on
+                    or shutdown_turned_on
+                    or scope_adjusted
+                    or auto_sync_turned_on
+                ) and not bool(confirmed):
                     raise ApiError(
                         400,
                         "TSB_CONFIRM_REQUIRED",
-                        "开启失败任务自动重试 / 调整重试范围 / 开启自动关机为危险操作，须二次确认（confirmed=true）",
+                        "开启失败任务自动重试 / 调整重试范围 / 开启自动关机 / 开启定时相册同步为危险操作，须二次确认（confirmed=true）",
                     )
                 write_settings(conn, updates)
                 if retry_turned_on:

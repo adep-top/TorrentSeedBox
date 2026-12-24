@@ -94,6 +94,9 @@ ACTION_LABELS: dict[str, str] = {
     "maintenance.cleanup_preview": "维护清理 dry-run 预演",
     "maintenance.cleanup_run": "维护清理执行",
     "maintenance.inspect_check": "维护巡检立即评估",
+    "media.auto_sync_enabled": "开启定时相册同步",
+    "media.auto_sync_disabled": "关闭定时相册同步",
+    "media.auto_sync_config": "修改定时相册同步参数",
     "notify.test": "测试通知发送",
     "api.write": "写操作",
 }

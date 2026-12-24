@@ -2257,3 +2257,19 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：pytest **640 passed**（本地 `service/static` 旧构建副本挪开后跑；基线 635 + 5 新增）、ruff clean、`vite build` 成功、readonly e2e `E2E 全部通过`。
 - **边界与未纳入**：纯只读聚合，0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；「v48 后 / 全部」固件口径对比本轮未纳入（task 行未落设备版本字段），留待后续。
 - **待办**：发版后线上 `/api/health-panel` 复核 `device_latency` 出数与空态口径。
+
+### 54. J1 相册定时增量自动同步（2026-12-25，本地门禁通过，待发版）
+
+> 收口 docs/17 §J 的 **J1**（J2 已由 §53 收口，J3 不在本轮）。纯平台侧增量调度，**0 重启设备**，未碰生产数据与真机；默认关闭，生产不写开启设置。
+
+- **后端实现**：
+  - 设置框架（`service/app/settings.py`、`service/app/db.py`）：新增可编辑键 `media.auto_sync_enabled`（bool，默认 false）、`media.auto_sync_interval_minutes`（int，5–1440，默认 360）、`media.auto_sync_subdir`（str_opt，空=相册根，复用既有 `_validate_subdir` 防穿越）、`media.auto_sync_limit`（int，0–50，0=不限）；开启由 false→true 纳入既有 `confirmed=true` 二次确认门禁（`TSB_CONFIRM_REQUIRED`）。
+  - 调度服务（新 `service/app/media_auto_sync.py`，`MediaAutoSyncService`）：接入既有 5s `_device_jobs_loop`（`service/app/main.py` 既有循环，不新起线程）；门控关闭直接返回 `disabled`；到期判定 `now - last_run_at >= interval*60`，未到记 `not_due`；逐设备调用既有 `MediaSyncService.start_sync`（actor=`scheduled`），复用游标去重 / dead_dirs 跳过 / 不删设备原文件。
+  - 在途跳过：库内 `device_media_sync.state=running` 记 `in_progress` 不叠加；离线预检记 `offline`，离线跳过不另发告警（与既有离线巡检不双发）；触发失败不阻塞其余设备，告警走 `NotificationService` 去重键 `media_auto_sync:fail:{device_id}` 与既有冷却/限流/脱敏。
+  - 状态持久化在 settings 非编辑键 `media.auto_sync.state`（`last_run_at/last_result/last_reason/devices`，分设备 `triggered/skipped/failed` + `reason`）；只读接口 `GET /api/media-auto-sync/status` 回显配置 + 上次触发时间 / 结果 / 下次预计 / 分设备结果，不触发同步。
+  - 审计（`service/app/audit.py`）：登记 `media.auto_sync_enabled` / `media.auto_sync_disabled` / `media.auto_sync_config` 动作标签；`/api/settings` PUT 路由按开关翻转与参数变更落显式审计事件（既有 `settings.update` 中间件事件保留）。
+- **前端**（`service/web/src/views/SettingsView.vue`、`src/api.js`、`e2e/readonly-audit.mjs`）：设置页新增「定时相册同步」区块——开关 / 间隔（5–1440）/ 子目录 / 单轮上限（0=不限），状态行展示上次触发时间、结果、下次预计与分设备原因；开启走既有确认弹窗；只读身份禁用写控件、随整体隐藏写按钮；e2e bundle 断言覆盖新面板与只读状态接口。
+- **单测**（`service/tests/test_media_auto_sync.py`，13 例）：默认值保守（关 / 360 / 空 / 0）；关闭门控不触发；未到间隔跳过；到期触发并透传 subdir/limit/actor，不限上限传 None；在途跳过；离线跳过不阻塞在线设备且不发告警；失败不阻塞 + 去重键复用（第二轮同键）；开启二次确认 400 → 确认后 200 并落 `media.auto_sync_enabled` 审计；参数变更落 `media.auto_sync_config`；关闭落 `media.auto_sync_disabled`；只读身份写 403；设置校验（间隔 0/1441/非整数、subdir 穿越、limit 51/−1/非整数 400）；状态只读接口；后台循环接线源码固化（`auto_sync.run_scheduled`）。
+- **门禁**：pytest **653 passed**（本地 `service/static` 旧构建副本挪开后跑；基线 640 + 13 新增）、ruff clean、`vite build` 成功、readonly e2e `E2E 全部通过`。
+- **边界与未纳入**：0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；不删正式游戏与设备原文件；生产库未写任何开启设置；真机联调未纳入本轮。
+- **待办**：发版后线上核对默认关闭态；如需真机验证，走本机局域网 dev 链路小目录，不重启设备。
