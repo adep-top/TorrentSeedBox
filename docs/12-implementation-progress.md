@@ -2020,3 +2020,33 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **发版 r104**：commit `deb3f84`；`tools/package_service_tar.py -o /tmp/tsb-r104.tar` 打包 **3,031,040 B**（103 文件，assets=6；Dockerfile 两阶段在镜像内 `bun run build`，tar 只收前端源码，不带 `web/dist`/`node_modules`）；Hub build succeeded，imageId `sha256:7c2223fdf6e16b3425a0bb20a8410c26796074f60d37d622df8177fb7dd5f6cf`（`BUILD_REF=r104`、`BUILD_COMMIT=deb3f84`）；`services deploy` baseline rev 231/r103 → declared rev 233 → **running desiredRevision 234**。线上复核：`/healthz` 200 **version 0.13.0 / ref r104 / commit `deb3f84`**，commit MATCH；生产库只读复核 `automation.on_install_done_action=none`、`retry_failed=false`、`timeout_cleanup_sec=3600` 不变，`maintenance.cleanup_enabled/storage_enabled/offline_enabled=false`、`dry_run=true`、`cleanup_scopes=["convert_products"]`。设备 `sw-qodznsrvkt` offline（age 388s、uptime 10868、v48），本轮**未触碰设备、0 重启**、未切 `remote.conf`。
 
 **约束遵守**：未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；未打印/落库 token/secret/密钥；进度面板不展示设备敏感绝对路径之外的信息（仅相对子目录名）。
+
+### 43. H5 设备接入页信息架构重构与长日志限长（2026-12-24，前端代码 + e2e 完成；未发版）
+
+> 收口 docs/17 §H 的 **H5** 与 docs/01「设备接入页操作优先与日志限长」。背景：线上 `/devices` 把接入教程、运维统计、运行指标与几十条重复离线/崩溃时间线、12+ 条失败项重试全量平铺在设备卡片之前，用户需滚过约 3 屏才能触达设备操作按钮。
+
+**排查出的体验缺陷与逐项优化（均为前端展示层，未改后端 API 与权限）**
+1. 核心操作被只读统计/日志挤到 3 屏后 → 设备卡片置顶，运维统计与指标下沉为默认折叠的「运维统计与告警」抽屉（头部摘要显示在线率/活跃告警数/可重试失败数）；活跃告警压缩为顶部单行提示条，带「失败项重试」「运维详情」快捷跳转。
+2. 离线/崩溃时间线几十条重复事件全量展开 → 默认 8 条 + 260px 内部滚动 + 「显示全部 N 条 / 收起为最近 8 条」，新增全部/24h/7d 时间范围与事件类型双筛选；去掉 tag 与 message 重复的中文事件名前缀。
+3. 失败项重试 12+ 条全量展开 → 默认 6 条 + 内部滚动 + 展开全部，集中按 `retryItems` 生成并沿用既有二次确认与权限判定。
+4. 设备磁力推送任务 12 条全量展开 → 默认折叠（头部显示进行中/失败计数），展开后按全部/进行中/失败/已完成筛选，默认 5 条 + 滚动 + 展开全部。
+5. 设备最近活动 20 条全量展开 → 默认折叠（头部显示最新一条类型与相对时间），展开后默认 8 条 + 滚动 + 展开全部，保留逐条 JSON 详情。
+6. 运维统计与运行指标两块重复占屏、教程折叠仍占两行 → 合并进折叠抽屉；无设备时教程默认展开、有设备时默认折叠且折叠态隐藏说明行并移到页面底部。
+7. 两行设备操作按钮、危险「删除」与常规按钮混排 → 合并为一行分组（配置/管理/诊断，竖线分隔），删除右对齐；重命名从标题栏并入管理组。
+8. 多设备无快速跳转 → 设备数 > 1 时展示名称 + 在线状态圆点的导航芯片，点击平滑滚动到设备卡（`scroll-margin-top: 16px`）。
+9. 8 秒自动刷新无状态且不可控 → 显示「更新于 … · 每 8 秒自动刷新」与暂停/恢复按钮；暂停或 `document.visibilityState !== 'visible'` 时跳过轮询。
+10. 远程控制台瓦片副标题被省略号截断、离线无视觉区分 → 栅格 `minmax(250px, 1fr)`（1510px 视口下 4 列 × 2 行，副标题完整），离线瓦片图标/副标题轻度弱化并加「指令将排队执行」tooltip，点击行为不变。
+11. 近期传输速率快照全是「—」空行占位 → 过滤无速率采样项，限 5 条 + 内部滚动。
+12. SD 存储趋势图过高且缺上下文 → 高度 120→96px，坐标按新 viewBox 归一，补采样点数与按日聚合说明。
+
+**改动文件**
+- `service/web/src/views/DevicesView.vue`：模板信息架构重排、长日志限长与筛选、自动刷新控制、设备导航、新增 scoped 样式与展现状态/计算属性。
+- `service/web/src/components/SwitchRemotePanel.vue`：瓦片栅格与离线态样式/tooltip。
+- `service/web/e2e/readonly-audit.mjs`：新增「设备卡片在运维面板之前」「运维日志默认折叠」断言，管理员重试链路先展开运维面板并按需点「显示全部」。
+- `docs/01-requirements.md`、`docs/12-implementation-progress.md`、`docs/17-backlog.md`：同步需求、进度与看板。
+
+**验证结论**
+- `npm run build` 成功（dist JS 980.43 kB / CSS 66.14 kB）；`npm run e2e:readonly` **E2E 全部通过**（含只读无写请求与 D46 管理员重试链路）。
+- 本地夹具 + Playwright 视觉复核（1510×1088，种入在线设备与失败活动）：设备卡片顶部 `y≈177px`、运维抽屉 `y≈617px`、折叠教程 `y≈689px`，首屏直接触达全部设备操作按钮；展开运维面板后时间线与失败重试均在 260px 滚动容器内且带展开按钮。对照原线上版（设备卡片在第 3 屏底部）核心操作可达性显著提升。
+- **未发版**：本轮仅改前端源码、e2e 与文档，后端未改（沿用 pytest 596 passed / ruff 基线）；线上 `box.adep.top` 仍为 r104 旧版，待部署后按 `/healthz` commit MATCH 与页面实测复核。未触碰设备、0 重启，未改 automation/maintenance 设置与 `remote.conf`。
+

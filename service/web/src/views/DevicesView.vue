@@ -11,248 +11,50 @@
       </div>
     </div>
 
+    <div class="device-refresh-bar">
+      <span class="muted">{{ lastUpdatedText }} · 每 8 秒自动刷新</span>
+      <n-button size="tiny" quaternary @click="autoRefresh = !autoRefresh">
+        {{ autoRefresh ? '暂停自动刷新' : '恢复自动刷新' }}
+      </n-button>
+    </div>
+
     <ReadonlyBanner text="当前账号为只读账号：可查看设备在线与机器状态，不能添加、重置 Token、下载配置或下发任务。" />
 
-    <!-- 接入教程 + 设备端文件下载：无设备时默认展开，有设备时可折叠 -->
-    <div class="panel device-guide">
-      <div class="device-guide-head">
-        <div>
-          <h2 class="panel-title">接入教程</h2>
-          <span class="muted">没有设备也可以先添加一台 Switch，平台会生成专属 token 与 remote.conf</span>
-        </div>
-        <n-button v-if="devices.length > 0" size="small" quaternary @click="guideOpen = !guideOpen">
-          {{ guideOpen ? '收起教程' : '展开教程' }}
+    <!-- 活跃告警置顶：只占一行，可直接跳转到运维详情 / 失败重试 -->
+    <div v-if="alertEntries.length" class="device-alert-strip" role="status">
+      <n-tag :type="alertType(alertEntries[0][1].level)" size="small" :bordered="false">告警</n-tag>
+      <span class="alert-strip-text">{{ alertEntries[0][1].message }}</span>
+      <span v-if="alertEntries.length > 1" class="muted">另有 {{ alertEntries.length - 1 }} 条</span>
+      <span class="alert-strip-actions">
+        <n-button v-if="hasRetryableItems && canWrite" size="tiny" secondary @click="openOps('ops-retry')">
+          失败项重试（{{ retryableCount }}）
         </n-button>
-      </div>
-      <div v-show="guideOpen || devices.length === 0" class="device-guide-body">
-        <ol class="guide-steps">
-          <li>
-            <strong>添加设备：</strong>点右上角「添加 Switch 设备」，填写名称，平台生成 <code>device_id</code> 与专属 token。
-          </li>
-          <li>
-            <strong>拿配置和固件：</strong>在设备行点「下载部署包」，一次拿到专属 <code>remote.conf</code> 与设备端文件；只想拿配置时点「复制配置」/「下载配置」。
-          </li>
-          <li v-if="isAdmin">
-            <strong>解压拖进 SD 卡：</strong>解压下载的 <code>tsb-switch-&lt;device_id&gt;.zip</code>，把里面的 <code>atmosphere</code> 与
-            <code>switch</code> 两个文件夹整个拖到 SD 卡根目录（已有同名目录时选「合并」）；
-            空文件 <code>flags/boot2.flag</code>、<code>awake.flag</code> 与 <code>remote.conf</code> 已在包里摆好，不用改名、不用新建。
-          </li>
-          <li v-else>
-            <strong>解压拖进 SD 卡：</strong>把部署包里的 <code>atmosphere</code> 与 <code>switch</code> 两个文件夹拖到 SD 卡根目录，插回 Switch 重启。
-          </li>
-          <li>
-            <strong>重启上线：</strong>插回 SD 卡重启 Switch，约 15 秒内设备会从「待接入」变为「已连接」，并显示空闲 / 游戏中 / 安装中等机器状态。
-          </li>
-        </ol>
-
-        <template v-if="isAdmin">
-          <div class="device-asset-row">
-            <span class="form-label">设备端文件</span>
-            <div v-if="assets.length" class="device-asset-list">
-              <n-button
-                v-for="item in assets"
-                :key="item.file"
-                size="small"
-                secondary
-                @click="downloadAsset(item)"
-              >
-                {{ assetButtonLabel(item.file) }}
-                <span v-if="item.version" class="muted">（{{ item.version }}）</span>
-              </n-button>
-            </div>
-            <span v-else class="muted">{{ assetsHint || '暂未挂载设备端产物文件' }}</span>
-          </div>
-          <div v-if="assets.length" class="meta-row device-asset-meta">
-            <span v-for="item in assets" :key="item.file">
-              {{ item.file }} · {{ fmtBytes(item.size) }}
-              <template v-if="item.version"> · {{ item.version }}</template>
-              · sha256 <code>{{ item.sha256.slice(0, 8) }}…</code>
-            </span>
-          </div>
-        </template>
-      </div>
+        <n-button size="tiny" tertiary @click="openOps('ops-panel')">运维详情</n-button>
+      </span>
     </div>
 
-    <div class="panel stats-panel">
-      <div class="device-guide-head">
-        <h2 class="panel-title">运维统计</h2>
-        <span class="muted">在线率 · 离线原因 · 传输成功/失败/取消与字节数</span>
-      </div>
-      <div v-if="statsLoading && !stats" class="muted">统计加载中…</div>
-      <div v-else-if="!stats || stats.devices.total === 0" class="empty-inline">
-        还没有设备与传输记录，接入后这里展示在线率与传输统计。
-      </div>
-      <div v-else class="stats-grid">
-        <div class="stat-item">
-          <span class="stat-label">在线率</span>
-          <span class="stat-value">{{ fmtPct(stats.devices.online_rate) }}</span>
-          <span class="muted">{{ stats.devices.online }}/{{ stats.devices.total }} 在线 · {{ stats.devices.offline }} 离线</span>
-        </div>
-        <div class="stat-item">
-          <span class="stat-label">离线原因</span>
-          <span v-if="reasonEntries.length" class="muted">
-            <span v-for="reason in reasonEntries" :key="reason.key" class="reason-chip">
-              {{ reasonLabel(reason.key) }} {{ reason.count }}
-            </span>
-          </span>
-          <span v-else class="muted">暂无离线记录</span>
-        </div>
-        <div class="stat-item">
-          <span class="stat-label">传输结果</span>
-          <span class="muted">
-            成功 {{ stateCount('done') }} · 失败 {{ stateCount('failed') }} · 取消 {{ stateCount('canceled') }}
-          </span>
-          <span class="muted">共 {{ fmtBytes(stats.transfers.total.bytes) }}</span>
-        </div>
-        <div class="stat-item">
-          <span class="stat-label">平均耗时</span>
-          <span class="stat-value">{{ fmtDuration(stats.transfers.avg_duration_sec) }}</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- E4 可观测性与告警面板：只读聚合，写操作按权限隐藏 -->
-    <div class="panel obs-panel">
-      <div class="device-guide-head">
-        <h2 class="panel-title">运行指标与告警</h2>
-        <span class="muted">成功率 · 失败原因 · 传输速度 · 存储趋势 · 离线/崩溃时间线</span>
-      </div>
-      <div v-if="metricsLoading && !metrics" class="muted">指标加载中…</div>
-      <div v-else-if="!metrics" class="empty-inline">指标加载失败，稍后可点「刷新」重试。</div>
-      <template v-else>
-        <div v-if="alertEntries.length" class="alert-row">
-          <n-tag
-            v-for="[key, alert] in alertEntries"
-            :key="key"
-            :type="alertType(alert.level)"
-            size="small"
-            :bordered="false"
-          >
-            {{ alert.message }}<span v-if="alert.silenced" class="muted"> · 已静默</span>
-          </n-tag>
-        </div>
-        <div v-else-if="alerts && alerts.enabled" class="muted">当前无激活告警。</div>
-        <div v-else-if="alerts && !alerts.enabled" class="muted">告警总开关已关闭（阈值规则未外发）。</div>
-
-        <div class="stats-grid">
-          <div class="stat-item">
-            <span class="stat-label">任务成功率</span>
-            <span class="stat-value">{{ fmtPct(metrics.tasks.success_rate) }}</span>
-            <span class="muted">{{ metrics.tasks.done }}/{{ metrics.tasks.success_rate_denominator }} 终态 · 失败 {{ metrics.tasks.failed }}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">Job 成功率</span>
-            <span class="stat-value">{{ fmtPct(metrics.download_jobs.success_rate) }}</span>
-            <span class="muted">{{ metrics.download_jobs.done }}/{{ metrics.download_jobs.success_rate_denominator }} 终态 · 失败 {{ metrics.download_jobs.failed }}</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">传输总量</span>
-            <span class="stat-value">{{ fmtBytes(metrics.transfers.total.bytes) }}</span>
-            <span class="muted">
-              平均 {{ metrics.transfers.total.avg_rate_bps ? `${fmtBytes(metrics.transfers.total.avg_rate_bps)}/s` : '—' }}
-              · 峰值 {{ metrics.transfers.total.peak_rate_bps ? `${fmtBytes(metrics.transfers.total.peak_rate_bps)}/s` : '—' }}
-            </span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">平均转换耗时</span>
-            <span class="stat-value">{{ fmtDuration(metrics.conversion.avg_duration_sec) }}</span>
-            <span class="muted">
-              样本 {{ metrics.conversion.sample_count }} · 峰值内存 {{ metrics.conversion.peak_memory_rss ? fmtBytes(metrics.conversion.peak_memory_rss) : '暂无采样' }}
-            </span>
-          </div>
-        </div>
-
-        <div class="obs-cols">
-          <div class="obs-col">
-            <h3 class="obs-subtitle">任务失败原因</h3>
-            <div v-if="!failureReasons.length" class="muted">窗口内无失败任务。</div>
-            <div v-for="reason in failureReasons" :key="`t-${reason.bucket}-${reason.reason}`" class="reason-row">
-              <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
-              <span class="reason-text">{{ reason.reason }}</span>
-              <span class="reason-count">{{ reason.count }}</span>
-            </div>
-          </div>
-          <div class="obs-col">
-            <h3 class="obs-subtitle">下载 Job 失败原因</h3>
-            <div v-if="!jobFailureReasons.length" class="muted">窗口内无失败 Job。</div>
-            <div v-for="reason in jobFailureReasons" :key="`j-${reason.bucket}-${reason.reason}`" class="reason-row">
-              <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
-              <span class="reason-text">{{ reason.reason }}</span>
-              <span class="reason-count">{{ reason.count }}</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="obs-section">
-          <h3 class="obs-subtitle">SD 存储趋势</h3>
-          <div v-if="!storageLatest" class="muted">暂无心跳快照，接入后这里展示剩余空间趋势。</div>
-          <svg v-else viewBox="0 0 320 120" class="storage-trend" role="img" aria-label="SD 剩余空间趋势">
-            <polyline :points="storagePath" fill="none" stroke="#2080f0" stroke-width="2" />
-          </svg>
-          <div v-if="storageLatest" class="muted">
-            最新 {{ storageLatest.sd_free !== null && storageLatest.sd_free !== undefined ? fmtBytes(storageLatest.sd_free) : '未知' }}
-            / {{ storageLatest.sd_total !== null && storageLatest.sd_total !== undefined ? fmtBytes(storageLatest.sd_total) : '未知' }}
-            <span v-if="!storagePoints.length && storageDaily.length">（超过保留期的快照已按日聚合，日趋势读日聚合点，缺采样不插值）</span>
-          </div>
-        </div>
-
-        <div class="obs-section">
-          <h3 class="obs-subtitle">近期传输速率快照</h3>
-          <div v-if="!transferSamples.length" class="muted">窗口内无传输进度快照；终态速率按字节/耗时估算，未采样传输不插值。</div>
-          <div v-for="s in transferSamples" :key="s.transfer_id" class="reason-row">
-            <span class="reason-text">{{ s.direction === 'upload' ? '设备→平台' : '平台→设备' }} · 传输 #{{ s.transfer_id }}</span>
-            <span class="reason-count">{{ latestRate(s) ? `${fmtBytes(latestRate(s))}/s` : '—' }}</span>
-          </div>
-        </div>
-
-        <div class="obs-section">
-          <div class="obs-subtitle-row">
-            <h3 class="obs-subtitle">离线 / 崩溃时间线</h3>
-            <n-select v-model:value="timelineFilter" size="small" :options="timelineOptions" style="width: 120px" />
-          </div>
-          <div v-if="!timelineItems.length" class="muted">所选范围内无离线/崩溃事件。</div>
-          <div v-for="item in timelineItems" :key="item.id" class="timeline-row">
-            <n-tag :type="eventType(item.event_type)" size="tiny" :bordered="false">{{ eventLabel(item.event_type) }}</n-tag>
-            <span class="timeline-message">{{ item.message }}</span>
-            <span class="muted">{{ relTime(item.created_at) }}</span>
-          </div>
-        </div>
-
-        <div v-if="canWrite" class="obs-section">
-          <h3 class="obs-subtitle">失败项重试</h3>
-          <div v-if="!hasRetryableItems" class="muted">当前没有可重试的失败项。</div>
-          <template v-for="dev in devices" :key="dev.device_id">
-            <template v-for="task in failedTasksOf(dev.device_id)" :key="`t-${task.id}`">
-              <div v-if="canPerm(dev.device_id, 'install')" class="retry-row">
-                <span>{{ dev.display_name }} · 任务 #{{ task.id }}（{{ task.action }}）</span>
-                <n-button size="tiny" type="primary" :loading="retryingId === `task:${task.id}`" @click="retryTask(dev.device_id, task)">
-                  重试
-                </n-button>
-              </div>
-            </template>
-            <template v-for="job in failedJobsOf(dev.device_id)" :key="`j-${job.id}`">
-              <div v-if="canPerm(job.device_id, 'install')" class="retry-row">
-                <span>{{ dev.display_name }} · Job #{{ job.id }}（{{ job.file_name || job.title || '' }}）</span>
-                <n-button size="tiny" type="primary" :loading="retryingId === `job:${job.id}`" @click="retryJob(job)">
-                  重试
-                </n-button>
-              </div>
-            </template>
-          </template>
-        </div>
-      </template>
+    <!-- 多设备快速定位，避免长页面里找设备 -->
+    <div v-if="devices.length > 1" class="device-nav">
+      <button
+        v-for="dev in devices"
+        :key="dev.device_id"
+        type="button"
+        class="device-nav-chip"
+        @click="scrollToDevice(dev.device_id)"
+      >
+        <i class="nav-dot" :class="dev.link_state"></i>{{ dev.display_name }}
+      </button>
     </div>
 
     <div v-if="devices.length === 0 && !loading" class="empty">
-      还没有添加 Switch 设备：点击右上角「添加 Switch 设备」创建第一台，然后按上面的教程把配置放进 Switch SD 卡。
+      还没有添加 Switch 设备：点击右上角「添加 Switch 设备」创建第一台，然后按下方「接入教程」把配置放进 Switch SD 卡。
     </div>
 
-    <div v-for="dev in devices" :key="dev.device_id" class="share-card device-card">
+    <div v-for="dev in devices" :key="dev.device_id" :id="`device-${dev.device_id}`" class="share-card device-card">
       <div class="share-head">
         <div>
           <div class="device-title-row">
             <span class="task-title">{{ dev.display_name }}</span>
-            <n-button v-if="isAdmin" size="tiny" tertiary @click="openRename(dev)">重命名</n-button>
           </div>
           <div class="meta-row" style="margin-top: 4px">
             <span>device_id <code>{{ dev.device_id }}</code></span>
@@ -319,37 +121,39 @@
         </span>
       </div>
 
-      <div v-if="isAdmin" class="actions-row device-actions">
-        <template v-if="dev.has_config">
+      <div v-if="isAdmin || canWrite" class="actions-row device-actions device-actions-grouped">
+        <span v-if="isAdmin && dev.has_config" class="device-action-group">
           <n-button size="small" secondary @click="copyConfig(dev)">复制配置</n-button>
           <n-button size="small" secondary @click="downloadConfig(dev)">下载配置</n-button>
           <n-button size="small" secondary @click="downloadBundle(dev)">下载部署包</n-button>
-        </template>
-        <n-button size="small" secondary :loading="rotatingId === dev.device_id" @click="rotateToken(dev)">
-          {{ dev.has_config ? '重置 Token' : '重置 Token 并生成配置' }}
-        </n-button>
-        <n-button size="small" secondary @click="openAcl(dev)">权限</n-button>
-        <n-button size="small" type="error" secondary @click="openDelete(dev)">删除</n-button>
-      </div>
-
-      <div v-if="isAdmin || canWrite" class="actions-row device-actions">
-        <n-button
-          size="small"
-          secondary
-          :loading="diagLogRefreshId === dev.device_id"
-          :disabled="diagLogState[dev.device_id]?.waiting"
-          @click="refreshDiagnosticLog(dev)"
-        >
-          刷新日志
-        </n-button>
-        <n-button
-          size="small"
-          secondary
-          :loading="diagPackId === dev.device_id"
-          @click="downloadDiagnosticPack(dev)"
-        >
-          导出诊断包
-        </n-button>
+        </span>
+        <span v-if="isAdmin" class="device-action-group">
+          <n-button size="small" secondary :loading="rotatingId === dev.device_id" @click="rotateToken(dev)">
+            {{ dev.has_config ? '重置 Token' : '重置 Token 并生成配置' }}
+          </n-button>
+          <n-button size="small" secondary @click="openAcl(dev)">权限</n-button>
+          <n-button size="small" secondary @click="openRename(dev)">重命名</n-button>
+        </span>
+        <span v-if="isAdmin || canWrite" class="device-action-group">
+          <n-button
+            size="small"
+            secondary
+            :loading="diagLogRefreshId === dev.device_id"
+            :disabled="diagLogState[dev.device_id]?.waiting"
+            @click="refreshDiagnosticLog(dev)"
+          >
+            刷新日志
+          </n-button>
+          <n-button
+            size="small"
+            secondary
+            :loading="diagPackId === dev.device_id"
+            @click="downloadDiagnosticPack(dev)"
+          >
+            导出诊断包
+          </n-button>
+        </span>
+        <n-button v-if="isAdmin" size="small" type="error" secondary class="device-danger-btn" @click="openDelete(dev)">删除</n-button>
       </div>
 
       <div v-if="diagLogState[dev.device_id]" class="diag-log-status" :class="diagLogState[dev.device_id].status">
@@ -385,69 +189,376 @@
         @updated="load({ silent: true })"
       />
 
-      <!-- 磁力推送任务 -->
-      <div v-if="canPerm(dev.device_id, 'install') && jobsOf(dev.device_id).length" class="panel" style="margin-top: 10px">
-        <h2 class="panel-title">磁力推送任务（{{ jobsOf(dev.device_id).length }}）</h2>
-        <div
-          v-for="job in jobsOf(dev.device_id)"
-          :key="job.id"
-          style="padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.06)"
-        >
-          <div class="meta-row">
-            <n-tag :type="jobStateType(job.state)" size="small" :bordered="false">{{ jobStateLabel(job.state) }}</n-tag>
-            <span>{{ job.title || `任务 #${job.torrent_task_id}` }}</span>
-            <span v-if="job.file_name" class="mono">{{ job.file_name }}</span>
-            <span class="muted">平台下载 {{ fmtPct(job.progress) }} · {{ fmtBytes(job.downloaded_bytes) }} / {{ fmtBytes(job.total_size) }}</span>
-            <span class="muted">{{ fmtTime(job.updated_at) }}</span>
+      <!-- 磁力推送任务：默认折叠，展开后按状态筛选 + 限长滚动 -->
+      <div v-if="canPerm(dev.device_id, 'install') && jobsOf(dev.device_id).length" class="device-subpanel">
+        <div class="device-subpanel-head" @click="toggleDeviceDetail('jobs', dev.device_id)">
+          <div class="device-subpanel-title">
+            <h2 class="panel-title">磁力推送任务（{{ jobsOf(dev.device_id).length }}）</h2>
+            <span class="muted">进行中 {{ activeJobsOf(dev.device_id).length }} · 失败 {{ failedJobsOf(dev.device_id).length }}</span>
           </div>
-          <div v-if="job.convert_state === 'converting'" class="meta-row" style="margin-top: 2px">
-            <span class="muted">
-              转换 {{ fmtPct(job.convert_progress) }} · {{ fmtBytes(job.convert_bytes) }} / {{ fmtBytes(job.convert_total) }}<template v-if="job.convert_eta_sec != null"> · 约 {{ fmtDuration(job.convert_eta_sec) }}</template>
+          <n-button size="tiny" quaternary @click.stop="toggleDeviceDetail('jobs', dev.device_id)">
+            {{ jobsExpanded[dev.device_id] ? '收起' : '展开查看' }}
+          </n-button>
+        </div>
+        <div v-if="jobsExpanded[dev.device_id]" class="device-subpanel-body">
+          <div class="device-subpanel-filter">
+            <n-select v-model:value="jobFilter[dev.device_id]" size="tiny" :options="jobFilterOptions" style="width: 120px" />
+            <span class="muted">显示 {{ visibleJobsOf(dev.device_id).length }} / {{ filteredJobsOf(dev.device_id).length }} 条</span>
+          </div>
+          <div v-if="!filteredJobsOf(dev.device_id).length" class="empty-inline">该状态下暂无任务。</div>
+          <div v-else class="device-log-scroll">
+            <div
+              v-for="job in visibleJobsOf(dev.device_id)"
+              :key="job.id"
+              class="job-row"
+            >
+              <div class="meta-row">
+                <n-tag :type="jobStateType(job.state)" size="small" :bordered="false">{{ jobStateLabel(job.state) }}</n-tag>
+                <span>{{ job.title || `任务 #${job.torrent_task_id}` }}</span>
+                <span v-if="job.file_name" class="mono">{{ job.file_name }}</span>
+                <span class="muted">平台下载 {{ fmtPct(job.progress) }} · {{ fmtBytes(job.downloaded_bytes) }} / {{ fmtBytes(job.total_size) }}</span>
+                <span class="muted">{{ fmtTime(job.updated_at) }}</span>
+              </div>
+              <div v-if="job.convert_state === 'converting'" class="meta-row" style="margin-top: 2px">
+                <span class="muted">
+                  转换 {{ fmtPct(job.convert_progress) }} · {{ fmtBytes(job.convert_bytes) }} / {{ fmtBytes(job.convert_total) }}<template v-if="job.convert_eta_sec != null"> · 约 {{ fmtDuration(job.convert_eta_sec) }}</template>
+                </span>
+              </div>
+              <n-progress
+                v-if="job.state !== 'failed'"
+                type="line"
+                style="margin-top: 4px"
+                :percentage="Math.round((job.progress || 0) * 1000) / 10"
+                :height="5"
+                :show-indicator="false"
+                :status="job.state === 'done' ? 'success' : undefined"
+              />
+              <div v-if="job.error" class="error-text" style="margin-top: 4px">{{ job.error }}</div>
+            </div>
+          </div>
+          <button
+            v-if="filteredJobsOf(dev.device_id).length > 5"
+            type="button"
+            class="show-more-btn"
+            @click="showAllJobs = { ...showAllJobs, [dev.device_id]: !showAllJobs[dev.device_id] }"
+          >
+            {{ showAllJobs[dev.device_id] ? '收起为最近 5 条' : `显示全部 ${filteredJobsOf(dev.device_id).length} 条` }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 最近活动：默认折叠，展开后限长滚动，支持逐条详情 -->
+      <div v-if="activityOf(dev.device_id).length" class="device-subpanel">
+        <div class="device-subpanel-head" @click="toggleDeviceDetail('activity', dev.device_id)">
+          <div class="device-subpanel-title">
+            <h2 class="panel-title">最近活动（{{ activityOf(dev.device_id).length }}）</h2>
+            <span v-if="!activityExpanded[dev.device_id] && activityOf(dev.device_id).length" class="muted">
+              最新：{{ eventLabel(activityOf(dev.device_id)[0].event_type) }} · {{ relTime(activityOf(dev.device_id)[0].created_at) }}
             </span>
           </div>
-          <n-progress
-            v-if="job.state !== 'failed'"
-            type="line"
-            style="margin-top: 4px"
-            :percentage="Math.round((job.progress || 0) * 1000) / 10"
-            :height="5"
-            :show-indicator="false"
-            :status="job.state === 'done' ? 'success' : undefined"
-          />
-          <div v-if="job.error" class="error-text" style="margin-top: 4px">{{ job.error }}</div>
+          <n-button size="tiny" quaternary @click.stop="toggleDeviceDetail('activity', dev.device_id)">
+            {{ activityExpanded[dev.device_id] ? '收起' : '展开查看' }}
+          </n-button>
         </div>
-      </div>
-
-      <!-- 最近活动（重要事件时间线，非原始任务流水账） -->
-      <div v-if="activityOf(dev.device_id).length" class="panel" style="margin-top: 10px">
-        <h2 class="panel-title">最近活动（{{ activityOf(dev.device_id).length }}）</h2>
-        <div
-          v-for="event in activityOf(dev.device_id)"
-          :key="event.id"
-          class="activity-row"
-          :class="{ expanded: expandedActivity.has(event.id) }"
-        >
-          <div class="meta-row activity-main" @click="toggleActivity(event.id)">
-            <n-tag :type="eventType(event.event_type)" size="small" :bordered="false">
-              {{ eventLabel(event.event_type) }}
-            </n-tag>
-            <span class="activity-message">{{ event.message }}</span>
-            <span class="muted">{{ deliveryLabel(event.delivery) }}</span>
-            <span class="muted">{{ relTime(event.created_at) }}</span>
-            <n-button size="tiny" quaternary @click.stop="toggleActivity(event.id)">
-              {{ expandedActivity.has(event.id) ? '收起' : '详情' }}
-            </n-button>
+        <div v-if="activityExpanded[dev.device_id]" class="device-subpanel-body">
+          <div class="device-log-scroll">
+            <div
+              v-for="event in visibleActivityOf(dev.device_id)"
+              :key="event.id"
+              class="activity-row"
+              :class="{ expanded: expandedActivity.has(event.id) }"
+            >
+              <div class="meta-row activity-main" @click="toggleActivity(event.id)">
+                <n-tag :type="eventType(event.event_type)" size="small" :bordered="false">
+                  {{ eventLabel(event.event_type) }}
+                </n-tag>
+                <span class="activity-message">{{ event.message }}</span>
+                <span class="muted">{{ deliveryLabel(event.delivery) }}</span>
+                <span class="muted">{{ relTime(event.created_at) }}</span>
+                <n-button size="tiny" quaternary @click.stop="toggleActivity(event.id)">
+                  {{ expandedActivity.has(event.id) ? '收起' : '详情' }}
+                </n-button>
+              </div>
+              <div
+                v-if="expandedActivity.has(event.id) && event.detail && Object.keys(event.detail).length"
+                class="activity-detail"
+              >
+                <pre>{{ JSON.stringify(event.detail, null, 2) }}</pre>
+              </div>
+            </div>
           </div>
-          <div
-            v-if="expandedActivity.has(event.id) && event.detail && Object.keys(event.detail).length"
-            class="activity-detail"
+          <button
+            v-if="activityOf(dev.device_id).length > 8"
+            type="button"
+            class="show-more-btn"
+            @click="showAllActivity = { ...showAllActivity, [dev.device_id]: !showAllActivity[dev.device_id] }"
           >
-            <pre>{{ JSON.stringify(event.detail, null, 2) }}</pre>
-          </div>
+            {{ showAllActivity[dev.device_id] ? '收起为最近 8 条' : `显示全部 ${activityOf(dev.device_id).length} 条` }}
+          </button>
         </div>
       </div>
 
       </div>
+
+    <!-- 运维统计、指标与日志：设备卡片之后，默认折叠 -->
+    <div class="ops-drawer">
+      <div class="panel ops-drawer-bar" id="ops-panel">
+        <div class="ops-drawer-summary">
+          <h2 class="panel-title">运维统计与告警</h2>
+          <span v-if="stats" class="muted">在线率 {{ fmtPct(stats.devices.online_rate) }}</span>
+          <span v-if="alertEntries.length" class="muted">活跃告警 {{ alertEntries.length }}</span>
+          <span v-if="hasRetryableItems && canWrite" class="muted">可重试失败项 {{ retryableCount }}</span>
+        </div>
+        <n-button size="small" secondary @click="opsOpen = !opsOpen">
+          {{ opsOpen ? '收起运维面板' : '展开运维面板' }}
+        </n-button>
+      </div>
+
+      <div v-show="opsOpen">
+        <div class="panel stats-panel">
+          <div class="device-guide-head">
+            <h2 class="panel-title">运维统计</h2>
+            <span class="muted">在线率 · 离线原因 · 传输成功/失败/取消与字节数</span>
+          </div>
+          <div v-if="statsLoading && !stats" class="muted">统计加载中…</div>
+          <div v-else-if="!stats || stats.devices.total === 0" class="empty-inline">
+            还没有设备与传输记录，接入后这里展示在线率与传输统计。
+          </div>
+          <div v-else class="stats-grid">
+            <div class="stat-item">
+              <span class="stat-label">在线率</span>
+              <span class="stat-value">{{ fmtPct(stats.devices.online_rate) }}</span>
+              <span class="muted">{{ stats.devices.online }}/{{ stats.devices.total }} 在线 · {{ stats.devices.offline }} 离线</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">离线原因</span>
+              <span v-if="reasonEntries.length" class="muted">
+                <span v-for="reason in reasonEntries" :key="reason.key" class="reason-chip">
+                  {{ reasonLabel(reason.key) }} {{ reason.count }}
+                </span>
+              </span>
+              <span v-else class="muted">暂无离线记录</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">传输结果</span>
+              <span class="muted">
+                成功 {{ stateCount('done') }} · 失败 {{ stateCount('failed') }} · 取消 {{ stateCount('canceled') }}
+              </span>
+              <span class="muted">共 {{ fmtBytes(stats.transfers.total.bytes) }}</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">平均耗时</span>
+              <span class="stat-value">{{ fmtDuration(stats.transfers.avg_duration_sec) }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- E4 可观测性与告警面板：只读聚合，写操作按权限隐藏 -->
+        <div class="panel obs-panel">
+          <div class="device-guide-head">
+            <h2 class="panel-title">运行指标与告警</h2>
+            <span class="muted">成功率 · 失败原因 · 传输速度 · 存储趋势 · 离线/崩溃时间线</span>
+          </div>
+          <div v-if="metricsLoading && !metrics" class="muted">指标加载中…</div>
+          <div v-else-if="!metrics" class="empty-inline">指标加载失败，稍后可点「刷新」重试。</div>
+          <template v-else>
+            <div v-if="alertEntries.length" class="alert-row">
+              <n-tag
+                v-for="[key, alert] in alertEntries"
+                :key="key"
+                :type="alertType(alert.level)"
+                size="small"
+                :bordered="false"
+              >
+                {{ alert.message }}<span v-if="alert.silenced" class="muted"> · 已静默</span>
+              </n-tag>
+            </div>
+            <div v-else-if="alerts && alerts.enabled" class="muted">当前无激活告警。</div>
+            <div v-else-if="alerts && !alerts.enabled" class="muted">告警总开关已关闭（阈值规则未外发）。</div>
+
+            <div class="stats-grid">
+              <div class="stat-item">
+                <span class="stat-label">任务成功率</span>
+                <span class="stat-value">{{ fmtPct(metrics.tasks.success_rate) }}</span>
+                <span class="muted">{{ metrics.tasks.done }}/{{ metrics.tasks.success_rate_denominator }} 终态 · 失败 {{ metrics.tasks.failed }}</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">Job 成功率</span>
+                <span class="stat-value">{{ fmtPct(metrics.download_jobs.success_rate) }}</span>
+                <span class="muted">{{ metrics.download_jobs.done }}/{{ metrics.download_jobs.success_rate_denominator }} 终态 · 失败 {{ metrics.download_jobs.failed }}</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">传输总量</span>
+                <span class="stat-value">{{ fmtBytes(metrics.transfers.total.bytes) }}</span>
+                <span class="muted">
+                  平均 {{ metrics.transfers.total.avg_rate_bps ? `${fmtBytes(metrics.transfers.total.avg_rate_bps)}/s` : '—' }}
+                  · 峰值 {{ metrics.transfers.total.peak_rate_bps ? `${fmtBytes(metrics.transfers.total.peak_rate_bps)}/s` : '—' }}
+                </span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">平均转换耗时</span>
+                <span class="stat-value">{{ fmtDuration(metrics.conversion.avg_duration_sec) }}</span>
+                <span class="muted">
+                  样本 {{ metrics.conversion.sample_count }} · 峰值内存 {{ metrics.conversion.peak_memory_rss ? fmtBytes(metrics.conversion.peak_memory_rss) : '暂无采样' }}
+                </span>
+              </div>
+            </div>
+
+            <div class="obs-cols">
+              <div class="obs-col">
+                <h3 class="obs-subtitle">任务失败原因</h3>
+                <div v-if="!failureReasons.length" class="muted">窗口内无失败任务。</div>
+                <div v-for="reason in failureReasons" :key="`t-${reason.bucket}-${reason.reason}`" class="reason-row">
+                  <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
+                  <span class="reason-text">{{ reason.reason }}</span>
+                  <span class="reason-count">{{ reason.count }}</span>
+                </div>
+              </div>
+              <div class="obs-col">
+                <h3 class="obs-subtitle">下载 Job 失败原因</h3>
+                <div v-if="!jobFailureReasons.length" class="muted">窗口内无失败 Job。</div>
+                <div v-for="reason in jobFailureReasons" :key="`j-${reason.bucket}-${reason.reason}`" class="reason-row">
+                  <span class="reason-bar" :style="{ width: `${(reason.count / maxReasonCount) * 100}%` }" />
+                  <span class="reason-text">{{ reason.reason }}</span>
+                  <span class="reason-count">{{ reason.count }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="obs-section">
+              <h3 class="obs-subtitle">SD 存储趋势</h3>
+              <div v-if="!storageLatest" class="muted">暂无心跳快照，接入后这里展示剩余空间趋势。</div>
+              <template v-else>
+                <svg viewBox="0 0 320 96" class="storage-trend" role="img" aria-label="SD 剩余空间趋势">
+                  <polyline :points="storagePath" fill="none" stroke="#2080f0" stroke-width="2" />
+                </svg>
+                <div class="muted">
+                  最新 {{ storageLatest.sd_free !== null && storageLatest.sd_free !== undefined ? fmtBytes(storageLatest.sd_free) : '未知' }}
+                  / {{ storageLatest.sd_total !== null && storageLatest.sd_total !== undefined ? fmtBytes(storageLatest.sd_total) : '未知' }}
+                  · 采样点 {{ storagePoints.length || storageDaily.length }}
+                  <span v-if="!storagePoints.length && storageDaily.length">（按日聚合，缺采样不插值）</span>
+                </div>
+              </template>
+            </div>
+
+            <div class="obs-section">
+              <h3 class="obs-subtitle">近期传输速率快照</h3>
+              <div v-if="!sampledTransfers.length" class="muted">窗口内无有效速率采样；终态速率按字节/耗时估算，未采样传输不插值。</div>
+              <div v-else class="device-log-scroll">
+                <div v-for="s in sampledTransfers" :key="s.transfer_id" class="reason-row">
+                  <span class="reason-text">{{ s.direction === 'upload' ? '设备→平台' : '平台→设备' }} · 传输 #{{ s.transfer_id }}</span>
+                  <span class="reason-count">{{ fmtBytes(latestRate(s)) }}/s</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="obs-section">
+              <div class="obs-subtitle-row">
+                <h3 class="obs-subtitle">离线 / 崩溃时间线（{{ timelineItems.length }}）</h3>
+                <div class="obs-controls">
+                  <n-select v-model:value="timelineRange" size="tiny" :options="timelineRangeOptions" style="width: 96px" />
+                  <n-select v-model:value="timelineFilter" size="tiny" :options="timelineOptions" style="width: 100px" />
+                </div>
+              </div>
+              <div v-if="!timelineItems.length" class="muted">所选范围内无离线/崩溃事件。</div>
+              <template v-else>
+                <div class="device-log-scroll">
+                  <div v-for="item in visibleTimelineItems" :key="item.id" class="timeline-row">
+                    <n-tag :type="eventType(item.event_type)" size="tiny" :bordered="false">{{ eventLabel(item.event_type) }}</n-tag>
+                    <span class="timeline-message">{{ cleanEventMessage(item) }}</span>
+                    <span class="muted">{{ relTime(item.created_at) }}</span>
+                  </div>
+                </div>
+                <button v-if="timelineItems.length > 8" type="button" class="show-more-btn" @click="showAllTimeline = !showAllTimeline">
+                  {{ showAllTimeline ? '收起为最近 8 条' : `显示全部 ${timelineItems.length} 条` }}
+                </button>
+              </template>
+            </div>
+
+            <div v-if="canWrite" id="ops-retry" class="obs-section">
+              <div class="obs-subtitle-row">
+                <h3 class="obs-subtitle">失败项重试（{{ retryableCount }}）</h3>
+                <span class="muted">仅展示可重试项；危险动作不可一键重试</span>
+              </div>
+              <div v-if="!hasRetryableItems" class="muted">当前没有可重试的失败项。</div>
+              <template v-else>
+                <div class="device-log-scroll">
+                  <div v-for="item in visibleRetryItems" :key="item.key" class="retry-row">
+                    <span>{{ item.label }}</span>
+                    <n-button size="tiny" type="primary" :loading="retryingId === item.key" @click="item.run()">
+                      重试
+                    </n-button>
+                  </div>
+                </div>
+                <button v-if="retryItems.length > 6" type="button" class="show-more-btn" @click="showAllRetry = !showAllRetry">
+                  {{ showAllRetry ? '收起为最近 6 条' : `显示全部 ${retryItems.length} 条` }}
+                </button>
+              </template>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- 接入教程 + 设备端文件下载：无设备时默认展开，有设备时默认折叠 -->
+    <div class="panel device-guide">
+      <div class="device-guide-head">
+        <div>
+          <h2 class="panel-title">接入教程</h2>
+          <span v-if="devices.length === 0 || guideOpen" class="muted">没有设备也可以先添加一台 Switch，平台会生成专属 token 与 remote.conf</span>
+        </div>
+        <n-button v-if="devices.length > 0" size="small" quaternary @click="guideOpen = !guideOpen">
+          {{ guideOpen ? '收起教程' : '展开教程' }}
+        </n-button>
+      </div>
+      <div v-show="guideOpen || devices.length === 0" class="device-guide-body">
+        <ol class="guide-steps">
+          <li>
+            <strong>添加设备：</strong>点右上角「添加 Switch 设备」，填写名称，平台生成 <code>device_id</code> 与专属 token。
+          </li>
+          <li>
+            <strong>拿配置和固件：</strong>在设备行点「下载部署包」，一次拿到专属 <code>remote.conf</code> 与设备端文件；只想拿配置时点「复制配置」/「下载配置」。
+          </li>
+          <li v-if="isAdmin">
+            <strong>解压拖进 SD 卡：</strong>解压下载的 <code>tsb-switch-&lt;device_id&gt;.zip</code>，把里面的 <code>atmosphere</code> 与
+            <code>switch</code> 两个文件夹整个拖到 SD 卡根目录（已有同名目录时选「合并」）；
+            空文件 <code>flags/boot2.flag</code>、<code>awake.flag</code> 与 <code>remote.conf</code> 已在包里摆好，不用改名、不用新建。
+          </li>
+          <li v-else>
+            <strong>解压拖进 SD 卡：</strong>把部署包里的 <code>atmosphere</code> 与 <code>switch</code> 两个文件夹拖到 SD 卡根目录，插回 Switch 重启。
+          </li>
+          <li>
+            <strong>重启上线：</strong>插回 SD 卡重启 Switch，约 15 秒内设备会从「待接入」变为「已连接」，并显示空闲 / 游戏中 / 安装中等机器状态。
+          </li>
+        </ol>
+
+        <template v-if="isAdmin">
+          <div class="device-asset-row">
+            <span class="form-label">设备端文件</span>
+            <div v-if="assets.length" class="device-asset-list">
+              <n-button
+                v-for="item in assets"
+                :key="item.file"
+                size="small"
+                secondary
+                @click="downloadAsset(item)"
+              >
+                {{ assetButtonLabel(item.file) }}
+                <span v-if="item.version" class="muted">（{{ item.version }}）</span>
+              </n-button>
+            </div>
+            <span v-else class="muted">{{ assetsHint || '暂未挂载设备端产物文件' }}</span>
+          </div>
+          <div v-if="assets.length" class="meta-row device-asset-meta">
+            <span v-for="item in assets" :key="item.file">
+              {{ item.file }} · {{ fmtBytes(item.size) }}
+              <template v-if="item.version"> · {{ item.version }}</template>
+              · sha256 <code>{{ item.sha256.slice(0, 8) }}…</code>
+            </span>
+          </div>
+        </template>
+      </div>
+    </div>
 
     <!-- 添加设备 -->
     <n-modal v-model:show="createShow" preset="card" title="添加 Switch 设备" style="width: 620px; max-width: 94vw">
@@ -580,7 +691,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { apiDelete, apiFetchBlob, apiGet, apiPatch, apiPost, apiPut, copyText, fmtBytes, fmtDuration, fmtPct, fmtTime, saveBlob } from '../api'
 import { canWrite } from '../auth'
 import { canDevice, permissionState } from '../permission'
@@ -601,6 +712,40 @@ const diagLogState = ref({})
 const diagPollTimers = {}
 let diagElapsedTimer = null
 const guideOpen = ref(false)
+// 页面信息架构：设备卡片置顶，运维统计与长日志默认折叠；自动刷新可暂停
+const opsOpen = ref(false)
+const autoRefresh = ref(true)
+const lastUpdatedAt = ref(null)
+const lastUpdatedText = computed(() =>
+  lastUpdatedAt.value ? `更新于 ${fmtTime(Math.floor(lastUpdatedAt.value / 1000))}` : '正在加载'
+)
+const jobsExpanded = ref({})
+const activityExpanded = ref({})
+const jobFilter = ref({})
+const showAllJobs = ref({})
+const showAllActivity = ref({})
+const showAllTimeline = ref(false)
+const showAllRetry = ref(false)
+
+const JOB_FILTER_OPTIONS = [
+  { label: '全部任务', value: 'all' },
+  { label: '进行中', value: 'active' },
+  { label: '失败', value: 'failed' },
+  { label: '已完成', value: 'done' },
+]
+const jobFilterOptions = JOB_FILTER_OPTIONS
+function toggleDeviceDetail(kind, deviceId) {
+  if (kind === 'jobs') jobsExpanded.value = { ...jobsExpanded.value, [deviceId]: !jobsExpanded.value[deviceId] }
+  else activityExpanded.value = { ...activityExpanded.value, [deviceId]: !activityExpanded.value[deviceId] }
+}
+function scrollToDevice(deviceId) {
+  document.getElementById(`device-${deviceId}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+async function openOps(focusId = 'ops-panel') {
+  opsOpen.value = true
+  await nextTick()
+  document.getElementById(focusId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
 // 管理员全权；ACL 分级身份按设备授权。设备级写入口（传输/安装/危险）按权限显隐，
 // 设备新增/删除/Token 重置/ACL 管理/配置下载仍仅管理员。
@@ -625,6 +770,7 @@ const metricsLoading = ref(false)
 const alerts = ref(null)
 const failedTasks = ref({})
 const timelineFilter = ref('all')
+const timelineRange = ref('all')
 const retryingId = ref(null)
 const TIMELINE_FILTERS = {
   all: [],
@@ -633,10 +779,15 @@ const TIMELINE_FILTERS = {
   crash: ['device_crash', 'device_crash_parse_failed'],
 }
 const timelineOptions = [
-  { label: '全部', value: 'all' },
+  { label: '全部类型', value: 'all' },
   { label: '离线', value: 'offline' },
   { label: '上线', value: 'online' },
   { label: '崩溃', value: 'crash' },
+]
+const timelineRangeOptions = [
+  { label: '全部时间', value: 'all' },
+  { label: '近 24 小时', value: '24h' },
+  { label: '近 7 天', value: '7d' },
 ]
 
 const OFFLINE_REASON_LABELS = {
@@ -665,11 +816,34 @@ const alertEntries = computed(() => Object.entries(alerts.value?.active || {}))
 const timelineItems = computed(() => {
   const items = metrics.value?.timeline?.items || []
   const types = TIMELINE_FILTERS[timelineFilter.value] || []
-  return types.length ? items.filter((item) => types.includes(item.event_type)) : items
+  const cutoff =
+    timelineRange.value === '24h'
+      ? Date.now() / 1000 - 86400
+      : timelineRange.value === '7d'
+        ? Date.now() / 1000 - 7 * 86400
+        : 0
+  return items.filter((item) => {
+    if (types.length && !types.includes(item.event_type)) return false
+    if (cutoff && Number(item.created_at) < cutoff) return false
+    return true
+  })
 })
+const visibleTimelineItems = computed(() =>
+  showAllTimeline.value ? timelineItems.value : timelineItems.value.slice(0, 8)
+)
+// 后端消息常以事件中文名开头，与前置 tag 重复；仅去掉一次重复前缀，不改写实质内容
+function cleanEventMessage(item) {
+  const text = String(item?.message || '')
+  const prefix = eventLabel(item?.event_type)
+  return prefix && text.startsWith(`${prefix} `) ? text.slice(prefix.length + 1) : text
+}
 const storagePoints = computed(() => metrics.value?.storage?.points || [])
 const storageDaily = computed(() => metrics.value?.storage?.daily || [])
 const transferSamples = computed(() => metrics.value?.transfers?.samples || [])
+// 过滤掉没有任何速率采样的空行，只展示有信息量的快照
+const sampledTransfers = computed(() =>
+  transferSamples.value.filter((s) => latestRate(s) !== null).slice(0, 5)
+)
 const failureReasons = computed(() => metrics.value?.tasks?.failure_reasons || [])
 const jobFailureReasons = computed(() => metrics.value?.download_jobs?.failure_reasons || [])
 const maxReasonCount = computed(() =>
@@ -686,8 +860,34 @@ function failedTasksOf(deviceId) {
 function failedJobsOf(deviceId) {
   return jobsOf(deviceId).filter((job) => job.state === 'failed')
 }
-const hasRetryableItems = computed(() =>
-  devices.value.some((dev) => failedTasksOf(dev.device_id).length || failedJobsOf(dev.device_id).length)
+const retryItems = computed(() => {
+  const out = []
+  for (const dev of devices.value) {
+    for (const task of failedTasksOf(dev.device_id)) {
+      if (canPerm(dev.device_id, 'install')) {
+        out.push({
+          key: `task:${task.id}`,
+          label: `${dev.display_name} · 任务 #${task.id}（${task.action}）`,
+          run: () => retryTask(dev.device_id, task),
+        })
+      }
+    }
+    for (const job of failedJobsOf(dev.device_id)) {
+      if (canPerm(job.device_id, 'install')) {
+        out.push({
+          key: `job:${job.id}`,
+          label: `${dev.display_name} · Job #${job.id}（${job.file_name || job.title || ''}）`,
+          run: () => retryJob(job),
+        })
+      }
+    }
+  }
+  return out
+})
+const retryableCount = computed(() => retryItems.value.length)
+const hasRetryableItems = computed(() => retryItems.value.length > 0)
+const visibleRetryItems = computed(() =>
+  showAllRetry.value ? retryItems.value : retryItems.value.slice(0, 6)
 )
 const storagePath = computed(() => {
   const raw = storagePoints.value
@@ -697,7 +897,7 @@ const storagePath = computed(() => {
   const max = Math.max(1, ...frees)
   const stepX = 300 / (pts.length - 1)
   return pts
-    .map((p, i) => `${(10 + i * stepX).toFixed(1)},${(110 - ((p.sd_free ?? 0) / max) * 90).toFixed(1)}`)
+    .map((p, i) => `${(10 + i * stepX).toFixed(1)},${(86 - ((p.sd_free ?? 0) / max) * 72).toFixed(1)}`)
     .join(' ')
 })
 const storageLatest = computed(() => {
@@ -869,8 +1069,31 @@ function jobsOf(deviceId) {
   return jobMap.value[deviceId] || []
 }
 
+function activeJobsOf(deviceId) {
+  return jobsOf(deviceId).filter((job) => !['done', 'failed', 'canceled'].includes(job.state))
+}
+
+function filteredJobsOf(deviceId) {
+  const jobs = jobsOf(deviceId)
+  const filter = jobFilter.value[deviceId] || 'all'
+  if (filter === 'active') return jobs.filter((job) => !['done', 'failed', 'canceled'].includes(job.state))
+  if (filter === 'failed') return jobs.filter((job) => job.state === 'failed')
+  if (filter === 'done') return jobs.filter((job) => job.state === 'done')
+  return jobs
+}
+
+function visibleJobsOf(deviceId) {
+  const jobs = filteredJobsOf(deviceId)
+  return showAllJobs.value[deviceId] ? jobs : jobs.slice(0, 5)
+}
+
 function activityOf(deviceId) {
   return activityMap.value[deviceId] || []
+}
+
+function visibleActivityOf(deviceId) {
+  const events = activityOf(deviceId)
+  return showAllActivity.value[deviceId] ? events : events.slice(0, 8)
 }
 
 async function load({ silent = false } = {}) {
@@ -881,6 +1104,7 @@ async function load({ silent = false } = {}) {
     await Promise.all(
       devices.value.flatMap((dev) => [loadJobs(dev.device_id), loadActivity(dev.device_id), loadTasks(dev.device_id)])
     )
+    lastUpdatedAt.value = Date.now()
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设备失败')
   } finally {
@@ -1411,7 +1635,10 @@ let pollTimer = null
 onMounted(() => {
   load()
   loadAssets()
-  pollTimer = setInterval(() => load({ silent: true }), 8000)
+  pollTimer = setInterval(() => {
+    if (!autoRefresh.value || document.visibilityState !== 'visible') return
+    load({ silent: true })
+  }, 8000)
 })
 
 onBeforeUnmount(() => {
@@ -1421,6 +1648,208 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.device-card {
+  scroll-margin-top: 16px;
+}
+.device-status-row {
+  gap: 6px 14px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.device-refresh-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: -6px 0 10px;
+}
+.device-alert-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(240, 179, 90, 0.32);
+  border-radius: 10px;
+  background: rgba(240, 179, 90, 0.08);
+}
+.alert-strip-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  color: #f3d5a4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.alert-strip-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.device-nav {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.device-nav-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.device-nav-chip:hover {
+  border-color: #4f8cff;
+  background: rgba(79, 140, 255, 0.1);
+}
+.nav-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #738294;
+}
+.nav-dot.online {
+  background: #55d187;
+  box-shadow: 0 0 0 3px rgba(85, 209, 135, 0.15);
+}
+.nav-dot.pending {
+  background: #f0bf6a;
+}
+.device-actions-grouped {
+  gap: 10px;
+  align-items: center;
+}
+.device-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.device-action-group + .device-action-group {
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+.device-danger-btn {
+  margin-left: auto;
+}
+.device-subpanel {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.015);
+  overflow: hidden;
+}
+.device-subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+}
+.device-subpanel-head:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+.device-subpanel-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.device-subpanel-title .panel-title {
+  margin: 0;
+}
+.device-subpanel-body {
+  padding: 0 12px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+.device-subpanel-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0 4px;
+}
+.device-log-scroll {
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  padding-right: 4px;
+}
+.device-log-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.device-log-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.job-row {
+  padding: 7px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.job-row:first-child {
+  border-top: none;
+}
+.show-more-btn {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 0;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: #8fb8ff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.show-more-btn:hover {
+  border-color: #4f8cff;
+  background: rgba(79, 140, 255, 0.08);
+}
+.ops-drawer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ops-drawer-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ops-drawer-summary .panel-title {
+  margin: 0;
+}
+.obs-controls {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.storage-trend {
+  height: 96px;
+}
+@media (max-width: 820px) {
+  .device-action-group + .device-action-group {
+    padding-left: 0;
+    border-left: none;
+  }
+  .device-danger-btn {
+    margin-left: 0;
+  }
+}
 .acl-row {
   display: flex;
   align-items: center;

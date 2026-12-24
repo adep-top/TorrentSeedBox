@@ -18,7 +18,9 @@
         :key="tile.id"
         type="button"
         class="rc-tile"
+        :class="{ offline: !online }"
         :style="{ '--tile-color': tile.color, '--tile-soft': tile.soft }"
+        :title="online ? tile.desc : `${tile.desc}（设备离线，指令将排队执行）`"
         @click="openTile(tile.id)"
       >
         <span class="rc-tile-icon">
@@ -2587,8 +2589,8 @@ function openTile(id) {
 
 <style scoped>
 .rc-panel {
-  margin-top: 12px;
-  padding: 16px;
+  margin-top: 10px;
+  padding: 12px 14px;
   border: 1px solid rgba(79, 140, 255, 0.16);
   border-radius: 14px;
   background:
@@ -2642,15 +2644,15 @@ function openTile(id) {
 }
 .rc-tile-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 9px;
 }
 .rc-tile {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 11px 10px;
+  padding: 10px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   background: rgba(255, 255, 255, 0.03);
@@ -2664,6 +2666,12 @@ function openTile(id) {
   border-color: color-mix(in srgb, var(--tile-color) 55%, transparent);
   background: var(--tile-soft);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+.rc-tile.offline .rc-tile-icon {
+  opacity: 0.65;
+}
+.rc-tile.offline .rc-tile-text small {
+  color: #8b98a8;
 }
 .rc-tile-icon {
   display: inline-flex;

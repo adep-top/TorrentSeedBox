@@ -596,6 +596,15 @@ async function main() {
     assert.ok((await page.locator('.obs-panel').count()) === 1, '/devices 缺少 E4 可观测性面板')
     assert.ok((await page.locator('text=在线率').count()) >= 1, '/devices 统计面板缺少在线率')
     assert.ok((await page.getByRole('button', { name: '重试' }).count()) === 0, '只读账号不应看到失败项重试按钮')
+    assert.ok(
+      await page.evaluate(() => {
+        const card = document.querySelector('.device-card')
+        const ops = document.querySelector('.ops-drawer-bar')
+        return Boolean(card && ops && (card.compareDocumentPosition(ops) & Node.DOCUMENT_POSITION_FOLLOWING))
+      }),
+      '/devices 设备卡片应排在运维统计与日志面板之前'
+    )
+    assert.ok(await page.getByRole('button', { name: '展开运维面板' }).isVisible(), '/devices 运维日志默认应折叠')
     assert.deepEqual(writes, [], `/devices 只读页面产生了写请求：${JSON.stringify(writes)}`)
     log('只读 /devices：添加入口/配置下载/重置/删除/下发全部隐藏，无写请求')
 
@@ -724,6 +733,10 @@ async function main() {
     log('管理员 /devices：可添加设备并展示 token/配置/部署包操作')
 
     // —— D46：管理员重试链路浏览器回归（二次确认 → 重派 / 确定性失败拒绝 / 危险动作禁止）——
+    assert.ok(await page.getByRole('button', { name: '展开运维面板' }).isVisible(), '运维面板默认应折叠')
+    await page.getByRole('button', { name: '展开运维面板' }).click()
+    const showAllRetryBtn = page.locator('#ops-retry .show-more-btn')
+    if (await showAllRetryBtn.count()) await showAllRetryBtn.click()
     const retryableRow = page.locator('.retry-row', { hasText: `任务 #${retryableTaskId}` })
     assert.ok(await retryableRow.count() === 1, `未找到瞬时失败任务 #${retryableTaskId} 的重试入口`)
     await retryableRow.getByRole('button', { name: '重试' }).click()
