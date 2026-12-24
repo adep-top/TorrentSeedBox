@@ -171,6 +171,37 @@
         </div>
       </template>
 
+      <template v-if="health.channel_health">
+        <div class="meta-row" style="margin-top: 14px; flex-wrap: wrap; gap: 8px">
+          <span>通道健康（近 {{ health.channel_health.window_min }} 分钟 · 预算 {{ health.channel_health.thresholds?.gap_budget_sec ?? '—' }}s）</span>
+          <span class="muted">
+            正常 {{ health.channel_health.summary?.ok ?? 0 }} ·
+            休眠 {{ health.channel_health.summary?.sleeping ?? 0 }} ·
+            可疑 {{ health.channel_health.summary?.suspect ?? 0 }} ·
+            积压 {{ health.channel_health.summary?.backlog ?? 0 }}
+          </span>
+        </div>
+        <div v-if="!channelDevices.length" class="muted" style="margin-top: 4px">暂无设备通道样本。</div>
+        <div v-else class="channel-health-list">
+          <div v-for="d in channelDevices" :key="d.device_id" class="channel-health-item">
+            <div class="channel-health-head">
+              <n-tag :type="channelTagType(d.state)" size="small" :bordered="false">{{ channelStateLabel(d.state) }}</n-tag>
+              <code>{{ d.device_id }}</code>
+              <span class="muted">{{ d.firmware || '—' }} · 心跳 {{ d.last_seen_age_sec == null ? '未知' : `${d.last_seen_age_sec}s 前` }}</span>
+            </div>
+            <div class="channel-health-body">{{ d.reason }}</div>
+            <div class="muted channel-health-meta">
+              轮询 p50 {{ d.poll_gap?.p50_sec ?? '—' }}s · 最长 {{ d.poll_gap?.max_sec ?? '—' }}s ·
+              样本 {{ d.poll_gap?.sample_count ?? 0 }} · 连续超预算 {{ d.consecutive_anomalies ?? 0 }}
+              <template v-if="d.suggestion"> · 建议：{{ d.suggestion }}</template>
+            </div>
+          </div>
+        </div>
+        <div v-if="health.channel_health.note" class="muted" style="margin-top: 4px">
+          {{ health.channel_health.note }}
+        </div>
+      </template>
+
       <div class="ux-scroll-head" style="margin-top: 12px">
         <span class="muted">设备存储趋势{{ health.storage.daily.length ? `（日聚合，最近 ${health.storage.daily.length} 天）` : "（日聚合尚未生成）" }}</span>
       </div>
@@ -672,6 +703,28 @@ const latencyFirmwareGroups = computed(() => {
 
 function fmtRatePct(value) {
   return value === null || value === undefined ? '—' : fmtPct(value)
+}
+
+// M1 通道健康：sleeping/suspect/backlog 分类与一句话解释
+const channelDevices = computed(() => health.value?.channel_health?.devices || [])
+
+const CHANNEL_STATE_LABELS = {
+  ok: '正常',
+  sleeping: '休眠中',
+  suspect: '可疑',
+  backlog: '积压',
+}
+
+function channelStateLabel(state) {
+  return CHANNEL_STATE_LABELS[state] || state || '未知'
+}
+
+function channelTagType(state) {
+  if (state === 'ok') return 'success'
+  if (state === 'sleeping') return 'default'
+  if (state === 'suspect') return 'warning'
+  if (state === 'backlog') return 'error'
+  return 'default'
 }
 
 function migrationStatusLabel(status) {

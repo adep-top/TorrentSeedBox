@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from app import __version__
 from app.config import Settings
-from app.db import connect, initialize_database
+from app.db import connect, initialize_database, write_settings
 from app.main import create_app
 from app.observability import ObservabilityService
 from tests.conftest import sign_headers
@@ -683,3 +683,225 @@ def test_device_latency_permission_matrix(client: TestClient) -> None:
     latency = admin.json()["device_latency"]
     assert latency is not None
     assert set(latency["phases"].keys()) == {"dispatch_to_pickup", "pickup_to_report", "total"}
+
+
+# —— M1 设备通道健康分类（sleeping/suspect/backlog） ——
+
+
+def _channel_health(client: TestClient, window_min: int = 30) -> dict[str, Any]:
+    path = f"/api/health-panel?window_min={window_min}"
+    response = client.get(path, headers=sign_headers(method="GET", path=path))
+    assert response.status_code == 200, response.text
+    return response.json()["channel_health"]
+
+
+def _channel_of(payload: dict[str, Any], device_id: str) -> dict[str, Any]:
+    return next(d for d in payload["devices"] if d["device_id"] == device_id)
+
+
+def test_channel_health_ok_when_gaps_within_budget(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-ok", "online", NOW)
+        for gap in (4, 6, 2):
+            _seed_latency_task(
+                conn,
+                device_id="switch-ok",
+                state="done",
+                created_at=NOW - 60 + gap,
+                updated_at=NOW - 60 + gap,
+                reported_at=NOW - 60 + gap,
+                picked_at=NOW - 60 + gap,
+                poll_gap_sec=gap,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-ok")
+    assert device["state"] == "ok"
+    assert device["consecutive_anomalies"] == 0
+    assert device["poll_gap"]["sample_count"] == 3
+    assert payload["summary"]["ok"] >= 1
+    assert payload["thresholds"]["gap_budget_sec"] == 28
+    # 口径：thresholds 用短键（无 channel. 前缀），前端直接读取
+    assert not any("." in key for key in payload["thresholds"])
+
+
+def test_channel_health_sleeping_when_heartbeat_stale_and_polling_paused(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        # 现场回放：生产 #95/#96 的 1848s poll_gap + 心跳停止
+        _seed_device(conn, "switch-asleep", "offline", NOW - 2400)
+        _seed_latency_task(
+            conn,
+            device_id="switch-asleep",
+            state="done",
+            created_at=NOW - 1200,
+            updated_at=NOW - 1152,
+            reported_at=NOW - 1152,
+            picked_at=NOW - 1152,
+            poll_gap_sec=1848,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-asleep")
+    assert device["state"] == "sleeping"
+    assert "休眠" in device["explain"]
+    assert device["last_seen_age_sec"] >= 2400
+    assert device["poll_gap"]["max_sec"] == 1848
+    assert payload["summary"]["sleeping"] == 1
+
+
+def test_channel_health_suspect_when_heartbeat_fresh_but_gap_exceeds_triple_budget(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-suspect", "online", NOW - 5)
+        for gap in (120, 90, 100):
+            _seed_latency_task(
+                conn,
+                device_id="switch-suspect",
+                state="done",
+                created_at=NOW - 300,
+                updated_at=NOW - 300 + gap,
+                reported_at=NOW - 300 + gap,
+                picked_at=NOW - 300 + gap,
+                poll_gap_sec=gap,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-suspect")
+    assert device["state"] == "suspect"
+    assert device["consecutive_anomalies"] == 3
+    assert "网络抖动或服务端异常" in device["explain"]
+
+
+def test_channel_health_suspect_by_consecutive_anomalies_even_below_triple(settings: Settings) -> None:
+    """单次超预算但连续 3 次（>预算 28s、未到 84s）也算 suspect。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-jitter", "online", NOW - 3)
+        for gap in (40, 35, 45):
+            _seed_latency_task(
+                conn,
+                device_id="switch-jitter",
+                state="done",
+                created_at=NOW - 200,
+                updated_at=NOW - 200 + gap,
+                reported_at=NOW - 200 + gap,
+                picked_at=NOW - 200 + gap,
+                poll_gap_sec=gap,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-jitter")
+    assert device["state"] == "suspect"
+    assert device["consecutive_anomalies"] == 3
+
+
+def test_channel_health_backlog_when_pickup_ok_but_report_slow(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-backlog", "online", NOW - 4)
+        for offset in (300, 260, 220):
+            _seed_latency_task(
+                conn,
+                device_id="switch-backlog",
+                state="done",
+                created_at=NOW - offset,
+                updated_at=NOW - offset + 2,
+                reported_at=NOW - offset + 120,
+                picked_at=NOW - offset + 2,
+                poll_gap_sec=4,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-backlog")
+    assert device["state"] == "backlog"
+    assert device["dispatch_to_pickup_p50_sec"] == 2.0
+    assert device["pickup_to_report_p50_sec"] == 118.0
+    assert "积压" in device["explain"]
+
+
+def test_channel_health_sleeping_takes_priority_over_stale_only(settings: Settings) -> None:
+    """心跳过期但没有轮询停摆证据时不误判为 sleeping（按 suspect 保守提示）。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-quiet", "online", NOW - 600)
+        _seed_latency_task(
+            conn,
+            device_id="switch-quiet",
+            state="done",
+            created_at=NOW - 700,
+            updated_at=NOW - 690,
+            reported_at=NOW - 690,
+            picked_at=NOW - 690,
+            poll_gap_sec=6,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-quiet")
+    assert device["state"] == "suspect"
+    assert device["poll_gap"]["max_sec"] == 6
+
+
+def test_channel_health_thresholds_come_from_settings(settings: Settings) -> None:
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-tuned", "online", NOW - 5)
+        for gap in (60, 60, 60):
+            _seed_latency_task(
+                conn,
+                device_id="switch-tuned",
+                state="done",
+                created_at=NOW - 300,
+                updated_at=NOW - 240,
+                reported_at=NOW - 240,
+                picked_at=NOW - 240,
+                poll_gap_sec=gap,
+            )
+        write_settings(conn, {"channel.suspect_gap_sec": 120, "channel.min_samples": 5})
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-tuned")
+    assert payload["thresholds"]["suspect_gap_sec"] == 120
+    assert payload["thresholds"]["min_samples"] == 5
+    # 阈值放宽（suspect 120s）且连续异常门槛提到 5 后，60s 的间隔 3 个样本不再判 suspect
+    assert device["state"] == "ok"
+    assert device["consecutive_anomalies"] == 3
+
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"channel.suspect_gap_sec": 84, "channel.min_samples": 3})
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        strict = _channel_of(_channel_health(client), "switch-tuned")
+    assert strict["state"] == "suspect"

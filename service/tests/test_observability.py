@@ -900,3 +900,133 @@ def test_retry_rejects_danger_action_even_if_transient(client: TestClient) -> No
     )
     assert retry.status_code == 400
     assert retry.json()["error"]["code"] == "TSB_ACTION_NOT_RETRYABLE"
+
+
+# —— M1 通道健康告警：去重（6h 冷却）与恢复通知 ——
+
+
+def _seed_channel_gap_task(conn, *, device_id: str, created_at: int, gap: int, action: str = "app_list") -> None:
+    conn.execute(
+        "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+        " created_at, updated_at, reported_at, detail, picked_at, poll_gap_sec)"
+        " VALUES (?, ?, 'done', 0, '', 0, ?, ?, ?, '{}', ?, ?)",
+        (device_id, action, created_at, created_at + 2, created_at + 2, created_at + 2, gap),
+    )
+
+
+def test_channel_health_suspect_alert_dedup_and_recovery(settings: Settings, monkeypatch) -> None:
+    from app import observability as obs_mod
+
+    clock = {"v": 1_800_000_000}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-suspect", status="online", last_seen=clock["v"] - 5)
+        for gap in (120, 130, 140):
+            _seed_channel_gap_task(conn, device_id="switch-suspect", created_at=clock["v"] - 300, gap=gap)
+        conn.commit()
+    finally:
+        conn.close()
+
+    svc = ObservabilityService(settings)
+    first = svc.evaluate_alerts()
+    key = "channel_health:switch-suspect:suspect"
+    assert key in first["active"]
+    assert first["active"][key]["type"] == "channel_suspect"
+    events = [e for e in first["events"] if e["key"] == key]
+    assert events and events[0]["transition"] == "triggered"
+
+    def _beat() -> None:
+        conn = connect(settings.db_path)
+        try:
+            conn.execute(
+                "UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = 'switch-suspect'",
+                (clock["v"] - 5,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    # 冷却期（默认 360 分钟）内：条件仍在（设备心跳照常）也不重复外发
+    clock["v"] += 600
+    _beat()
+    second = svc.evaluate_alerts()
+    assert key in second["active"]
+    assert [e for e in second["events"] if e["key"] == key] == []
+
+    # 过了冷却：条件仍在（新任务把窗口内的超预算样本补齐）→ 补一条 reminder
+    clock["v"] += 360 * 60
+    _beat()
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-suspect'")
+        for gap in (120, 130, 140):
+            _seed_channel_gap_task(conn, device_id="switch-suspect", created_at=clock["v"] - 300, gap=gap)
+        conn.commit()
+    finally:
+        conn.close()
+    third = svc.evaluate_alerts()
+    reminders = [e for e in third["events"] if e["key"] == key]
+    assert reminders and reminders[0]["transition"] == "reminder"
+
+    # 条件恢复：发出 resolved（同样受冷却约束，先过冷却窗口），文案为通道恢复，且 active 清空
+    clock["v"] += 360 * 60
+    _beat()
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-suspect'")
+        _seed_channel_gap_task(conn, device_id="switch-suspect", created_at=clock["v"] - 60, gap=4)
+        # 设备醒来：心跳恢复新鲜（否则按心跳过期仍保守判 suspect）
+        conn.execute(
+            "UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = 'switch-suspect'",
+            (clock["v"] - 5,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    clock["v"] += 60
+    resolved = svc.evaluate_alerts()
+    assert key not in resolved["active"]
+    resolved_events = [e for e in resolved["events"] if e["key"] == key]
+    assert resolved_events and resolved_events[0]["transition"] == "resolved"
+    assert "通道恢复" in resolved_events[0]["message"]
+
+
+def test_channel_health_backlog_alert_and_no_alert_when_disabled(settings: Settings, monkeypatch) -> None:
+    from app import observability as obs_mod
+
+    clock = {"v": 1_800_100_000}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-backlog", status="online", last_seen=clock["v"] - 3)
+        for offset in (400, 360, 320):
+            conn.execute(
+                "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+                " created_at, updated_at, reported_at, detail, picked_at, poll_gap_sec)"
+                " VALUES ('switch-backlog', 'app_list', 'done', 0, '', 0, ?, ?, ?, '{}', ?, 4)",
+                (clock["v"] - offset, clock["v"] - offset + 2, clock["v"] - offset + 120, clock["v"] - offset + 2),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    svc = ObservabilityService(settings)
+    result = svc.evaluate_alerts()
+    key = "channel_health:switch-backlog:backlog"
+    assert key in result["active"]
+    assert result["active"][key]["type"] == "channel_backlog"
+
+    # 关闭通道告警开关后不再产生该类 active（既有规则不受影响）
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"channel.alert_enabled": False, "device_alert.state": {}})
+        conn.commit()
+    finally:
+        conn.close()
+    disabled = svc.evaluate_alerts()
+    assert key not in disabled["active"]

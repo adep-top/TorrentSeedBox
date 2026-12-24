@@ -122,6 +122,13 @@
         </span>
       </div>
 
+      <div v-if="channelHint(dev)" class="device-channel-hint">
+        <n-tag :type="channelTagType(channelHint(dev).state)" size="small" :bordered="false">
+          {{ channelLabel(channelHint(dev).state) }}
+        </n-tag>
+        <span>{{ channelHint(dev).explain }}</span>
+      </div>
+
       <div v-if="isAdmin || canWrite" class="actions-row device-actions device-actions-grouped">
         <span v-if="isAdmin && dev.has_config" class="device-action-group">
           <n-button size="small" secondary @click="copyConfig(dev)">复制配置</n-button>
@@ -1389,6 +1396,7 @@ async function load({ silent = false } = {}) {
   }
   loadStats().catch(() => {})
   loadMetrics().catch(() => {})
+  loadChannelHealth().catch(() => {})
 }
 
 async function loadMetrics() {
@@ -1467,6 +1475,44 @@ async function loadStats() {
   } finally {
     statsLoading.value = false
   }
+}
+
+// M1 通道健康：设备页只在管理员身份下拉健康面板（只读），取不到/403 一律静默降级为不显示提示
+const channelHealth = ref({})
+
+async function loadChannelHealth() {
+  if (!isAdmin.value) {
+    channelHealth.value = {}
+    return
+  }
+  try {
+    const data = await apiGet('/api/health-panel?window_min=30')
+    const map = {}
+    for (const item of data.channel_health?.devices || []) map[item.device_id] = item
+    channelHealth.value = map
+  } catch {
+    channelHealth.value = {}
+  }
+}
+
+function channelHint(dev) {
+  const item = channelHealth.value?.[dev.device_id]
+  if (!item || item.state === 'ok') return null
+  return item
+}
+
+function channelTagType(state) {
+  if (state === 'sleeping') return 'default'
+  if (state === 'suspect') return 'warning'
+  if (state === 'backlog') return 'error'
+  return 'default'
+}
+
+function channelLabel(state) {
+  if (state === 'sleeping') return '休眠中'
+  if (state === 'suspect') return '通道可疑'
+  if (state === 'backlog') return '回包积压'
+  return '正常'
 }
 
 async function loadAssets() {

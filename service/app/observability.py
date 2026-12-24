@@ -56,6 +56,16 @@ _CFG_DEFAULTS: dict[str, Any] = {
     "alert.device_silenced": [],
     # 离线通知与离线告警共用长冷却窗口（与 settings.notify.device_offline_cooldown_minutes 对齐）
     "notify.device_offline_cooldown_minutes": 360,
+    # M1 设备通道健康（docs/17 §M M1）：阈值可调，默认只做分类与提示，不写死强告警。
+    # 设计预算 = 长轮询 wait 18s + 空闲退避 cap 10s = 28s。
+    "channel.gap_budget_sec": 28,
+    "channel.suspect_gap_sec": 84,  # 3 × 设计预算
+    "channel.sleep_gap_sec": 300,  # >5 分钟视为轮询暂停（休眠/idle）
+    "channel.stale_last_seen_sec": 90,  # 心跳新鲜度边界（与 alert.device_offline_after_sec 默认一致）
+    "channel.backlog_report_sec": 60,  # 拾取正常但回包中位超此值 → 积压
+    "channel.min_samples": 3,
+    "channel.alert_enabled": True,  # 仅站内/既有渠道；静默走 alert.device_silenced
+    "channel.alert_cooldown_minutes": 360,
 }
 
 _MAX_REASON_LEN = 120
@@ -165,6 +175,13 @@ class ObservabilityService:
         )
         cfg["alert.device_convert_fail_rate"] = _clamp(cfg["alert.device_convert_fail_rate"], 0.0, 1.0)
         cfg["alert.device_convert_duration_sec"] = _clamp(cfg["alert.device_convert_duration_sec"], 0, 86400)
+        cfg["channel.gap_budget_sec"] = _clamp(cfg["channel.gap_budget_sec"], 5, 3600)
+        cfg["channel.suspect_gap_sec"] = _clamp(cfg["channel.suspect_gap_sec"], 5, 86400)
+        cfg["channel.sleep_gap_sec"] = _clamp(cfg["channel.sleep_gap_sec"], 60, 86400)
+        cfg["channel.stale_last_seen_sec"] = _clamp(cfg["channel.stale_last_seen_sec"], 30, 3600)
+        cfg["channel.backlog_report_sec"] = _clamp(cfg["channel.backlog_report_sec"], 5, 86400)
+        cfg["channel.min_samples"] = _clamp(cfg["channel.min_samples"], 1, 100)
+        cfg["channel.alert_cooldown_minutes"] = _clamp(cfg["channel.alert_cooldown_minutes"], 30, 10080)
         return cfg
 
     def _validate_device_id(self, device_id: str | None) -> str | None:
@@ -242,9 +259,11 @@ class ObservabilityService:
         metrics = self.metrics(window_hours=24)
         conn = self._connect()
         try:
+            cfg = self._config(conn)
             migrations = self._migration_status(conn)
             devices = self._device_online_summary(conn)
             latency = self._aggregate_device_latency(conn, window_min)
+            channel_health = self._aggregate_channel_health(conn, window_min, cfg)
         finally:
             conn.close()
         logs = diag_log_cache.summary()
@@ -266,6 +285,7 @@ class ObservabilityService:
             "conversion": metrics["conversion"],
             "storage": metrics["storage"],
             "device_latency": latency,
+            "channel_health": channel_health,
             "logs": logs,
         }
 
@@ -525,6 +545,273 @@ class ObservabilityService:
             "poll_gap": poll_gap,
             "by_firmware": by_firmware,
         }
+
+    # —— M1 设备通道健康分类（docs/17 §M M1，只读）——
+
+    _CHANNEL_NOTE = (
+        "口径：分类只读 devices（status/last_seen_at）与 device_tasks（poll_gap_sec / picked_at / reported_at）。"
+        "设计预算 = 长轮询 wait 18s + 空闲退避 cap 10s = 28s；"
+        "① sleeping=心跳不新鲜（last_seen 超时或 status=offline）且轮询间隔已远超预算（>5 分钟）→ 主机休眠/idle，唤醒自恢复，不是链路故障；"
+        "② suspect=心跳新鲜但 poll_gap 超 3× 预算（84s）或连续多次超预算 → 网络/服务异常；"
+        "③ backlog=拾取正常（p50 ≤ 3× 预算）但回包中位超阈值（默认 60s）或存在超预算未取走的派发任务 → 服务端/执行积压。"
+        "阈值走 settings（channel.*），默认仅分类与站内提示，不放大外部推送。"
+    )
+    _CHANNEL_REASON = {
+        "ok": "轮询间隔在设计预算内，心跳新鲜",
+        "sleeping": "主机休眠/空闲中：心跳与任务轮询已暂停，唤醒后自动恢复",
+        "suspect": "心跳新鲜但轮询间隔明显超预算，疑似网络抖动或服务端异常",
+        "backlog": "任务能正常拾取，但回包/执行偏慢，疑似服务端或任务执行积压",
+    }
+    _CHANNEL_SUGGEST = {
+        "ok": "无需处置",
+        "sleeping": "唤醒主机即可；长期如此可关闭休眠或降低巡检频率",
+        "suspect": "先看设备网络与平台负载；持续超阈值再查心跳间隔与退避参数",
+        "backlog": "看任务执行/回包耗时与平台负载，必要时分流或延后批量任务",
+    }
+
+    @staticmethod
+    def _channel_poll_gaps(
+        conn: sqlite3.Connection, device_id: str, start: int, limit: int = 50
+    ) -> list[int]:
+        """取窗口内该设备最近 limit 个 poll_gap 样本（按任务 id 倒序，即最近在前）。"""
+        try:
+            rows = conn.execute(
+                "SELECT poll_gap_sec FROM device_tasks"
+                " WHERE device_id = ? AND created_at >= ? AND poll_gap_sec IS NOT NULL"
+                " ORDER BY id DESC LIMIT ?",
+                (device_id, start, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:  # 迁移 035 之前的库没有该列
+            return []
+        return [int(r["poll_gap_sec"]) for r in rows if r["poll_gap_sec"] is not None]
+
+    @staticmethod
+    def _channel_pending(conn: sqlite3.Connection, device_id: str, now: int) -> dict[str, Any]:
+        rows = conn.execute(
+            "SELECT created_at FROM device_tasks WHERE device_id = ? AND state = 'dispatched'"
+            " ORDER BY id DESC LIMIT 50",
+            (device_id,),
+        ).fetchall()
+        ages = [max(0, now - int(r["created_at"] or 0)) for r in rows]
+        return {
+            "pending_dispatched": len(ages),
+            "oldest_pending_age_sec": max(ages) if ages else None,
+        }
+
+    @classmethod
+    def _classify_channel_state(
+        cls,
+        *,
+        online: bool,
+        last_seen_age_sec: int | None,
+        gaps: list[int],
+        pickup_p50_sec: float | None,
+        report_p50_sec: float | None,
+        report_samples: int,
+        pending: dict[str, Any],
+        cfg: dict[str, Any],
+    ) -> dict[str, Any]:
+        """把单设备分类为 ok / sleeping / suspect / backlog（阈值全部来自 settings）。
+
+        gaps 为「最近在前」的 poll_gap 样本；pickup/report p50 为窗口内真实锚点口径聚合。
+        """
+        budget = int(cfg["channel.gap_budget_sec"])
+        suspect_gap = int(cfg["channel.suspect_gap_sec"])
+        sleep_gap = int(cfg["channel.sleep_gap_sec"])
+        stale = int(cfg["channel.stale_last_seen_sec"])
+        backlog_report = int(cfg["channel.backlog_report_sec"])
+        min_samples = int(cfg["channel.min_samples"])
+
+        gap_p50 = _median([float(g) for g in gaps]) if gaps else None
+        gap_p95 = _percentile([float(g) for g in gaps], 0.95) if gaps else None
+        gap_max = float(max(gaps)) if gaps else None
+        gap_last = float(gaps[0]) if gaps else None
+        anomalies = 0
+        for gap in gaps:
+            if gap > budget:
+                anomalies += 1
+            else:
+                break
+
+        stale_heartbeat = last_seen_age_sec is None or last_seen_age_sec > stale or not online
+        oldest_pending = pending.get("oldest_pending_age_sec")
+
+        state = "ok"
+        if stale_heartbeat:
+            # 心跳都停了：只有轮询也确实停摆（或派发任务久等）才算休眠现场，否则仍按心跳异常提示
+            paused = (gap_max is not None and gap_max >= sleep_gap) or (
+                oldest_pending is not None and oldest_pending >= sleep_gap
+            )
+            state = "sleeping" if paused else "suspect"
+        else:
+            backlog = (
+                report_samples >= min_samples
+                and report_p50_sec is not None
+                and report_p50_sec > backlog_report
+                and (pickup_p50_sec is None or pickup_p50_sec <= suspect_gap)
+            ) or (oldest_pending is not None and oldest_pending > budget * 3)
+            if backlog:
+                state = "backlog"
+            elif (gap_p50 is not None and gap_p50 > suspect_gap) or (
+                gap_max is not None and gap_max > suspect_gap
+            ) or anomalies >= min_samples:
+                state = "suspect"
+
+        detail: dict[str, Any] = {}
+        if state == "sleeping":
+            seen = f"{last_seen_age_sec}s" if last_seen_age_sec is not None else "未知"
+            gap_txt = f"最近轮询间隔 {gap_max:.0f}s" if gap_max is not None else "无轮询样本"
+            wait_txt = f"最早派发任务已等 {oldest_pending}s" if oldest_pending is not None else "无在途派发"
+            detail["reason"] = (
+                f"{cls._CHANNEL_REASON['sleeping']}（最近心跳 {seen} 前，{gap_txt}，{wait_txt}）"
+            )
+        elif state == "suspect":
+            bits = []
+            if not stale_heartbeat:
+                bits.append("心跳新鲜")
+            if gap_p50 is not None:
+                bits.append(f"轮询 p50 {gap_p50:.0f}s / 最长 {gap_max:.0f}s")
+            if anomalies:
+                bits.append(f"连续 {anomalies} 次超预算")
+            detail["reason"] = f"{cls._CHANNEL_REASON['suspect']}（" + "，".join(bits or ["阈值为空"] ) + "）"
+        elif state == "backlog":
+            bits = []
+            if report_p50_sec is not None:
+                bits.append(f"回包 p50 {report_p50_sec:.0f}s（{report_samples} 样本）")
+            if pickup_p50_sec is not None:
+                bits.append(f"拾取 p50 {pickup_p50_sec:.0f}s")
+            if oldest_pending is not None and oldest_pending > budget * 3:
+                bits.append(f"{pending.get('pending_dispatched', 0)} 个派发任务未取走，最早等 {oldest_pending}s")
+            detail["reason"] = f"{cls._CHANNEL_REASON['backlog']}（" + "，".join(bits) + "）"
+        else:
+            bits = []
+            if gap_p50 is not None:
+                bits.append(f"轮询 p50 {gap_p50:.0f}s / 最长 {gap_max:.0f}s（预算 {budget}s）")
+            if last_seen_age_sec is not None:
+                bits.append(f"最近心跳 {last_seen_age_sec}s 前")
+            detail["reason"] = f"{cls._CHANNEL_REASON['ok']}（" + "，".join(bits or ["暂无轮询样本"]) + "）"
+
+        return {
+            "state": state,
+            "explain": cls._CHANNEL_REASON[state],
+            "reason": detail["reason"],
+            "suggestion": cls._CHANNEL_SUGGEST[state],
+            "consecutive_anomalies": anomalies,
+            "poll_gap": {
+                "p50_sec": None if gap_p50 is None else round(gap_p50, 1),
+                "p95_sec": None if gap_p95 is None else round(gap_p95, 1),
+                "max_sec": gap_max,
+                "last_sec": gap_last,
+                "sample_count": len(gaps),
+                "budget_sec": budget,
+            },
+        }
+
+    def _aggregate_channel_health(
+        self, conn: sqlite3.Connection, window_min: int, cfg: dict[str, Any]
+    ) -> dict[str, Any]:
+        """M1：每设备通道健康（ok/sleeping/suspect/backlog）+ 窗口 poll_gap 统计。"""
+        now = _now()
+        start = now - window_min * 60
+        devices = conn.execute("SELECT * FROM devices ORDER BY device_id").fetchall()
+        latency_by_device = self._device_latency_phase_summary(conn, start)
+        items: list[dict[str, Any]] = []
+        summary = {"ok": 0, "sleeping": 0, "suspect": 0, "backlog": 0}
+        for dev in devices:
+            device_id = str(dev["device_id"])
+            last_seen = int(dev["last_seen_at"] or 0)
+            age = now - last_seen if last_seen else None
+            gaps = self._channel_poll_gaps(conn, device_id, start)
+            pending = self._channel_pending(conn, device_id, now)
+            phases = latency_by_device.get(device_id, {})
+            pickup = phases.get("pickup") or {}
+            report = phases.get("report") or {}
+            classified = self._classify_channel_state(
+                online=str(dev["status"] or "") == "online",
+                last_seen_age_sec=age,
+                gaps=gaps,
+                pickup_p50_sec=pickup.get("p50_sec"),
+                report_p50_sec=report.get("p50_sec"),
+                report_samples=int(report.get("sample_count") or 0),
+                pending=pending,
+                cfg=cfg,
+            )
+            state = classified["state"]
+            summary[state] = summary.get(state, 0) + 1
+            items.append(
+                {
+                    "device_id": device_id,
+                    "state": state,
+                    "status": str(dev["status"] or "unknown"),
+                    "firmware": str(_row_value(dev, "firmware") or "unknown"),
+                    "last_seen_age_sec": age,
+                    **pending,
+                    **classified,
+                    "dispatch_to_pickup_p50_sec": pickup.get("p50_sec"),
+                    "pickup_to_report_p50_sec": report.get("p50_sec"),
+                }
+            )
+        return {
+            "window_min": window_min,
+            "thresholds": {
+                key.split(".", 1)[1]: cfg[key]
+                for key in (
+                    "channel.gap_budget_sec",
+                    "channel.suspect_gap_sec",
+                    "channel.sleep_gap_sec",
+                    "channel.stale_last_seen_sec",
+                    "channel.backlog_report_sec",
+                    "channel.min_samples",
+                    "channel.alert_enabled",
+                    "channel.alert_cooldown_minutes",
+                )
+            },
+            "summary": summary,
+            "devices": items,
+            "note": self._CHANNEL_NOTE,
+        }
+
+    def _device_latency_phase_summary(
+        self, conn: sqlite3.Connection, start: int
+    ) -> dict[str, dict[str, Any]]:
+        """窗口内每设备真实锚点的派发→拾取 / 拾取→回包 p50 与样本数（供通道健康分类）。"""
+        rows = conn.execute(
+            "SELECT id, device_id, state, created_at, updated_at, reported_at,"
+            " picked_at, poll_gap_sec"
+            " FROM device_tasks WHERE created_at >= ?",
+            (start,),
+        ).fetchall()
+        buckets: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if str(row["state"]) not in ("done", "failed"):
+                continue
+            reported = _row_value(row, "reported_at")
+            if reported is None:
+                continue
+            created = int(row["created_at"] or 0)
+            picked = _row_value(row, "picked_at")
+            updated = int(row["updated_at"] or 0)
+            pickup_anchor = int(picked) if picked is not None and created <= int(picked) <= int(reported) else None
+            b = buckets.setdefault(str(row["device_id"]), {"pickup": [], "report": []})
+            if pickup_anchor is not None:
+                b["pickup"].append(float(pickup_anchor - created))
+                b["report"].append(float(int(reported) - pickup_anchor))
+            elif updated >= created and updated <= int(reported):
+                b["pickup"].append(float(updated - created))
+                b["report"].append(float(int(reported) - updated))
+        out: dict[str, dict[str, Any]] = {}
+        for device_id, b in buckets.items():
+            out[device_id] = {
+                "pickup": {
+                    "p50_sec": _percentile(b["pickup"], 0.5),
+                    "sample_count": len(b["pickup"]),
+                },
+                "report": {
+                    "p50_sec": _percentile(b["report"], 0.5),
+                    "sample_count": len(b["report"]),
+                },
+            }
+        return out
 
     def _query_tasks(
         self, conn: sqlite3.Connection, device: str | None, start: int
@@ -918,6 +1205,51 @@ class ObservabilityService:
                     "device_id": device_id,
                 }
 
+            # M1 通道健康：仅 suspect/backlog 进告警（sleeping 由既有 device_offline 覆盖，
+            # 避免同一现场两条告警）；心跳过期一律交给离线规则，不在这里重复报。
+            # 去重键 channel_health:{device_id}:{state}。
+            heartbeat_fresh = (
+                str(dev["status"] or "") == "online"
+                and age_sec is not None
+                and age_sec <= cfg["channel.stale_last_seen_sec"]
+            )
+            if cfg["channel.alert_enabled"] and heartbeat_fresh:
+                gaps = self._channel_poll_gaps(conn, device_id, now - _LATENCY_DEFAULT_WINDOW_MIN * 60)
+                phases = self._device_latency_phase_summary(
+                    conn, now - _LATENCY_DEFAULT_WINDOW_MIN * 60
+                ).get(device_id, {})
+                pickup = phases.get("pickup") or {}
+                report = phases.get("report") or {}
+                channel = self._classify_channel_state(
+                    online=str(dev["status"] or "") == "online",
+                    last_seen_age_sec=age_sec,
+                    gaps=gaps,
+                    pickup_p50_sec=pickup.get("p50_sec"),
+                    report_p50_sec=report.get("p50_sec"),
+                    report_samples=int(report.get("sample_count") or 0),
+                    pending=self._channel_pending(conn, device_id, now),
+                    cfg=cfg,
+                )
+                channel_state = channel["state"]
+                if channel_state in ("suspect", "backlog"):
+                    issues[f"channel_health:{device_id}:{channel_state}"] = {
+                        "type": f"channel_{channel_state}",
+                        "level": "warning",
+                        "message": (
+                            "设备通道异常（网络/服务可疑）" if channel_state == "suspect" else "设备通道积压（回包偏慢）"
+                        ),
+                        "detail": {
+                            "device_id": device_id,
+                            "channel_state": channel_state,
+                            "reason": channel["reason"],
+                            "suggestion": channel["suggestion"],
+                            "consecutive_anomalies": channel["consecutive_anomalies"],
+                            "poll_gap": channel["poll_gap"],
+                            "last_seen_age_sec": age_sec,
+                        },
+                        "device_id": device_id,
+                    }
+
         # 崩溃事件：去重窗口内出现的 device_crash 告警（同错误码/Program ID 合并）。
         crash_window = max(60, cfg["alert.device_cooldown_minutes"] * 60)
         crashes = conn.execute(
@@ -1012,6 +1344,9 @@ class ObservabilityService:
                 # 离线类告警走长冷却（设备心跳抖动时不再每 30 分钟提醒一次）
                 if str(rule_type or "") == "device_offline" or str(key).startswith("offline:"):
                     return offline_cooldown_min
+                # M1 通道健康：冷却默认 6h，避免休眠/网络抖动的通道告警反复刷屏
+                if str(key).startswith("channel_health:") or str(rule_type or "").startswith("channel_"):
+                    return _clamp(cfg["channel.alert_cooldown_minutes"], 30, 10080)
                 return cooldown_min
 
             for key, issue in issues.items():
@@ -1054,6 +1389,8 @@ class ObservabilityService:
                 if mode == "resolved" and str(issue.get("type") or "") == "device_offline":
                     # 恢复通知不再复用「设备离线（心跳超时）」文案，避免恢复时误读为又离线
                     message = "设备恢复在线（心跳恢复）"
+                if mode == "resolved" and str(issue.get("type") or "").startswith("channel_"):
+                    message = "设备通道恢复（心跳与轮询间隔回到预算内）"
                 device_id = str(issue.get("device_id") or "")
                 persisted = False
                 if not cfg["alert.device_enabled"]:
