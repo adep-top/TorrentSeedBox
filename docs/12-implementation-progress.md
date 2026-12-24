@@ -2293,3 +2293,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **观察项（非 J3 缺陷）**：全量 pytest 首轮有 1 例 `test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 时序敏感未过（`sample_count=0 vs 1`），单独重跑与全量重跑均通过；已记 docs/13 §39，留作后续 flaky 收敛观察。
 - **未触碰项**：未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run`；未删正式游戏与设备原文件；演练结束隔离服务已 terminate、8010 端口释放。
 - **证据**：`~/.tsb-local-lan/evidence/j3-onboarding-rehearsal-20261225-003758.json`（9 步检查项与脱敏摘要）；截图 `~/.tsb-local-lan/qa/shots/j3/j3-{desktop,mobile}-step{1..4}.png`。
+
+### 56. J1/J2/J3 收口与 r113 发版（2026-12-25 00:55 CST）
+
+- **J2 `ae1f97f`**：`/api/health-panel` 新增 `device_latency` 只读聚合（`device_tasks` created/updated/reported 三锚点：派发→拾取、拾取→回包、总耗时 p50/p95/max/样本数，`?window_min=` 默认 30、1–1440）；无样本 null+note；SettingsView 健康面板加「设备通道延迟」卡片块；pytest 640 passed。
+- **J1 `653d8d0`**：`media.auto_sync_enabled=false` / `interval_minutes=360` / `subdir=""` / `limit=0` 四设置键 + `MediaAutoSyncService` 挂既有 5s 循环（到期调用既有 media_sync，在途跳过/离线不阻塞/失败告警冷却去重）；`GET /api/media-auto-sync/status`；设置页「定时相册同步」区（admin + 二次确认 + 审计 `media.auto_sync_*`）；pytest 653 passed。
+- **J3 `b9d03c3`**：隔离 dev 库 9 步向导演练全 ok（设备创建/模板/占位 conf 349 B/合法 ZIP bundle/三态 waiting→connected→failed/错误码 401/400/404/权限矩阵/清理），无代码缺陷。
+- **r113 发版**：build `r113` / commit `292e019`（含 github v0.18.2 版本号提交）/ version `0.18.2`，`/healthz` commit MATCH。线上只读复核：迁移 33/33；`device_latency` 空态 null+note；`/api/media-auto-sync/status` 默认关闭（enabled=false、last_run_at=null）；生产 settings 约束未变。0 重启设备。
+- **push**：origin + github 均到 `292e019`（github 侧合并 release bot `v0.18.2` 后推送）。
+

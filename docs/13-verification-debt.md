@@ -675,3 +675,16 @@
 **观察项（非 J3 缺陷，留作后续收敛）**：全量 pytest 首轮 1 例 `test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 时序敏感未过（`sample_count=0 vs 1`），单独重跑与全量重跑均通过；属既有健康面板样本窗口时序用例，与本轮向导演练无关，待后续判断是否需要放宽样本窗口或固定时钟。
 
 **无设备侧变更**：纯隔离演练，0 重启设备；未连真机、未碰生产数据/生产设置；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三开关与 `dry_run=true`，未删游戏/设备原文件。证据 JSON：`~/.tsb-local-lan/evidence/j3-onboarding-rehearsal-20261225-003758.json`。
+
+## §40 J 三项（J1/J2/J3）收口与 r113 线上复核（2026-12-25 00:55 CST）
+
+| 检查项 | 结果 | 说明 |
+| --- | --- | --- |
+| r113 发版与 `/healthz` | 通过 | `{"version":"0.18.2","build":{"ref":"r113","commit":"292e019","time":"2026-12-25T00:52:10+0800"}}`，build commit MATCH（HEAD `292e019`，含 github release bot v0.18.2 版本号提交 + J1 `653d8d0` + J2 `ae1f97f` + J3 `b9d03c3`）；Hub 镜像 `sha256:7464c350…597a14`（3,184,640 B tar） |
+| J2 线上 `device_latency`（管理员签名只读，容器内 `127.0.0.1:8080`） | 通过（真实空态） | `/api/health-panel` 返回键含 `device_latency`：`{"window_min":30,"samples":0,"note":"近 30 分钟无已完成设备任务（终态 done/failed），延迟暂不出数；不回填历史、不造假、不估算。","phases":{"dispatch_to_pickup":null,"pickup_to_report":null,"total":null}}`；迁移 33/33 latest `033_device_job_convert_finished`。待有真实任务后自然出数 |
+| J1 线上默认关闭态（管理员签名只读） | 通过 | `GET /api/media-auto-sync/status` → `{"enabled":false,"config":{"enabled":false,"interval_minutes":360,"subdir":"","limit":0},"last_run_at":null,"last_result":null,"last_reason":"","next_due_at":null,"devices":{}}`；生产库只读查 settings：`media.auto_sync_enabled="false"`、`interval_minutes="360"`、`subdir=""`、`limit="0"`（默认关闭，未自动开启） |
+| 生产约束复核（只读查 `settings` 表） | 通过（未变） | `automation.on_install_done_action="none"`、`automation.retry_failed="false"`、`automation.timeout_cleanup_sec="3600"`、`maintenance.cleanup_enabled/storage_enabled/offline_enabled="false"`、`maintenance.dry_run="true"` |
+| J3 隔离演练证据 | 通过 | `~/.tsb-local-lan/evidence/j3-onboarding-rehearsal-20261225-003758.json`（9 步 ok）、截图 8 张 `~/.tsb-local-lan/qa/shots/j3/`；隔离库 `~/.tsb-local-lan/j3-dev` 测试设备已删（devices=0），8010 已释放；未碰生产 `sw-qodznsrvkt` 与正式数据 |
+| 设备重启次数 | **0** | 本轮全程未连真机、未起局域网 dev 链路（J3 只打隔离库模拟心跳）、未部署设备端；设备 `boot=6c5d` 未变 |
+| 遗留 | 观察项 | ① `test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done` 时序敏感偶发（docs/13 §39 已记）；② 延迟「v48 后/全部」固件口径对比待 task 行落设备版本字段；③ J1 真机定时触发未做（默认关闭，待需要时 dev 链路小目录验证）；④ J1/J2 发版前 `pytest` 本地 `service/static` 为旧构建副本会致 2 个落地页旧用例失败（挪开即 653 passed，既有现象） |
+
