@@ -461,7 +461,7 @@
 | cleanup 仅删平台副本且设备源文件仍在 | 通过 | HTTP 200 `removed=1 items=1` → state=cleared items=0 total_bytes=0；清理后设备源哈希不变（文件仍在） |
 | 证据落盘（仓库外 0600） | 已留存 | `~/.tsb-local-lan/evidence/h2-20261224-083631.json`/`.md`（成功）；`h2-20261224-083220.*`/`083314.*`（首轮失败）；脚本 `tools/switch_local_evidence.py h2` |
 | r103 发版与 `/healthz` commit MATCH | 通过 | r103 / commit `f05f763` / rev 232，`/healthz` MATCH |
-| r106 发版与 `/healthz` commit MATCH | 通过（含真机适配补丁） | r106 / commit `2d6b913`，`/healthz` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变（docs/06 r106） |
+| r106 发版与 `/healthz` commit MATCH | 通过（含真机适配补丁） | r106 / commit `424647f`（镜像重触发两次构建后同源上线），`/healthz` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变（docs/06 r106） |
 
 **真机范围说明**：本轮真机覆盖 `subdir=2020`（年→月→日三层、该机仅 1 个日目录 1 文件）；顶层全量（`subdir=""` 多年）未在本次窗口跑，代码路径与 `2020` 相同、仅目录数更多，列为后续可选项，不阻塞 H2 验收。工具链：`tools/switch_local_lan.py`（start/switch/status/restore/stop，dev 数据目录 `~/.tsb-local-lan/dev`，设备热重载 0 重启，结束已还原生产 conf sha256 `cf67e821…c74c9a5`），流程见 docs/06 §6.1 / docs/15 §13.38。
 

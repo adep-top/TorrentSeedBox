@@ -2050,7 +2050,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 本地夹具 + Playwright 视觉复核（1510×1088，种入在线设备与失败活动）：设备卡片顶部 `y≈177px`、运维抽屉 `y≈617px`、折叠教程 `y≈689px`，首屏直接触达全部设备操作按钮；展开运维面板后时间线与失败重试均在 260px 滚动容器内且带展开按钮。对照原线上版（设备卡片在第 3 屏底部）核心操作可达性显著提升。
 - **发版 r105**：commit `87e542d`；`tools/package_service_tar.py -o /tmp/tsb-r105.tar` 打包 **3,051,520 B**（103 文件，assets=6 仍 v48）；Hub build `47d2e290-29ba-4926-9b50-c96f3486d864`（`BUILD_REF=r105`、`BUILD_COMMIT=87e542d`）52 s succeeded，imageId `sha256:3f383b0fcd9eccd2c0d2da3835d521b157f1dd4b5833c157ee04894675ce77cd`；`services deploy` baseline rev 233/r104 → declared rev 235 → **running desiredRevision 236**。线上复核：`/healthz` 200 **version 0.13.0 / ref r105 / commit `87e542d`**，commit MATCH；`/assets/index-Ua4Xwxmj.js`（980,485 B）命中全部 H5 新文案；内置浏览器 1510×1088 实测设备卡与操作按钮首屏可达、控制台 4×2、长日志默认折叠。仅前端源码、e2e 与文档改动，后端未改（沿用 pytest 596 passed / ruff 基线）；未触碰设备、0 重启，未改 automation/maintenance 设置与 `remote.conf`。
 
-### 44. H6 其余页面操作优先与信息密度优化（2026-12-24，前端代码 + e2e 完成；待发版）
+### 44. H6 其余页面操作优先与信息密度优化（2026-12-24，r106 已发版）
 
 > 收口 docs/17 §H 的 **H6** 与 docs/01「其余页面操作优先与信息密度优化」。在 H5 之后逐页截图与代码核对，按 P0/P1/P2 处理设置、操作日志、任务、游戏目录与四个次要页面。纯前端展示层改动，不改后端 API、权限口径与设备侧。
 
@@ -2066,5 +2066,26 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **验证结论**
 - `npm run build` 成功（JS 987.19 kB / CSS 67.92 kB）；`npm run e2e:readonly` **E2E 全部通过**（只读无写请求与管理员重试链路）。
 - 本地夹具 + Playwright 视觉复核（1510×1088）：`/settings` 顶部粘性保存条首屏可见、文档高度 2448px；`/audit` 整页一屏（1088px）且表格在 520px 内滚动；`/tasks` 8 张卡片文档高度 1580px、表单折叠、筛选/搜索/按钮分组与短 hash 生效；`/games` 分类筛选与 tooltip 就绪。
-- **待发版**：仅前端源码、e2e 与文档，后端沿用 pytest 596 passed / ruff 基线；未触碰设备、0 重启。
+- **发版 r106**：与 H2 真机适配补丁同包发布，commit `424647f`；`/healthz` ref r106 / commit MATCH；未触碰设备、0 重启（见 docs/06 r106 记录）。
 
+### 45. H2/H3 真机联调取证与本机局域网一键工具链（2026-12-24，r106 上线；H2 done、H3 open 观察）
+
+> 收口 docs/17 §H 的 H2/H3 真机证据缺口；不新增设备侧改动，设备 0 重启、未关机、未删设备文件。
+
+**新增工具（仓库 `tools/`，凭据不落库）**
+1. `tools/switch_local_lan.py`：本机局域网联调一键脚本，状态目录 `~/.tsb-local-lan/`（0700；env/state.json/备份/本地 conf 均 0600）：
+   - `start`：以独立 dev 数据目录（`~/.tsb-local-lan/dev`，与生产/旧 dev 库隔离）在 `0.0.0.0:8000` 启动 standalone 服务，`/healthz` 就绪后自动创建 dev 设备与本地 `remote.conf`（token 只显示长度/sha 前 8 位，不打印明文、不入仓库），幂等复用已在运行的服务；
+   - `switch`：自动探测局域网 IP（`route -n get 10.0.99.229` → `192.168.2.1`）→ 预检设备可达（不可达直接中止不写设备）→ 备份设备 `/switch/agent/remote.conf` 到仓库外 0600 文件并记 sha256 → PUT `http://<lan-ip>:8000` + dev token + `tls_verify=off` + `poll_interval_s=2` → 回读校验 → 等 dev 库心跳 online/PONG（v48 热重载不重启）；超时自动写回原配置；
+   - `status`：本机 IP/端口/服务健康/PID/设备 PONG/心跳/当前 conf 指向（不输出 token）；
+   - `restore`：写回备份并回读 sha256 校验 → 等 PONG `tls=on hbcode=200`；`stop`：校验进程命令行后 SIGTERM，6s 未退升级 SIGKILL（在途长轮询会拖住优雅退出），释放端口。
+2. `tools/switch_local_evidence.py`：
+   - `h3 [--no-restart]`：重启 dev 服务清 diag 缓存 → `await_log=true` 冷启动（记 available/reason/wall/lines/tail_bytes/file_bytes/truncated/retried/source/脱敏残留）→ 热态 → 快速导出 → 后台 `log-refresh` 202 轮询；
+   - `h2 [--subdir 2020]`：POST media-sync → 2s 轮询 progress → 逐 synced 文件下载回取 SHA-256 校验 → 设备源 console 只读回比 → 重复触发去重（transfers 计数）→ cleanup 后校验设备源仍在；
+   - 证据落 `~/.tsb-local-lan/evidence/<kind>-<UTC>.json/.md`（0600）。
+
+**真机结果（2026-12-24 16:27–16:45 CST，Switch `sw-qodznsrvkt` 唤醒窗口，`10.0.99.229:8099` 可达，v48，boot `6c5d` 全程未变）**
+- **H2（done）**：首轮（r103 旧代码，20s 切片）两次 `state=failed wall≈21.1s error=timeout`，dev 库 `device_tasks` 显示设备 `LS /Nintendo/Album/2020` 3–6s、`LS …/2020/10` 17–19s、`fs_read` 18s → 20s 分片截止截断子目录 LS，瞬时失败直接收口 fail（设备真实相册根 `/Nintendo/Album`，`/emuMMC/SD00/Nintendo/Album` 为该机死根 → `dead_dirs=1`，`2020` 下仅 `10/17` 1 文件）。**修复** `service/app/media_sync.py`：`_ENUM_TICK_SEC 20→45s`；`_new_walk` 增 `attempts:{}`，`_walk_tick` 瞬时失败（非 `directory_not_found`/`permission_denied`）重新入队、attempts≤2 重试，两次仍失败才入 `failed_dirs`（旧游标无该键兼容）。新增 `test_transient_timeout_retried_once_then_succeeds`（test_media_sync.py 33 例）。补丁后重跑 `subdir=2020`**成功**：`state=done wall=60441ms counts={'synced':1} bytes=86163`，`progress={stage:done, dirs_enumerated:3, dirs_queued:0, current_subdir:"2020/10/17", files_seen:1, files_pulled:1, bytes_pulled:86163, dead_dirs:1, failed_dirs:0}`；归档 `2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg` 86,163 B / sha256 `622fa857a37aa2ff315b6f6794497f7ba83de43a8cf22aaf507d22fcf681b730`；下载回取与设备源只读回比均一致；重复触发 transfers 1→1、synced 1→1；cleanup 200 `removed=1` → cleared，设备源哈希不变。
+- **H3（open / 观察）**：冷启动 2 次：① 60.07s `available=false reason=timeout retried=true`；② **18.69s `available=true` 200 行 / tail 5,772 B / file 1,375,373 B / truncated=true / source=device_real_time / retried=false / 脱敏残留 0**。热态：54.0s（retried=true，200 行 7,304 B）、36.85s（available=true）；快速导出 7–10ms `available=false`；log-refresh 37.35s / 37.33s success。结论：一次成功率 1/2；设备单跳 3–19s 且偶发更慢，60s 内「两轮×两跳」难稳，H3 保持 open，改进方向见 docs/13 §30（未改预算/预热，待拍板）。
+- **收尾**：`restore` 成功（回读 sha256 `cf67e8219812232627b0a6f8e2df839df9d596eace261fc0369d681f3c74c9a5` 与备份一致，PONG `tls=on hbcode=200`）；`stop` 后 8000 空闲；设备除被还原的 `remote.conf` 外无写入。
+
+**门禁**：pytest **597 passed**（596 + 1）、`ruff check app tests` clean、`npm run build` OK、`node e2e/readonly-audit.mjs` 全过。
