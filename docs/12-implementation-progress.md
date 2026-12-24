@@ -1961,7 +1961,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **约束遵守**：本轮设备有效重启 **1 次**（累计有效重启 **9 次**）；未关机、未二次 reboot、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；全程未打印/落库 token/secret/密钥；dev 库在仓库外，生产库/生产设置未改动。
 
 
-### 40. H2 相册全量枚举可完成（分层枚举 + 分片游标，2026-12-24，代码+单测完成；真机/发版待窗口）
+### 40. H2 相册全量枚举可完成（分层枚举 + 分片游标，2026-12-24，代码随 r103 上线；真机取证待窗口）
 
 - **实现**（`service/app/media_sync.py`）：`_walk_tick` 分层异步枚举——DFS 队列按 年→月→日 逐目录展开，每目录一次独立 `LS`（`_ls_dir`）；真实空目录记 `known_empty`、不存在/无权限目录记 `dead`，与 `visited` 一起在出队时跳过；非基目录失败记 `failed_dirs` 续跑。单片双预算 `_ENUM_TICK_DIRS=6` 目录数 + `_ENUM_TICK_SEC=20.0` 墙钟，超出留待下一片；`stage` 推进 enumerating→dispatching→done。遍历队列/已访问/dead/known_empty/failed_dirs/阶段/计数持久化在 `walk_cursor`（迁移 `031_device_media_walk_cursor.sql`，`TEXT NOT NULL DEFAULT '{}'`），进程重启经 `_load_walk` 断点续跑，不重复枚举/不重复下载（既有 `source_path+size` 幂等去重保留）。驱动线程 `_kick_driver` 终态自行摘除，`advance_all` 由 5s 后台循环兜底且在途驱动去重不双抢占；`cleanup` 清空游标。既有 `subdir`/`limit` 校验夹紧与穿越拒绝保持不变。
 - **进度字段**（`GET /api/devices/{id}/media-sync` 的 `progress`，H4 前端直接消费）：`stage / dirs_enumerated / dirs_queued / current_subdir / files_seen / files_pulled / bytes_pulled / cursor / started_at / elapsed_sec / dead_dirs / failed_dirs`。
@@ -1969,7 +1969,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **未完成（阻塞）**：真机局域网实测（全量/`2020` 多个月同步、归档字节/SHA-256 回比、游标推进、去重、下载回取、清理仅平台副本、耗时对比）、docs/13 §29 真机证据表——本轮设备控制台与出站心跳处于休眠/flap 窗口（控制台 3/3 超时、prod 心跳 age 477s 冻结，与 docs/13 §28.2 记录一致），未能取得稳定数分钟链路；按约束不重启/不唤醒设备。H2 代码随 r103 与 H3 一轮上线，真机证据仍待稳定窗口。交接步骤见仓库外 `~/tsb-local-test-20261224/H2-handoff.md`。
 - **安全边界**：本轮对设备仅只读 ping/get/ls，未发写/删命令，`remote.conf` 未改（备份 sha256 `cf67e821…c74c9a5` 一致），设备 **0 重启**；生产仍 r102/`ff0c6f4`，settings 三项与 maintenance 开关未变。
 
-### 41. H3 G1 冷启动超时消缺（总预算内重试一轮；2026-12-24，代码+单测完成；真机/r103 随附待窗口）
+### 41. H3 G1 冷启动超时消缺（总预算内重试一轮；2026-12-24，r103 上线；真机待稳定窗口）
 
 > 收口 docs/17 §H 的 **H3**（H4 前端不在本轮）。背景：`await_log=true` 首轮冷启动局域网 v47 30.1s timeout、v48 37.25s available=True（inner 56.57s）、log-refresh 56.98s；复测 18.37s 成功。目标：冷启动也能稳定拿到日志尾部，且总预算/口径不放大。
 
@@ -1989,5 +1989,6 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **单测与门禁**
 - 新增 4 例（`service/tests/test_device_log_fetch.py`）：首轮 LS 超时→预算内重试成功（`retried=True`、库内动作仅 `fs_list`/`fs_read`、回包全部脱敏覆盖）；两轮都失败→降级 warning；重试截止线不超出总预算；重试不产生任何设备写命令。既有 G1 用例按新重试语义更新调用计数，无回退。
 - 门禁：pytest **596 passed**（基线 592 + 4）、ruff All checks passed、前端 `vite build` OK、readonly e2e 全过；未 skip 主路径。
+- **发版**：随 r103 上线（commit `f05f763`，rev 232，version 0.11.0，`/healthz` commit MATCH；镜像 `adep/torrentseedbox:r103`，imageId `sha256:2334ac96…18a18d67`）；生产 settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 `sw-qodznsrvkt` offline（age 1558s、uptime 8163 冻结、v48），本轮 0 重启。详见 docs/06 r103 记录。
 
 **真机（阻塞，待稳定窗口）**：开工短探针 `192.168.2.2` / `10.0.99.229:8099` 均 TCP `TimeoutError`（ICMP ping ~1ms 通），设备处于休眠/flap 窗口；按约束不重启、不唤醒设备。冷启动一次成功率、尾部字节/行数、截断与脱敏命中 0 待窗口复测；复测步骤见 docs/13 §30 与 `~/tsb-local-test-20261224/H2-handoff.md`。

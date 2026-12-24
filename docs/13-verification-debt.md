@@ -453,7 +453,7 @@
 | 进度字段（12 项）接口透出 | 通过（单测） | `progress` 字段断言用例 |
 | pytest / ruff / 前端 build / readonly e2e | 通过 | 592 passed；ruff clean；build OK；E2E 全过 |
 | **局域网真机实测**：全量/`2020` 多个月增量同步、归档字节/SHA-256 回比、游标推进、重复触发无新传输、下载回取哈希一致、cleanup 仅删平台副本且设备源文件仍在、耗时对比 | **未取得（阻塞）** | 设备控制台 `10.0.99.229:8099` / 备 `192.168.2.2:8099` 本轮 3/3 超时；设备出站生产心跳 `offline age=477`、`uptime` 冻结（休眠/flap 窗口），与 §28.2 一致；禁止重启/唤醒设备。耗时基线沿用既有：pinned 单张 36.35s timeout / v47 54.55s |
-| r103 发版与 `/healthz` commit MATCH | **未做（随真机一并收口）** | 生产仍 r102 / `ff0c6f4` |
+| r103 发版与 `/healthz` commit MATCH | **通过（代码上线，真机证据仍待补）** | r103 / commit `f05f763` / rev 232，`/healthz` MATCH；H2 分层枚举/分片游标代码随 r103 上线，真机较大范围同步取证仍待稳定窗口（docs/06 r103） |
 
 **待稳定窗口续跑**：见 `~/tsb-local-test-20261224/H2-handoff.md`（启 dev 服务 → 备份并切 `remote.conf` → 全量分片 + `2020` 同步取证 → 还原 conf 并确认回生产 `hbcode=200` online → 构建 r103 部署 → `/healthz` 与 settings 基线核对 → 回填本节真机证据表并把 docs/17 §H H2 标 done → 双远端推送）。
 
@@ -471,7 +471,7 @@
 | 16 KiB / 200 行上限、四类脱敏、审计落库、`source=device_real_time`、`cached/stale` 语义不变 | 通过（回归单测） | 既有 G1 用例（成功尾部/截断/离线/权限/文件不存在/回包异常/落库脱敏）不回退 |
 | pytest / ruff / 前端 build / readonly e2e | 通过 | 596 passed（基线 592 +4）；ruff clean；build OK；E2E 全过 |
 | **局域网真机冷启动实测**：清空 diag 缓存后首轮 `await_log=true` 即 `available=true`，记录一次成功率、尾部字节/行数、截断、脱敏命中 0 | **未取得（阻塞）** | 开工探针 `192.168.2.2:8099`、`10.0.99.229:8099` 均 TCP `TimeoutError`（ICMP ping ~1ms 通）；设备休眠/flap 窗口，与 §28.2 / §29 记录一致；按约束不重启、不唤醒设备 |
-| r103 发版与 `/healthz` commit MATCH | **随 H3 代码一轮上线** | 生产基线 r102 / `ff0c6f4`；r103 发版记录回填 docs/06 |
+| r103 发版与 `/healthz` commit MATCH | **通过** | commit `f05f763`，rev 232，version 0.11.0；`/healthz` ref r103 / commit `f05f763` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 offline（age 1558s、uptime 8163 冻结、v48）；记录见 docs/06 r103、docs/12 §41 |
 
 **待稳定窗口复测步骤**（与 H2 同环境、勿跳步）：
 1. 启 dev 服务：`cd service && set -a && source ~/tsb-local-test-20261224/.env.local && set +a && .venv/bin/uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 1`（dev 库已应用迁移 031；device_id `sw-d6h7ugujak`）。
