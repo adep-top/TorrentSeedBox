@@ -2089,3 +2089,35 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **收尾**：`restore` 成功（回读 sha256 `cf67e8219812232627b0a6f8e2df839df9d596eace261fc0369d681f3c74c9a5` 与备份一致，PONG `tls=on hbcode=200`）；`stop` 后 8000 空闲；设备除被还原的 `remote.conf` 外无写入。
 
 **门禁**：pytest **597 passed**（596 + 1）、`ruff check app tests` clean、`npm run build` OK、`node e2e/readonly-audit.mjs` 全过。
+
+### 46. H3 G1 冷启动收口：90s 预算 + 缓存降级预热 + 逐轮耗时（2026-12-24，本地门禁通过，未发版）
+
+> 承接 §41/§45：60s 预算内「两轮×两跳」难稳，真机冷启动一次成功率 1/2。本轮按用户拍板的组合方案收口；**本轮不发版**，发版由主代理在 H3+G3 合并后统一做 r107。
+
+**实现口径**
+- **预算放宽（只作用于 await_log / 后台刷新）**：`diagnostic_pack.LIMITS["log_fetch_await_timeout_sec"]` 60→**90s**、`log_fetch_await_ls_budget_sec` 30→**45s**，与 `devices._LOG_FETCH_AWAIT_TIMEOUT_SEC` / `_LOG_FETCH_AWAIT_LS_BUDGET_SEC` 同步；快速导出路径仍 10s / LS 3.5s 不动；预算仍可经函数参数覆盖，未写死成不可调。
+- **首轮失败立即回落缓存 + 后台预热**：`await_log` 实时抓取失败且 `log_cache` 有成功结果时，直接返回该缓存并显式标 `cached=true`、`stale=true`（不等 TTL 即 stale）、`fallback_reason=<本次失败原因>`；同时后台触发一次预热（复用 `refresh_diag_log_cache`，`is_pending` + 后台线程注册表双去重，非阻塞，预热失败不影响本次响应；预热链路直接走 refresh，不在本分区内递归二次预热）。
+- **复用首轮 `fs_list` 大小**：第二轮沿用既有 `known_size` 机制跳过 LS、仅补 GET；新增断言用例覆盖「首轮 LS 成功 + GET 可重试失败 → 第二轮仅 GET，`fs_list` 任务数 = 1」。
+- **逐轮耗时透出**：结果新增 `ls_ms` / `get_ms`（累计）、`attempts:[{ls_ms, get_ms, reason, available}]`、`attempt_count`；诊断包 JSON 与 `log-refresh` 状态均可读到。
+
+**改动文件**
+- `service/app/devices.py`：await/后台预算常量 90/45；`_attempt_log_fetch` 记录单轮 LS/GET 耗时明细并返回第四元组；`read_device_log_tail` 聚合 `attempts` / `ls_ms` / `get_ms` / `attempt_count`。
+- `service/app/diagnostic_pack.py`：LIMITS 90/45；`_syslog_section` 缓存降级标 `stale` / `fallback_reason` 并回调 `log_warmer`；`build_pack` 透传 `log_warmer`。
+- `service/app/main.py`：`_kick_diag_log_refresh` 改 pending / 线程双去重并 `mark_pending`；诊断包注入 warmer 回调。
+- `service/tests/test_device_log_fetch.py` / `test_diag_log_refresh.py`：新增 7 例（重试复用大小仅 1 次 `fs_list`、成功路径耗时明细、回落缓存标 stale 且预热一次、快速导出缓存不触发预热、实时成功不预热、预热失败不拖垮分区、kick pending 去重）。
+- `tools/switch_local_evidence.py`：`h3` 证据记录 `cached` / `stale` / `fallback_reason` / `ls_ms` / `get_ms` / `attempt_count` / `attempts`。
+
+**真机证据（2026-12-24 17:29–17:32 CST，设备 `sw-qodznsrvkt` v48 / `boot=6c5d`，0 重启；每次 h3 重启 dev 服务清进程内缓存后冷启动）**
+
+| # | 证据 JSON | wall_ms | 行数 | tail B | file B | retried | ls_ms | get_ms | attempts | 脱敏残留 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `~/.tsb-local-lan/evidence/h3-20261224-092905.json` | 20,851 | 200 | 12,198 | 1,386,790 | false | 2,545 | 18,282 | 1 | 0 |
+| 2 | `~/.tsb-local-lan/evidence/h3-20261224-093056.json` | 20,318 | 200 | 11,842 | 1,388,618 | false | 2,039 | 18,252 | 1 | 0 |
+| 3 | `~/.tsb-local-lan/evidence/h3-20261224-093244.json` | 20,319 | 200 | 8,324 | 1,390,675 | false | 2,029 | 18,262 | 1 | 0 |
+
+- 三次冷启动均为 `source=device_real_time`、首轮实时成功（`attempt_count=1`、`retried=false`），**未走缓存降级**；热态对照 36.57 / 36.53 / 36.57s（200 行，`retried=false`，ls_ms≈18.26s / get_ms≈18.27s）；`log-refresh` 37.49 / 37.63 / 37.56s success（200 行）；快速导出 18–19ms（冷缓存无缓存回落，`available=false`，符合预期）。
+- 本轮窗口设备通道较快（冷启动 LS 2.0–2.5s / GET 18.3s），缓存降级分支未在真机触发；该路径由单测覆盖（回落 `cached/stale/fallback_reason` + 预热一次 + 去重 + 预热失败不拖垮）。
+
+**门禁**：pytest **604 passed**（597 + 7）、`ruff check app tests` clean、`npm run build` OK、`node e2e/readonly-audit.mjs` 全过。
+
+**设备纪律**：0 重启（`boot=6c5d` 未变、uptime 连续）、未关机、未删设备文件 / 正式游戏、未改 `automation` 三项与 maintenance 开关；结束 `restore` 回生产 conf（sha256 `cf67e821…c74c9a5`），PONG `tls=on hbcode=200`，`stop` 后 8000 释放；证据 0600 落 `~/.tsb-local-lan/evidence/`，无 token 明文（仅 len / sha 前 8 位）。

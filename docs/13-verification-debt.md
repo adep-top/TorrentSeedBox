@@ -466,22 +466,32 @@
 **真机范围说明**：本轮真机覆盖 `subdir=2020`（年→月→日三层、该机仅 1 个日目录 1 文件）；顶层全量（`subdir=""` 多年）未在本次窗口跑，代码路径与 `2020` 相同、仅目录数更多，列为后续可选项，不阻塞 H2 验收。工具链：`tools/switch_local_lan.py`（start/switch/status/restore/stop，dev 数据目录 `~/.tsb-local-lan/dev`，设备热重载 0 重启，结束已还原生产 conf sha256 `cf67e821…c74c9a5`），流程见 docs/06 §6.1 / docs/15 §13.38。
 
 
-## §30 H3 G1 冷启动：总预算内重试一轮（2026-12-24，代码+发版通过；真机已取证，冷启动一次成功率 1/2，保持 open 观察）
+## §30 H3 G1 冷启动收口：90s 预算 + 缓存降级预热 + 逐轮耗时（2026-12-24，本地门禁通过；真机冷启动 3/3，未发版）
 
-> 对应 docs/17 §H H3（**open/观察**：代码+单测+发版 r103 / `f05f763` 上线，真机 2 次冷启动 1 成功 1 timeout，未达「冷启动稳定」）。诊断结论与实现口径见 docs/12 §41；真机记录见 docs/12 §44。
+> 对应 docs/17 §H H3（**done**：组合方案代码 + 单测 + 真机取证；本轮不发版，r107 由主代理在 H3+G3 合并后统一做）。实现口径见 docs/12 §46；上一轮（r103 总预算内重试一轮，真机 1/2）记录见 docs/12 §41 / §45。
 
 | 验收项 | 状态 | 证据 |
 | --- | --- | --- |
-| 冷启动诊断：设备侧拾取/回包延迟为主因，首轮失败即放弃、预算内无二次机会 | 已定位（代码 + 历史实测） | docs/12 §41「冷启动慢/超时诊断」；历史数值 v47 30.1s timeout、v48 37.25s/inner 56.57s、复测 18.37s |
-| 首轮可重试原因失败后，总预算内自动补跑一轮；总预算不放大（await_log 60s / 快速路径 10s） | 通过（单测） | `service/tests/test_device_log_fetch.py`：`test_first_ls_timeout_retries_once_and_succeeds`、`test_retry_stays_within_total_budget` |
-| 两轮都失败仍如实降级 warning，不阻塞整包 | 通过（单测） | `test_two_rounds_both_fail_degrades_without_blocking` |
-| 重试不下发写命令；内部任务回包读取后脱敏覆盖，库内不留存原文 | 通过（单测） | `test_retry_does_not_dispatch_write_command`、`test_first_ls_timeout_retries_once_and_succeeds`（动作仅 `fs_list`/`fs_read`，`redacted` 占位） |
-| 16 KiB / 200 行上限、四类脱敏、审计落库、`source=device_real_time`、`cached/stale` 语义不变 | 通过（回归单测） | 既有 G1 用例（成功尾部/截断/离线/权限/文件不存在/回包异常/落库脱敏）不回退 |
-| pytest / ruff / 前端 build / readonly e2e | 通过 | 596 passed（基线 592 +4）；ruff clean；build OK；E2E 全过 |
-| **局域网真机冷启动实测（2 次，dev 服务重启清 diag 缓存后首轮 `await_log=true`）** | **已取证；一次成功率 1/2** | ① 08:31 UTC：`available=false reason=timeout wall=60066ms retried=true elapsed_ms=60049`（60s 预算内两轮均失败）；② 08:38 UTC：**`available=true wall=18691ms lines=200 tail_bytes=5772 file_bytes=1375373 truncated=true source=device_real_time retried=false elapsed_ms=18681`**，四类脱敏残留 0。热态对照：第 1 次 `available=true` 54000ms 200 行 7,304 B `retried=true`；第 2 次 36853ms available=true。快速导出 7–10ms `available=false`；`log-refresh` POST 202→success 37,352ms / 37,331ms（200 行 6,688 B / 5,926 B）。证据 `~/.tsb-local-lan/evidence/h3-20261224-083126.json`（失败）、`h3-20261224-083824.json`（成功） |
-| r103 发版与 `/healthz` commit MATCH | **通过** | commit `f05f763`，rev 232，version 0.11.0；`/healthz` ref r103 / commit `f05f763` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变；设备 offline（age 1558s、uptime 8163 冻结、v48）；记录见 docs/06 r103、docs/12 §41 |
+| await_log / 后台刷新总预算 60→**90s**、LS 30→**45s**；快速导出仍 10s / LS 3.5s 不动；预算可参数覆盖 | 通过（单测 + 运行时 limits 复核） | `test_await_log_passes_long_budget`（90/45）；dev 运行时 `manifest.limits` 复核 await 90/45、fast 10s；`devices.py` 常量同步 |
+| 首轮实时抓取失败回落成功缓存：`cached=true` / `stale=true`（不等 TTL）/ `fallback_reason`，并后台预热一次（`is_pending` + 线程注册表去重、非阻塞、失败不拖垮、不递归二次预热） | 通过（单测） | `test_fallback_to_cache_marks_stale_and_kicks_warmer`、`test_fast_export_cache_does_not_kick_warmer`、`test_realtime_success_does_not_kick_warmer`、`test_warmer_failure_does_not_break_section`、`test_kick_refresh_dedup_pending` |
+| 第二轮复用首轮 `fs_list` 大小跳过 LS，仅补 GET；`fs_list` 不重复 | 通过（单测） | `test_retry_reuses_ls_size_only_one_fs_list`（库内动作仅 `fs_list`×1 + `fs_read`×2） |
+| 逐轮 LS/GET 耗时透出 `ls_ms` / `get_ms` / `attempts` / `attempt_count`，诊断包与 log-refresh 状态可读 | 通过（单测 + 真机） | `test_success_path_exposes_attempt_timing`；真机证据 `attempts` 明细见下表 |
+| 16 KiB / 200 行上限、四类脱敏、审计落库、`source=device_real_time`、`cached/stale` 语义不变 | 通过（回归单测 + 真机残留 0） | 既有 G1 用例不回退；三次冷启动 `residual_secrets=0` |
+| pytest / ruff / 前端 build / readonly e2e | 通过 | **604 passed**（597 + 7）；ruff clean；build OK；E2E 全过 |
+| **局域网真机冷启动 3 次（dev 服务重启清 diag 缓存后首轮 `await_log=true`）** | **3/3 `available=true`** | 见下表 |
 
-**结论与后续改进方向（H3 保持 open）**：设备单跳 LS 耗时 3–19s 且偶发 36s+，60s `await_log` 总预算内「两轮×两跳（首轮 + 重试一轮）」难以稳定容纳；一次成功那次 18.69s 未触发重试，失败那次两轮均耗尽 60s。本轮**未改**平台 await_log 预算/预热策略（用户尚未拍板），候选方向：① 提高 `await_log` 总预算（如 60s→90s）；② 首轮失败后直接返回缓存并后台触发 `log-refresh`，下次读取复用新日志；③ 首跳成功即缓存 `fs_list` 结果避免二次列目录。设备已还原生产 conf（PONG `tls=on hbcode=200`）、0 重启。
+**真机冷启动记录（2026-12-24 17:29–17:32 CST，`sw-qodznsrvkt` v48 / `boot=6c5d`，0 重启）**
+
+| # | 证据 JSON | wall_ms | 行数 | tail B | file B | retried | ls_ms | get_ms | attempts | 脱敏残留 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `~/.tsb-local-lan/evidence/h3-20261224-092905.json` | 20,851 | 200 | 12,198 | 1,386,790 | false | 2,545 | 18,282 | 1 | 0 |
+| 2 | `~/.tsb-local-lan/evidence/h3-20261224-093056.json` | 20,318 | 200 | 11,842 | 1,388,618 | false | 2,039 | 18,252 | 1 | 0 |
+| 3 | `~/.tsb-local-lan/evidence/h3-20261224-093244.json` | 20,319 | 200 | 8,324 | 1,390,675 | false | 2,029 | 18,262 | 1 | 0 |
+
+- 三次均 `source=device_real_time`、首轮实时成功（`attempt_count=1`、`retried=false`），未走缓存降级；热态对照 36.57 / 36.53 / 36.57s（200 行，`retried=false`）；`log-refresh` 37.49 / 37.63 / 37.56s success（200 行）；快速导出 18–19ms（冷缓存无回落，`available=false`，符合预期）。
+- 本轮窗口通道较快（冷启动 LS 2.0–2.5s / GET 18.3s），**缓存降级分支未在真机触发**，由单测覆盖；慢通道窗口的缓存降级真机复测列为后续可选项，不阻塞 H3 收口。
+
+**结论**：冷启动 3/3 成功，H3 收口达成。设备已还原生产 conf（sha256 `cf67e821…c74c9a5`，PONG `tls=on hbcode=200`、`boot=6c5d` 未变、0 重启），8000 端口已释放。遗留：缓存降级真机路径待慢通道窗口复测；本轮未发版（随 H3+G3 合并后 r107 统一上线）。
 
 ## §31 H4 前端等待态与进度补全（2026-12-24，代码+发版通过；纯前端，无真机验收项）
 

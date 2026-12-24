@@ -261,8 +261,8 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 | `GET/POST` | `/api/devices/{device_id}/bundles…` | 合集一键安装（base→patch→DLC）：预览/创建/明细时间线/取消/整体与单项重试/待复核项人工放行；详见 `docs/05-api-design.md` |
 | `POST` | `/api/devices/{device_id}/token/rotate` | 设备 Token 重置（admin，`confirmed=true` 二次确认；旧 token 立即失效，新 token 仅一次性返回） |
 | `GET/PUT/DELETE` | `/api/devices/{device_id}/acl…` | 单设备 ACL 授权管理（admin）：查看/授予/撤销 `view/transfer/install/danger` 分级权限；详见 `docs/05-api-design.md` |
-| `GET` | `/api/devices/{device_id}/diagnostic-pack` | 管理员/写权限导出设备诊断包（默认脱敏 ZIP，`?format=json` 返回 JSON）；汇总状态/APP LIST 快照/任务/事件/告警/审计；`?await_log=true` 时实时抓取 `sys25.log` 尾部（16 KiB/200 行、60s 预算），默认快速导出不阻塞设备异步链路、优先携带后台刷新脱敏缓存；失败降级 warning 并回退本地缓存，脱敏 token/票据/密钥/密码；只读、不下发写命令；详见 `docs/12` §28、§32、§35 |
-| `POST` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | 管理员/写权限后台异步刷新设备 `sys25.log` 脱敏缓存（202；后台线程只读 LS→GET，60s 预算）；成功结果脱敏后入进程内缓存，普通导出携带最近缓存；在途 409；只读身份 403；审计 `device.diagnostic_log_refresh` |
+| `GET` | `/api/devices/{device_id}/diagnostic-pack` | 管理员/写权限导出设备诊断包（默认脱敏 ZIP，`?format=json` 返回 JSON）；汇总状态/APP LIST 快照/任务/事件/告警/审计；`?await_log=true` 时实时抓取 `sys25.log` 尾部（16 KiB/200 行、90s 预算 / LS 45s），失败回落上次成功缓存并后台预热；默认快速导出不阻塞设备异步链路、优先携带后台刷新脱敏缓存；失败降级 warning 并回退本地缓存，脱敏 token/票据/密钥/密码；只读、不下发写命令；详见 `docs/12` §46、`docs/13` §30 |
+| `POST` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | 管理员/写权限后台异步刷新设备 `sys25.log` 脱敏缓存（202；后台线程只读 LS→GET，90s 预算 / LS 45s）；成功结果脱敏后入进程内缓存，普通导出携带最近缓存；在途 409；只读身份 403；审计 `device.diagnostic_log_refresh` |
 | `GET` | `/api/devices/{device_id}/diagnostic-pack/log-refresh` | 查询后台刷新状态（idle/pending/success/failed + 脱敏结果与元数据）；管理员/写权限可见，只读 403 |
 | `GET` | `/api/devices/{device_id}/apps/library` | 已安装应用库：搜索/排序/类型筛选（本体/补丁/DLC/未知）/分页；目录 TitleID 精确匹配回填名称/封面，未命中 `matched=false` 保留 TitleID；附来源/版本/补丁标记与数据限制提示；只读；详见 `docs/12` §29 |
 | `GET` | `/api/devices/{device_id}/apps/export` | 导出应用清单（`format=json|csv`，CSV 带 UTF-8 BOM）；可按当前搜索/类型筛选；只读身份可导出；审计 `device.app_library_export`；详见 `docs/12` §29 |
