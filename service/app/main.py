@@ -2188,6 +2188,14 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         svc: DeviceService = request.app.state.devices
         return {"items": svc.list_download_jobs(device_id)}
 
+    @app.get("/api/device-download-jobs/{job_id}/timeline")
+    def api_device_download_job_timeline(job_id: int, request: Request) -> dict[str, Any]:
+        # I1 任务时间线：只读，权限同任务视图（admin bypass；ACL view 可见；未配置沿用现状）。
+        svc: DeviceService = request.app.state.devices
+        device_id = svc.download_job_device_id(job_id)
+        _require_device_view(request, device_id)
+        return svc.download_job_timeline(job_id)
+
     @app.post("/api/device-download-jobs/{job_id}/retry")
     def api_device_download_job_retry(job_id: int, request: Request) -> dict[str, Any]:
         svc: DeviceService = request.app.state.devices

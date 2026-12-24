@@ -70,6 +70,18 @@ _LOG_FETCH_RETRYABLE_REASONS = frozenset({"timeout", "device_error", "response_r
 # 存储原始心跳快照保留期：超过后按天聚合进 device_storage_daily 并清理原始点（D45 归档口径）。
 _STORAGE_SNAPSHOT_RETENTION_SEC = 30 * 24 * 3600
 
+# I1 任务时间线：五阶段（docs/17 §I I1）。事件落 device_job_stage_events（迁移 032）；
+# 缺事件的历史任务由 timeline 视图用既有时间锚点派生兜底，响应标 derived，不编造时间。
+_JOB_TIMELINE_STAGES = ("download", "convert", "dispatch", "install", "cleanup")
+_JOB_STAGE_LABELS = {
+    "download": "下载",
+    "convert": "转换",
+    "dispatch": "派发",
+    "install": "安装",
+    "cleanup": "清理",
+}
+_JOB_TERMINAL_STATES = ("dispatching", "dispatched", "done", "failed")
+
 _DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TITLE_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
 _ACTIONS = (
@@ -1314,6 +1326,19 @@ class DeviceService:
             )
             if state in _TERMINAL_STATES:
                 job_state = "done" if state == "done" else "failed"
+                job_row = conn.execute(
+                    "SELECT id FROM device_download_jobs WHERE device_task_id = ?", (task_pk,)
+                ).fetchone()
+                if job_row is not None:
+                    job_id = int(job_row["id"])
+                    self._record_job_stage_event(
+                        job_id, "dispatch", "finish", conn=conn, meta={"task_state": state}
+                    )
+                    self._record_job_stage_event(
+                        job_id, "install", "finish" if state == "done" else "fail",
+                        conn=conn,
+                        meta={"result_code": result_code, "retries": int(row["retries"] or 0)},
+                    )
                 conn.execute(
                     "UPDATE device_download_jobs SET state = ?, error = CASE WHEN ? = 'failed' THEN ? ELSE error END, updated_at = ?"
                     " WHERE device_task_id = ?",
@@ -1780,6 +1805,7 @@ class DeviceService:
             job_id = int(cur.lastrowid)
         finally:
             conn.close()
+        self._record_job_stage_event(job_id, "download", "enter", meta={"state": "queued"})
         return {
             "job": self._download_job_view(job_id),
             "torrent_task": torrent_task,
@@ -1873,6 +1899,319 @@ class DeviceService:
         finally:
             conn.close()
         return [self._download_job_view(int(r["id"])) for r in rows]
+
+    # —— I1 任务阶段时间线（只读；docs/17 §I I1）——
+
+    def _record_job_stage_event(
+        self,
+        job_id: Any,
+        stage: str,
+        event: str,
+        at: Any = None,
+        meta: Mapping[str, Any] | None = None,
+        conn: Any = None,
+    ) -> None:
+        """落一条阶段事件；可复用既有连接（同事务），缺省自开连接并提交。
+
+        meta 仅存非敏感上下文（result_code/bytes/convert_mode 等），不存票据/URL/密钥明文。
+        """
+        if job_id is None:
+            return
+        payload = json.dumps(meta or {}, ensure_ascii=False)
+        stamp = int(at) if at is not None else _now()
+        sql = (
+            "INSERT INTO device_job_stage_events (job_id, stage, event, at, meta_json)"
+            " VALUES (?, ?, ?, ?, ?)"
+        )
+        if conn is not None:
+            conn.execute(sql, (int(job_id), stage, event, stamp, payload))
+            return
+        own = self._connect()
+        try:
+            own.execute(sql, (int(job_id), stage, event, stamp, payload))
+            own.commit()
+        finally:
+            own.close()
+
+    def _job_stage_events(self, job_id: int) -> dict[str, list[dict[str, Any]]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT stage, event, at, meta_json FROM device_job_stage_events"
+                " WHERE job_id = ? ORDER BY id ASC",
+                (job_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        grouped: dict[str, list[dict[str, Any]]] = {stage: [] for stage in _JOB_TIMELINE_STAGES}
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            grouped[str(row["stage"])].append(
+                {"event": str(row["event"]), "at": int(row["at"]), "meta": meta}
+            )
+        return grouped
+
+    @staticmethod
+    def _stage_duration_ms(started_at: Any, finished_at: Any) -> int | None:
+        if started_at is None or finished_at is None:
+            return None
+        if int(finished_at) < int(started_at):
+            return None
+        return (int(finished_at) - int(started_at)) * 1000
+
+    @staticmethod
+    def _stage_rate_bps(bytes_: Any, duration_ms: int | None) -> int | None:
+        if not bytes_ or not duration_ms or duration_ms <= 0:
+            return None
+        return int(int(bytes_) * 1000 / duration_ms)
+
+    def _timeline_stage(
+        self,
+        stage: str,
+        started_at: Any,
+        finished_at: Any,
+        status: str,
+        *,
+        bytes_: Any = None,
+        retries: Any = None,
+        reason: str | None = None,
+        note: str | None = None,
+        derived: bool = False,
+    ) -> dict[str, Any]:
+        duration_ms = self._stage_duration_ms(started_at, finished_at)
+        return {
+            "stage": stage,
+            "label": _JOB_STAGE_LABELS[stage],
+            "started_at": int(started_at) if started_at is not None else None,
+            "finished_at": int(finished_at) if finished_at is not None else None,
+            "duration_ms": duration_ms,
+            "status": status,
+            "bytes": int(bytes_) if bytes_ is not None else None,
+            "rate_bps": self._stage_rate_bps(bytes_, duration_ms),
+            "retries": int(retries) if retries is not None else None,
+            "reason": reason,
+            "note": note,
+            "derived": bool(derived),
+        }
+
+    @staticmethod
+    def _install_failure_reason(result_code: Any, result_msg: str) -> str:
+        msg = (result_msg or "").lower()
+        code = int(result_code or 0)
+        if code == 0:
+            return ""
+        if "timeout" in msg:
+            return "timeout"
+        return "install_failed"
+
+    @staticmethod
+    def _latest_stage_event(events: list[dict[str, Any]], event: str) -> dict[str, Any] | None:
+        return next((e for e in reversed(events) if e["event"] == event), None)
+
+    def _build_timeline_stages(
+        self,
+        row: Any,
+        task: Any,
+        events: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        stages: list[dict[str, Any]] = []
+        job_state = str(row["state"] or "")
+        convert_state = str(row["convert_state"] or "none")
+        source_format = str(row["source_format"] or "unknown")
+        terminal = job_state in _JOB_TERMINAL_STATES
+
+        # —— download（平台下载）——
+        dl_events = events["download"]
+        dl_enter = self._latest_stage_event(dl_events, "enter")
+        dl_finish = self._latest_stage_event(dl_events, "finish")
+        dl_fail = self._latest_stage_event(dl_events, "fail")
+        dl_start = dl_enter["at"] if dl_enter else (int(row["created_at"]) if row["created_at"] is not None else None)
+        dl_end: int | None
+        if dl_finish:
+            dl_end = dl_finish["at"]
+        elif row["convert_started_at"] is not None:
+            dl_end = int(row["convert_started_at"])
+        elif task is not None:
+            dl_end = int(task["created_at"])
+        elif terminal:
+            dl_end = int(row["updated_at"])
+        else:
+            dl_end = None
+        if dl_fail:
+            dl_status = "failed"
+        elif dl_finish or job_state in ("dispatching", "dispatched", "done", "converting"):
+            dl_status = "ok"
+        elif job_state == "failed":
+            dl_status = "failed" if task is None and convert_state != "convert_failed" else "ok"
+        else:
+            dl_status = "running"
+        dl_derived = not (dl_enter and dl_finish)
+        dl_note = "下载结束时间由转换开始/派单/终态锚点派生" if dl_derived and dl_end is not None else None
+        stages.append(
+            self._timeline_stage(
+                "download", dl_start, dl_end, dl_status,
+                bytes_=row["torrent_downloaded"],
+                reason="download_failed" if dl_status == "failed" else None,
+                note=dl_note, derived=dl_derived,
+            )
+        )
+
+        # —— convert（NSZ→NSP 转换）——
+        cv_events = events["convert"]
+        cv_enter = self._latest_stage_event(cv_events, "enter")
+        cv_finish = self._latest_stage_event(cv_events, "finish")
+        cv_fail = self._latest_stage_event(cv_events, "fail")
+        cv_retry_count = sum(1 for e in cv_events if e["event"] == "retry")
+        direct_nsp = source_format == "nsp" and convert_state in ("none", "")
+        cv_start: int | None = None
+        cv_end: int | None = None
+        cv_note: str | None = None
+        cv_derived = False
+        if direct_nsp:
+            cv_status = "skipped"
+        else:
+            cv_start = cv_enter["at"] if cv_enter else (
+                int(row["convert_started_at"]) if row["convert_started_at"] is not None else None
+            )
+            cv_end = cv_finish["at"] if cv_finish else (
+                int(row["updated_at"]) if convert_state == "done" else None
+            )
+            if cv_fail or convert_state == "convert_failed":
+                cv_status = "failed"
+            elif cv_finish or convert_state == "done":
+                cv_status = "ok"
+            elif convert_state in ("pending", "converting"):
+                cv_status = "running"
+            else:
+                cv_status = "skipped"
+            cv_derived = not (cv_enter and cv_finish) and cv_status != "skipped"
+            if cv_derived:
+                cv_note = "转换起止时间由转换开始/终态锚点派生"
+        stages.append(
+            self._timeline_stage(
+                "convert", cv_start, cv_end, cv_status,
+                bytes_=None if cv_status == "skipped" else row["convert_bytes"],
+                retries=cv_retry_count if cv_retry_count else None,
+                reason="convert_failed" if cv_status == "failed" else None,
+                note=cv_note, derived=cv_derived,
+            )
+        )
+
+        # —— dispatch（票据派发到设备任务）——
+        dp_events = events["dispatch"]
+        dp_enter = self._latest_stage_event(dp_events, "enter")
+        dp_finish = self._latest_stage_event(dp_events, "finish")
+        if task is None:
+            stages.append(
+                self._timeline_stage("dispatch", None, None, "skipped", note="未派发安装任务")
+            )
+        else:
+            dp_start = dp_enter["at"] if dp_enter else int(task["created_at"])
+            dp_end = dp_finish["at"] if dp_finish else int(task["reported_at"] or task["updated_at"])
+            dp_failed = any(e["event"] == "fail" for e in dp_events)
+            if dp_finish or not dp_failed:
+                dp_status = {"done": "ok", "failed": "failed"}.get(str(task["state"]), "running")
+            else:
+                dp_status = "failed"
+            dp_derived = not (dp_enter and dp_finish)
+            dp_note = "派发起止时间由设备任务创建/终态锚点派生" if dp_derived else None
+            stages.append(
+                self._timeline_stage(
+                    "dispatch", dp_start, dp_end, dp_status, note=dp_note, derived=dp_derived,
+                )
+            )
+
+        # —— install（设备安装）——
+        if task is None:
+            stages.append(
+                self._timeline_stage("install", None, None, "skipped", note="未派发安装任务")
+            )
+        else:
+            ins_end = int(task["reported_at"] or task["updated_at"])
+            ins_status = {"done": "ok", "failed": "failed"}.get(str(task["state"]), "running")
+            ins_reason: str | None = None
+            if ins_status == "failed":
+                code = int(task["result_code"] or 0)
+                ins_reason = self._install_failure_reason(code, str(task["result_msg"] or ""))
+                ins_note = f"result_code={code}: {task['result_msg']}"[:_MAX_TEXT]
+            else:
+                ins_note = "安装开始时间无独立锚点（设备轮询领取时间未上报）"
+            stages.append(
+                self._timeline_stage(
+                    "install", None, ins_end, ins_status,
+                    retries=int(task["retries"] or 0), reason=ins_reason, note=ins_note, derived=True,
+                )
+            )
+
+        # —— cleanup（产物清理）——
+        stages.append(
+            self._timeline_stage(
+                "cleanup", None, None, "skipped",
+                note="产物由维护任务按保留期统一清理，本任务未单独记录清理时间",
+            )
+        )
+        return stages
+
+    def _build_timeline_totals(
+        self,
+        row: Any,
+        task: Any,
+        stages: list[dict[str, Any]],
+        events: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        by_stage = {s["stage"]: s for s in stages}
+        dl = by_stage["download"]
+        cv = by_stage["convert"]
+        terminal_anchor = None
+        if task is not None:
+            terminal_anchor = task["reported_at"] or task["updated_at"]
+        if terminal_anchor is None:
+            terminal_anchor = row["updated_at"]
+        total_ms = self._stage_duration_ms(row["created_at"], terminal_anchor)
+        job_retries = sum(1 for evs in events.values() for e in evs if e["event"] == "retry")
+        task_retries = int(task["retries"] or 0) if task is not None else 0
+        return {
+            "total_duration_ms": total_ms,
+            "download_bytes": dl["bytes"],
+            "download_rate_bps": dl["rate_bps"],
+            "convert_duration_ms": cv["duration_ms"],
+            "convert_mode": None if cv["status"] == "skipped" else (str(row["convert_mode"] or "") or None),
+            "install_rc": int(task["result_code"]) if task is not None else None,
+            "task_retries": task_retries,
+            "job_retries": job_retries,
+            "retries_total": task_retries + job_retries,
+        }
+
+    def download_job_timeline(self, job_id: int) -> dict[str, Any]:
+        """只读任务时间线：五阶段起止/耗时/字节/速率/失败原因/重试；缺事件派生兜底。"""
+        row = self._download_job_row(job_id)
+        task = None
+        if row["device_task_id"]:
+            conn = self._connect()
+            try:
+                task = conn.execute(
+                    "SELECT * FROM device_tasks WHERE id = ?", (row["device_task_id"],)
+                ).fetchone()
+            finally:
+                conn.close()
+        events = self._job_stage_events(job_id)
+        stages = self._build_timeline_stages(row, task, events)
+        totals = self._build_timeline_totals(row, task, stages, events)
+        return {
+            "job": {
+                "id": int(row["id"]),
+                "title": row["title"],
+                "state": row["state"],
+                "error": row["error"] or row["torrent_error"] or "",
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            },
+            "stages": stages,
+            "totals": totals,
+        }
 
     def _find_source_file(
         self, torrent_task_id: int, source_file_rel: str = ""
@@ -2108,6 +2447,7 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        self._record_job_stage_event(job_id, "convert", "enter", meta={"convert_mode": "streaming"})
 
         provider = self._EnginePrefixProvider(engine, btih, src_abs, src_abs.name)
         try:
@@ -2159,6 +2499,10 @@ class DeviceService:
                 conn.commit()
             finally:
                 conn.close()
+            self._record_job_stage_event(
+                job_id, "convert", "finish",
+                meta={"convert_mode": "streaming", "bytes": result.product_size},
+            )
             with self._stream_lock:
                 self._stream_result[job_id] = {
                     "rel": result.product_rel,
@@ -2259,6 +2603,10 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        self._record_job_stage_event(
+            job_id, "convert", "finish",
+            meta={"convert_mode": "after_download", "bytes": result.product_size},
+        )
         return self._stage_ticket_for_product(
             job, result.product_rel, result.product_path.name, result.product_size, now
         )
@@ -2276,6 +2624,7 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        self._record_job_stage_event(job_id, "convert", "fail", meta={"error": summary})
 
     def download_job_device_id(self, job_id: int) -> str:
         """返回下载 Job 绑定的 device_id；不存在 404。供路由端按设备做 ACL 校验。"""
@@ -2321,6 +2670,7 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        self._record_job_stage_event(job_id, "convert", "retry")
         return self._download_job_view(job_id)
 
     def sync_download_jobs(self) -> dict[str, int]:
@@ -2355,6 +2705,7 @@ class DeviceService:
                     self._set_job_failed(job_id, "设备安装任务不存在")
                     stats["failed"] += 1
                 elif task_row["state"] == "done":
+                    self._record_install_terminal_event(job_id, "done", task_row)
                     conn = self._connect()
                     try:
                         conn.execute("UPDATE device_download_jobs SET state = 'done', updated_at = ? WHERE id = ?", (now, job_id))
@@ -2363,6 +2714,7 @@ class DeviceService:
                         conn.close()
                     stats["done"] += 1
                 elif task_row["state"] == "failed":
+                    self._record_install_terminal_event(job_id, "failed", task_row)
                     self._set_job_failed(job_id, str(task_row["result_msg"] or "设备安装失败"))
                     stats["failed"] += 1
                 elif task_row["state"] == "dispatched" and "<redacted>" in str(task_row["nsp_url"] or ""):
@@ -2443,6 +2795,9 @@ class DeviceService:
                             conn.commit()
                         finally:
                             conn.close()
+                        self._record_job_stage_event(
+                            job_id, "convert", "enter", meta={"convert_mode": "after_download"}
+                        )
                         continue
                 else:
                     size = (self.settings.data_root / rel_path).stat().st_size
@@ -2509,6 +2864,9 @@ class DeviceService:
                     conn.commit()
                 finally:
                     conn.close()
+                self._record_job_stage_event(
+                    job_id, "dispatch", "enter", meta={"task_id": int(task["id"])}
+                )
                 stats["dispatched"] += 1
         return stats
 
@@ -2624,9 +2982,39 @@ class DeviceService:
             )
         self._redact_task_download_tokens(conn, task_pk)
 
+    def _record_install_terminal_event(self, job_id: int, task_state: str, task_row: Any) -> None:
+        """回填派发/安装终态事件（sync 兜底轮询路径；report_task 已写过时去重）。"""
+        conn = self._connect()
+        try:
+            existing = conn.execute(
+                "SELECT COUNT(*) AS c FROM device_job_stage_events"
+                " WHERE job_id = ? AND stage = 'install' AND event IN ('finish', 'fail')",
+                (job_id,),
+            ).fetchone()["c"]
+            if existing:
+                return
+            self._record_job_stage_event(
+                job_id, "dispatch", "finish", conn=conn, meta={"task_state": task_state}
+            )
+            self._record_job_stage_event(
+                job_id, "install", "finish" if task_state == "done" else "fail",
+                conn=conn,
+                meta={
+                    "result_code": int(task_row["result_code"] or 0),
+                    "retries": int(task_row["retries"] or 0),
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def _set_job_failed(self, job_id: int, error: str) -> None:
         conn = self._connect()
         try:
+            prior = conn.execute(
+                "SELECT state, convert_state, device_task_id FROM device_download_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
             conn.execute(
                 "UPDATE device_download_jobs SET state = 'failed', error = ?, convert_started_at = NULL,"
                 " updated_at = ? WHERE id = ?",
@@ -2635,6 +3023,17 @@ class DeviceService:
             conn.commit()
         finally:
             conn.close()
+        # 按失败前所在阶段落 fail 事件；无法定位阶段时记 download（兜底，不编造细分阶段）。
+        stage = "download"
+        if prior is not None:
+            prior_state = str(prior["state"] or "")
+            if prior_state == "converting" or str(prior["convert_state"] or "") == "convert_failed":
+                stage = "convert"
+            elif prior_state == "dispatching":
+                stage = "dispatch"
+            elif prior_state == "dispatched" or prior["device_task_id"]:
+                stage = "install"
+        self._record_job_stage_event(job_id, stage, "fail", meta={"error": error[:_MAX_TEXT]})
 
     def ticket_file(self, ticket: str) -> tuple[Path, str, int]:
         if not _TICKET_PATTERN.fullmatch(ticket or ""):

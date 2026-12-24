@@ -56,6 +56,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
         "029_device_fs_read_action",
         "030_device_media_sync",
         "031_device_media_walk_cursor",
+        "032_device_job_stage_events",
     ]
     for directory in (
         settings.config_dir,
@@ -104,6 +105,7 @@ def test_initialize_creates_directories_db_wal_and_tables(tmp_path: Path) -> Non
             "029_device_fs_read_action",
             "030_device_media_sync",
             "031_device_media_walk_cursor",
+            "032_device_job_stage_events",
         ]
         names = table_names(settings.db_path)
         assert {

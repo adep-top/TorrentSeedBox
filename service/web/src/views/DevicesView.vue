@@ -234,6 +234,63 @@
                 :status="job.state === 'done' ? 'success' : undefined"
               />
               <div v-if="job.error" class="error-text" style="margin-top: 4px">{{ job.error }}</div>
+              <div class="meta-row job-timeline-actions">
+                <n-button size="tiny" quaternary @click.stop="toggleJobTimeline(job)">
+                  {{ jobTimelineOpen[job.id] ? '收起时间线' : '时间线' }}
+                </n-button>
+              </div>
+              <div v-if="jobTimelineOpen[job.id]" class="job-timeline">
+                <div v-if="jobTimelineLoading[job.id]" class="muted">时间线加载中…</div>
+                <div v-else-if="!jobTimelines[job.id]" class="error-text">时间线加载失败</div>
+                <template v-else>
+                  <div
+                    v-for="stage in jobTimelines[job.id].stages"
+                    :key="stage.stage"
+                    class="job-timeline-stage"
+                  >
+                    <span class="stage-dot" :class="`stage-${stage.status}`" />
+                    <div class="stage-body">
+                      <div class="meta-row">
+                        <n-tag :type="stageTagType(stage.status)" size="small" :bordered="false">
+                          {{ stage.label }}
+                        </n-tag>
+                        <span class="muted">{{ stageStatusText(stage) }}</span>
+                        <span v-if="stage.duration_ms != null" class="muted">
+                          耗时 {{ fmtDuration(Math.round(stage.duration_ms / 1000)) }}
+                        </span>
+                        <span v-if="stage.derived" class="muted">派生</span>
+                      </div>
+                      <div class="meta-row muted">
+                        <span>{{ fmtStageTime(stage.started_at) }} → {{ fmtStageTime(stage.finished_at) }}</span>
+                        <span v-if="stage.bytes != null"> · {{ fmtBytes(stage.bytes) }}</span>
+                        <span v-if="stage.rate_bps != null"> · {{ fmtRate(stage.rate_bps) }}</span>
+                        <span v-if="stage.retries != null"> · 重试 {{ stage.retries }}</span>
+                        <span v-if="stage.reason" class="stage-reason"> · {{ stage.reason }}</span>
+                      </div>
+                      <div v-if="stage.note" class="meta-row muted">{{ stage.note }}</div>
+                    </div>
+                  </div>
+                  <div class="meta-row job-timeline-totals muted">
+                    总耗时 {{ fmtDuration(Math.round((jobTimelines[job.id].totals.total_duration_ms || 0) / 1000)) }}
+                    · 下载 {{ fmtBytes(jobTimelines[job.id].totals.download_bytes) }}
+                    · 安装 rc={{ jobTimelines[job.id].totals.install_rc ?? '—' }}
+                    · 重试 {{ jobTimelines[job.id].totals.retries_total }}
+                  </div>
+                  <div
+                    v-if="job.state === 'failed' && canWrite && canPerm(job.device_id, 'install')"
+                    class="meta-row"
+                  >
+                    <n-button
+                      size="tiny"
+                      type="primary"
+                      :loading="retryingId === `job:${job.id}`"
+                      @click="retryJob(job)"
+                    >
+                      重试
+                    </n-button>
+                  </div>
+                </template>
+              </div>
             </div>
           </div>
           <button
@@ -1213,6 +1270,46 @@ async function loadJobs(deviceId) {
   }
 }
 
+// I1 任务阶段时间线（只读）：展开时按需拉取；失败任务重试复用既有 retryJob（INSTALL 门禁 + confirmed）。
+const jobTimelines = ref({})
+const jobTimelineOpen = ref({})
+const jobTimelineLoading = ref({})
+const JOB_STAGE_STATUS_LABELS = { ok: '完成', failed: '失败', running: '进行中', skipped: '未执行' }
+const JOB_STAGE_TAG_TYPE = { ok: 'success', failed: 'error', running: 'warning', skipped: 'default' }
+
+async function loadJobTimeline(jobId) {
+  jobTimelineLoading.value = { ...jobTimelineLoading.value, [jobId]: true }
+  try {
+    const data = await apiGet(`/api/device-download-jobs/${jobId}/timeline`)
+    jobTimelines.value = { ...jobTimelines.value, [jobId]: data }
+  } catch {
+    // 保留空态，面板内展示加载失败提示；不抛错打断列表
+  } finally {
+    jobTimelineLoading.value = { ...jobTimelineLoading.value, [jobId]: false }
+  }
+}
+
+async function toggleJobTimeline(job) {
+  const open = !jobTimelineOpen.value[job.id]
+  jobTimelineOpen.value = { ...jobTimelineOpen.value, [job.id]: open }
+  if (open && !jobTimelines.value[job.id]) {
+    await loadJobTimeline(job.id)
+  }
+}
+
+function stageTagType(status) {
+  return JOB_STAGE_TAG_TYPE[status] || 'default'
+}
+function stageStatusText(stage) {
+  return JOB_STAGE_STATUS_LABELS[stage.status] || stage.status
+}
+function fmtStageTime(ts) {
+  return ts ? fmtTime(ts) : '—'
+}
+function fmtRate(bps) {
+  return `${fmtBytes(bps)}/s`
+}
+
 async function loadActivity(deviceId) {
   try {
     const data = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/activity?limit=20`)
@@ -1800,6 +1897,54 @@ onBeforeUnmount(() => {
 }
 .job-row:first-child {
   border-top: none;
+}
+.job-timeline-actions {
+  margin-top: 4px;
+}
+.job-timeline {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.job-timeline-stage {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.stage-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex: none;
+  background: var(--muted, #888);
+}
+.stage-dot.stage-ok {
+  background: #36ad6a;
+}
+.stage-dot.stage-failed {
+  background: #d03050;
+}
+.stage-dot.stage-running {
+  background: #f0a020;
+}
+.stage-dot.stage-skipped {
+  background: #666;
+}
+.stage-body {
+  flex: 1;
+  min-width: 0;
+}
+.stage-reason {
+  color: #d03050;
+}
+.job-timeline-totals {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
 }
 .show-more-btn {
   display: block;

@@ -141,6 +141,10 @@ async function main() {
   assert.ok(distJs.includes('/api/devices/metrics'), '前端缺少设备指标聚合接口调用')
   assert.ok(distJs.includes('/api/devices/alerts'), '前端缺少设备告警状态接口调用')
   assert.ok(!distJs.includes('/api/devices/alerts/check'), '前端不应内置告警评估写接口调用')
+  // I1 任务时间线：只读聚合接口进 bundle；重试按钮按安装权限显隐，不新增写路径
+  assert.ok(distJs.includes('/api/device-download-jobs/'), '前端缺少 I1 任务时间线接口调用')
+  assert.ok(distJs.includes('/timeline'), '前端缺少任务时间线端点路径')
+  assert.ok(distJs.includes('时间线'), '前端缺少时间线面板文案')
   // F2 已安装应用库：库查询 / 导出接口进 bundle；导出为只读操作，只读身份可见
   assert.ok(distJs.includes('/apps/library'), '前端缺少应用库查询接口调用')
   assert.ok(distJs.includes('/apps/export'), '前端缺少应用清单导出接口调用')
@@ -719,6 +723,25 @@ async function main() {
     assert.ok((await page.getByRole('button', { name: '导出诊断包' }).count()) > 0, '管理员 /devices 缺少导出诊断包按钮')
     assert.ok((await page.getByRole('button', { name: '刷新日志' }).count()) > 0, '管理员 /devices 缺少刷新日志按钮')
     assert.ok((await page.getByRole('button', { name: '重置 Token' }).count()) > 0, '管理员 /devices 缺少重置 Token 按钮')
+
+    // I1 任务时间线：种子已完成任务 → 展开任务面板 → 展开时间线，五阶段与汇总行渲染
+    const seedCard = page.locator('#device-sw-e2e-job')
+    await seedCard.waitFor({ state: 'visible', timeout: 5000 })
+    const seedJobsToggle = seedCard.locator('.device-subpanel-head button', { hasText: '展开查看' }).first()
+    if (await seedJobsToggle.count()) await seedJobsToggle.click()
+    const seedJobRow = seedCard.locator('.job-row', { hasText: 'timeline-demo.nsp' })
+    await seedJobRow.waitFor({ state: 'visible', timeout: 5000 })
+    await seedJobRow.getByRole('button', { name: '时间线' }).click()
+    const seedTimeline = seedJobRow.locator('.job-timeline')
+    await seedTimeline.locator('.job-timeline-stage').first().waitFor({ state: 'visible', timeout: 5000 })
+    for (const stageLabel of ['下载', '转换', '派发', '安装', '清理']) {
+      assert.ok(
+        await seedTimeline.locator('.stage-body', { hasText: stageLabel }).count() === 1,
+        `时间线缺少阶段 ${stageLabel}`,
+      )
+    }
+    assert.ok(await seedTimeline.getByText('总耗时').count() === 1, '时间线缺少汇总行')
+    assert.ok(await seedJobRow.getByRole('button', { name: '重试' }).count() === 0, '已完成任务不应出现重试按钮')
     await page.getByRole('button', { name: '添加 Switch 设备' }).click()
     await page.waitForTimeout(200)
     const nameInput = page.locator('.n-modal input').first()

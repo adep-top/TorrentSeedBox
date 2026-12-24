@@ -2153,3 +2153,32 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：pytest **610 passed**（基线 604 + 6）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
 
 **剩余项**：本轮未发版（已提交并推送 origin/github 双远端）；生产 r106 / commit `424647f` 未变。根目录探测仅做只读 `fs_list`；若后续出现第三种相册根分区形态，按 `media.album_roots` 白名单前缀追加即可。
+
+### 48. I1 安装/下载任务可视化时间线（2026-12-24，本地门禁通过，**待 r108 发版**）
+
+> 承接 docs/17 §I I1、docs/01「I1 安装/下载任务可视化时间线」。纯平台侧：不改设备协议、不新增设备写命令、0 重启设备；**本轮不发版**（统一 r108 由主代理上线）、不 push。
+
+**实现口径**
+- **五阶段事件表**：迁移 032 `device_job_stage_events(job_id, stage, event, at, meta_json)`；`stage ∈ download/convert/dispatch/install/cleanup`，`event ∈ enter/finish/fail/retry`；索引 `(job_id, stage, id)`。事件在状态机关键推进点落库（进入/结束/失败/重试）；`meta_json` 仅存非敏感上下文（`result_code`/字节/`convert_mode` 等），不存票据/URL/密钥明文。
+- **派生兜底、不编造**：历史任务或缺事件由 timeline 视图用既有锚点派生——下载起点 = job `created_at`，下载终点 = `convert_started_at` / 派单任务 `created_at` / 终态 `updated_at`；转换起点 = `convert_started_at`，终点 = 终态锚点；派发起止 = 设备任务 `created_at` / `reported_at`；安装起点无独立锚点 → `started_at=null` + `note`；cleanup 统一 `skipped` + `note`。派生项标 `derived=true`；锚点缺失返回 `null` + `note`，不伪造时间。
+- **只读接口**：`GET /api/device-download-jobs/{job_id}/timeline`，权限同任务视图（admin bypass；ACL 须 `view`；未配置沿用现状；不可见 404 防 IDOR；匿名 401）。响应：
+  - `job`：`id/title/state/error/created_at/updated_at`；
+  - `stages[]`：`stage/label/started_at/finished_at/duration_ms/status(ok/failed/skipped/running)/bytes/rate_bps/retries/reason/note/derived`；
+  - `totals`：`total_duration_ms/download_bytes/download_rate_bps/convert_duration_ms/convert_mode/install_rc/task_retries/job_retries/retries_total`。
+  - reason 码：`download_failed/convert_failed/install_failed/timeout`；速率 = 真实字节 / 区间秒，缺数据 `null`。重试口径：`retries_total = device_tasks.retries（设备任务级）+ job 级 retry 事件计数`，均来自真实字段，不估算。
+- **状态机埋点**：排队下载 enter；流式/整包转换 enter/finish；转换 fail；convert retry；派发 enter；设备任务终态回包 finish/fail；job 级失败按失败前所在阶段落 fail（定位不到兜底 download）；sync 兜底轮询路径去重回填派发/安装终态事件。
+- **前端**：任务行「时间线」按钮展开/折叠面板（默认折叠），五阶段状态点 + 起止时间 + 耗时 + 字节/速率 + 派生标记 + 失败原因 + 重试次数；底部汇总行（总耗时/下载字节/安装 rc/重试总数）。失败任务重试按钮复用既有 `POST /api/device-download-jobs/{job_id}/retry`（INSTALL 权限 + 限流 + `{confirmed:true}` 二次确认）；只读/无 install 权限身份不渲染按钮、不发起写请求；样式沿用既有 `ux-*` 设计语言。
+
+**改动文件**
+- `service/app/migrations/032_device_job_stage_events.sql`（新增）。
+- `service/app/devices.py`：事件 helper、时间线视图（stages/totals）、状态机埋点。
+- `service/app/main.py`：timeline 只读路由。
+- `service/tests/test_device_job_timeline.py`（新增，5 例）、`service/tests/test_db.py`（迁移清单补 032）。
+- `service/web/src/views/DevicesView.vue`：时间线面板脚本/模板/样式。
+- `service/web/e2e/serve_fixture.py`：合成种子任务 + 五阶段事件；`service/web/e2e/readonly-audit.mjs`：时间线渲染/权限断言。
+
+**测试**：后端单测 5 例（全链路五阶段含 derived；转换失败 `reason=convert_failed` + job 级重试；安装失败 `reason=install_failed` + 设备任务重试；历史任务删事件派生兜底且不编造；权限：匿名 401 / 只读 200 / 只读重试 403 / ACL 跨设备 404 / admin 200）；e2e 静态 bundle 断言 + 管理员展开时间线五阶段/汇总行渲染 + 完成任务无重试按钮；只读流无重试按钮、无写请求断言沿用既有白名单。
+
+**门禁**：pytest **615 passed**（基线 610 + 5）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
+
+**剩余项**：未发版（待 r108 主代理统一上线）；真机/线上页面复核待发版后由主代理补；安装开始时间无独立设备锚点（设备轮询领取时间未上报），当前只显示终点 + note，不回填起点。

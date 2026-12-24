@@ -547,3 +547,21 @@
 **无真机验收项**：H6 为纯前端展示层优化，无后端接口与设备侧协议变更；不触碰设备、0 重启。
 
 
+## §34 I1 任务时间线（2026-12-24，代码+门禁通过；待 r108 发版）
+
+> 对应 docs/17 §I I1，实现口径见 docs/12 §48、需求见 docs/01「I1 安装/下载任务可视化时间线」。真机/线上页面复核在 r108 发版后由主代理补。
+
+| 验收项 | 状态 | 证据 |
+| --- | --- | --- |
+| 五阶段事件表迁移 032（download/convert/dispatch/install/cleanup；enter/finish/fail/retry） | 通过（代码 + 单测） | `service/app/migrations/032_device_job_stage_events.sql`；`test_db.py` 迁移清单含 032 |
+| 时间线只读接口字段与派生口径（缺锚点 null+note、不编造；derived 标记） | 通过（单测） | `GET /api/device-download-jobs/{job_id}/timeline`；`test_device_job_timeline.py` ① 全链路五阶段 + derived ③ 历史任务派生兜底、install 起点不编造 |
+| 失败与重试口径（reason 码；重试 = 设备任务 retries + job 级 retry 事件，真实字段） | 通过（单测） | 用例 ② 转换失败 `convert_failed` + job_retries；③ 安装失败 `install_failed` + task_retries |
+| 权限门禁（只读可读、匿名 401、跨设备 404、只读重试 403） | 通过（单测） | 用例 ④ 权限矩阵：匿名 401 / 只读 200 / 只读重试 403 / ACL 跨设备 404 / admin 200 |
+| 前端时间线面板（五阶段状态点/起止/耗时/字节/速率/原因/重试；汇总行） | 通过（e2e） | 管理员流展开种子任务时间线，五阶段 label（下载/转换/派发/安装/清理）与「总耗时」汇总行渲染；完成任务无重试按钮 |
+| 只读身份隐藏重试按钮、不发起写请求 | 通过（e2e） | 只读流既有白名单断言：无「重试」按钮、`writes` 为空；重试入口复用既有 retry 端点（INSTALL + 限流 + confirmed），无新增写路径 |
+| 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **615 passed**（基线 610 + 5）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
+| 真机/线上页面复核 | **待 r108 发版后补** | 发版后核对：任务行时间线展开、失败任务重试按钮显隐、只读身份无写请求；生产 `/healthz` commit MATCH |
+
+**无设备侧变更**：纯平台侧，不改设备协议、不新增设备写命令、0 重启；cleanup 阶段由维护任务按保留期统一清理，时间线统一标 `skipped`。
+
+

@@ -343,7 +343,8 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 - **状态机**：`downloading → converting → dispatching → dispatched → installing → done/failed`；直通 NSP 跳过 `converting`。阶段 B（边下边转）在 `downloading` 期间于后台线程按连续前缀增量转换，产物就绪后直接签票据；流式失败/超时/块表回退 `after_download`，下载完成后走阶段 A 整包转换。转换失败进入 `convert_failed`，可重试回 `pending`；终态/过期按现有票据撤销与脱敏口径（D22/D24）。`install` 分发接口契约不变：`nsp_url` 仍指向标准 NSP 直链（转换产物），设备侧无格式感知。
 - **接口**：
   - `GET /api/device-download-jobs?device_id=`（admin）：返回上述全部字段（见 §接口清单）。
-  - `POST /api/device-download-jobs/{job_id}/retry`（admin）：仅 `state=failed` 且 `convert_state=convert_failed` 的任务可重试；清空陈旧产物并取消在途流式线程，回到 `converting/pending`，由下一轮转换重跑；其他状态返回 `409 TSB_CONVERT_RETRY_NOT_ALLOWED`。
+  - `POST /api/device-download-jobs/{job_id}/retry`（admin/INSTALL）：仅 `state=failed` 且 `convert_state=convert_failed` 的任务可重试；清空陈旧产物并取消在途流式线程，回到 `converting/pending`，由下一轮转换重跑；其他状态返回 `409 TSB_CONVERT_RETRY_NOT_ALLOWED`。请求体 `{confirmed: true}`；限流 `device.install`；审计沿用既有 job 重试口径。
+  - `GET /api/device-download-jobs/{job_id}/timeline`（admin/只读，设备 `view` 权限；不可见 404 防 IDOR；匿名 401）：任务五阶段只读时间线。`job`：`id/title/state/error/created_at/updated_at`；`stages[]`：`stage(download/convert/dispatch/install/cleanup)/label/started_at/finished_at/duration_ms/status(ok/failed/skipped/running)/bytes/rate_bps/retries/reason/note/derived`；`totals`：`total_duration_ms/download_bytes/download_rate_bps/convert_duration_ms/convert_mode/install_rc/task_retries/job_retries/retries_total`。事件落迁移 032 `device_job_stage_events`；历史/缺事件用既有时间锚点派生兜底并标 `derived=true`，锚点缺失 `null` + `note`，不伪造时间；`retries_total = device_tasks.retries + job 级 retry 事件计数`。
 
 - **错误码（已落地）**：
 
