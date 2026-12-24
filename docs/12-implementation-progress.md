@@ -2309,3 +2309,12 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **J1 定时触发实跑**：dev 库开启 `enabled=true, interval=5, subdir=2020, limit=1` 并拨旧 `last_run_at`：5s 循环两轮到点触发（`actor=scheduled`），`media-sync` `done`（`files_seen=1, files_pulled=1, bytes_pulled=86163, dead_dirs=0, cursor=1798132177`），第二轮重复触发 transfers 保持 5（新增 0，游标去重），审计 `media.auto_sync_enabled/config` 落库；跑完 disable。证据 `~/.tsb-local-lan/evidence/j1-auto-sync-live-20261225-010939.json`。
 - **收尾**：`restore` 生产 conf sha `cf67e821…`、`boot=6c5d` 不变（0 重启）、`tls=on hbcode=200`；dev stop，8000 释放。固件维度对比保留记债（见 docs/13 §41 取舍）。
 
+### 58. K1 固件维度通道延迟（2026-12-25，commit `41ca352`，r114 / 0.19.0 已发版并线上复核）
+
+- **迁移 034**：`device_tasks.device_firmware TEXT`（旧行 NULL 不回填）；`app/devices.py` 三处任务插入在派发时从 `devices.firmware` 快照。
+- **`app/observability.py`**：重构 `_aggregate_device_latency`（抽出 `_latency_summarize`）：保留总览 `samples/phases/note`，新增 `current_firmware`（按 `last_seen_at` 取最近设备固件）与 `by_firmware`（`v48` 当前固件组 + `unknown` 旧行单列，带 `note`，不混入当前固件）；空态 `by_firmware={}`。
+- **前端** `SettingsView.vue`：延迟块新增「当前固件」与按固件分组一行（样本 / 派发→拾取 / 拾取→回包 / 总耗时 p50）+ `unknown` 提示行。
+- **测试**：`test_health_panel.py::test_device_latency_groups_by_firmware_and_isolates_unknown`、`test_devices.py::test_dispatch_snapshots_device_firmware`；迁移清单与 latest 断言更新为 034；pytest **655 passed**、ruff clean、vite build 成功、readonly e2e 全过。
+- **真机 dev 验证**：dev 库 34/34 迁移后经 API 派发 2 只读 `APP LIST` → 新行 `device_firmware=v48`；`window_min=60`：`v48` 组 samples=2（p50 1.0s）、`unknown` 11 样本单列。证据 `~/.tsb-local-lan/evidence/k1-firmware-latency-20261225-011859.json`；0 重启，`restore` 后 `boot=6c5d`、`hbcode=200`，dev stopped。
+- **r114 发版**：`/healthz` `r114/41ca352/0.19.0`；线上只读：迁移 34/34 latest 034 ok；30 分钟窗口 `samples=0, current_firmware="v48", by_firmware={}`，1440 分钟窗口 35 样本全 `unknown`；J1 默认关闭、automation/maintenance 约束未变。
+

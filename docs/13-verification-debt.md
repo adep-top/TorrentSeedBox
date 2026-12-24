@@ -699,3 +699,16 @@
 | 真机边界与零重启 | **通过（0 重启）** | `switch` 热重载 / `restore` 写回生产 conf sha256 `cf67e821…c74c9a5` 回读一致，`boot=6c5d` 前后未变、`tls=on hbcode=200`；全程只读任务（APP LIST / 素材读取），未删设备原文件、未改生产设置；dev 服务已 stop，8000 已释放 |
 | 遗留项评估：任务行固件版本（v48 前后对比） | **保留记债（不实施）** | 最小方案：`device_tasks` 增列 `device_firmware TEXT`（迁移 034），任务插入时从 `devices.firmware` 快照；`device_latency` 按 `device_firmware` 分组出「v48 后 / 全部」两组。取舍：成本仅 1 列 + 1 迁移 + 2 处读写，但历史行永远为 NULL 无法回填，且当前只有 1 台在网设备（全为 v48）、维度的对比价值要等下一版固件上机才会体现；本轮不实施，留待有第二版固件真机时一并做（不造假、不回填） |
 
+## §42 K1 固件维度通道延迟（2026-12-25 01:22 CST，r114 已发版 + 线上只读复核）
+
+| 检查项 | 结果 | 说明 |
+| --- | --- | --- |
+| 迁移 034 `device_tasks.device_firmware` | 通过 | `034_device_task_firmware.sql` 加 `device_firmware TEXT`（旧行 NULL）；`devices.py` 三处任务插入（派生 `create_task` 含 note/普通、自动关机、内部只读任务）在派发时从 `devices.firmware` 快照；旧行不回填 |
+| `device_latency` 按固件分组 | 通过 | 保留总览 `samples/phases`，新增 `current_firmware`（最近有心跳设备固件）与 `by_firmware`：`v48`（`is_current=true`, samples/三阶段 p50/p95/max）与 `unknown`（旧行 NULL 单列，`note` 说明不回填，不混入当前固件）；空态 `by_firmware={}`；`?window_min=` 不变（1–1440 默认 30） |
+| 前端健康面板 | 通过 | SettingsView 延迟块加「当前固件」+ 按固件分组一行（样本/三阶段 p50），`unknown` 提示独立一行；`vite build` 成功、readonly e2e 全过 |
+| 单测 | 通过 | pytest **655 passed**（基线 653 + 迁移/聚合快照 2 新增；`test_health_panel_aggregates_real_rows` 迁移 latest 断言更新为 034）；ruff clean |
+| 真机 dev 验证（局域网 dev 链路，`sw-pddupufl5c`，迁移 34/34） | **通过** | 经 API 派发 2 个只读 `APP LIST` 任务 #76/#77：DB 行 `device_firmware='v48'`（`created=1798132737, reported=1798132738`）；旧行 #1–5 `device_firmware=NULL`。`/api/health-panel?window_min=60` → `current_firmware="v48"`，`by_firmware.v48={samples:2, is_current:true, 派发→拾取 p50=1.0s, 拾取→回包 0.0s, 总耗时 p50=1.0s}`，`by_firmware.unknown={samples:11}` 单列未混入；总览 13 样本。证据 `~/.tsb-local-lan/evidence/k1-firmware-latency-20261225-011859.json` |
+| 收尾 | 通过（0 重启） | `restore` 写回生产 conf sha `cf67e821…c74c9a5` 回读一致，`boot=6c5d` 未变、`tls=on hbcode=200`；dev stop、8000 释放 |
+| r114 发版与线上复核 | 通过 | `/healthz` `{"version":"0.19.0","build":{"ref":"r114","commit":"41ca352"}}` commit MATCH（顺带带上 github `v0.19.0` 版本号；Hub 首次构建遇 `server_shutting_down` 重试成功，镜像 `sha256:896218eb…7d527`）；容器内只读：迁移 **34/34** latest `034_device_task_firmware` status ok；`device_latency?window_min=30` → `samples=0, current_firmware="v48", by_firmware={}`；`window_min=1440` → `samples=35` 全部 `unknown`（历史行无快照，单列不造假）；`media-auto-sync` enabled=false、`enabled last_run_at=null`；settings 复核 `on_install_done_action="none"`/`retry_failed=false`/`timeout_cleanup_sec=3600`、maintenance 三开关 false/`dry_run=true`、`media.auto_sync_enabled=false` 未变 |
+| 剩余 | 观察项 | 生产当前近 30 分钟无新任务，`device_firmware` 为 v48 的新任务待自然产生后 `by_firmware.v48` 自动出现（历史 35 条永远归 unknown）；`picked_at` 单列仍属设备端改动（未做） |
+

@@ -367,3 +367,11 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 **§J 遗留收口（2026-12-25 01:10 CST）**：① §39 健康面板转换样本 flake 根因修复（commit `bff19e1`：dispatched 行挂 in-flight `device_tasks` 行避免后台 `sync_download_jobs` 误判失败清 `convert_started_at` + 固定观测时钟），单测 30/30、4 时区全量 653 passed；② J2 真机延迟样本出数（dev 链路 3 个只读 APP LIST：dispatch→pickup p50 16.0s / pickup→report 0.0s / total 16.0s，`updated_at` 代理口径已实测印证）；③ J1 定时触发 5s 循环真实到点两轮（`actor=scheduled`，done，游标去重新增 0）；0 重启，设备已还原生产 conf（`boot=6c5d`、`hbcode=200`），dev 服务 stopped；任务行固件版本对比保留记债（docs/13 §41）。证据 `~/.tsb-local-lan/evidence/j2-device-latency-20261225-010704.json`、`j1-auto-sync-live-20261225-010939.json`。
 
+## §K K1 固件维度通道延迟（2026-12-25，落地 §J2 原记债最小方案）
+
+约束：平台侧小改动，0 重启设备；真机只走本机局域网 dev 链路；不改 automation 三项，maintenance/J1 默认关闭，不删正式游戏。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| K1 固件维度通道延迟 | P1 | 迁移 034 给 `device_tasks` 加 `device_firmware`（派发时从 `devices.firmware` 快照；旧行 NULL→unknown，不回填）；`/api/health-panel` `device_latency` 保留总览并新增 `current_firmware` + `by_firmware` 分组；前端延迟块展示当前固件与分组、unknown 说明；迁移/聚合/权限单测；dev 真机验证后发版 r114 并线上复核 | **完成**（2026-12-25，commit `41ca352`，r114 / 0.19.0；pytest 655 passed；dev 真机 v48 组 2 样本 p50 1.0s、旧行 11 样本 unknown 单列；线上迁移 34/34，30 分钟窗口空态、1440 分钟窗口 35 样本 unknown；0 重启；docs/13 §42） |
+
