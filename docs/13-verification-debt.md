@@ -568,9 +568,9 @@
 
 
 
-## §35 I2 平台与设备健康面板（2026-12-24，本地门禁通过，**待发版**）
+## §35 I2 平台与设备健康面板（2026-12-24，r109 已发版 + 线上只读实拉通过 → done）
 
-> 对应 docs/17 §I I2，实现口径见 docs/12 §49、需求见 docs/01「I2 平台与设备健康面板」。尚未发版，生产仍是 r108 / commit `afcf5c3` / version 0.15.1；线上复核待发版后由主代理补。
+> 对应 docs/17 §I I2，实现口径见 docs/12 §49、需求见 docs/01「I2 平台与设备健康面板」。生产 **r109 / commit `ae538e8` / version 0.16.0**（rev 245 running、desired 246），线上复核已由主代理完成。
 
 | 验收项 | 状态 | 证据 |
 | --- | --- | --- |
@@ -582,7 +582,7 @@
 | 响应不泄露 token/secret/票据/密钥 | 通过（单测） | 用例 ⑦ 遍历响应键集排除 `token/token_hash/secret/password/ticket`，原文不含敏感串 |
 | 前端只读面板零写入口、只读身份隐藏 | 通过（e2e） | 管理员 /settings 渲染 `.health-panel`（标题「平台与设备健康」+ 迁移段落）；只读身份面板 count=0；面板无按钮/表单控件；只读流 `writes` 为空 |
 | 后端 pytest / ruff / 前端 build / readonly e2e | 通过 | pytest **622 passed**（基线 615 + 7）无 skip；ruff clean；`vite build` 成功；`E2E 全部通过` |
-| 线上接口实拉（管理员签名会话，只读 GET，未触达设备） | 待发版 | 发版后在 r109+ 容器内复核 `GET /api/health-panel` 200：版本/build、迁移 32 条对齐、在线率/成功率/存储日志段落齐全；本轮未连生产、未连真机 |
+| 线上接口实拉（管理员签名会话，只读 GET，未触达设备） | 通过 | r109 容器内 `127.0.0.1:8080`：匿名 `GET /api/health-panel` → **401** `TSB_AUTH_MISSING`；管理员签名 → **200**（响应 29,822 B）：`version`=0.16.0 / `build.ref=r109` / `commit=ae538e8`；`migrations` applied_count **32** = code_count 32、`status=ok`、`missing_in_db`/`extra_in_db` 均空；`devices` total 1 / online 1 / `online_rate=1.0`（口径 `devices.status` 心跳，非实时 ping）；`tasks` total 38 / done 34 / failed 4 / `success_rate=0.8947`、失败原因 top `ERR open 0x00000202` ×4（task 78/81/83/85）；`download_jobs` total 1 / done 1 / `success_rate=1.0`；`conversion` `sample_count=0` → 时长与 `peak_memory_rss` 均 `null` + `memory_sampling=none`（近 24h 无转换样本，不回填）；`storage` 231 个心跳快照点（sd_free 35.69 GiB / sd_total 996.5 GB 区间）、`logs` 进程内缓存为空带 `reason`（不落盘）；敏感串扫描 3 处命中均为**迁移版本名**（`027_device_token_revert`/`016_device_download_ticket_hash`/`018_device_ticket_binding`），无真实 token/ticket/secret |
 | 前端页面人工复核（面板字段显隐、缺失值「—」） | 由 e2e 断言覆盖，未做浏览器人工目检 | `readonly-audit.mjs` 已断言管理员面板渲染、只读隐藏；人工目检留作下次 GUI 会话顺带确认 |
 
 **无设备侧变更**：纯平台侧只读聚合，不改设备协议、不新增设备写命令、0 重启；未改 `automation.on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，未改 maintenance 三个开关与 dry_run 口径。
