@@ -414,3 +414,28 @@
 - 本机链路 RTT 64–100ms（经 bridge NAT），G1 实时抓取 18.4s 慢于线上 9.5s，主要随设备异步任务通道周期波动；设备轮询钳制 5s 是延迟主因之一。
 - **门禁**：本次无代码改动；基线 `pytest 571 passed`、`ruff check app` All checks passed；生产不部署新版本（本次为联调不是发版）。
 - **建议**：日常真机联调走本机局域网链路，生产仅用于发版与线上复核。
+
+## §28 H1 任务通道长轮询 / v48 实测记录与残留观察（2026-12-24，r102 / v48）
+
+> 对应 docs/17 §H H1（done，commit `ff0c6f4`，平台 r102，设备 v48）。本机 dev 链路（Mac `192.168.2.1:8000` + 仓库外独立 dev 库），与 §27 同一环境口径；结束后设备 conf 已还原生产并回 `tls=on hbcode=200`，dev 服务停止、8000 释放。现场留存件在仓库外 `<home>/tsb-local-test-20261224/`（0600，未入库）。
+
+### 28.1 优化前后局域网实测对比
+
+| 场景（派发→拾取→回包） | v47 基线（dev 链路） | v48（dev 链路） | 口径 / 备注 |
+| --- | --- | --- | --- |
+| APP LIST 端到端（含枚举 698 条） | **5.10s**，26,840 B / 703 行 / 698 条 | **1.02s**，26,840 B / 703 行 / 698 条，含 `01179e9b38a60000`，无 PONG 污染 | H1 通道主指标；派发后在途 `GET ?wait=18` 被唤醒立即回包，落在 3–5s 目标内 |
+| G1 `await_log=true` 实时抓取 | 30.08s `timeout`（inner elapsed 20,389ms，`available=False`） | 37.25s `available=True`（inner elapsed 56,571ms） | 部署后冷启动 + 本地链路 flap（`accept errno=113`/`hb fail rc=7`/`reopen`）混杂；属 H3 冷启动消缺，非通道拾取 |
+| G1 后台 `log-refresh` | 21.36s | 56.98s | 同上，受冷启动/链路 flap 与日志体积影响；H3 范畴 |
+| G3 pinned `subdir=2020/10/17, limit=2` | 54.55s `done`，1 张 86,163 B，SHA-256 `622fa857…681b730` | 36.35s `timeout`（1 张已归档 86,163 B，哈希一致；重复触发无新传输） | 60s 枚举预算下 `timeout` 属 H2 分层枚举，非本轮通道 |
+
+- **分解口径**：H1 优化的是「派发→设备拾取」一跳。长轮询在途请求被 `dispatch()` 经 asyncio Event 立即唤醒，纯通道拾取为亚秒级；APP LIST 端到端 1.02s 里的残余主要是设备端枚举与回包组装。G1 `fs_read` 重任务在 dev 库落库时长 36–39s，主要由日志读取与部署后链路 flap 占据，不能据此判定通道回退。
+- **协议变化**：任务拉取 `GET /api/devices/me/tasks?wait=<秒>`（v48 设备 `wait=18`，平台上限 25s）；心跳间隔仍由 `poll_interval_s`（默认 15s）控制，与任务通道解耦；旧设备不带 `wait` 立即返回，向后兼容。
+- **产物与回滚**：v48 NSP 531,704 B / `f84f3e93…340dfe`；bridge v2 221,184 B / `5582bfb9…216`；zip 509,995 B / `c50d811b…a2e9`（打包时间戳致 zip 哈希非确定）。v47 回滚包 531,673 B / `a35dd84ad3cb…c74c9a5`，回滚 `python3 tools/switch_ctl.py rollback v47 --want v47`。
+
+### 28.2 残留 / 观察项（留待 H2/H3/H4，不在本轮）
+
+- **G3 全量枚举受 60s 预算限制**（H2）：多年/月空目录逐目录 LS 耗尽预算记 `timeout`；本轮 pinned 小范围可同步，但全量仍需分层枚举 + 分片预算 + 游标断点续跑。
+- **G1 冷启动首轮慢/超时**（H3）：部署后首轮与日志体积、链路 flap 叠加，`await_log`/`log-refresh` 未在稳定链路复测到收敛阈值；需冷启动重试/预热。
+- **本地 8099 控制台间歇不可达**：部署后观察到 `bridge100` 上 10.0.99.229:8099 周期性 `timed out` / `Errno 51 Network unreachable`，与设备日志 `accept errno=113`、`reopen` 计数上升一致；设备出站生产心跳独立于本地 8099 控制台，PONG 复测 `tls=on hbcode=200`。属环境/本地链路现象，未二次重启；后续联调需在链路稳定窗口复测 G1/G3 端到端。
+- **长轮询连接堆积观察**：单设备在途长轮询由注册表按 device_id 管理，断连/超时 finally 清理；生产单实例下并发在途等待者数未做长期采样，列为后续观测项。
+- **门禁**：pytest 580 passed、ruff 全过、前端 build OK、readonly e2e 全过；未 skip 主路径。

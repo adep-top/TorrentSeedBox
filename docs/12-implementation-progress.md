@@ -1919,3 +1919,43 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 承接 §37 / docs/13 §27：在独立 dev 数据目录（仓库外）standalone 起本机服务 `0.0.0.0:8000`，设备经 bridge NAT `192.168.2.2 → 192.168.2.1:8000` 直连，备选 `192.168.20.41:8000` 未用；两地址 `/healthz` 本机自测 200，macOS 防火墙全局关闭。
 - 三项真机闭环：G1 `await_log` 复测 18.37s 成功（11,934 B/200 行）、`log-refresh` 19.35s（13,830 B/200 行）；APP LIST `result_code=0`、26,840 B/703 行、快照 698 条；G3 pinned `subdir=2020/10/17` 归档 1 张 86,163 B jpg，SHA-256 `622fa857…681b730`，重复触发无新传输，cleanup 仅删平台副本、设备源文件仍在。
 - 还原：remote.conf 回读 sha256 与备份一致，设备恢复生产 `https://box.adep.top`、`tls=on`、`hbcode=200`；设备重启 0 次，无测试残留文件；无代码改动，pytest 571 passed、ruff 全过，生产不发版。详细对比与现场留存件见 docs/13 §27。
+
+### 39. H1 设备任务通道延迟优化（sysmodule v48，2026-12-24，平台 r102 / commit `ff0c6f4`，done）
+
+> 收口 docs/17 §H 的 **H1**（H2/H3/H4 不在本轮）。目标：设备任务通道端到端延迟从局域网实测 18–24s 压到 3–5s 内，空闲保持低功耗。本轮代码 commit `ff0c6f4`，平台发版 **r102**，设备升级 **v48**（一次有效重启）。
+
+**根因（本轮前已定位）**：`device-agent/sysmodule/source/main.c` 旧 `TASK_POLL_BASE=4u`、`TASK_POLL_CAP=60u`，任务线程空闲指数翻倍退避到 60s；`poll_interval_s` 只控心跳，任务通道节奏与心跳解耦不充分。设备异步任务派发后最坏要等一个退避周期才拾取，叠加平台侧旧接口「查询即返回」的短轮询，LS→GET 两跳在局域网实测 18–24s。
+
+**平台侧长轮询（`service/app/devices.py`、`service/app/main.py`）**：
+- `GET /api/devices/me/tasks` 支持 `wait=<秒>` 查询参数：`_clamp_task_wait` 纯函数把 None/空/负/非数字钳为 0（非法值抛 400），正值夹紧到 `MAX_TASK_WAIT_SEC=25.0s`；旧客户端不带 `wait` 走 `wait=0` 立即返回，保持兼容。
+- `DeviceService` 新增 `_wait_lock` / `_waiters: dict[str,set[asyncio.Event]]` / `_wait_loop`：`wait_for_tasks()` 先查一轮（有任务立即返回）；无任务且 `wait>0` 注册事件挂起，由派发唤醒或超时后再查一轮；注册后二次查库闭合「首轮查空→派发→注册」之间的漏唤醒窗口；`finally` 中清理注册表，断连/取消/超时不堆积在途事件。
+- `dispatch()` 落库后调 `notify_tasks(device_id)`：`loop.call_soon_threadsafe` 跨线程唤醒该设备全部在途等待者；无等待者空操作。等待者按 `device_id` 隔离，多设备/并发请求不串任务、不重复派发（任务状态机由 DB 保证）；长轮询用 asyncio 事件/条件变量，**不忙等轮询 DB**。
+- 端点改为 async，解析 `wait` 后调 `svc.wait_for_tasks`。
+
+**设备端 v48（`device-agent/sysmodule/source/main.c`）**：
+- 任务通道与心跳解耦：心跳仍走 `poll_interval_s`（默认 15s，解析钳 5–300s）；任务线程独立节奏。
+- 任务请求带 `?wait=18`（`TASK_LONGPOLL_WAIT=18u`），curl 总超时 12s→25s（大于 wait 留余量）；空闲退避 `TASK_POLL_BASE 4u→2u`、`TASK_POLL_CAP 60u→10u`。
+- 新增纯函数 `taskNextInterval(bool busy, bool activity, u32 prev)`：忙时（上一轮执行过任务）返回 0（回包后立即连拉，不叠加上一轮睡眠）；有待重试回写回到 BASE；空闲翻倍封顶 CAP。
+- 运行时版本串全部 v48（UA `tseed-sys/v48`、`PONG v48`、`firmware=v48`、boot log `tseed-sys v48 boot`）；TLS、`remote.conf` 热重载、崩溃上报等既有能力不变。
+
+**测试与门禁**：
+- 平台单测 8 例（`service/tests/test_devices.py`）：有任务立即返回、旧客户端空立即返回、空挂起至超时、非法 wait 400、wait 夹紧上限、派发唤醒 + 注册表清理、跨设备隔离、回报前不重复 / 回报后清空。
+- 宿主 C 测试 `tools/test_sysmodule_v48_backoff.py`：从 main.c 原样抽取 `taskNextInterval` 编译运行，断言 busy=0 / activity=base / 空闲翻倍封顶，常量 2/10/18 与源码宏交叉核对；既有 5 个宿主 C 测试（treewalk / v47 sink / crash / remoteconf / rmdir）全 PASS。
+- 静态断言 `service/tests/test_sysmodule_v44_static.py` 版本升 v48，新增 v48 长轮询/退避静态用例。
+- 门禁：service **pytest 580 passed**（基线 571 + 9 新增）、`ruff check app tests` All checks passed、前端 `bun run build` OK、readonly e2e `E2E 全部通过`；新增/更新测试未 skip 主路径。
+
+**产物（v48，打包时哈希）**：
+- sysmodule NSP `tseed-sysmodule.nsp` / `tseed-sys-v48.nsp`：**531,704 B** / sha256 `f84f3e93e1b61e1227bbd7ea407e2d399e83bf0409f2a10937fa5b81fc340dfe`（sha1 `9791c288b30751193cab7154f9b3acf1770422e8`）。
+- bridge `tseed-bridge.nro` v2：**221,184 B** / sha256 `5582bfb90a31b0441a83000bcf3a41a6ef5de2614e893c0383ccf0b23c915216`。
+- SD 卡一键包 `tseed-sdcard-v48.zip`：**509,995 B** / sha256 `c50d811b8c4f1b53564bf9750845137a64b8060f3f4b12c293211bc4b182a2e9`（zip 内含打包时间戳，非确定性哈希；NSP/bridge 为稳定核对件）。
+- dist manifest `commit=ff0c6f4`；service tar `/tmp/tsb-r102.tar` 3,010,560 B / 102 文件 / 6 资产，tar 内嵌 NSP 哈希与本地一致。
+
+**真机部署（一次有效重启）**：preflight 核对 v47 基线与候选 NSP 哈希；`python3 tools/switch_ctl.py deploy device-agent/sysmodule/tseed-sys-v48.nsp --want v48` 上传/暂存校验/安装校验/备份旧版/切换/切换校验全 OK，伴随一次 sysmodule REBOOT；重启后 `PONG v48 sd=1 tls=on hbcode=200 boot=6c5d`，能力/心跳正常；审计 `backups/audit.jsonl` deploy result=ok。
+
+**回滚路径**：v47 回滚包 `device-agent/sysmodule/backups/10-0-99-229-v47-a35dd84ad3cb.nsp`（531,673 B / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`），与仓内 `tseed-sys-v47.nsp` 同哈希；`switch_ctl.py ROLLBACK_ARTIFACTS` 已加 `v47→tseed-sys-v47.nsp`。回滚命令：`python3 tools/switch_ctl.py rollback v47 --want v47`。
+
+**局域网实测（本机 dev 链路，独立 dev 库；详见 docs/13 §28）**：轻量 LS / APP LIST 端到端 v47 5.10s → v48 **1.02s**（26,840 B / 703 行 / 698 条，无 PONG 污染），落在 3–5s 目标内；长轮询在途请求被派发立即唤醒（服务日志同连接 `GET ?wait=18` 派发后即回包）。G1 日志抓取与 G3 同步的残余耗时主要受 H2 枚举预算、H3 冷启动及部署后链路 flap 混杂，非本轮 H1 通道问题，留待后续任务。
+
+**发版核对**：r102 镜像 `adep/torrentseedbox:r102`（imageId `sha256:a46321c44e94bb78ae4de60916a879e57d1ef16207345d914c62455a70ebba6a`）；`/healthz` `ref=r102 commit=ff0c6f4` **commit MATCH**，version 0.10.1；settings 保持 `on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`，maintenance 三开关 `false` / `dry_run=true` 不变；内嵌 assets 为 v48（NSP f84f3e93…）。`/api/device-assets` 端点对 readonly 会话 403，与 r58/r60 口径一致，以镜像内嵌 tar 资产哈希核对为准。
+
+**约束遵守**：本轮设备有效重启 **1 次**（累计有效重启 **9 次**）；未关机、未二次 reboot、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；全程未打印/落库 token/secret/密钥；dev 库在仓库外，生产库/生产设置未改动。

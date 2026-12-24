@@ -109,6 +109,7 @@
 - **v38 稳定性与安全协议补充（D5，2026-12-22，待真机验收）**：
   - **TLS 校验**：七处出站 curl（心跳/任务回写/任务拉取/上传分片/上传回写/下载拉取/下载 NSP）统一经 `applyTlsOpts`；`tls_verify=on/auto` 开启时 `VERIFYPEER=1 / VERIFYHOST=2` 并带 `CURLOPT_CAINFO`。`auto` 模式下 SD 无 bundle 时回落不校验（兼容未配 bundle 的旧卡）；bundle 缺失时握手不会因缺根 CA 直接失败。设备 RTC 时间明显偏差会触发证书有效期校验失败。
   - **空闲轮询退避**：任务线程基值 4 s / 上限 60 s，传输线程基值 5 s / 上限 60 s，空闲指数翻倍；有任务、待回写或心跳响应带 `"wake":true` / `"command"` 时立即回基值。`PING` 末尾新增 `ti=<任务线程当前间隔 s> tri=<传输线程当前间隔 s> tls=on|off`。`firmware=v38`，`PING` 返回 `PONG v38 ...`。
+  - **v48 任务通道长轮询（2026-12-24，H1）**：任务轮询与心跳解耦——心跳间隔仍由 `remote.conf` 的 `poll_interval_s`（默认 15s）控制，任务线程独立节奏。任务拉取改为 `GET /api/devices/me/tasks?wait=18`（平台长轮询，派发即唤醒在途请求）；任务线程空闲退避收紧到基值 **2s** / 上限 **10s**，忙时（上一轮执行过任务）回包后立即连拉（间隔 0），有待重试回写回到基值；任务请求 curl 总超时 25s（大于 wait 留余量）。`firmware=v48`，`PING` 返回 `PONG v48 ...`；旧设备不带 `wait` 保持立即返回兼容。
   - **保活 R&D**：见 §13.16；sysmodule 上下文无可用系统级保活接口，本轮不提供「远程保持唤醒」开关。
 
 - **v44 升级/崩溃防护协议补充（E3，2026-12-23，本地候选；待真机验收）**：
@@ -545,7 +546,7 @@ Web 侧对应 `/api/launch`：
 | 方法 | 路径 | 角色 | 语义 |
 | --- | --- | --- | --- |
 | `POST` | `/api/devices/register` | 设备 | 注册（device_id/hostname/能力/固件版本），平台签发设备 token |
-| `GET` | `/api/devices/me/tasks` | 设备 | token 鉴权，拉取本设备待下发任务（含 NSP 直链、任务参数） |
+| `GET` | `/api/devices/me/tasks?wait=<秒>` | 设备 | token 鉴权，拉取本设备待下发任务（含 NSP 直链、任务参数）。v48 起支持长轮询：`wait>0` 无任务时服务端挂起到「派发唤醒」或超时再返回；平台上限 25s，非法值 400；不带 `wait`（旧设备）立即返回兼容 |
 | `POST` | `/api/devices/me/tasks/{id}/report` | 设备 | 回写进度/结果（状态、rc、msg、output、时间戳） |
 | `POST` | `/api/tasks/{id}/dispatch` | admin | 把已完成下载/转换的 NSP 分发给指定设备 |
 | `GET` | `/api/devices`、`/api/devices/{id}/tasks` | admin/只读 | 设备列表与任务历史 |

@@ -1,6 +1,6 @@
 # tseed-sys —— Switch 常驻 sysmodule（P3 底座）
 
-当前**线上运行 v47**（2026-12-24 r92 一次 sysmodule REBOOT 部署；`PONG v47 sd=1 tls=on`、`hbcode=200`、`boot=4cdd`；D51 `APP LIST` 截断修复真机闭环）。历史 v46（2026-12-23 r89，`boot=489e`，`remote.conf` 热重载免重启；v45 含本 PID 崩溃转储主动上报）为回滚保留版本。回滚产物保留：v46 `64fdd50e…36087`、build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`/v43 `00fda357…4208`/v41 `98d2c259…3e5c`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
+当前**线上运行 v48**（2026-12-24 r102 一次 sysmodule REBOOT 部署；`PONG v48 sd=1 tls=on`、`hbcode=200`、`boot=6c5d`；H1 任务通道长轮询 + 任务/心跳解耦真机闭环）。历史 v47（2026-12-24 r92，`boot=4cdd`，D51 `APP LIST` 截断修复）、v46（2026-12-23 r89，`boot=489e`，`remote.conf` 热重载免重启；v45 含本 PID 崩溃转储主动上报）为回滚保留版本。回滚产物保留：v47 `a35dd84ad3cb…c74c9a5`、v46 `64fdd50e…36087`、build#4 v45 `3d722d5e…195916`、build#3 `60c706a2…b5c1c`、v44 `e8620665…bcfd6f`/v43 `00fda357…4208`/v41 `98d2c259…3e5c`；v41 说明：2026-12-22，D27：长任务进程内调度 + 下载瞬时错误自动重试/Range 续传；v40 SD 挂载/空间检测透出 + 写盘前置失败 + FS 会话泄漏修复；v39 传输下载鉴权头；v38 起含 TLS 可配置证书校验、空闲轮询退避；真机验收状态见文末版本段。以 TorrentShopNX 为业务底座，但本目录只负责「常驻 + 可观测 + 可远程更新」，
 下载/安装逻辑后续接入。
 
 ## 平台远程接入（v29）
@@ -395,6 +395,16 @@ Switch 息屏锁屏后 Wi-Fi 会断开、平台 45 s 无心跳后判离线，需
 - **测试/构建**：新增宿主 C `tools/test_sysmodule_v47_sink.py`（抽取 `tseed_send`：捕获关闭走 socket、开启追加 NUL 收尾、超 64 KiB 钳到 `cap-1` 末字节 NUL、`c>=0` 隔离污染）；服务端 +4 例（大列表全量解析排序/污染排除/旧格式兼容/>12 KiB 完整落库）；静态断言升 v47 + 缓冲容量/BSS 全局/`c<0` 守卫。门禁 pytest **473 passed**、ruff/前端 build/readonly e2e 全过，宿主 C 五测 PASS；容器 `build_in_docker.sh sysmodule` 干净重建无 warning。
 - **产物**：v47 **531,673 B** / sha256 `a35dd84ad3cbcfc73c52a557e2f92b2760b425912f85178998ce3aee0b2f8461`（sha1 `0a50cb485273696765557e994d973e32b6ccafc9`）；zip `tseed-sdcard-v47.zip` 509,874 B / `52b24a6199f877fcf78c4290e6832fe85b7a3cad7c6c2ab96c7e25ca712c917e`。BSS 4,926,184 B（含 4 MiB 内部堆），本轮净增 ≈106 KiB，NSP 体积不随 BSS 增长。
 - **状态（closed，真机闭环）**：授权重启窗口单次 `deploy tseed-sys-v47.nsp --want v47`（531,673 B / sha1 `0a50cb48…`）安装/校验/备份/切换全 OK，REBOOT 后 `PONG v47 sd=1 tls=on hbcode=200 boot=4cdd up_s=19`；后续只读 ping `PONG v47 sd=1 tls=on hbcode=200 boot=4cdd up_s=45 dl=0/0 fg=0 busy=0`。raw `APP LIST`（8099 直连，未走平台任务）**26,841 B / 703 行**、`count=698 sd_rc=0x00000000 nand_rc=0x00000000`，以 `# nand wr=2 tot=2`/`OK`/`END` 结束，`01179e9b38a60000` 命中、无 8191 截断、无 PONG/其他任务污染。本轮有效重启 **+1**，累计有效重启 **8 次**。残留边界：raw 直连绕过 `c<0` 任务捕获缓冲，平台任务端到端（捕获→入库→快照）由服务端单测 + 宿主 C 边界测试覆盖，下一次真实任务顺带观察。v46 回滚包留档 `backups/10-0-99-229-v46-64fdd50eadbb0.nsp`（531,801 B / `64fdd50e…36087`）。
+
+## v48：任务通道长轮询 + 任务/心跳解耦（H1，2026-12-24，**r102 上线、已真机上机**）
+
+- **根因**：旧任务线程空闲退避 base 4s / cap 60s 指数翻倍到 60s，`poll_interval_s` 只控心跳，派发后最坏要等一个退避周期才拾取；叠加平台短轮询，LS→GET 两跳局域网 18–24s。
+- **实现（`source/main.c`）**：任务轮询与心跳解耦（心跳仍走 `poll_interval_s` 默认 15s，钳 5–300s）；任务请求 `GET /api/devices/me/tasks?wait=18`（`TASK_LONGPOLL_WAIT=18u`），curl 总超时 12s→25s；空闲退避 `TASK_POLL_BASE 4u→2u`、`TASK_POLL_CAP 60u→10u`；新增纯函数 `taskNextInterval(busy, activity, prev)`：忙时返回 0（回包后立即连拉）、有待重试回写回基值、空闲翻倍封顶。平台侧长轮询：有任务立即返回、无任务挂起到派发唤醒或超时、上限 25s、旧客户端不带 `wait` 立即返回兼容（见 `service/app/devices.py`、`docs/15`）。
+- **版本串**：`PONG v48`、心跳 `firmware=v48`（3 处）、User-Agent `tseed-sys/v48`、boot log `tseed-sys v48 boot`；TLS、`remote.conf` 热重载、崩溃上报既有能力不变。
+- **测试/构建**：宿主 C `tools/test_sysmodule_v48_backoff.py`（抽取 `taskNextInterval` 编译运行：busy=0 / activity=base / 空闲翻倍封顶，常量 2/10/18 交叉核对源码宏）；平台 8 例长轮询单测；静态断言升 v48；既有宿主 C 五测 PASS。门禁 pytest **580 passed**、ruff/前端 build/readonly e2e 全过；容器 `build_in_docker.sh sysmodule` 干净重建无 warning。
+- **产物**：v48 **531,704 B** / sha256 `f84f3e93e1b61e1227bbd7ea407e2d399e83bf0409f2a10937fa5b81fc340dfe`（sha1 `9791c288b30751193cab7154f9b3acf1770422e8`）；bridge v2 221,184 B / `5582bfb9…216`；zip `tseed-sdcard-v48.zip` 509,995 B / `c50d811b…a2e9`（zip 含打包时间戳，哈希非确定）。
+- **状态（真机闭环）**：单次 `deploy tseed-sys-v48.nsp --want v48` 上传/校验/备份/切换全 OK，伴随一次 sysmodule REBOOT；回包 `PONG v48 sd=1 tls=on hbcode=200 boot=6c5d`；局域网 dev 链路 APP LIST 端到端 5.10s→1.02s（26,840 B/703 行/698 条，无 PONG 污染）。本轮有效重启 **+1**，累计 **9 次**。v47 回滚包 `backups/10-0-99-229-v47-a35dd84ad3cb.nsp`（531,673 B / `a35dd84ad3cb…c74c9a5`），回滚 `python3 tools/switch_ctl.py rollback v47 --want v47`。G1/G3 残余耗时受 H2 枚举预算、H3 冷启动与部署后链路 flap 混杂，留待后续任务。
+
 
 ### E3 遗留债收口（2026-12-23，D39/D40/D41）
 
