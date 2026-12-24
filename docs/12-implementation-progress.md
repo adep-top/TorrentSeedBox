@@ -2318,3 +2318,15 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **真机 dev 验证**：dev 库 34/34 迁移后经 API 派发 2 只读 `APP LIST` → 新行 `device_firmware=v48`；`window_min=60`：`v48` 组 samples=2（p50 1.0s）、`unknown` 11 样本单列。证据 `~/.tsb-local-lan/evidence/k1-firmware-latency-20261225-011859.json`；0 重启，`restore` 后 `boot=6c5d`、`hbcode=200`，dev stopped。
 - **r114 发版**：`/healthz` `r114/41ca352/0.19.0`；线上只读：迁移 34/34 latest 034 ok；30 分钟窗口 `samples=0, current_firmware="v48", by_firmware={}`，1440 分钟窗口 35 样本全 `unknown`；J1 默认关闭、automation/maintenance 约束未变。
 
+
+## 三十八、2026-12-25 L1 真实拾取锚点（sysmodule v49）+ L2 生产 v48 样本，r115 / 0.21.0 上线（commit `3a61f41`）
+
+**设备端（v49）**：任务真正取走时抓 `picked_at`（epoch 秒），回包顺带 `poll_gap`（上次取任务回包→本次取走秒数）与 `device_now`（回包发出时刻）；回包体抽成纯函数 `taskReportBody()`，只在锚点有值才追加键，无锚点体与 v48 逐字节一致（旧平台零感知）；PONG 末尾 `pa/pg` 便于真机核对；UA `tseed-sys/v49`。产物 532,313 B / `6bfdd0d6…d38e3`。
+
+**平台侧**：迁移 `035_device_task_picked_anchor.sql` 加 `device_tasks.picked_at`、`poll_gap_sec`（旧行 NULL 不回填）；`report_task()` 按 `device_now` 折算时基并做区间校验，异常整条丢弃；`device_latency` 优先真实锚点（派发→拾取、拾取→回包）、缺锚点回退 `updated_at` 代理，每阶段实/代理样本数分列，新增顶层 `poll_gap` 汇总；前端延迟卡片展示真实/代理样本数与 poll_gap；版本号 0.21.0。
+
+**真机首测暴露的真实缺陷**：首版只带 `picked_at`，dev 实跑出现锚点晚于回包 16s → 定位设备 RTC 比服务器快约 16s（Mac 侧与 baidu/box `Date` 头仅差 0.6–2.2s）。补 `device_now` 后按偏移折算，锚点才可信。**本轮因此部署两次（重启 2 次，累计 11）**：v49 首版 `7346354f…`（boot `6c5d→531c`）→ 时钟修复版 `6bfdd0d6…`（boot `486a`）；v48 `f84f3e93…340dfe` 保留回滚。
+
+**结果**：dev 链路（`sw-pddupufl5c`，#81–83）真实纯拾取延迟 `real p50 0.0s / max 1.0s`（对比 §37 代理口径 16.0s 端到端），`poll_gap` p50 4.0s / p95 29.6s；生产 v48 组（#92–94，发版前）3 样本 `dispatch_to_pickup` p50 0.0 / p95 1.8s，`unknown` 26 条单列；发版后生产 #95/#96 拿到真实锚点（`real_anchor_count=2`），但设备 idle/休眠使 `poll_gap` 达 1848s，属现场证据而非延迟指标。
+
+**发版**：r115 / 0.21.0 / commit `3a61f41`，commit MATCH；镜像 `sha256:92570903…330338c`（tar 3,205,120 B，未带 `service/static` 本地副本）。线上只读复核：迁移 35/35 latest 035、`/api/device-assets` sysmodule v49、设备 online/v49、三项 automation 与 maintenance/J1 默认关闭未变。门禁：pytest 661 passed（含 4 时区）、ruff clean、`vite build` 成功、readonly e2e 全过。0 关机、未改生产设置、未删正式游戏。详见 docs/13 §43、docs/17 §L。

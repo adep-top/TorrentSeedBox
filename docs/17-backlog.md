@@ -375,3 +375,15 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 | --- | --- | --- | --- |
 | K1 固件维度通道延迟 | P1 | 迁移 034 给 `device_tasks` 加 `device_firmware`（派发时从 `devices.firmware` 快照；旧行 NULL→unknown，不回填）；`/api/health-panel` `device_latency` 保留总览并新增 `current_firmware` + `by_firmware` 分组；前端延迟块展示当前固件与分组、unknown 说明；迁移/聚合/权限单测；dev 真机验证后发版 r114 并线上复核 | **完成**（2026-12-25，commit `41ca352`，r114 / 0.19.0；pytest 655 passed；dev 真机 v48 组 2 样本 p50 1.0s、旧行 11 样本 unknown 单列；线上迁移 34/34，30 分钟窗口空态、1440 分钟窗口 35 样本 unknown；0 重启；docs/13 §42） |
 
+
+## §L L1 真实拾取锚点 / L2 生产 v48 样本（2026-12-25，r115 / 0.21.0 已发版）
+
+约束：真机只走本机局域网 dev 链路；未关机、不改 `automation` 三项、maintenance/J1 默认关闭、不删正式游戏；生产只派发只读任务。**例外并如实记账：本轮设备重启 2 次（预授权 1 次）**，原因是首版 v49 缺 `device_now`，真机样本暴露 Switch RTC 快 +16s，不修则真实锚点永远不可信。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| L1 sysmodule v49 真实拾取锚点 | P1 | 设备端任务取走时记 `picked_at` 并带回 `poll_gap`/`device_now`（旧平台兼容：无锚点回包体与 v48 逐字节一致）；平台迁移 035 落 `picked_at`/`poll_gap_sec`，`device_latency` 优先真实锚点、缺则回退 `updated_at` 代理并在 note 说明，前端区分真实/代理样本数；构建 v49 上机单次 deploy 验证 `PONG v49`/`hbcode=200`，dev 链路实测纯拾取延迟 | **完成**（`3a61f41`，r115 已发版；dev 真实 `real p50 0.0s / max 1.0s`、`poll_gap` p50 4.0s/p95 29.6s；pytest 661 passed；设备重启 2 次、累计 11；docs/13 §43） |
+| L2 生产 v48 组自然出数 | P1 | 生产派发 1–2 个只读 `PING`/`APP LIST`（不动设备数据），让 `device_latency.by_firmware.v48` 出真实样本并记录 p50/p95，不派写/安装 | **完成**（#92/#93 `power_info`、#94 `app_list`：v48 组 3 样本 `dispatch_to_pickup` p50 0.0 / p95 1.8 / max 2.0s，`unknown` 26 条 p50 8.5 / p95 38.8 单列；证据 `~/.tsb-local-lan/evidence/l2-prod-v48-latency-20261225-014822.json`） |
+| 发版与文档 | P1 | 合并发版核对 `/healthz` ref/commit/version、生产只读确认迁移 35/35 与 assets v49、回填 docs/05/12/13/17/README、双远端同步 | **完成**（r115 / 0.21.0 / `3a61f41` commit MATCH、镜像 `sha256:92570903…`；迁移 35/35；assets sysmodule v49） |
+
+**§L 剩余项（观察/记债）**：① 毫秒级拾取延迟未做——当前 `picked_at` 为秒级，真实拾取延迟下限 0/1s，若需亚秒需再加毫秒字段（设备端 + 迁移）；② 迁移 034/035 之前的旧任务 `picked_at` 永远 NULL、永久按 `updated_at` 代理锚点计，不回填不造假；③ 生产 v49 样本 #95/#96 因主机 idle/休眠出现 `poll_gap` 1848s、`dispatch_to_pickup` 284–287s，属「轮询暂停」现场证据，可考虑做成健康面板提示/告警（未做）；④ `readonly-audit.mjs` D46 重试链路 `waitForResponse` 偶发 10s 超时（重跑即过，既有 flake）。
