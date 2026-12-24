@@ -26,6 +26,21 @@ from tests.conftest import sign_headers
 NOW = int(time.time())
 
 
+@pytest.fixture(autouse=True)
+def _freeze_obs_clock(monkeypatch: pytest.MonkeyPatch):
+    """固定观测时钟：所有用例的时间锚点（模块级 NOW）与 ``observability._now()`` 同源。
+
+    避免「导入时刻 NOW」与「查询时刻真实时钟」漂移（如进程/流水线排队跨窗口、系统时钟跳变）
+    导致样本窗口判空（docs/13 §39 时序敏感 flake）。每次用例重取 NOW 并注入同一时钟。
+    """
+    global NOW
+    NOW = int(time.time())
+    from app import observability as obs_mod
+
+    monkeypatch.setattr(obs_mod, "_now", lambda: NOW)
+    yield
+
+
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         data_root=tmp_path / "data",
@@ -233,13 +248,22 @@ def test_health_panel_conversion_uses_finished_anchor_even_if_job_not_done(
     """迁移 033：转换完成即可计入耗时/峰值内存，不要求 job 已 done（已派发/安装中同样统计）。"""
     conn = connect(settings.db_path)
     try:
+        # 关键：dispatched 行必须挂一个仍在途的 device_tasks 行，否则 TestClient 生命周期里的
+        # 后台 ``sync_download_jobs`` 会把「device_task_id 为空」的 dispatched job 判失败并
+        # 清掉 convert_started_at（docs/13 §39 时序 flake 的真实根因）。
+        cur = conn.execute(
+            "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+            " created_at, updated_at, detail) VALUES (?, 'install', 'installing', 0, '', 0, ?, ?, '{}')",
+            ("switch-online", NOW, NOW),
+        )
+        task_id = cur.lastrowid
         conn.execute(
-            "INSERT INTO device_download_jobs (device_id, torrent_task_id, title, file_name, source_format,"
-            " converted_format, convert_state, convert_mode, state, convert_bytes, convert_progress,"
-            " created_at, updated_at, convert_started_at, convert_finished_at, peak_memory_rss)"
-            " VALUES (?, 1, 'real', 'real.nsp', 'nsz', 'nsp', 'done', 'after_download', 'dispatched',"
-            " 100, 1.0, ?, ?, ?, ?, ?)",
-            ("switch-online", NOW, NOW + 500, NOW, NOW + 42, 123 * 1024 * 1024),
+            "INSERT INTO device_download_jobs (device_id, torrent_task_id, device_task_id, title, file_name,"
+            " source_format, converted_format, convert_state, convert_mode, state, convert_bytes,"
+            " convert_progress, created_at, updated_at, convert_started_at, convert_finished_at,"
+            " peak_memory_rss) VALUES (?, 1, ?, 'real', 'real.nsp', 'nsz', 'nsp', 'done',"
+            " 'after_download', 'dispatched', 100, 1.0, ?, ?, ?, ?, ?)",
+            ("switch-online", task_id, NOW, NOW + 500, NOW, NOW + 42, 123 * 1024 * 1024),
         )
         conn.commit()
     finally:
