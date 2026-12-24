@@ -187,6 +187,16 @@
 | I2 平台与设备健康面板 | P1 | 只读健康视图：版本/镜像 ref/commit、迁移状态、设备在线率、任务成功率、存储与日志体积趋势 | 待实现 |
 | I3 多设备接入向导 | P1 | 第二台 Switch 接入流程页：remote.conf 模板（无真实 token）/部署包、写入步骤、连通性自检、常见错误码 | 待实现 |
 
+## Phase 10：小步增强 §J（2026-12-24 规划）
+
+目标：在 Phase 9 收口基础上做三项平台侧小步增强，全部只读/默认关闭优先、**0 重启设备**；不改 `on_install_done_action=none` / `retry_failed=false` / `timeout_cleanup_sec=3600`、maintenance 默认关闭且 `dry_run=true`、不删正式游戏与设备原文件；真机联调只走本机局域网 dev 链路（`tools/switch_local_lan.py`）。详细任务与验收清单见 [17-backlog.md](17-backlog.md) §J。
+
+| 任务 | 优先级 | 概要 | 状态 |
+| --- | --- | --- | --- |
+| J1 相册定时增量自动同步 | P1 | 在既有维护/自动化设置与 5s 调度框架上增加 `media.auto_sync_enabled=false`、`interval_minutes`（默认 360）、`subdir`/`limit`；到期调用既有 media_sync 异步任务（在途跳过、离线/失败不阻塞并复用告警冷却去重）；设置页开关/间隔/最近运行状态，写操作 admin + 二次确认/审计；单测覆盖门控/到期/在途跳过/失败不刷屏；生产默认关闭 | 待实现 |
+| J2 设备通道延迟可观测 | P1 | `/api/health-panel` 增加只读设备任务往返指标（`device_tasks` 派发→拾取、拾取→回包、总耗时 p50/p95/max、样本数，窗口 N 分钟/小时）；无数据 null+说明；前端健康面板小块展示（含 v48 后对比观察）；不回填历史、不造假 | 待实现 |
+| J3 多设备接入向导实战演练 | P2 | 用测试设备走一遍 I3 向导（创建测试设备→模板/占位 conf→bundle 下载→模拟心跳/PONG 自检→400/401/timeout 分支），验证权限矩阵与审计；跑完删除/归档测试设备，不碰 `sw-qodznsrvkt` 与正式数据 | 待实现 |
+
 ## 文档与决策跟踪
 
 - 本轮审查与决策见 [10-review-and-decisions.md](10-review-and-decisions.md) §九。
