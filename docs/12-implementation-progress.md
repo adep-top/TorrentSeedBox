@@ -2121,3 +2121,35 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：pytest **604 passed**（597 + 7）、`ruff check app tests` clean、`npm run build` OK、`node e2e/readonly-audit.mjs` 全过。
 
 **设备纪律**：0 重启（`boot=6c5d` 未变、uptime 连续）、未关机、未删设备文件 / 正式游戏、未改 `automation` 三项与 maintenance 开关；结束 `restore` 回生产 conf（sha256 `cf67e821…c74c9a5`），PONG `tls=on hbcode=200`，`stop` 后 8000 释放；证据 0600 落 `~/.tsb-local-lan/evidence/`，无 token 明文（仅 len / sha 前 8 位）。
+
+### 47. G3 相册根目录口径收口：候选根探测 + 可配置白名单校验 + 前端回落（2026-12-24，本地门禁通过 + 真机只读复核，**本轮不发版**，已推送双远端）
+
+> 承接 §45/§46 与 docs/13 §29：真机实测有效相册根为 `/Nintendo/Album`，`/emuMMC/SD00/Nintendo/Album` 在该机为失效路径；旧代码/前端/文档把 emuMMC 路径当首选，每轮同步对失效根白跑一次 LS 并把它记成 `dead`，导致 `progress.dead_dirs` 恒为 1（真实死子目录被噪声淹没）。本轮收口相册根口径；**未改设备协议、未新增设备写命令、未发版**（r107 由主代理在 H3+G3 合并后统一上线）。
+
+**实现口径**
+- **候选根探测与选中**：同步开始/游标初始化时对候选根各发一次只读 `fs_list`（复用既有 `_ls_dir`，纳入现有枚举预算/墙钟截止，无新增设备协议或写命令），选中第一个存在的根写入 walk 游标（`album_root`）与 summary（`album_root`/`album_roots`/`album_unavailable`）；后续分片与重启恢复都以该根为起点。确认不存在/无权限的根记入 `candidate_dead`（**不计入 `dead`/`dead_dirs`**，`dead_dirs` 只统计用户可见的真实死子目录）；瞬时失败不堵死后续候选，全部瞬时失败才收口 fail。游标已落 `album_root` 且仍在候选内时，重启/新一轮直接复用，不再探测失效候选。
+- **选中根失效回落**：已选中根在后续同步中 LS 返回 not_found/denied 时，记入候选不可用并回落到下一个未被标记的候选根，切换 `album_root`/基目录/队列；无候选可回落才按死目录收口。
+- **可配置默认值 + 校验**：候选根由 settings 配置——toml `[media] album_roots`（列表）或环境变量 `TSB_MEDIA_ALBUM_ROOTS`（逗号分隔）；默认 `("/Nintendo/Album", "/emuMMC/SD00/Nintendo/Album")`（实测有效根优先，emuMMC 为候选）。校验：拒绝空串、相对路径、`..`/`.` 段、非法字符段、非白名单前缀（白名单前缀 `/Nintendo/`、`/emuMMC/SD00/`、`/emuMMC/SD01/`）；任一非法或类型不符整体拒绝并回退默认（不 fail loud），同值保序去重。不改设备协议、不改既有 DB 列语义；新字段落在既有 summary JSON / walk_cursor JSON 列，无新迁移。
+- **游标向后兼容**：旧游标（无 `album_root`/`candidate_dead` 字段）按未探测处理，首轮补探测；summary 旧 JSON 缺省 `album_root=""`。
+- **前端口径统一**：相册浏览器默认路径不再硬编码 emuMMC 路径；打开相册时静默拉一次媒体同步状态，优先用状态接口透出的 `album_root`，回落 `album_roots[0]`，再回落 `/Nintendo/Album`；只读身份行为不变。
+- **状态接口透出**：media-sync 状态视图透出顶层 `album_root`、`album_roots`。
+
+**改动文件**
+- `service/app/config.py`：`DEFAULT_ALBUM_ROOTS`、白名单前缀、`_validate_album_root_entry`/`_parse_album_roots`、`Settings.album_roots`、`load_settings` 读取 toml/env。
+- `service/app/media_sync.py`：候选根解析、`_resolve_album_root` 探测选中、`_enumerate_base` 复用探测回包、`_mark_candidate_dead`/`_fallback_root` 失效回落、游标/summary 落库与重启恢复、状态视图透出。
+- `service/tests/conftest.py`、`service/tests/test_media_sync.py`：6 例新用例（首选根缺失自动选次候选并写游标；重启/新一轮复用命中根不再探测失效候选、`dead_dirs` 不因候选失效增加；选中根失效回落次候选；配置覆盖生效与非法配置拒绝（穿越/相对/空/`.` 段/非白名单/类型错误）；旧游标无新字段向后兼容；空闲态透出 `album_roots`）；1 例旧用例更新到新契约。既有 media_sync 用例不回退，H2 瞬时失败重试与 45s 分片用例保留。
+- `service/web/src/components/SwitchRemotePanel.vue`：相册浏览器根回落链。
+- `service/app/devices.py`：`album_list` 任务默认路径由 `/emuMMC/SD00/Nintendo/Album` 改为实测有效根 `/Nintendo/Album`（未显式传 `path` 时不再指向失效根）；`service/tests/test_devices.py` 对应断言同步。
+- `tools/switch_local_evidence.py`：h2 证据记录 `album_root`/`album_roots`/`album_unavailable`（含去重复跑行）。
+
+**真机只读复核（2026-12-24 17:56 CST，设备 `sw-qodznsrvkt` v48 / `boot=6c5d`，0 重启；dev 库 `sw-pddupufl5c`，证据 `~/.tsb-local-lan/evidence/h2-20261224-095640.json/.md`，0600）**
+- 链路：`switch_local_lan.py start` → `switch`（备份生产 conf 后热重载指向 dev，未重启）→ `evidence h2 --subdir 2020` 跑 1 次 → `restore` → `stop`。
+- 终态：`state=done`，`wall=78,937ms`，`counts={'synced':1}`，归档 1 张 jpg **86,163 B**；`progress={stage:done, dirs_enumerated:3, dirs_queued:0, current_subdir:"2020/10/17", files_seen:1, files_pulled:1, bytes_pulled:86163, dead_dirs:0, failed_dirs:0}`——**`dead_dirs=0`（旧口径恒为 1）**。
+- 选中根：`album_root=/Nintendo/Album`，`album_roots=["/Nintendo/Album","/emuMMC/SD00/Nintendo/Album"]`，`album_unavailable=[]`；去重复跑行 `album_root` 同为 `/Nintendo/Album`。
+- 归档核对：`2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg`，SHA-256 `622fa857a37aa2ff315b6f6794497f7ba83de43a8cf22aaf507d22fcf681b730`；下载回取 86,163 B/哈希一致，设备源只读回比 86,163 B/哈希一致（与 docs/13 §29 记录的 86,163 B / `622fa857…681b730` 对齐，素材未变）。
+- 去重：重复触发 transfers 2→2（新增 0）、synced 1→1；`cleanup confirmed=true` removed=1，仅删平台副本，清理前后设备源文件哈希均在。
+- 收尾：`restore` 回生产 conf（回读 sha256 `cf67e8219812232627b0a6f8e2df839df9d596eace261fc0369d681f3c74c9a5` 与备份一致），PONG `tls=on hbcode=200`，`boot=6c5d`、uptime 连续（有效重启仍 9 次）；`stop` 后 8000 端口释放；证据文件无 token 明文（仅 len/sha 前 8 位）。
+
+**门禁**：pytest **610 passed**（基线 604 + 6）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
+
+**剩余项**：本轮未发版（已提交并推送 origin/github 双远端）；生产 r106 / commit `424647f` 未变。根目录探测仅做只读 `fs_list`；若后续出现第三种相册根分区形态，按 `media.album_roots` 白名单前缀追加即可。

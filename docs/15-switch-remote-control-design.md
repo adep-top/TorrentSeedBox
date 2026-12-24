@@ -1585,3 +1585,13 @@ SD:/switch/tseed-bridge.nro                                   （可选）
 - **真机执行记录（2026-12-24 16:27–16:45 CST，设备唤醒窗口）**：`switch_local_lan.py start`（dev 数据目录 `~/.tsb-local-lan/dev`，自动探测 `192.168.2.1`，新建 dev 设备 `sw-pddupufl5c`）→ `switch`（备份 294 B 原配置 sha256 `cf67e821…c749a5` → PUT 288 B 本机 conf，热重载 `tls=off`、dev 心跳 online，**0 重启**/boot 仍 `6c5d`）→ `evidence h3`（2 次冷启动：1 次 60.07s timeout、1 次 18.69s 成功 200 行/5,772 B/文件 1,375,373 B/retried=false/脱敏残留 0；热态 36.85–54.0s；log-refresh 37.3s success）→ `evidence h2`（首轮暴露 20s 切片与设备 LS 3–19s 冲突 → 修 `_ENUM_TICK_SEC=45s` + 瞬时失败游标重试一轮 → 重跑 `subdir=2020` done 60.44s：3 目录/1 文件 86,163 B/SHA-256 `622fa857…681b730` 与设备源一致/下载一致/重复触发新增传输 0/cleanup removed=1 且设备源仍在）→ `restore`（回读 sha256 与备份一致，PONG `tls=on hbcode=200` 生产心跳已接受）→ `stop`（8000 释放）。详见 `docs/13 §29/§30` 与 `docs/12 §44`。
 - 经验：`stop` 遇到在途长轮询（`?wait=18`）时 uvicorn 优雅退出会超时，脚本在 6s 后自动升级 SIGKILL（已先校验命令行确为本脚本 dev 服务）；设备休眠/链路 flap 期间 `switch` 预检直接中止不写设备，写入后等待心跳超时会自动回滚原配置。
 - **H3 收口口径（2026-12-24，docs/12 §46 / docs/13 §30）**：无协议变更（仍复用 v47 只读 `LS`/`GET`）；`await_log` / 后台刷新预算 60→**90s**（LS 45s），快速导出仍 10s / LS 3.5s 不动；实时抓取失败回落上次成功缓存并标 `cached=true` / `stale=true` / `fallback_reason`，后台预热一次（pending 去重、非阻塞、不递归）；结果带 `ls_ms` / `get_ms` / `attempts` / `attempt_count`。
+
+### §13.39 2026-12-24 G3 相册根目录探测与可配置（平台侧，未改设备协议；未发版）
+
+> 对应 docs/12 §47、docs/13 §29。**协议未变**：复用既有只读 `LS`（`fs_list`）探测候选根，未新增 8099 命令、未新增设备写命令、未改 sysmodule。
+
+- **候选根探测**：素材同步开始/游标初始化时，对候选根按顺序各发一次只读 `fs_list`（纳入现有枚举预算/墙钟截止），选中第一个存在的根作为本轮相册根；选中根与候选清单写入 walk 游标 / summary（`album_root`、`album_roots`、`album_unavailable`），后续分片与重启恢复都以该根为起点。
+- **失效候选不计噪声**：确认不存在/无权限的候选根记入 `candidate_dead`，**不进入 `dead` 缓存、不计入 `progress.dead_dirs`**；`dead_dirs` 只统计用户可见的真实死子目录。选中根后续失效（not_found/denied）时回落下一个未被标记的候选；无候选可回落才按死目录收口。
+- **可配置根清单**：toml `[media] album_roots`（列表）或环境变量 `TSB_MEDIA_ALBUM_ROOTS`（逗号分隔）；默认 `["/Nintendo/Album", "/emuMMC/SD00/Nintendo/Album"]`（`/Nintendo/Album` 为实测有效根、优先，emuMMC 路径为候选）。白名单前缀 `/Nintendo/`、`/emuMMC/SD00/`、`/emuMMC/SD01/`；空串、相对路径、`..`/`.` 段、非法字符段、非白名单前缀或类型不符一律整体回退默认，不 fail loud。
+- **兼容与透出**：旧游标/旧 summary 无 `album_root` 字段按未探测处理，首轮补探测；media-sync 状态接口透出顶层 `album_root`、`album_roots`；前端相册浏览器默认根取状态接口命中根，回落 `album_roots[0]`，再回落 `/Nintendo/Album`。
+- **真机复核**：`subdir=2020` 一次 `state=done`、`album_root=/Nintendo/Album`、`dead_dirs=0`、1 文件 86,163 B / SHA-256 `622fa857…681b730`，下载回取与设备源回比一致；证据 `~/.tsb-local-lan/evidence/h2-20261224-095640.json/.md`（0600）。本轮未发版，已推送双远端。

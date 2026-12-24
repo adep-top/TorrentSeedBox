@@ -462,8 +462,11 @@
 | 证据落盘（仓库外 0600） | 已留存 | `~/.tsb-local-lan/evidence/h2-20261224-083631.json`/`.md`（成功）；`h2-20261224-083220.*`/`083314.*`（首轮失败）；脚本 `tools/switch_local_evidence.py h2` |
 | r103 发版与 `/healthz` commit MATCH | 通过 | r103 / commit `f05f763` / rev 232，`/healthz` MATCH |
 | r106 发版与 `/healthz` commit MATCH | 通过（含真机适配补丁） | r106 / commit `424647f`（镜像重触发两次构建后同源上线），`/healthz` MATCH；settings 三项 `none/false/3600`、maintenance 三开关 `false`、`dry_run=true` 复核不变（docs/06 r106） |
+| **G3 相册根目录探测/口径收口（2026-12-24，本地门禁 + 真机只读复核，未发版）** | **通过（真机闭环）** | 候选根按序各发一次只读 `fs_list` 探测，选中第一个存在的根写入游标/汇总（`album_root`/`album_roots`/`album_unavailable`）；失效候选根记入 `candidate_dead`、**不计入 `dead_dirs`**；选中根后续失效可回落次候选；候选根可经 `media.album_roots`（toml）/ `TSB_MEDIA_ALBUM_ROOTS`（env）配置，白名单前缀 `/Nintendo/`、`/emuMMC/SD00/`、`/emuMMC/SD01/`，非法（空/相对/`..`/`.` 段/非白名单/类型不符）整体回退默认。`subdir=2020` 重跑：`state=done`、`album_root=/Nintendo/Album`、`dead_dirs=0`、`failed_dirs=0`，1 文件 86,163 B / SHA-256 `622fa857…681b730`，下载回取与设备源回比一致；证据 `~/.tsb-local-lan/evidence/h2-20261224-095640.json/.md`。详见 docs/12 §47 |
 
 **真机范围说明**：本轮真机覆盖 `subdir=2020`（年→月→日三层、该机仅 1 个日目录 1 文件）；顶层全量（`subdir=""` 多年）未在本次窗口跑，代码路径与 `2020` 相同、仅目录数更多，列为后续可选项，不阻塞 H2 验收。工具链：`tools/switch_local_lan.py`（start/switch/status/restore/stop，dev 数据目录 `~/.tsb-local-lan/dev`，设备热重载 0 重启，结束已还原生产 conf sha256 `cf67e821…c74c9a5`），流程见 docs/06 §6.1 / docs/15 §13.38。
+
+**根目录口径（2026-12-24 收口，docs/12 §47）**：上表「补丁后重跑」行记录的 `dead_dirs=1` 系旧口径把失效的 `/emuMMC/SD00/Nintendo/Album` 候选根记成死目录；收口后失效候选根不再计入 `dead_dirs`（`dead_dirs` 只统计用户可见真实死子目录），真机复核 `dead_dirs=0`。当前有效根口径：`/Nintendo/Album`（实测有效）优先，`/emuMMC/SD00/Nintendo/Album` 为候选；历史行记录不改写。
 
 
 ## §30 H3 G1 冷启动收口：90s 预算 + 缓存降级预热 + 逐轮耗时（2026-12-24，本地门禁通过；真机冷启动 3/3，未发版）

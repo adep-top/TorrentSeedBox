@@ -566,7 +566,7 @@ def _build_device_command(
             raise ApiError(400, "TSB_INVALID_REQUEST", "app_uninstall 须提供 16 位十六进制 TitleID")
         return f"APP DEL {title_id}", {}
     if action in ("fs_list", "album_list"):
-        default = "/emuMMC/SD00/Nintendo/Album" if action == "album_list" else "/switch"
+        default = "/Nintendo/Album" if action == "album_list" else "/switch"
         path = _safe_device_path(params.get("path"), "path", default=default)
         return f"LS {path}", {"path": path}
     if action == "fs_tree":

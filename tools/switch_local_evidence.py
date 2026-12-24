@@ -314,6 +314,9 @@ def cmd_h2(args: argparse.Namespace) -> int:
         "synced_files": len(synced),
         "synced_bytes": sum(int(i.get("size") or 0) for i in synced),
         "total_bytes": final.get("total_bytes"),
+        "album_root": final.get("album_root"),
+        "album_roots": final.get("album_roots"),
+        "album_unavailable": (final.get("summary") or {}).get("album_unavailable"),
         "progress": {
             "stage": prog.get("stage"),
             "dirs_enumerated": prog.get("dirs_enumerated"),
@@ -379,6 +382,7 @@ def cmd_h2(args: argparse.Namespace) -> int:
             "post_http": post2,
             "terminal_state": final2.get("state"),
             "wall_ms_snaps": snaps2[-1]["t_ms"] if snaps2 else 0,
+            "album_root": final2.get("album_root"),
             "transfers_before": tx_before,
             "transfers_after": tx_after,
             "new_transfers": (tx_after - tx_before) if (tx_before is not None and tx_after is not None) else None,

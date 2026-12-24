@@ -58,8 +58,8 @@
 > **转换/流式状态（2026-12-23 r75/rev 169）**：D28 真实 NCZBLOCK 样本与 D29 真实 BT 顺序下载边下边转在线重叠均已实测闭环（B7 done）。Phase 5 **E1 done**：大样本流式转换内存优化（1.30 GB 样本阶段 B 峰值 RSS 1007 MiB→150 MiB，1.90 GB 样本≈31 MiB；A/B 产物逐字节一致）+ 转换 ETA（迁移 022/`convert_eta_sec`/前端展示）已部署 r72。**E2 done**：合集一键安装 base+patch+DLC（ContentMeta 解析/排序/已装跳过/逐项复用转换→票据→PUSH→安装→重试/清理、迁移 023、7 条 API、前端合集面板与时间线）已部署 r73。**E3 partial**：v44 已部署 r75（assets v44：sysmodule 528,843 B / `e8620665…bcfd6f`、`tseed-sdcard-v44.zip` 507,687 B），RMDIR 清理 `/switch/agent/tsb_v43_probe`、升级备份回滚脚本与平台崩溃解析/去重/事件已上线；D39 失败/回滚真机演练闭环（2 次重启恢复 v44），D40 崩溃路径受控联调 + 生产事件只读复核闭环（196 行：5 sent + 191 deduped，同 dedup_key，字段/摘要核对一致，0 parse_failed），D41 v45 主动崩溃上报 **done**：build#4 已上机、心跳 200 建链、崩溃识别 critical/`2168-0002`/`0x4a8`/bda2，mark 131 B 含 4 份转储名，平台 r88 窗口内重复不落 deduped 行、稳态无新增事件行（详见上「设备端版本状态」）。**E6 评估 done（未实施）**：阶段 C 设备端流式解压/边下边装 R&D 评估闭环，维持平台预转换 + 现状优化，设备端流式解压列为远期 R&D（详见 `docs/20`、`docs/12` §19、`docs/13` §19）。**当前生产 r104/`deb3f84`，设备运行 v48**：`remote.conf` 热重载免重启闭环（见上「设备端版本状态」）；settings 保持 `on_install_done_action=none`/`retry_failed=false`/`timeout_cleanup_sec=3600`；详见 `docs/17` §E3、`docs/13` §16/D51、`docs/06` E3 节。
 | 电量、剩余空间、重启、关机 | ✅ | `psm` / `spsm` |
 | 远程启动任意已装游戏 | ✅ | applet 伴生 `tseed-bridge` + `appletRequestLaunchApplication` |
-| 相册素材网络直读（不需要 USB） | ✅ | 自动探测 `emuMMC/.../Album` 与 `sdmc:/Nintendo/Album` |
-| 平台增量回收相册素材（r101） | ✅ | 后台异步触发（202 受理、HTTP 不阻塞）→ 只读枚举相册目录（60s 共享预算/单次 LS 35s）→ 增量归档到平台受控目录，游标/清单/SHA-256 幂等去重，重启后凭清单恢复不重复拉取；支持 `subdir`/`limit` 小范围同步（留空子目录=全量分片同步）；平台副本清理须二次确认 + 审计、绝不删设备原文件；写权限触发、只读身份可查看状态/清单/下载；真机已闭环（1 张真实 jpg 归档/下载/幂等/清理，设备原文件保留）。r104 前端补等待态与进度面板（阶段文案/已枚举目录/待展开队列/已发现/已拉文件/已拉字节/当前子目录/已用时/空目录与失败目录计数/游标）、失败同参数重试；日志刷新补等待态计时与失败重试入口 |
+| 相册素材网络直读（不需要 USB） | ✅ | 按候选根只读探测：`/Nintendo/Album`（实测有效）优先，`/emuMMC/SD00/Nintendo/Album` 为候选；候选清单可经 `media.album_roots` 配置（白名单前缀校验，非法回退默认） |
+| 平台增量回收相册素材（r101） | ✅ | 后台异步触发（202 受理、HTTP 不阻塞）→ 先按候选根探测选中有效相册根（失效候选不计 `dead_dirs`，根清单可配置）→ 只读枚举相册目录（60s 共享预算/单次 LS 35s）→ 增量归档到平台受控目录，游标/清单/SHA-256 幂等去重，重启后凭清单恢复不重复拉取；支持 `subdir`/`limit` 小范围同步（留空子目录=全量分片同步）；平台副本清理须二次确认 + 审计、绝不删设备原文件；写权限触发、只读身份可查看状态/清单/下载；真机已闭环（1 张真实 jpg 归档/下载/幂等/清理，设备原文件保留，`dead_dirs=0`）。r104 前端补等待态与进度面板（阶段文案/已枚举目录/待展开队列/已发现/已拉文件/已拉字节/当前子目录/已用时/空目录与失败目录计数/游标）、失败同参数重试；日志刷新补等待态计时与失败重试入口 |
 | 一键成片：拉素材 → 拼 1080×1920 → 下载 | ✅ | ffmpeg 混剪（图片轮播 + 视频拼接 + 模糊背景铺满） |
 | 重启后不睡死（保持联网可管） | ✅ | 开机自愈：读 `awake.flag` 后关闭自动休眠 |
 | 游戏内自动截图/录屏 | ❌ | 系统只把这套接口给 qlaunch；素材要走手柄录制键 + 相册回收 |
@@ -213,6 +213,7 @@ cd service
 | `TSB_STATIC_DIR` | `service/static`（容器内 `/app/static`） | 前端构建产物目录 |
 | `TSB_DEVICE_ASSETS_DIR` | 仓库 `device-agent/dist` | Switch 设备端部署文件目录（`tseed-sdcard-vXX.zip` / `tseed-sysmodule.nsp` / `tseed-bridge.nro` / `install_sdcard.py` / `SHA256SUMS.txt` / `manifest.json`），供 `/devices` 页下载与打包部署包（部署包内按 SD 卡最终目录结构组织，可解压拖拽安装）；Docker 部署只读挂载 `./device-agent/dist:/app/device-assets:ro` |
 | `TSB_FEISHU_WEBHOOK` | 空 | 可选，运行告警与设备事件通知（安装完成/失败、设备上下线、传输完成、截图失败等）的飞书机器人 Webhook；只走环境变量或 `config.toml [alert].feishu_webhook`，不入库、不回显完整地址、不入日志 |
+| `TSB_MEDIA_ALBUM_ROOTS` | `/Nintendo/Album,/emuMMC/SD00/Nintendo/Album` | 相册素材同步的候选根（逗号分隔，按序只读探测取第一个存在的根）；也可写 `config.toml [media] album_roots`（字符串列表）。白名单前缀 `/Nintendo/`、`/emuMMC/SD00/`、`/emuMMC/SD01/`，非法配置整体回退默认 |
 | `TSB_BUILD_REF` / `TSB_BUILD_COMMIT` / `TSB_BUILD_TIME` | `dev` / `unknown` / `unknown` | 写入 `/healthz` 的构建信息 |
 
 `config.toml` 示例（完整示例见 `service/app/config.py`）：

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import tomllib
 from collections.abc import Mapping
@@ -41,6 +42,62 @@ VALID_AUTH_MODES = (AUTH_MODE_AUTO, AUTH_MODE_GATEWAY, AUTH_MODE_STANDALONE)
 SESSION_SECRET_FILE_NAME = "session_secret"
 # 网关模式下具备管理（写）权限的账号邮箱；其余已登录账号只读。
 DEFAULT_ADMIN_EMAIL = "adep@foxmail.com"
+
+# 设备相册候选根（探测顺序即元组顺序）：真机实测有效根优先，历史 emuMMC 路径作为候选。
+# 可经 config.toml `[media] album_roots`（列表）或环境变量 `TSB_MEDIA_ALBUM_ROOTS`（逗号分隔）覆盖；
+# 非法配置整体拒绝并回退到本默认值（见 `_parse_album_roots`）。
+DEFAULT_ALBUM_ROOTS: tuple[str, ...] = ("/Nintendo/Album", "/emuMMC/SD00/Nintendo/Album")
+# 相册根路径白名单前缀（防止配置穿越到设备侧其他分区）。
+_ALBUM_ROOT_PREFIX_WHITELIST = ("/Nintendo/", "/emuMMC/SD00/", "/emuMMC/SD01/")
+_ALBUM_ROOT_SEG_RE = re.compile(r"^[^/\\\x00-\x1f\.][^/\\\x00-\x1f]*$")
+
+
+def _validate_album_root_entry(raw: Any) -> str:
+    """校验单个相册根条目：绝对路径、无 `.`/`..`/空段、字符合法、前缀在白名单内。"""
+    if not isinstance(raw, str):
+        raise ValueError("album root 须为字符串")
+    value = raw.strip().rstrip("/")
+    if not value:
+        raise ValueError("album root 不能为空串")
+    if not value.startswith("/"):
+        raise ValueError("album root 须为绝对路径")
+    segments = value[1:].split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError("album root 含路径穿越段")
+    for seg in segments:
+        if not _ALBUM_ROOT_SEG_RE.fullmatch(seg):
+            raise ValueError("album root 含非法字符段")
+    if not any(value == prefix.rstrip("/") or value.startswith(prefix) for prefix in _ALBUM_ROOT_PREFIX_WHITELIST):
+        raise ValueError("album root 前缀不在白名单内")
+    return value
+
+
+def _parse_album_roots(raw: Any) -> tuple[str, ...]:
+    """解析相册候选根列表；任一非法或整体类型不符 → 回退默认值（不 fail loud）。
+
+    接受 toml 列表或逗号分隔字符串；空配置回退默认；同值保序去重。
+    """
+    if raw is None:
+        return DEFAULT_ALBUM_ROOTS
+    if isinstance(raw, str):
+        entries = [part for part in raw.split(",")]
+    elif isinstance(raw, list):
+        entries = list(raw)
+    else:
+        return DEFAULT_ALBUM_ROOTS
+    roots: list[str] = []
+    for entry in entries:
+        try:
+            roots.append(_validate_album_root_entry(entry))
+        except ValueError:
+            return DEFAULT_ALBUM_ROOTS
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        if root not in seen:
+            seen.add(root)
+            deduped.append(root)
+    return tuple(deduped) if deduped else DEFAULT_ALBUM_ROOTS
 
 
 def _normalize_email(raw: Any) -> str:
@@ -84,6 +141,7 @@ class Settings:
     admin_emails: frozenset[str] = frozenset({DEFAULT_ADMIN_EMAIL})
     auth_hub_url: str = ""
     device_assets_dir: Path | None = None
+    album_roots: tuple[str, ...] = DEFAULT_ALBUM_ROOTS
 
     def is_admin_email(self, email: str | None) -> bool:
         """网关模式下，邮箱是否在管理员白名单内（大小写不敏感、去空白）。"""
@@ -420,6 +478,12 @@ def load_settings(
     if isinstance(assets_raw, str) and assets_raw.strip():
         device_assets_dir = Path(assets_raw.strip()).expanduser().resolve(strict=False)
 
+    media_section = config.get("media") if isinstance(config.get("media"), dict) else {}
+    roots_raw, _roots_source = _env_or_toml(
+        source_env, "TSB_MEDIA_ALBUM_ROOTS", media_section, "album_roots", DEFAULT_ALBUM_ROOTS
+    )
+    album_roots = _parse_album_roots(roots_raw)
+
     return Settings(
         data_root=resolved_root,
         gateway_secret=gateway_secret,
@@ -434,4 +498,5 @@ def load_settings(
         admin_emails=admin_emails,
         auth_hub_url=auth_hub_url,
         device_assets_dir=device_assets_dir,
+        album_roots=album_roots,
     )

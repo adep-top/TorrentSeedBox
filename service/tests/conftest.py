@@ -24,6 +24,8 @@ def settings(tmp_path: Path) -> Settings:
         gateway_secret=TEST_SECRET,
         gateway_max_skew_sec=60,
         public_base_url="https://box.adep.top",
+        # 既有媒体同步用例沿用单一候选根（emuMMC 路径）；新探测/回落用例在例内覆盖双候选。
+        album_roots=("/emuMMC/SD00/Nintendo/Album",),
     )
 
 

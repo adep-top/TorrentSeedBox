@@ -2072,9 +2072,18 @@ function confirmDelete(entry) {
   })
 }
 
-function openFileBrowser(mode) {
+async function openFileBrowser(mode) {
   fileMode.value = mode
-  filePath.value = mode === 'album' ? '/emuMMC/SD00/Nintendo/Album' : '/switch'
+  // 相册根优先用媒体同步状态接口透出的探测命中根；打开相册时静默拉一次状态（已有缓存则复用）。
+  if (mode === 'album' && !mediaStatus.value?.album_root && deviceId.value) {
+    try {
+      const st = await apiGet(`/api/devices/${encodeURIComponent(deviceId.value)}/media-sync`)
+      if (st) mediaStatus.value = { ...mediaStatus.value, ...st }
+    } catch { /* 拉取失败则回落默认根 */ }
+  }
+  const albumRoot =
+    mediaStatus.value?.album_root || (mediaStatus.value?.album_roots || [])[0] || '/Nintendo/Album'
+  filePath.value = mode === 'album' ? albumRoot : '/switch'
   fileNotice.value = null
   fileError.value = ''
   fileShow.value = true

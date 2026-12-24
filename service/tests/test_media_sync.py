@@ -334,10 +334,16 @@ def test_enumeration_budget_in_safe_range() -> None:
 
 
 def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatch: Any) -> None:
-    """首根目录不存在不阻塞次根；死根记入缓存，后续枚举不再慢速探测。"""
+    """首根目录不存在不阻塞次根；失效候选记入 album_unavailable（不计 dead_dirs），后续轮次不再探测。"""
+    from dataclasses import replace
+
     device_id, token = _provision_online(client)
     svc = client.app.state.devices
     media = _media(client)
+    media.settings = replace(
+        media.settings,
+        album_roots=(_ALBUM_ROOT, "/Nintendo/Album"),
+    )
     second_root = "/Nintendo/Album"
     replies = {_ALBUM_ROOT: "ERR 0x202 NOT FOUND", second_root: "F real.jpg 80\nEND"}
     _patch_ls(monkeypatch, svc, replies)
@@ -357,7 +363,12 @@ def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatc
     media.advance_device(device_id)
     status = _media_status(client, device_id)
     assert status["state"] == "running"
-    assert _ALBUM_ROOT in status["summary"]["dead_roots"]
+    # 命中次根；失效首根仅记入候选不可用，不计入 dead_dirs。
+    assert status["album_root"] == second_root
+    assert status["summary"]["album_root"] == second_root
+    assert _ALBUM_ROOT in status["summary"]["album_unavailable"]
+    assert status["progress"]["dead_dirs"] == 0
+    assert _ALBUM_ROOT in dispatched and second_root in dispatched
 
     item = status["items"][0]
     _upload_done(client, token, item["transfer_id"], b"x" * item["size"])
@@ -366,7 +377,7 @@ def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatc
     assert status["state"] == "done"
     assert status["summary"]["synced"] == 1
 
-    # 第二轮：已确认不存在的根不再下发枚举任务。
+    # 第二轮：已确认不可用的候选根不再下发枚举任务；选中根由游标复用。
     dispatched.clear()
     client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -1218,3 +1229,235 @@ def test_cleanup_resets_walk_cursor(client: TestClient, monkeypatch: Any) -> Non
         conn.close()
     assert str(after["walk_cursor"]) == "{}"
     assert _media_status(client, device_id)["state"] == "cleared"
+
+
+# —— G3 收口：相册根探测 / 可配置 / 候选失效不计 dead_dirs / 旧游标兼容 ——
+
+
+def _two_root_settings(media: Any) -> None:
+    """双候选根配置：emuMMC 在前（死根），/Nintendo/Album 在后（真机有效根）。"""
+    from dataclasses import replace
+
+    media.settings = replace(
+        media.settings,
+        album_roots=("/emuMMC/SD00/Nintendo/Album", "/Nintendo/Album"),
+    )
+
+
+def test_album_root_probe_written_to_cursor_and_summary(client: TestClient, monkeypatch: Any) -> None:
+    """首选根缺失时自动选第二候选；命中根写入游标/汇总，候选不可用不计 dead_dirs。"""
+    from dataclasses import replace
+
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    media.settings = replace(
+        media.settings,
+        album_roots=("/emuMMC/SD00/Nintendo/Album", "/Nintendo/Album"),
+    )
+    alive_root = "/Nintendo/Album"
+    _patch_ls(monkeypatch, svc, {
+        _ALBUM_ROOT: "ERR 0x202 NOT FOUND",
+        alive_root: "F pic.jpg 90\nEND",
+    })
+
+    run = client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    assert run.status_code == 202, run.text
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+
+    assert status["album_root"] == alive_root
+    assert status["album_roots"] == ["/emuMMC/SD00/Nintendo/Album", alive_root]
+    assert status["summary"]["album_root"] == alive_root
+    assert status["summary"]["album_unavailable"] == [_ALBUM_ROOT]
+    assert status["progress"]["dead_dirs"] == 0
+    assert status["progress"]["failed_dirs"] == 0
+
+    # 游标持久化：选中根与候选不可用均落在 walk_cursor / summary JSON。
+    conn = connect(svc.settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT walk_cursor, last_summary FROM device_media_sync WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    walk = json.loads(str(row["walk_cursor"] or "{}"))
+    summary = json.loads(str(row["last_summary"] or "{}"))
+    assert walk["album_root"] == alive_root
+    assert walk["candidate_dead"] == [_ALBUM_ROOT]
+    assert summary["album_root"] == alive_root
+    assert summary["album_unavailable"] == [_ALBUM_ROOT]
+
+    item = status["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"p" * item["size"])
+    media.advance_device(device_id)
+    assert _media_status(client, device_id)["state"] == "done"
+
+
+def test_restart_recovery_reuses_album_root_without_reprobe(client: TestClient, monkeypatch: Any) -> None:
+    """重启/新一轮复用游标命中根：失效候选不再被探测，dead_dirs 不增加。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _two_root_settings(media)
+    alive_root = "/Nintendo/Album"
+    _patch_ls(monkeypatch, svc, {
+        _ALBUM_ROOT: "ERR 0x202 NOT FOUND",
+        alive_root: "F pic.jpg 90\nEND",
+    })
+    dispatched: list[str] = []
+    orig_insert = svc._insert_internal_task
+
+    def _insert(dev: str, action: str, params: dict[str, Any], title: str, internal: str = "media_sync") -> int:
+        dispatched.append(str(params.get("path") or ""))
+        return orig_insert(dev, action, params, title, internal=internal)
+
+    monkeypatch.setattr(svc, "_insert_internal_task", _insert)
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    item = _media_status(client, device_id)["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"p" * item["size"])
+    media.advance_device(device_id)
+    assert _media_status(client, device_id)["state"] == "done"
+
+    # 模拟进程重启：新服务实例复用同一 SQLite 与归档目录。
+    from app.media_sync import MediaSyncService
+
+    media2 = MediaSyncService(media.settings, devices=svc)
+    dispatched.clear()
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media2.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["album_root"] == alive_root
+    assert status["progress"]["dead_dirs"] == 0
+    # 重启后未再探测失效候选根。
+    assert _ALBUM_ROOT not in dispatched
+    assert alive_root in dispatched
+
+
+def test_selected_root_later_failure_falls_back_to_next_candidate(client: TestClient, monkeypatch: Any) -> None:
+    """选中根后续枚举失效（不存在/无权限）：回落下一候选并记录原因，不记 dead_dirs 噪声。"""
+    device_id, _ = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    _two_root_settings(media)
+    alive_root = "/Nintendo/Album"
+    calls = {"n": 0}
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute("SELECT params FROM device_tasks WHERE id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        path = json.loads(row["params"] or "{}").get("path") if row else ""
+        calls["n"] += 1
+        if path == _ALBUM_ROOT:
+            return {"id": tid, "state": "failed", "result_msg": "ERR open 0x00000202", "result_code": 0}
+        # 次根首次（探测）回包年目录；该年目录回包为空，直接排空。
+        return {"id": tid, "state": "done", "result_msg": "END", "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["album_root"] == alive_root
+    assert status["summary"]["album_unavailable"] == [_ALBUM_ROOT]
+    assert status["progress"]["dead_dirs"] == 0
+    assert status["state"] in ("done", "empty") or status["progress"]["files_seen"] == 0
+
+
+def test_album_roots_config_validation() -> None:
+    """配置覆盖生效；非法配置（空/相对/穿越/非白名单前缀/类型错误）整体回退默认。"""
+    from app.config import DEFAULT_ALBUM_ROOTS, _parse_album_roots
+
+    assert _parse_album_roots(None) == DEFAULT_ALBUM_ROOTS
+    assert _parse_album_roots(["/Nintendo/Album"]) == ("/Nintendo/Album",)
+    assert _parse_album_roots("/Nintendo/Album,/emuMMC/SD00/Nintendo/Album") == DEFAULT_ALBUM_ROOTS
+    # 去重保序。
+    assert _parse_album_roots(["/Nintendo/Album", "/Nintendo/Album"]) == ("/Nintendo/Album",)
+    for bad in (
+        "",
+        "emuMMC/SD00/Nintendo/Album",
+        ["/Nintendo/../etc"],
+        ["/Nintendo/./Album"],
+        ["/etc/foo"],
+        [""],
+        123,
+        ["/Nintendo/Album", "/relative/path"],
+    ):
+        assert _parse_album_roots(bad) == DEFAULT_ALBUM_ROOTS, f"应回退默认: {bad!r}"
+
+
+def test_legacy_cursor_without_album_root_keys_compatible(client: TestClient, monkeypatch: Any) -> None:
+    """旧游标（无 album_root / candidate_dead 字段）向后兼容：默认空值后正常探测归档。"""
+    from dataclasses import replace
+
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    alive_root = "/Nintendo/Album"
+    media.settings = replace(media.settings, album_roots=(alive_root,))
+    _patch_ls(monkeypatch, svc, {alive_root: "F old.jpg 70\nEND"})
+
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    # 用旧版游标 JSON 覆盖（G3 收口前的字段集合），模拟历史库恢复。
+    legacy_walk = {
+        "initialized": True,
+        "mode": "full",
+        "bases": [alive_root],
+        "queue": [alive_root],
+        "visited": [],
+        "dead": [],
+        "known_empty": [],
+        "failed_dirs": [],
+        "attempts": {},
+        "stage": "enumerating",
+        "dirs_enumerated": 0,
+        "current_subdir": "",
+        "files_seen": 0,
+        "started_at": 0,
+        "last_reason": "",
+    }
+    conn = connect(svc.settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE device_media_sync SET walk_cursor = ? WHERE device_id = ?",
+            (json.dumps(legacy_walk, ensure_ascii=False), device_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["album_root"] == alive_root
+    item = status["items"][0]
+    _upload_done(client, token, item["transfer_id"], b"o" * item["size"])
+    media.advance_device(device_id)
+    assert _media_status(client, device_id)["state"] == "done"
+
+
+def test_idle_status_exposes_album_roots(client: TestClient) -> None:
+    """空闲态状态接口透出候选根清单（前端相册浏览器回落口径）。"""
+    device_id, _ = _provision_online(client)
+    status = _media_status(client, device_id)
+    assert isinstance(status["album_roots"], list) and status["album_roots"]
+    assert status["album_root"] == ""

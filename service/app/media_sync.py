@@ -37,17 +37,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
+from .config import DEFAULT_ALBUM_ROOTS, Settings
 from .db import connect
 from .errors import ApiError
 
 _logger = logging.getLogger("tsb.media_sync")
 
 # —— 枚举与拉取上限（保守；常量口径，避免拖垮主循环/接口）——
-_ALBUM_ROOTS = (
-    "/emuMMC/SD00/Nintendo/Album",
-    "/Nintendo/Album",
-)
+# 相册候选根来自 settings（`media.album_roots`，默认 `DEFAULT_ALBUM_ROOTS`）；
+# 同步开始时对候选根做一次只读探测，选中第一个存在的根作为本轮枚举起点。
 _MAX_ENUM_DIRS = 20  # 相册根下最多逐层列举的子目录数
 _MAX_FILES_PER_SYNC = 50
 _MAX_FILE_BYTES = 64 * 1024 * 1024  # 单文件 64 MiB
@@ -143,17 +141,26 @@ def _safe_rel_path(source_path: str, root: str) -> str | None:
     return rel
 
 
-def _rel_of_path(path: str) -> str:
+def _rel_of_path(path: str, roots: tuple[str, ...]) -> str:
     """绝对路径折算为相对相册根的展示路径（当前子目录进度文案用）。"""
-    for root in _ALBUM_ROOTS:
+    for root in roots:
         prefix = root.rstrip("/") + "/"
         if path.startswith(prefix):
             return path[len(prefix):]
     return path
 
 
+def _join_root(root: str, subdir: str) -> str:
+    """把子目录拼到相册根下；空 subdir 时原样返回根。"""
+    return f"{root}/{subdir}".rstrip("/") if subdir else root
+
+
 def _new_walk(mode: str, bases: list[str], started_at: int) -> dict[str, Any]:
-    """初始化分层遍历游标（H2）：queue 待展开目录，visited/dead/failed_dirs 为跳过/失败集合。"""
+    """初始化分层遍历游标（H2）：queue 待展开目录，visited/dead/failed_dirs 为跳过/失败集合。
+
+    ``album_root`` 为探测命中的相册根（空串表示尚未探测）；``candidate_dead`` 为探测确认
+    不可用的候选根（不计入 ``dead`` / ``dead_dirs``，仅作为回落候选排除项）。
+    """
     return {
         "initialized": True,
         "mode": mode,
@@ -170,6 +177,8 @@ def _new_walk(mode: str, bases: list[str], started_at: int) -> dict[str, Any]:
         "files_seen": 0,
         "started_at": started_at,
         "last_reason": "",
+        "album_root": "",
+        "candidate_dead": [],
     }
 
 
@@ -195,6 +204,15 @@ class MediaSyncService:
 
     def _archive_root(self, device_id: str) -> Path:
         return self.settings.data_dir / "media-sync" / device_id
+
+    def _candidate_roots(self) -> tuple[str, ...]:
+        """配置的相册候选根（探测顺序）；配置缺失/非法时回退默认。"""
+        roots = tuple(self.settings.album_roots or DEFAULT_ALBUM_ROOTS)
+        return roots or tuple(DEFAULT_ALBUM_ROOTS)
+
+    def _candidate_dead(self, row: Any) -> list[str]:
+        roots = self._summary(row).get("album_unavailable")
+        return [str(x) for x in roots] if isinstance(roots, list) else []
 
     def _row(self, conn: sqlite3.Connection, device_id: str) -> Any:
         return conn.execute(
@@ -323,6 +341,8 @@ class MediaSyncService:
             "subdir": self._params(row)["subdir"],
             "limit": self._params(row)["limit"],
             "summary": summary,
+            "album_root": str(walk.get("album_root") or summary.get("album_root") or ""),
+            "album_roots": list(self._candidate_roots()),
             "total_bytes": total_bytes,
             "items": view_items,
         }
@@ -370,24 +390,40 @@ class MediaSyncService:
                 if row is not None and row["state"] == "running":
                     raise ApiError(409, "TSB_SYNC_ALREADY_RUNNING", "已有媒体素材同步在进行中")
                 now = _now()
+                prev_summary = self._summary(row)
+                candidates = self._candidate_roots()
                 # 新一轮：清掉上一轮遗留的 pending/failed 标记（已 synced 的清单保留，供增量判重）。
                 conn.execute(
                     "UPDATE device_media_items SET state = CASE WHEN state = 'synced' THEN state ELSE 'pending' END,"
                     " error = '', transfer_id = 0 WHERE device_id = ? AND state != 'synced'",
                     (device_id,),
                 )
-                summary = {"subdir": subdir_norm, "limit": limit_norm, "started_at": now}
+                summary = {
+                    "subdir": subdir_norm,
+                    "limit": limit_norm,
+                    "started_at": now,
+                    "album_roots": list(candidates),
+                }
                 prev_dead = self._dead_roots(row)
                 if prev_dead:
                     summary["dead_roots"] = prev_dead
+                prev_unavailable = self._candidate_dead(row)
+                if prev_unavailable:
+                    summary["album_unavailable"] = prev_unavailable
+                prev_album_root = str(prev_summary.get("album_root") or "")
+                if prev_album_root:
+                    summary["album_root"] = prev_album_root
                 summary_json = json.dumps(summary, ensure_ascii=False)
-                bases = [
-                    f"{root}/{subdir_norm}".rstrip("/") if subdir_norm else root
-                    for root in _ALBUM_ROOTS
-                ]
+                if prev_album_root and prev_album_root in candidates:
+                    bases = [_join_root(prev_album_root, subdir_norm)]
+                else:
+                    bases = [_join_root(root, subdir_norm) for root in candidates]
                 walk = _new_walk("pinned" if subdir_norm else "full", bases, now)
                 walk["dead"] = list(prev_dead)
-                prev_empty = self._summary(row).get("known_empty")
+                walk["candidate_dead"] = list(prev_unavailable)
+                if prev_album_root:
+                    walk["album_root"] = prev_album_root
+                prev_empty = prev_summary.get("known_empty")
                 walk["known_empty"] = [str(x) for x in prev_empty] if isinstance(prev_empty, list) else []
                 walk_json = json.dumps(walk, ensure_ascii=False)
                 conn.execute(
@@ -492,6 +528,120 @@ class MediaSyncService:
 
     # —— 阶段 A：分层遍历（年 → 月 → 日；每目录独立 LS，分片预算 + 游标持久化） ——
 
+    def _resolve_album_root(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        row: Any,
+        walk: dict[str, Any],
+        deadline: float,
+    ) -> str:
+        """探测候选根并选中第一个存在的根；返回 ``ok`` / ``fail``。
+
+        - 游标已落 ``album_root`` 且仍在候选内：重启/新一轮直接复用，不再探测失效候选。
+        - 候选根一次只读 ``fs_list``；确认不存在/无权限记入 ``candidate_dead``（不计入
+          ``dead_dirs``），瞬时失败不堵死后续候选，全部瞬时失败才收口失败。
+        - 选中根与候选清单写入 summary（``album_root`` / ``album_roots`` /
+          ``album_unavailable``），后续分片与重启恢复都以该根为起点。
+        """
+        candidates = self._candidate_roots()
+        subdir = str(self._params(row).get("subdir") or "")
+        persisted = str(walk.get("album_root") or "")
+        summary = self._summary(row)
+        if persisted and persisted in candidates:
+            base = _join_root(persisted, subdir)
+            walk["album_root"] = persisted
+            walk["bases"] = [base]
+            walk["queue"] = [base]
+            summary.setdefault("album_root", persisted)
+            summary["album_roots"] = list(candidates)
+            self._persist_summary(conn, device_id, summary)
+            return "ok"
+        unavailable = set(walk.get("candidate_dead") or [])
+        transient = ""
+        last_dead_reason = ""
+        selected = ""
+        selected_entries: list[dict[str, Any]] = []
+        for root in candidates:
+            if root in unavailable:
+                continue
+            base = _join_root(root, subdir)
+            entries, reason = self._ls_dir(conn, device_id, base, deadline)
+            if reason is None:
+                selected = root
+                selected_entries = entries
+                break
+            if reason in _DEAD_ROOT_REASONS:
+                last_dead_reason = reason
+                if root not in unavailable:
+                    walk["candidate_dead"].append(root)
+                    unavailable.add(root)
+                continue
+            transient = reason
+        if not selected:
+            walk["last_reason"] = transient or last_dead_reason or "directory_not_found"
+            return "fail"
+        walk["album_root"] = selected
+        base = _join_root(selected, subdir)
+        walk["bases"] = [base]
+        walk["queue"] = [base]
+        summary["album_root"] = selected
+        summary["album_roots"] = list(candidates)
+        summary["album_unavailable"] = list(walk["candidate_dead"])
+        self._persist_summary(conn, device_id, summary)
+        # 复用探测回包直接完成基目录枚举，避免对相册根再发一次 LS。
+        self._enumerate_base(conn, device_id, row, walk, base, selected_entries)
+        return "ok"
+
+    def _enumerate_base(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        row: Any,
+        walk: dict[str, Any],
+        base: str,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        """探测命中后，把根目录这一层的回包并入游标（访问集/计划/子目录入队）。"""
+        visited_set = set(walk["visited"])
+        visited_set.add(base)
+        walk["visited"].append(base)
+        walk["dirs_enumerated"] += 1
+        files = [e for e in entries if e["kind"] == "file"]
+        if files:
+            walk["current_subdir"] = _rel_of_path(base, tuple(self._candidate_roots()))
+        dirs = [e for e in entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
+        planned = [
+            {"source_path": f"{base}/{entry['name']}", "size": entry["size"]} for entry in files
+        ]
+        if planned:
+            self._plan(conn, device_id, planned, int(self._params(row)["limit"]))
+        if not files and not dirs:
+            walk["known_empty"].append(base)
+        walk["queue"] = []
+        for entry in reversed(dirs):
+            child = f"{base}/{entry['name']}"
+            if child not in visited_set:
+                walk["queue"].insert(0, child)
+        walk["files_seen"] = self._count_items(conn, device_id)
+
+    def _mark_candidate_dead(self, walk: dict[str, Any], path: str) -> None:
+        """把与失效路径同前缀的候选根记入 ``candidate_dead``（候选不可用，不计入 dead_dirs）。"""
+        for root in self._candidate_roots():
+            if path == root or path.startswith(root.rstrip("/") + "/"):
+                if root not in walk["candidate_dead"]:
+                    walk["candidate_dead"].append(root)
+                return
+
+    def _fallback_root(self, walk: dict[str, Any]) -> str:
+        """当前选中根失效后，下一个未被标记不可用的候选根；无则空串。"""
+        unavailable = set(walk.get("candidate_dead") or [])
+        current = str(walk.get("album_root") or "")
+        for root in self._candidate_roots():
+            if root != current and root not in unavailable:
+                return root
+        return ""
+
     def _init_walk(
         self,
         conn: sqlite3.Connection,
@@ -500,11 +650,14 @@ class MediaSyncService:
         row: Any,
     ) -> dict[str, Any]:
         subdir = str(params.get("subdir") or "")
-        bases = [
-            f"{root}/{subdir}".rstrip("/") if subdir else root for root in _ALBUM_ROOTS
-        ]
+        candidates = self._candidate_roots()
+        bases = [_join_root(root, subdir) for root in candidates]
         walk = _new_walk("pinned" if subdir else "full", bases, _now())
         walk["dead"] = self._dead_roots(row)
+        walk["candidate_dead"] = self._candidate_dead(row)
+        prev_album_root = str(self._summary(row).get("album_root") or "")
+        if prev_album_root:
+            walk["album_root"] = prev_album_root
         known_empty = self._summary(row).get("known_empty")
         walk["known_empty"] = [str(x) for x in known_empty] if isinstance(known_empty, list) else []
         self._save_walk(conn, device_id, walk)
@@ -527,11 +680,18 @@ class MediaSyncService:
         if walk["stage"] != "enumerating":
             return "continue"
         limit = int(params["limit"])
+        subdir = str(params.get("subdir") or "")
         dead_set = set(walk["dead"])
         visited_set = set(walk["visited"])
         empty_set = set(walk["known_empty"])
         bases = set(walk.get("bases") or [])
         tick_deadline = time.monotonic() + _ENUM_TICK_SEC
+        if not walk.get("album_root"):
+            resolved = self._resolve_album_root(conn, device_id, row, walk, tick_deadline)
+            if resolved == "fail":
+                self._save_walk(conn, device_id, walk)
+                return "fail"
+            bases = set(walk.get("bases") or [])
         expanded = 0
         new_entries: list[dict[str, Any]] = []
         transient_reason = str(walk.get("last_reason") or "")
@@ -540,6 +700,20 @@ class MediaSyncService:
             if path in visited_set or path in dead_set or path in empty_set:
                 continue
             entries, reason = self._ls_dir(conn, device_id, path, tick_deadline)
+            if reason in _DEAD_ROOT_REASONS and path in bases:
+                # 选中根失效：记入候选不可用并回落下一个候选根；无候选可回落再按死目录收口。
+                self._mark_candidate_dead(walk, path)
+                next_root = self._fallback_root(walk)
+                if next_root:
+                    walk["album_root"] = next_root
+                    nbase = _join_root(next_root, subdir)
+                    walk["bases"] = [nbase]
+                    walk["queue"].insert(0, nbase)
+                    summary = self._summary(self._row(conn, device_id))
+                    summary["album_root"] = next_root
+                    summary["album_unavailable"] = list(walk["candidate_dead"])
+                    self._persist_summary(conn, device_id, summary)
+                    continue
             if reason in _DEAD_ROOT_REASONS:
                 walk["dead"].append(path)
                 dead_set.add(path)
@@ -562,7 +736,7 @@ class MediaSyncService:
             walk["dirs_enumerated"] += 1
             files = [e for e in entries if e["kind"] == "file"]
             if files:
-                walk["current_subdir"] = _rel_of_path(path)
+                walk["current_subdir"] = _rel_of_path(path, tuple(self._candidate_roots()))
             dirs = [e for e in entries if e["kind"] == "dir"][:_MAX_ENUM_DIRS]
             for entry in files:
                 new_entries.append(
@@ -584,7 +758,7 @@ class MediaSyncService:
             self._plan(conn, device_id, new_entries, limit)
         walk["files_seen"] = self._count_items(conn, device_id)
         if walk["dead"] or walk["known_empty"]:
-            summary = self._summary(row)
+            summary = self._summary(self._row(conn, device_id))
             summary["dead_roots"] = walk["dead"]
             summary["known_empty"] = walk["known_empty"]
             self._persist_summary(conn, device_id, summary)
@@ -675,7 +849,7 @@ class MediaSyncService:
         for entry in listing:
             source = entry["source_path"]
             size = int(entry["size"])
-            root = self._safe_root(source)
+            root = self._safe_root(source, self._candidate_roots())
             rel = _safe_rel_path(source, root)
             existing_row = existing.get(source)
             if existing_row is not None and existing_row["state"] == "synced" and int(existing_row["size"]) == size:
@@ -698,8 +872,8 @@ class MediaSyncService:
         return {"pending": pending, "skipped": skipped, "total_bytes": total_bytes}
 
     @staticmethod
-    def _safe_root(source_path: str) -> str:
-        for root in _ALBUM_ROOTS:
+    def _safe_root(source_path: str, roots: tuple[str, ...]) -> str:
+        for root in roots:
             if source_path.startswith(root.rstrip("/") + "/"):
                 return root
         return "/"

@@ -523,7 +523,7 @@ def test_remote_actions_translate_commands_and_require_confirmation(client: Test
 
     r_album = dispatch({"action": "album_list"})
     assert r_album.status_code == 201
-    assert r_album.json()["task"]["command"] == "LS /emuMMC/SD00/Nintendo/Album"
+    assert r_album.json()["task"]["command"] == "LS /Nintendo/Album"
 
     items = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
     commands = [item["command"] for item in items]
