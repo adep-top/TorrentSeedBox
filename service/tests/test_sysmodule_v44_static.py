@@ -1,4 +1,4 @@
-"""E3 静态回归：安全 RMDIR 边界、v48 版本串与任务通道长轮询/退避、v47 回包缓冲扩容、v46 热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
+"""E3 静态回归：安全 RMDIR 边界、v49 版本串与真实拾取锚点、v48 任务通道长轮询/退避、v47 回包缓冲扩容、v46 热重载埋点、v45 崩溃上报、D31/D32 不回归；本地产物哈希核对（存在时）。
 
 真机 RMDIR 与升级回滚需主代理授权后部署验证；本文件只做源码级静态断言。
 """
@@ -49,13 +49,16 @@ def test_rmdir_scope_and_escape_guards_present() -> None:
     assert "Recursively" not in text
 
 
-def test_sysmodule_version_bumped_to_v48() -> None:
+def test_sysmodule_version_bumped_to_v49() -> None:
     text = MAIN.read_text()
-    assert "PONG v48 sd=" in text
-    assert text.count('\\"firmware\\":\\"v48\\"') == 3
-    assert "tseed-sys/v48" in text
-    assert "==== tseed-sys v48 boot ====" in text
-    # 功能串不得残留旧版（历史注释里的 v43/v44/v45/v46/v47 描述除外）
+    assert "PONG v49 sd=" in text
+    assert text.count('\\"firmware\\":\\"v49\\"') == 3
+    assert "tseed-sys/v49" in text
+    assert "==== tseed-sys v49 boot ====" in text
+    # 功能串不得残留旧版（历史注释里的 v43…v48 描述除外）
+    assert "PONG v48" not in text
+    assert '\\"firmware\\":\\"v48\\"' not in text
+    assert "tseed-sys/v48" not in text
     assert "PONG v47" not in text
     assert '\\"firmware\\":\\"v47\\"' not in text
     assert "tseed-sys/v47" not in text
@@ -69,6 +72,42 @@ def test_sysmodule_version_bumped_to_v48() -> None:
     assert '\\"firmware\\":\\"v44\\"' not in text
     assert "PONG v43" not in text
     assert '\\"firmware\\":\\"v43\\"' not in text
+
+
+def test_v49_picked_at_anchor_and_poll_gap() -> None:
+    """L1（docs/17 §L）：真实拾取锚点 + poll_gap 源码静态断言。
+
+    回归点：设备必须在「任务真正取走」时记 epoch 秒并随回包带回，且锚点抓取早于命令执行
+    （否则会把执行耗时算进拾取延迟）；回包体只在有值时追加新增键，旧平台零感知。
+    """
+    text = MAIN.read_text()
+    # 取时间走 libnx time:u（main 里已 timeInitialize 并把 rc 写日志）
+    assert "static s64 taskEpochNow(void)" in text
+    assert "timeGetCurrentTime(TimeType_UserSystemClock, &t)" in text
+    # 回包体是纯函数，便于宿主 C 边界单测
+    assert "static int taskReportBody(char* out, size_t outsz, bool ok, const char* esc_msg," in text
+    assert '\\"picked_at\\":%lld' in text
+    assert '\\"poll_gap\\":%lld' in text
+    # 设备/平台时基校准：回包带 device_now（challenge：Switch RTC 实测比服务器快约 16s）
+    assert '\\"device_now\\":%lld' in text
+    assert "(long long)taskEpochNow()" in text
+    # 锚点抓取必须在命令执行之前
+    assert text.index('logf_("task: picked #%d at=%lld gap=%lld"') < text.index(
+        "runTaskLocal(cmd, g_task_resp, sizeof(g_task_resp));"
+    )
+    # 锚点复位，避免下一次回包复用旧值
+    assert "g_task_picked_at = -1;" in text
+    assert "g_task_poll_gap = -1;" in text
+    # PONG 透出最近一次锚点/间隔，便于真机核对（不新增远程写能力）
+    assert "pa=%lld pg=%lld" in text
+
+    devices = DEVICES.read_text()
+    # 平台落库 + 收敛：picked_at/poll_gap 只做可信度收敛，不回填不造假
+    assert "picked_at = COALESCE(?, picked_at), poll_gap_sec = COALESCE(?, poll_gap_sec)" in devices
+    assert "def _sanitize_task_anchors(" in devices
+    migration = (ROOT / "service/app/migrations/035_device_task_picked_anchor.sql").read_text()
+    assert "ALTER TABLE device_tasks ADD COLUMN picked_at INTEGER;" in migration
+    assert "ALTER TABLE device_tasks ADD COLUMN poll_gap_sec INTEGER;" in migration
 
 
 def test_v48_task_channel_long_poll_and_backoff() -> None:

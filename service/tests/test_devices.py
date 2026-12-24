@@ -65,6 +65,120 @@ def test_dispatch_snapshots_device_firmware(client: TestClient, settings: Any) -
     assert row is not None and row["device_firmware"] == "v48"
 
 
+def test_report_stores_real_picked_anchor_and_poll_gap(
+    client: TestClient, settings: Any
+) -> None:
+    """L1（迁移 035）：v49+ 回包带 picked_at/poll_gap 时落库；旧固件不带时保持 NULL。"""
+    from app.db import connect
+    from app.devices import _now
+
+    reg = _register(client)
+    token = reg["token"]
+    path = "/api/devices/switch-01/dispatch"
+    resp = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    assert resp.status_code == 201, resp.text
+    task_id = resp.json()["task"]["id"]
+
+    picked = _now()
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={
+            "state": "done",
+            "result_code": 0,
+            "result_msg": "PONG ok",
+            "picked_at": picked,
+            "poll_gap": 3,
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT picked_at, poll_gap_sec FROM device_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert row["picked_at"] == picked
+    assert row["poll_gap_sec"] == 3
+
+    # 旧固件（不带字段）：保持 NULL，不造假锚点
+    resp2 = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    task2 = resp2.json()["task"]["id"]
+    rep2 = client.post(
+        f"/api/devices/me/tasks/{task2}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "PONG ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep2.status_code == 200, rep2.text
+    conn = connect(settings.db_path)
+    try:
+        row2 = conn.execute(
+            "SELECT picked_at, poll_gap_sec FROM device_tasks WHERE id = ?", (task2,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row2["picked_at"] is None and row2["poll_gap_sec"] is None
+
+
+def test_picked_anchor_compensates_device_clock_skew() -> None:
+    """L1：设备 RTC 与平台不同源时按 device_now 折算 picked_at（真机实测偏差十几秒）。"""
+    from app.devices import _sanitize_task_anchors
+
+    now = 1798134800
+    created = now - 30
+    # 设备时钟快 20s：真机取走发生在平台时基 now-5，设备侧看到的是 now+15
+    picked, gap = _sanitize_task_anchors(
+        picked_at=now + 15, poll_gap=4, created_at=created, now=now, device_now=now + 20
+    )
+    assert picked == now - 5 and gap == 4
+    # 设备时钟慢 20s 同理
+    picked2, _ = _sanitize_task_anchors(
+        picked_at=now - 45, poll_gap=0, created_at=created, now=now, device_now=now - 40
+    )
+    assert picked2 == now - 5
+    # 偏差超过 1 h：设备时钟不可信，锚点整体丢弃（聚合回退代理）
+    picked3, gap3 = _sanitize_task_anchors(
+        picked_at=now - 5000, poll_gap=4, created_at=created, now=now, device_now=now - 7200
+    )
+    assert picked3 is None and gap3 is None
+
+
+def test_report_rejects_implausible_picked_anchor(client: TestClient, settings: Any) -> None:
+    """L1：futures/负数/非整数 picked_at 一律丢弃（不写未来时间污染窗口）。"""
+    from app.db import connect
+    from app.devices import _now
+
+    reg = _register(client)
+    token = reg["token"]
+    path = "/api/devices/switch-01/dispatch"
+    resp = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    task_id = resp.json()["task"]["id"]
+
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={
+            "state": "done",
+            "result_code": 0,
+            "result_msg": "PONG ok",
+            "picked_at": _now() + 86400,  # 未来 1 天：不可信
+            "poll_gap": "bad",
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT picked_at, poll_gap_sec FROM device_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["picked_at"] is None and row["poll_gap_sec"] is None
+
+
 def test_pending_requires_device_token(client: TestClient) -> None:
     _register(client)
     no_token = client.get("/api/devices/me/tasks")

@@ -140,6 +140,81 @@ def _screenshot_saved(result_msg: str) -> bool:
     return any(code == 0 for code in codes)
 
 
+def _coerce_epoch(value: Any) -> int | None:
+    """把设备上报的时间戳收敛成正整数 epoch 秒；布尔/非整数/<=0 一律视为未知。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if value != value:  # NaN
+            return None
+        return int(value) if value > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return None
+        return int(text) or None
+    return None
+
+
+def _sanitize_task_anchors(
+    picked_at: Any,
+    poll_gap: Any,
+    created_at: Any,
+    now: int,
+    device_now: Any = None,
+) -> tuple[int | None, int | None]:
+    """收敛设备回包里的真实拾取锚点（L1，迁移 035），返回 `(picked_at, poll_gap_sec)`。
+
+    只做可信度收敛，不回填、不猜测：设备 v49+ 在真正取走任务时记录 epoch 秒并随回包带上；
+    旧固件（v48 及更早）不带该字段 → 返回 None，聚合侧回退 updated_at 代理锚点。
+
+    时钟时基：Switch 的 RTC 与服务器并不同源（真机实测偏差十几秒），直接比较设备 epoch 与
+    `created_at`/`reported_at` 会把锚点算成「晚于回包」。设备在回包里额外带 `device_now`
+    （回包发出时的设备 epoch），平台按 `offset = now − device_now` 把 picked_at 折算到
+    平台时基后落库；偏差超过 ±1 h 视为设备时钟不可信，锚点整体丢弃（回退代理）。
+    - 折算后 picked_at 必须落在 `[created_at−1, now+60]`，否则丢弃，避免污染窗口；
+    - poll_gap 是设备端「上次回包 → 本次取任务」的秒数（设备内差值，不受时基影响），
+      仅用于验证空闲退避，合法区间 `[0, 86400]`，越界丢弃。
+    """
+    picked = _coerce_epoch(picked_at)
+    if picked is not None:
+        dev_now = _coerce_epoch(device_now)
+        if dev_now is not None:
+            offset = int(now) - dev_now
+            picked = None if abs(offset) > 3600 else picked + offset
+        if picked is not None:
+            lower = int(created_at) - 1 if created_at is not None else 0
+            if picked < lower or picked > now + 60:
+                picked = None
+    gap = _coerce_nonneg_seconds(poll_gap)
+    if gap is not None and gap > 86400:
+        gap = None
+    if picked is None:
+        # 锚点不可信时，间隔样本也失去参照，一并丢弃（不写半真数据）。
+        return None, None
+    return picked, gap
+
+
+def _coerce_nonneg_seconds(value: Any) -> int | None:
+    """收敛设备上报的非负秒数（poll_gap 允许 0：忙时回包后立即连拉）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if value != value:
+            return None
+        return int(value) if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return None
+        return int(text)
+    return None
+
+
 def _validate_done_report(action: str, result_msg: str) -> tuple[bool, str]:
     """校验设备上报 `done` 的回包结构；返回 `(是否有效, 原因)`。
 
@@ -1285,6 +1360,9 @@ class DeviceService:
         result_code: int = 0,
         result_msg: str = "",
         detail: Any = None,
+        picked_at: Any = None,
+        poll_gap: Any = None,
+        device_now: Any = None,
     ) -> dict[str, Any]:
         state = str(state or "").strip()
         if state not in _STATES:
@@ -1304,6 +1382,9 @@ class DeviceService:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
+            picked_epoch, gap_sec = _sanitize_task_anchors(
+                picked_at, poll_gap, row["created_at"], int(_now()), device_now
+            )
             if state == "done":
                 report_ok, invalid_reason = _validate_done_report(str(row["action"]), result_msg)
                 if not report_ok:
@@ -1319,9 +1400,11 @@ class DeviceService:
             now = _now()
             reported = now if state in _TERMINAL_STATES else None
             conn.execute(
-                "UPDATE device_tasks SET state = ?, result_code = ?, result_msg = ?, detail = ?, updated_at = ?, reported_at = COALESCE(?, reported_at)"
+                "UPDATE device_tasks SET state = ?, result_code = ?, result_msg = ?, detail = ?,"
+                " updated_at = ?, reported_at = COALESCE(?, reported_at),"
+                " picked_at = COALESCE(?, picked_at), poll_gap_sec = COALESCE(?, poll_gap_sec)"
                 " WHERE id = ?",
-                (state, result_code, result_msg, detail_text, now, reported, task_pk),
+                (state, result_code, result_msg, detail_text, now, reported, picked_epoch, gap_sec, task_pk),
             )
             conn.execute(
                 "UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?",

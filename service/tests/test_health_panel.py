@@ -120,12 +120,14 @@ def _seed_latency_task(
     updated_at: int,
     reported_at: int | None = None,
     device_firmware: str | None = None,
+    picked_at: int | None = None,
+    poll_gap_sec: int | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
-        " created_at, updated_at, reported_at, detail, device_firmware)"
-        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}', ?)",
-        (device_id, state, created_at, updated_at, reported_at, device_firmware),
+        " created_at, updated_at, reported_at, detail, device_firmware, picked_at, poll_gap_sec)"
+        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}', ?, ?, ?)",
+        (device_id, state, created_at, updated_at, reported_at, device_firmware, picked_at, poll_gap_sec),
     )
 
 
@@ -201,7 +203,7 @@ def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClien
     # 迁移状态：代码清单 vs 已应用
     migrations = body["migrations"]
     assert migrations["applied_count"] == migrations["code_count"]
-    assert migrations["latest_applied"] == "034_device_task_firmware"
+    assert migrations["latest_applied"] == "035_device_task_picked_anchor"
     assert migrations["status"] == "ok"
     assert migrations["missing_in_db"] == []
     assert migrations["extra_in_db"] == []
@@ -420,6 +422,8 @@ def test_device_latency_empty_state_returns_null_and_note(client: TestClient) ->
     # K1：空态同样返回 current_firmware/by_firmware 字段，不伪造分组
     assert latency["current_firmware"] is None
     assert latency["by_firmware"] == {}
+    # L1：空态 poll_gap 同样为 None，不伪造退避样本
+    assert latency["poll_gap"] is None
     # 空态不伪造任何分位/最大值
     assert "p50_sec" not in repr(latency["phases"])
 
@@ -472,6 +476,11 @@ def test_device_latency_aggregates_percentiles_and_missing_anchor(settings: Sett
     assert pickup["sample_count"] == 4
     assert pickup["p50_sec"] is not None
     assert pickup["note"]
+    # L1：没有 picked_at 的旧行全部走 updated_at 代理锚点，real 计数为 0
+    assert pickup["real_anchor_count"] == 0
+    assert pickup["proxy_anchor_count"] == 4
+    assert pickup["real_p50_sec"] is None
+    assert pickup["proxy_p50_sec"] is not None
 
     pickup_to_report = latency["phases"]["pickup_to_report"]
     assert pickup_to_report["sample_count"] == 3
@@ -479,6 +488,86 @@ def test_device_latency_aggregates_percentiles_and_missing_anchor(settings: Sett
 
     # 在途任务无 reported_at：总耗时口径不出现该样本
     assert all(t["sample_count"] <= 3 for t in (total, pickup_to_report))
+
+
+def test_device_latency_prefers_real_picked_at_anchor(
+    settings: Settings, client: TestClient
+) -> None:
+    """L1（迁移 035）：有 picked_at 时用真实锚点，缺则回退 updated_at 代理，两者分别计数。
+
+    构造：真实锚点任务 created→picked 2s、picked→reported 3s（总 5s）；
+    另一条代理任务 created→updated 10s、updated→reported 10s（总 20s）。
+    真实样本不得被代理值稀释：real_p50 只按真实样本算。
+    """
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 100, updated_at=NOW - 95, reported_at=NOW - 95,
+            picked_at=NOW - 98, poll_gap_sec=4,
+        )
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 300, updated_at=NOW - 290, reported_at=NOW - 280,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = client.get("/api/health-panel", headers=sign_headers(method="GET", path="/api/health-panel"))
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+
+    assert latency["samples"] == 2
+    pickup = latency["phases"]["dispatch_to_pickup"]
+    # 真实样本：picked-created=2s；代理样本：updated-created=10s
+    assert pickup["real_anchor_count"] == 1 and pickup["proxy_anchor_count"] == 1
+    assert pickup["sample_count"] == 2
+    assert pickup["real_p50_sec"] == 2.0
+    assert pickup["proxy_p50_sec"] == 10.0
+    assert pickup["p50_sec"] == 6.0  # 合并中位数 (2+10)/2，仅供总览参考
+    assert pickup["note"]
+
+    p2r = latency["phases"]["pickup_to_report"]
+    # 真实：reported-picked=3s；代理：reported-updated=10s
+    assert p2r["real_p50_sec"] == 3.0
+    assert p2r["proxy_p50_sec"] == 10.0
+
+    # 总耗时口径不变
+    assert latency["phases"]["total"]["p50_sec"] == 12.5
+
+    # poll_gap 只对上报了该字段的行出数
+    gap = latency["poll_gap"]
+    assert gap["sample_count"] == 1
+    assert gap["p50_sec"] == 4.0
+    assert gap["max_sec"] == 4.0
+    assert gap["note"]
+
+
+def test_device_latency_picked_at_before_created_is_ignored(
+    settings: Settings, client: TestClient
+) -> None:
+    """L1：picked_at 早于 created_at（时钟回拨/伪造）的行不得进入真实样本，回退代理。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_latency_task(
+            conn, device_id="switch-online", state="done",
+            created_at=NOW - 100, updated_at=NOW - 90, reported_at=NOW - 80,
+            picked_at=NOW - 500,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = client.get("/api/health-panel", headers=sign_headers(method="GET", path="/api/health-panel"))
+    assert resp.status_code == 200, resp.text
+    latency = resp.json()["device_latency"]
+    pickup = latency["phases"]["dispatch_to_pickup"]
+    assert pickup["real_anchor_count"] == 0
+    assert pickup["proxy_anchor_count"] == 1
+    assert latency["poll_gap"]["sample_count"] == 0
 
 
 def test_device_latency_groups_by_firmware_and_isolates_unknown(

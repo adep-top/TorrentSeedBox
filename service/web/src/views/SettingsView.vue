@@ -110,6 +110,12 @@
               p95 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'p95_sec') }} ·
               最长 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'max_sec') }} ·
               样本 {{ health.device_latency.phases.dispatch_to_pickup?.sample_count ?? 0 }}
+              （真实 {{ health.device_latency.phases.dispatch_to_pickup?.real_anchor_count ?? 0 }} /
+              代理 {{ health.device_latency.phases.dispatch_to_pickup?.proxy_anchor_count ?? 0 }}）
+            </span>
+            <span v-if="latencyHasBothAnchors(health.device_latency.phases.dispatch_to_pickup)" class="muted">
+              真实锚点 p50 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'real_p50_sec') }} ·
+              代理锚点 p50 {{ latencyField(health.device_latency.phases.dispatch_to_pickup, 'proxy_p50_sec') }}
             </span>
           </div>
           <div class="stat-item">
@@ -119,6 +125,12 @@
               p95 {{ latencyField(health.device_latency.phases.pickup_to_report, 'p95_sec') }} ·
               最长 {{ latencyField(health.device_latency.phases.pickup_to_report, 'max_sec') }} ·
               样本 {{ health.device_latency.phases.pickup_to_report?.sample_count ?? 0 }}
+              （真实 {{ health.device_latency.phases.pickup_to_report?.real_anchor_count ?? 0 }} /
+              代理 {{ health.device_latency.phases.pickup_to_report?.proxy_anchor_count ?? 0 }}）
+            </span>
+            <span v-if="latencyHasBothAnchors(health.device_latency.phases.pickup_to_report)" class="muted">
+              真实锚点 p50 {{ latencyField(health.device_latency.phases.pickup_to_report, 'real_p50_sec') }} ·
+              代理锚点 p50 {{ latencyField(health.device_latency.phases.pickup_to_report, 'proxy_p50_sec') }}
             </span>
           </div>
           <div class="stat-item">
@@ -130,6 +142,17 @@
               样本 {{ health.device_latency.phases.total?.sample_count ?? 0 }}
             </span>
           </div>
+        </div>
+        <div
+          v-if="health.device_latency.poll_gap && health.device_latency.poll_gap.sample_count"
+          class="meta-row"
+          style="margin-top: 8px; flex-wrap: wrap; gap: 8px"
+        >
+          <span>
+            轮询间隔 poll_gap p50 {{ latencyField(health.device_latency.poll_gap, 'p50_sec') }} ·
+            p95 {{ latencyField(health.device_latency.poll_gap, 'p95_sec') }} ·
+            样本 {{ health.device_latency.poll_gap.sample_count }}
+          </span>
         </div>
         <div class="meta-row" style="margin-top: 8px; flex-wrap: wrap; gap: 8px">
           <span>当前固件 {{ health.device_latency.current_firmware || '—' }}</span>
@@ -617,6 +640,12 @@ function latencyField(phase, key) {
 
 function latencyP50(phase) {
   return latencyField(phase, 'p50_sec')
+}
+
+// L1：真实 picked_at 锚点与 updated_at 代理锚点分别计数（v49+ 为真实；旧固件为代理）
+function latencyHasBothAnchors(phase) {
+  if (!phase) return false
+  return (phase.real_anchor_count ?? 0) > 0 && (phase.proxy_anchor_count ?? 0) > 0
 }
 
 // K1：设备通道延迟按固件分组（迁移 034 起任务派发时快照固件；旧行 unknown 单列不回填）

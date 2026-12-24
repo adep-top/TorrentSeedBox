@@ -72,6 +72,13 @@ static char g_task_last[64] = "-";
 static char g_task_resp[TASK_RESP_CAP];
 static int g_rep_pending_id = 0;
 static int g_rep_pending_ok = 0;
+/* v49（L1）：真实「拾取」锚点。任务拉取真正取走（解析到 command）时抓 epoch 秒，
+ * 随回包带 picked_at；poll_gap=上次取任务回包→本次取走任务的秒数，用于验证空闲退避。
+ * 旧平台不认这两个字段（payload.get 缺省 None），保持向后兼容；取不到时间则不带字段，
+ * 平台侧回退 updated_at 代理锚点。 */
+static volatile s64 g_task_picked_at = -1;   /* 本次回包携带的真实拾取时刻 */
+static volatile s64 g_task_poll_gap = -1;    /* 上次回包→本次拾取秒数，-1 表示未知 */
+static s64 g_task_prev_fetch_at = -1;        /* 上一次任务拉取结束的 epoch 秒 */
 /* v37：平台文件传输（upload=设备→平台，download=平台→设备） */
 static volatile u32 g_tr_ok = 0, g_tr_err = 0;
 static volatile int g_tr_busy = 0;
@@ -79,6 +86,9 @@ static volatile int g_tr_busy = 0;
  * v48（docs/17 §H H1）：任务通道与心跳解耦——心跳仍走 poll_interval_s（默认 15s，省电）；
  * 任务通道改走服务端长轮询（?wait=18s，服务端有任务立即返回、无任务挂起到超时），空闲退避
  * 收紧到 base 2s / cap 10s；任务执行回包后立即连拉，不叠加上一轮空闲睡眠。 */
+/* v49（L1，docs/17 §L）：真实拾取锚点 + 轮询间隔上报。回包新增顶层键 picked_at（任务真正
+ * 取走的 epoch 秒）与 poll_gap（上次取任务回包→本次取走的秒数）；旧平台忽略未知键，
+ * 平台 v0.20+ 落 device_tasks.picked_at/poll_gap_sec（迁移 035）并优先用真实锚点算延迟。 */
 #define TASK_POLL_BASE 2u
 #define TASK_POLL_CAP 10u
 #define TASK_LONGPOLL_WAIT 18u
@@ -922,7 +932,7 @@ static bool curlDownload(const char* url, const char* path, s64 off, const char*
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl, &dlc);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)(base > 0 ? base : 0));
 
         CURLcode crc = curl_easy_perform(curl);
@@ -1255,14 +1265,15 @@ static void dispatch(int c, const char* cmd) {
         sdRefreshStatus();
         RemoteConf pc; confSnapshot(&pc);
         char r[640]; int n = snprintf(r, sizeof(r),
-            "PONG v48 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s\n",
+            "PONG v49 sd=%d sdfree=%llu sdtotal=%llu wok=%d lines=%u sent=%u ql=%u reopen=%u conns=%u jobs=%u peer=%s up=%d ue=%d up_s=%llu boot=%04x dl=%llu/%llu dst=%d fg=%s hb=%u/%u hbcode=%u tq=%u/%u rep=%u busy=%d last=%s ti=%u tri=%u tls=%s pa=%lld pg=%lld\n",
             (int)g_sd_mounted, (unsigned long long)g_sd_free, (unsigned long long)g_sd_total,
             (int)g_w_ok, g_lines, g_sent, (unsigned)g_ql, g_reopen, g_tcp_conns, g_worker_ok, g_peer_ip, (int)g_send_ok, g_udperr,
             (unsigned long long)((armGetSystemTick() - g_t0) / 19200000ULL), (unsigned)((g_t0 >> 8) & 0xFFFF),
             (unsigned long long)g_dl_done, (unsigned long long)g_dl_total, (int)g_dl_state, fg,
             (unsigned)g_hb_ok, (unsigned)g_hb_err, (unsigned)g_hb_code,
             (unsigned)g_task_polls, (unsigned)g_task_ok, (unsigned)g_task_rep, (int)g_task_busy, g_task_last,
-            (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, pc.tls_verify_on ? "on" : "off");
+            (unsigned)g_task_interval_s, (unsigned)g_tr_interval_s, pc.tls_verify_on ? "on" : "off",
+            (long long)g_task_picked_at, (long long)g_task_poll_gap);
         dispSend(c, r, n);
     } else if (!strncmp(cmd, "DL ", 3)) {
         char* url = malloc(640); char* path = malloc(512); long o = 0;
@@ -1754,18 +1765,18 @@ static bool sendHeartbeat(CURL* curl) {
     if (tid) {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"in_game\",\"foreground_title_id\":\"%016llx\","
-            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v48\",%s%s"
+            "\"storage_free\":%llu,\"uptime_s\":%llu,\"firmware\":\"v49\",%s%s"
             "\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)tid, (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else if (g_task_busy) {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"installing\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v48\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v49\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     } else {
         snprintf(base, sizeof(base),
             "{\"machine_state\":\"idle\",\"storage_free\":%llu,\"uptime_s\":%llu,"
-            "\"firmware\":\"v48\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
+            "\"firmware\":\"v49\",%s%s\"capabilities\":[\"install\",\"remote\"]}",
             (unsigned long long)sd_free, (unsigned long long)up_s, power_part, sd_part);
     }
     /* v45：有待上报现场时，把 ≤16KiB 头部 JSON 转义后附带进心跳；缓冲走堆，不在 poll 栈放大数组。 */
@@ -1810,7 +1821,7 @@ static bool sendHeartbeat(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     g_hb_code = (u32)code;
@@ -1991,6 +2002,50 @@ static size_t bigWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return n;
 }
 
+/* v49（L1）：真实拾取锚点需要的 epoch 秒。timeInitialize 已在 main 里成功（rc_time 记日志），
+ * 这里只做 IPC 取值；取不到（服务异常/时间未校时）返回 -1，回包不带 picked_at，
+ * 平台侧据此回退 updated_at 代理锚点——宁可不报，也不报假锚点。 */
+static s64 taskEpochNow(void) {
+    u64 t = 0;
+    if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &t)) && t > 1600000000ULL)
+        return (s64)t;
+    return -1;
+}
+
+/* v49：任务回包体（纯函数，便于宿主 C 边界单测，不触碰网络/全局状态）。
+ * picked_at>0 才带 picked_at（取走任务的设备 epoch 秒）；poll_gap>=0 才带 poll_gap
+ * （上次取任务回包→本次取走的秒数）；device_now>0 才带 device_now（回包发出时的设备 epoch 秒）。
+ * 三个键都是新增顶层键，旧平台 payload.get 取不到即按 None 处理，行为不变。
+ * device_now 用于平台侧校准设备与平台时钟偏差（Switch RTC 可能与服务器差十几秒）：
+ * 平台按 offset=收到回包时刻−device_now 把 picked_at 折算到平台时基再落库。
+ * 返回写入长度；缓冲不足返回 -1（调用方按发送失败处理，绝不截断 JSON）。 */
+static int taskReportBody(char* out, size_t outsz, bool ok, const char* esc_msg,
+                          long long picked_at, long long poll_gap, long long device_now) {
+    const char* st = ok ? "done" : "failed";
+    int rc = ok ? 0 : 1;
+    int n;
+    if (picked_at > 0 && poll_gap >= 0 && device_now > 0)
+        n = snprintf(out, outsz,
+                     "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\","
+                     "\"picked_at\":%lld,\"poll_gap\":%lld,\"device_now\":%lld}",
+                     st, rc, esc_msg, picked_at, poll_gap, device_now);
+    else if (picked_at > 0 && device_now > 0)
+        n = snprintf(out, outsz,
+                     "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\","
+                     "\"picked_at\":%lld,\"device_now\":%lld}",
+                     st, rc, esc_msg, picked_at, device_now);
+    else if (picked_at > 0)
+        n = snprintf(out, outsz,
+                     "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\","
+                     "\"picked_at\":%lld}",
+                     st, rc, esc_msg, picked_at);
+    else
+        n = snprintf(out, outsz, "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\"}",
+                     st, rc, esc_msg);
+    if (n < 0 || (size_t)n >= outsz) return -1;
+    return n;
+}
+
 static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     RemoteConf c; confSnapshot(&c);
     char url[256];
@@ -2003,9 +2058,11 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     char* esc = (char*)malloc(strlen(msg) * 2 + 8);
     if (!esc) { free(body); return false; }
     jsonEscape(msg, esc, strlen(msg) * 2 + 8);
-    snprintf(body, need, "{\"state\":\"%s\",\"result_code\":%d,\"result_msg\":\"%s\"}",
-             ok ? "done" : "failed", ok ? 0 : 1, esc);
+    /* v49：带上真实拾取锚点（无则不带，旧平台忽略未知字段）。 */
+    int blen = taskReportBody(body, need, ok, esc, (long long)g_task_picked_at,
+                              (long long)g_task_poll_gap, (long long)taskEpochNow());
     free(esc);
+    if (blen < 0) { free(body); return false; }
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, hdr_token);
@@ -2014,7 +2071,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)blen);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, capWriteCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
@@ -2022,7 +2079,7 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     confNoteUnauthorized(code);
@@ -2030,7 +2087,14 @@ static bool taskReport(CURL* curl, int id, bool ok, const char* msg) {
     curl_slist_free_all(headers);
     free(body);
     bool rok = (rc == CURLE_OK && code == 200);
-    if (rok) { g_task_rep++; logf_("task: report #%d ok state=%s http=%ld", id, ok ? "done" : "failed", code); }
+    if (rok) {
+        g_task_rep++;
+        logf_("task: report #%d ok state=%s http=%ld picked_at=%lld poll_gap=%lld", id,
+              ok ? "done" : "failed", code, (long long)g_task_picked_at, (long long)g_task_poll_gap);
+        /* 本次锚点已落平台，清掉避免下一次回包复用旧锚点 */
+        g_task_picked_at = -1;
+        g_task_poll_gap = -1;
+    }
     else { g_task_err++; logf_("task: report #%d fail rc=%d http=%ld resp=%.80s", id, (int)rc, code, resp.body); }
     flushQ();
     return rok;
@@ -2057,7 +2121,7 @@ static bool taskFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     confNoteUnauthorized(code);
@@ -2124,6 +2188,7 @@ static void taskThread(void* arg) {
         char* body = NULL;
         bool had_task = false;
         if (taskFetch(curl, &body)) {
+            s64 fetched_at = taskEpochNow();
             const char* p = body;
             /* 服务端对象字段顺序：id ... params(object) ... command ...；不能从 command
              * 往前找最近的 '{'（会落进 params 的子对象导致取不到 id），改为按 id 顺序扫描。 */
@@ -2140,6 +2205,16 @@ static void taskThread(void* arg) {
                 jsonParseString(ck + 9, cmd, sizeof(cmd));
                 if (!cmd[0]) continue;
                 had_task = true;
+                /* v49（L1）：任务真正取走的一刻 = 拾取锚点，先于命令执行，不含执行耗时。 */
+                {
+                    s64 picked = taskEpochNow();
+                    s64 gap = -1;
+                    if (picked > 0 && g_task_prev_fetch_at > 0 && picked >= g_task_prev_fetch_at)
+                        gap = picked - g_task_prev_fetch_at;
+                    g_task_picked_at = picked;
+                    g_task_poll_gap = gap;
+                    logf_("task: picked #%d at=%lld gap=%lld", id, (long long)picked, (long long)gap);
+                }
                 /* 与待重试回写相比避免刚执行过又拿到旧列表（理论上回写成功后不会再返回） */
                 g_task_busy = 1;
                 snprintf(g_task_last, sizeof(g_task_last), "%s", cmd);
@@ -2161,6 +2236,8 @@ static void taskThread(void* arg) {
                     svcSleepThread(10ULL * 1000000000ULL);
                 }
             }
+            /* v49：本轮回包时刻作为下一次 poll_gap 的起点（拉取结束，不含任务执行）。 */
+            if (fetched_at > 0) g_task_prev_fetch_at = fetched_at;
             free(body);
         } else {
             /* 网络/平台失败：回到基值快速重试，不在故障期叠加空闲退避 */
@@ -2374,7 +2451,7 @@ static bool trUploadFile(CURL* curl, int id, const char* local_path, char* out_s
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         applyTlsOpts(curl, &c);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
         CURLcode crc = curl_easy_perform(curl);
         long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         confNoteUnauthorized(code);
@@ -2437,7 +2514,7 @@ static bool trReport(CURL* curl, const TrTask* t, bool ok, const char* sha256, s
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     confNoteUnauthorized(code);
@@ -2468,7 +2545,7 @@ static bool trFetch(CURL* curl, char** out_body) {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(curl, &c);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v48");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "tseed-sys/v49");
     CURLcode rc = curl_easy_perform(curl);
     long code = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     confNoteUnauthorized(code);
@@ -2559,7 +2636,7 @@ int main(int argc, char** argv) {
     Result rc_ncm = ncmInitialize();
     Result rc_time = timeInitialize();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logf_("==== tseed-sys v48 boot ====");
+    logf_("==== tseed-sys v49 boot ====");
     logf_("sm=0x%08x fs=0x%08x nifm=0x%08x bsd=0x%08x sock=%d peer=%s", rc_sm, rc_fs, rc_nifm, rc_bsd, g_sock, g_peer_ip);
     logf_("ncm=0x%08x time=0x%08x", rc_ncm, rc_time);
     flushQ();

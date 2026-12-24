@@ -1667,6 +1667,8 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     async def api_device_report(task_id: int, request: Request) -> dict[str, Any]:
         svc, dev = _authenticate_device(request)
         payload = await _json_body(request)
+        # L1：v49+ 设备在真正取走任务时带 picked_at（epoch 秒）与 poll_gap（上次回包→本次取任务秒数）；
+        # 旧固件不带这两个字段，平台按 None 处理并回退 updated_at 代理锚点（迁移 035）。
         return svc.report_task(
             device_id=dev["device_id"],
             task_pk=task_id,
@@ -1674,6 +1676,9 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             result_code=payload.get("result_code", 0),
             result_msg=payload.get("result_msg", ""),
             detail=payload.get("detail"),
+            picked_at=payload.get("picked_at"),
+            poll_gap=payload.get("poll_gap"),
+            device_now=payload.get("device_now"),
         )
 
     @app.get("/api/devices")

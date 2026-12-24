@@ -114,6 +114,14 @@ def _percentile(values: list[float], q: float) -> float | None:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
+def _row_value(row: Any, key: str) -> Any:
+    """从 sqlite3.Row / dict 里取可选列：迁移前库或旧测试夹具没有该列时返回 None。"""
+    try:
+        return row[key]
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
 class ObservabilityService:
     """设备指标聚合 + 告警评估（只读为主；告警状态写入 settings）。"""
 
@@ -324,10 +332,23 @@ class ObservabilityService:
 
     # —— J2 设备通道延迟（docs/17 §J J2，只读聚合）——
 
-    # 拾取锚点口径说明：device_tasks 未单列 picked_at，以 updated_at（最近一次状态上报）代理。
+    # 拾取锚点口径（L1，迁移 035）：v49+ 设备在真正取走任务时上报 picked_at，优先采用；
+    # 旧固件/旧行没有 picked_at，回退 updated_at 代理，两套口径分别计数、不混算。
+    _LATENCY_PICKUP_NOTE_REAL = (
+        "真实锚点（设备 v49+ 取走任务时上报 picked_at，落库前已按 device_now 校准设备/平台"
+        "时钟偏移）：派发→拾取=picked_at−created_at、拾取→回包=reported_at−picked_at。"
+    )
+    _LATENCY_PICKUP_NOTE_PROXY = (
+        "代理锚点（缺 picked_at 的旧固件/旧行回退 updated_at）：派发→拾取=updated_at−created_at、"
+        "拾取→回包=reported_at−updated_at；代理值会吸收端到端耗时，仅作粗略参考。"
+    )
     _LATENCY_PICKUP_NOTE = (
-        "库内未单列 picked_at：派发→拾取以 updated_at（最近一次状态上报）代理拾取锚点，"
-        "多轮上报任务该值偏晚，仅作粗略参考；拾取→回包=reported_at−updated_at。"
+        "优先用真实 picked_at 锚点（设备 v49+ 上报）；缺 picked_at 的旧任务回退 updated_at 代理锚点，"
+        "real/proxy 样本数分别计数、不混算。"
+    )
+    _LATENCY_POLL_GAP_NOTE = (
+        "poll_gap=设备端「上次取任务回包 → 本次取任务」的秒数（v49+ 上报），仅用于验证空闲退避"
+        "（base 2s / cap 10s / 长轮询 wait 18s）；旧固件无该样本。"
     )
 
     _LATENCY_FIRMWARE_UNKNOWN_NOTE = (
@@ -337,45 +358,89 @@ class ObservabilityService:
 
     @staticmethod
     def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any]]:
-        """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数）。"""
-        pickup: list[float] = []
-        pickup_to_report: list[float] = []
+        """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数 + 真实/代理锚点计数）。
+
+        拾取锚点在行内分别累加：``picked_at`` 存在（v49+）计入 real，否则 ``updated_at``
+        计入 proxy；两套口径各算各自的中位数，不做平均、不互相补齐。
+        """
+        pickup_real: list[float] = []
+        pickup_proxy: list[float] = []
+        p2r_real: list[float] = []
+        p2r_proxy: list[float] = []
         total: list[float] = []
+        gaps: list[float] = []
         terminal = 0
         for row in rows:
             created = row["created_at"]
             updated = row["updated_at"]
             reported = row["reported_at"]
+            picked = _row_value(row, "picked_at")
+            gap = _row_value(row, "poll_gap_sec")
             if reported is not None:
                 terminal += 1
-            if created is not None and updated is not None:
-                dt = int(updated) - int(created)
-                if dt >= 0:
-                    pickup.append(float(dt))
-            if reported is not None and updated is not None:
-                dt = int(reported) - int(updated)
-                if dt >= 0:
-                    pickup_to_report.append(float(dt))
-            if reported is not None and created is not None:
-                dt = int(reported) - int(created)
-                if dt >= 0:
-                    total.append(float(dt))
+            # 真实锚点是否可用：必须落在 [created_at, reported_at] 区间内，
+            # 否则（时钟回拨 / 平台侧未收敛的历史脏值）按「缺锚点」处理、回退代理。
+            picked_ok = picked is not None
+            if picked_ok and created is not None and int(picked) < int(created):
+                picked_ok = False
+            if picked_ok and reported is not None and int(reported) < int(picked):
+                picked_ok = False
+            if picked_ok:
+                if created is not None:
+                    pickup_real.append(float(int(picked) - int(created)))
+                if reported is not None:
+                    p2r_real.append(float(int(reported) - int(picked)))
+            else:
+                if created is not None and updated is not None and int(updated) - int(created) >= 0:
+                    pickup_proxy.append(float(int(updated) - int(created)))
+                if reported is not None and updated is not None and int(reported) - int(updated) >= 0:
+                    p2r_proxy.append(float(int(reported) - int(updated)))
+            if reported is not None and created is not None and int(reported) - int(created) >= 0:
+                total.append(float(int(reported) - int(created)))
+            if gap is not None and int(gap) >= 0:
+                gaps.append(float(int(gap)))
 
-        def _phase(values: list[float], note: str) -> dict[str, Any]:
+        def _phase(
+            real: list[float],
+            proxy: list[float],
+            note: str,
+        ) -> dict[str, Any]:
+            merged = real + proxy
             return {
-                "p50_sec": round(_percentile(values, 0.5), 1) if values else None,
-                "p95_sec": round(_percentile(values, 0.95), 1) if values else None,
-                "max_sec": round(max(values), 1) if values else None,
-                "sample_count": len(values),
+                "p50_sec": round(_percentile(merged, 0.5), 1) if merged else None,
+                "p95_sec": round(_percentile(merged, 0.95), 1) if merged else None,
+                "max_sec": round(max(merged), 1) if merged else None,
+                "sample_count": len(merged),
+                "real_anchor_count": len(real),
+                "proxy_anchor_count": len(proxy),
+                "real_p50_sec": round(_percentile(real, 0.5), 1) if real else None,
+                "proxy_p50_sec": round(_percentile(proxy, 0.5), 1) if proxy else None,
                 "note": note,
             }
 
         phases = {
-            "dispatch_to_pickup": _phase(pickup, ObservabilityService._LATENCY_PICKUP_NOTE),
-            "pickup_to_report": _phase(pickup_to_report, ObservabilityService._LATENCY_PICKUP_NOTE),
-            "total": _phase(total, "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。"),
+            "dispatch_to_pickup": _phase(
+                pickup_real, pickup_proxy, ObservabilityService._LATENCY_PICKUP_NOTE
+            ),
+            "pickup_to_report": _phase(
+                p2r_real, p2r_proxy, ObservabilityService._LATENCY_PICKUP_NOTE
+            ),
+            "total": {
+                "p50_sec": round(_percentile(total, 0.5), 1) if total else None,
+                "p95_sec": round(_percentile(total, 0.95), 1) if total else None,
+                "max_sec": round(max(total), 1) if total else None,
+                "sample_count": len(total),
+                "note": "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。",
+            },
         }
-        return terminal, phases
+        poll_gap = {
+            "p50_sec": round(_percentile(gaps, 0.5), 1) if gaps else None,
+            "p95_sec": round(_percentile(gaps, 0.95), 1) if gaps else None,
+            "max_sec": round(max(gaps), 1) if gaps else None,
+            "sample_count": len(gaps),
+            "note": ObservabilityService._LATENCY_POLL_GAP_NOTE,
+        }
+        return terminal, phases, poll_gap
 
     def _aggregate_device_latency(self, conn: sqlite3.Connection, window_min: int) -> dict[str, Any]:
         """聚合 device_tasks 通道延迟：总览 + 按设备固件分组（K1，迁移 034）。
@@ -383,7 +448,8 @@ class ObservabilityService:
         口径（不伪造、不回填历史、不估算）：
         - 窗口按任务 ``created_at`` 计入，``window_min`` 钳制在 1–1440 分钟；
         - 总耗时 = ``reported_at − created_at``，仅终态（done/failed，``reported_at`` 非空）计入；
-        - 派发→拾取 = ``updated_at − created_at``；拾取→回包 = ``reported_at − updated_at``；
+        - 派发→拾取 = ``picked_at − created_at``、拾取→回包 = ``reported_at − picked_at``（真实锚点，
+          设备 v49+ 上报）；缺 ``picked_at`` 的旧行回退 ``updated_at`` 代理锚点，real/proxy 分别计数；
         - 锚点缺失或差值 <0（时钟回拨/重试复位）的行不进入该阶段样本；
         - 按 ``device_tasks.device_firmware`` 分组（任务派发时快照）；旧行为 NULL，归入
           ``unknown`` 单列且不混入当前固件；``current_firmware`` 取最近有心跳的设备固件；
@@ -396,8 +462,8 @@ class ObservabilityService:
             window_min = _LATENCY_DEFAULT_WINDOW_MIN
         start = _now() - window_min * 60
         rows = conn.execute(
-            "SELECT created_at, updated_at, reported_at, state, device_firmware"
-            " FROM device_tasks WHERE created_at >= ?",
+            "SELECT created_at, updated_at, reported_at, state, device_firmware,"
+            " picked_at, poll_gap_sec FROM device_tasks WHERE created_at >= ?",
             (start,),
         ).fetchall()
         cur_row = conn.execute(
@@ -406,7 +472,7 @@ class ObservabilityService:
         ).fetchone()
         current_firmware = str(cur_row["firmware"]) if cur_row is not None and cur_row["firmware"] else None
 
-        terminal, phases = self._latency_summarize(rows)
+        terminal, phases, poll_gap = self._latency_summarize(rows)
         if terminal == 0:
             return {
                 "window_min": window_min,
@@ -421,6 +487,7 @@ class ObservabilityService:
                     "pickup_to_report": None,
                     "total": None,
                 },
+                "poll_gap": None,
                 "by_firmware": {},
             }
 
@@ -430,7 +497,7 @@ class ObservabilityService:
             groups.setdefault(fw, []).append(row)
         by_firmware: dict[str, Any] = {}
         for fw in sorted(groups, key=lambda k: (k == "unknown", k)):
-            g_terminal, g_phases = self._latency_summarize(groups[fw])
+            g_terminal, g_phases, g_poll_gap = self._latency_summarize(groups[fw])
             if g_terminal == 0:
                 continue
             entry: dict[str, Any] = {
@@ -439,6 +506,7 @@ class ObservabilityService:
                 "is_current": bool(current_firmware is not None and fw == current_firmware),
                 "unknown": fw == "unknown",
                 "phases": g_phases,
+                "poll_gap": g_poll_gap,
             }
             if fw == "unknown":
                 entry["note"] = self._LATENCY_FIRMWARE_UNKNOWN_NOTE
@@ -454,6 +522,7 @@ class ObservabilityService:
                 + " 按固件分组来自任务派发时的固件快照，旧行无快照归入 unknown（不回填）。"
             ),
             "phases": phases,
+            "poll_gap": poll_gap,
             "by_firmware": by_firmware,
         }
 
