@@ -287,6 +287,8 @@ feishu_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/..."
 │   ├── Dockerfile
 │   └── requirements.txt / pyproject.toml
 ├── tools/                   # 本机/容器运维脚本（设备远程控制台、崩溃事件历史行清理、打包等）
+│   ├── switch_local_lan.py       # 本机局域网联调一键脚本（start/switch/status/restore/stop，dev 库在仓库外、token 不打印）
+│   └── switch_local_evidence.py  # H2/H3 真机取证脚本（分层枚举同步 + 冷启动日志抓取，只读设备）
 ├── docs/                     # 架构/数据模型/接口/部署等设计文档
 └── scripts/                  # 可选运维脚本（IPv6 动态放行巡检等，与核心服务无依赖）
 ```

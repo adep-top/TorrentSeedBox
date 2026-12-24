@@ -229,6 +229,22 @@ secrets:
 - 设备侧 `remote.conf` 临时把 `platform_url` 指向 Mac 局域网地址（首选 `http://192.168.2.1:8000`，经 bridge NAT；备选 `http://192.168.20.41:8000`），`tls_verify=off`、去掉 `ca_bundle_path`，`poll_interval_s=2`（设备端下限钳到 5s）；联调结束必须用备份原样还原。
 - 本机 dev 库保持与生产同口径：automation `none/false/3600`，maintenance 三开关 `false/false/false`、`dry_run=true`；生产环境设置与生产库不参与本机联调。链路实测、三项真机闭环与还原核对见 `docs/13 §27`。
 
+#### 6.1 一键脚本 `tools/switch_local_lan.py`（本机局域网联调，幂等/异常自动恢复）
+
+把上一节的临时操作固化为一个脚本，状态目录在仓库外 `~/.tsb-local-lan/`（`TSB_LAN_HOME` 可覆盖，0700；env/state/备份/本地 conf 均为 0600，日志 0600；token 仅写入 0600 本地文件，任何输出只显示长度/哈希前缀，**绝不打印明文**）：
+
+| 子命令 | 行为 | 安全/幂等 |
+| --- | --- | --- |
+| `start` | 仓库外独立 dev 数据目录（`<home>/dev`）在 `0.0.0.0:8000` 启动 standalone uvicorn（`TSB_AUTH_MODE=standalone`，`TSB_ADMIN_PASSWORD` 自动生成存 `<home>/env` 0600，`TSB_PUBLIC_BASE_URL=http://<lan-ip>:8000`）；等 `/healthz` 200；管理员登录后读取 `state.json` 中已有 dev 设备或 `POST /api/devices` 新建并 `GET /api/devices/{id}/config` 生成 `<home>/local/remote.conf.local`（0600，含 token）。 | 已健康运行则复用，不重复起进程；不碰生产库/生产服务；端口被非 TSB 进程占用时报错退出。 |
+| `switch [--lan-ip X]` | 先 `ping` 设备 8099（6s 超时），不可达直接安全中止、不写设备；读 `/switch/agent/remote.conf` 原文备份到 `<home>/backups/remote.conf.<UTC>.orig`（0600）+ 记录 sha256；把 `platform_url` 改为 `http://<Mac 局域网 IP>:8000`、`tls_verify=off`、`poll_interval_s=2`、去掉 `ca_bundle_path`（device_id/token/device_name 沿用 dev 配置）后 `PUT`；等 dev 库该设备心跳上线（`online`，`last_seen` 晚于切换时刻）。 | v48 热重载免重启；**切换失败/超时自动把备份原样 PUT 回去**并校验 sha256；备份路径/写在 `state.json` 的 `pending_backup` 里，进程中断后可随时 `restore`。 |
+| `status` | 报告 Mac 局域网 IP/端口、`/healthz` 摘要、dev 库设备 `link_state`/心跳 age、设备控制台 `PONG`（版本/boot/hbcode/tls）、设备当前 `remote.conf` 的 `platform_url`/`device_id`/`poll_interval_s`/`tls_verify`（token 只显示长度与 sha256 前缀）以及「指向生产 / 指向本机 / 其他」判定和备份/本地 conf 的 sha256 对照。 | 纯只读：不 `PUT`、不重启、不切 conf；设备不可达时如实显示并给非 0 退出码。 |
+| `restore` | 读取 `pending_backup`（或 `--backup`/最新备份）原样 `PUT` 回 `/switch/agent/remote.conf`，回读校验 sha256 与备份一致；随后等设备 `PONG` 出现 `tls=on` 且 `hbcode=200`（生产心跳被接受）；成功后清除 `pending_backup`。 | 幂等；已还原时回读 sha256 一致直接通过；不删备份（留审计）。 |
+| `stop [--force]` | 终止 `state.json` 记录的 uvicorn（校验进程命令行确为本脚本启动的 dev 服务后才 kill），等端口释放。 | 幂等（未运行时直接返回）；不按端口误杀其他进程（除非 `--force`）。 |
+
+- 局域网 IP 自动探测：`route -n get <TSEED_HOST 默认 10.0.99.229>` 得到接口/网关（实测 `bridge100` → `192.168.2.1`），再取该接口 `inet`；可用 `--lan-ip 192.168.20.41` 覆盖（备选 en1 地址，本轮实测未被设备使用）。
+- 真机取证脚本 `tools/switch_local_evidence.py`（同样只读设备、只写 `<home>/evidence/`）：`h3` 子命令重启 dev 服务清空进程内诊断日志缓存后跑 `diagnostic-pack?format=json&await_log=true` 冷启动并记录耗时/行数/字节/`retried`/脱敏残留，再跑一次热态对比并走 `log-refresh` 202 异步计时；`h2` 子命令触发 `subdir=2020`（可覆盖）后台分层同步并轮询 `progress`，核对归档条目/字节/SHA-256 与设备源只读回比（控制台 `LS`/`GET`）、重复触发不新增传输、下载回取哈希一致、`cleanup confirmed:true` 仅删平台副本且设备源仍在。证据 JSON/Markdown 落在 `<home>/evidence/`（0600，不含 token），可直接回填 `docs/13 §29/§30`。
+- 使用顺序：`start` → `status` → `switch` → （`evidence h3` / `evidence h2`）→ `restore` → `stop` → `status` 确认回生产心跳。
+
 ## 网络要求
 
 | 项目 | 默认（Phase 1） | 启用 IPv6 直连（Phase 0 已通过，有条件） | 说明 |

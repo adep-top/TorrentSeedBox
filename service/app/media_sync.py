@@ -55,7 +55,7 @@ _MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 单同步总字节 512 MiB
 _MAX_LIMIT = 50  # 请求 limit 参数硬上限（与单轮文件数上限同口径）
 _ENUM_TIMEOUT_SEC = 60.0  # 整轮枚举参考预算（45–60s 区间，保守口径，门禁常量保留）
 _ENUM_PER_CALL_SEC = 35.0  # 单次 LS 等待上限（设备异步通道实测 13–41s 回包）；片预算优先
-_ENUM_TICK_SEC = 20.0  # 单分片（一次推进 tick）枚举墙钟预算；每片独立，不跨片累加
+_ENUM_TICK_SEC = 45.0  # 单分片（一次推进 tick）枚举墙钟预算；每片独立，不跨片累加（实测设备 LS 3–19s，需容纳 1–2 次 LS）
 _ENUM_TICK_DIRS = 6  # 单分片最多展开的目录层数（超出留到下一片，游标续跑）
 _ENUM_POLL_SEC = 1.0
 # 确认目录不存在/无权限的根目录记入摘要缓存，后续枚举不再慢速探测（清理后失效）。
@@ -163,6 +163,7 @@ def _new_walk(mode: str, bases: list[str], started_at: int) -> dict[str, Any]:
         "dead": [],
         "known_empty": [],
         "failed_dirs": [],
+        "attempts": {},
         "stage": "enumerating",
         "dirs_enumerated": 0,
         "current_subdir": "",
@@ -543,8 +544,15 @@ class MediaSyncService:
                 walk["dead"].append(path)
                 dead_set.add(path)
             if reason is not None:
-                # 基目录失败先记原因并继续探测备选根；全部排空仍无素材时再如实收口失败。
-                if path not in bases:
+                # 瞬时失败（timeout/device_error/response_rejected 等）在游标里记一次尝试并重新入队，
+                # 由后续分片（或同一分片余量）再试一轮；连续两次仍失败才记入 failed_dirs 隔离。
+                # 真实「不存在/无权限」不重试；基目录失败同样先记原因再探测备选根。
+                attempts = walk.setdefault("attempts", {})
+                attempt = int(attempts.get(path, 0)) + 1
+                attempts[path] = attempt
+                if attempt <= 2:
+                    walk["queue"].append(path)
+                elif path not in walk["failed_dirs"]:
                     walk["failed_dirs"].append(path)
                 transient_reason = reason
                 walk["last_reason"] = reason

@@ -965,6 +965,48 @@ def test_non_base_transient_failure_isolated_and_continues(client: TestClient, m
     assert status["progress"]["failed_dirs"] >= 1
 
 
+def test_transient_timeout_retried_once_then_succeeds(client: TestClient, monkeypatch: Any) -> None:
+    """H2 真机回归：设备单次 LS 超时（设备异步通道 3–19s）在游标里重试一轮，不应直接判整体失败。"""
+    device_id, token = _provision_online(client)
+    svc = client.app.state.devices
+    media = _media(client)
+    replies = {
+        _ALBUM_ROOT: "D 2020\nEND",
+        f"{_ALBUM_ROOT}/2020": "D 10\nEND",
+        f"{_ALBUM_ROOT}/2020/10": "F pic.jpg 123\nEND",
+    }
+    attempts = {"n": 0}
+
+    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
+        conn = connect(svc.settings.db_path)
+        try:
+            row = conn.execute("SELECT params FROM device_tasks WHERE id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        path = json.loads(row["params"] or "{}").get("path") if row else ""
+        if path == f"{_ALBUM_ROOT}/2020/10":
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return None  # 首次超时（游标重试）
+        return {"id": tid, "state": "done", "result_msg": replies.get(path, "END"), "result_code": 0}
+
+    monkeypatch.setattr(svc, "_wait_task_terminal", _wait)
+    client.post(
+        f"/api/devices/{device_id}/media-sync",
+        headers=_signed("POST", f"/api/devices/{device_id}/media-sync"),
+    )
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert attempts["n"] >= 2, "瞬时超时应重试一轮"
+    item = next(i for i in status["items"] if i["state"] == "pending")
+    _upload_done(client, token, item["transfer_id"], b"x" * 123)
+    media.advance_device(device_id)
+    status = _media_status(client, device_id)
+    assert status["state"] == "done"
+    assert status["progress"]["files_pulled"] == 1
+    assert status["progress"]["failed_dirs"] == 0
+
+
 def test_full_sync_idempotent_no_repeat_transfers(client: TestClient, monkeypatch: Any) -> None:
     """全量重复触发：已归档且大小一致幂等跳过，不产生新传输。"""
     device_id, token = _provision_online(client)
