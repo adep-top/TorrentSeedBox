@@ -2021,7 +2021,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **约束遵守**：未关机、未删正式游戏/设备原文件、未碰 Boomerang、未改 automation 三项与 maintenance 开关；未打印/落库 token/secret/密钥；进度面板不展示设备敏感绝对路径之外的信息（仅相对子目录名）。
 
-### 43. H5 设备接入页信息架构重构与长日志限长（2026-12-24，前端代码 + e2e 完成；未发版）
+### 43. H5 设备接入页信息架构重构与长日志限长（2026-12-24，r105 已发版）
 
 > 收口 docs/17 §H 的 **H5** 与 docs/01「设备接入页操作优先与日志限长」。背景：线上 `/devices` 把接入教程、运维统计、运行指标与几十条重复离线/崩溃时间线、12+ 条失败项重试全量平铺在设备卡片之前，用户需滚过约 3 屏才能触达设备操作按钮。
 
@@ -2048,5 +2048,5 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **验证结论**
 - `npm run build` 成功（dist JS 980.43 kB / CSS 66.14 kB）；`npm run e2e:readonly` **E2E 全部通过**（含只读无写请求与 D46 管理员重试链路）。
 - 本地夹具 + Playwright 视觉复核（1510×1088，种入在线设备与失败活动）：设备卡片顶部 `y≈177px`、运维抽屉 `y≈617px`、折叠教程 `y≈689px`，首屏直接触达全部设备操作按钮；展开运维面板后时间线与失败重试均在 260px 滚动容器内且带展开按钮。对照原线上版（设备卡片在第 3 屏底部）核心操作可达性显著提升。
-- **未发版**：本轮仅改前端源码、e2e 与文档，后端未改（沿用 pytest 596 passed / ruff 基线）；线上 `box.adep.top` 仍为 r104 旧版，待部署后按 `/healthz` commit MATCH 与页面实测复核。未触碰设备、0 重启，未改 automation/maintenance 设置与 `remote.conf`。
+- **发版 r105**：commit `87e542d`；`tools/package_service_tar.py -o /tmp/tsb-r105.tar` 打包 **3,051,520 B**（103 文件，assets=6 仍 v48）；Hub build `47d2e290-29ba-4926-9b50-c96f3486d864`（`BUILD_REF=r105`、`BUILD_COMMIT=87e542d`）52 s succeeded，imageId `sha256:3f383b0fcd9eccd2c0d2da3835d521b157f1dd4b5833c157ee04894675ce77cd`；`services deploy` baseline rev 233/r104 → declared rev 235 → **running desiredRevision 236**。线上复核：`/healthz` 200 **version 0.13.0 / ref r105 / commit `87e542d`**，commit MATCH；`/assets/index-Ua4Xwxmj.js`（980,485 B）命中全部 H5 新文案；内置浏览器 1510×1088 实测设备卡与操作按钮首屏可达、控制台 4×2、长日志默认折叠。仅前端源码、e2e 与文档改动，后端未改（沿用 pytest 596 passed / ruff 基线）；未触碰设备、0 重启，未改 automation/maintenance 设置与 `remote.conf`。
 
