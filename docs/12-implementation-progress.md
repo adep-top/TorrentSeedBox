@@ -2230,3 +2230,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：pytest 634 passed、ruff clean、vite build 成功、readonly e2e 全过；生产 `/healthz` r111 / `eca68b7` / 0.17.0。0 设备重启。
 - **未完成**：H2 全量多年分片真机验证（`subdir=2020` 整年 + 中途重启 dev 服务游标续跑）未开始；本机 dev 真实 NSZ 转换让 health-panel 转换耗时/峰值内存非 null 的验证未开始（属正常留白：dev 库样本为 seeded，标注「seed 样本」）。
 
+### 52. r111 线上只读复拉 + H2 全量分片真机复跑 + I2 真实 NSZ 转换出数（2026-12-24 晚，r112 已发版）
+
+- **r111 线上只读复拉（管理员签名会话，仅 GET，23:06 CST）**：`/healthz` r111/`eca68b7`；onboarding 模板 200 反引号 0、占位 `<DEVICE_TOKEN>`；设备自检 `state=connected`（age 6s，心跳正常）；conf 262 B 仅占位；`/api/health-panel` 迁移 32/32、`storage.points=229, latest.sd_free=35749560320/996512038912, daily=[]`、conversion 空态；job 15 timeline 200 五阶段齐全（totals 41000ms / 2,464,679 B / rc=0）。
+- **H2 真机复跑（23:35–23:38 CST，本机局域网 dev，`switch`→`h2 --subdir 2020`→restart 续跑→`restore`）**：
+  - 全量分片：`all_ok=True`，wall 102.7s，`dirs_enumerated=3, dead_dirs=0, failed_dirs=0, files_seen=pulled=1, bytes_pulled=86163, cursor=1798126599`；归档 `2020101705403000-CCFA659F4857F96DDA29AFEDB2E166E6.jpg` 86,163 B `622fa857…681b730` 下载/设备源哈希一致；重复触发新增 0 传输；cleanup 仅删平台副本（设备源仍在）。**真实设备相册只有 2020/10/17 一个日目录 1 个 jpg**，多月/空目录分支由单测覆盖（`dead_dirs=0` 确认无死目录误判）。
+  - 中途重启续跑：dispatching 阶段 SIGKILL dev（pid 57561）→ 同库重启（pid 27082）→ `running, pending_count=1, queued=true`，progress 原样保留并自动续跑到 `done`，全程新增传输 1 次（无重复下载），总 72.2s。证据 `~/.tsb-local-lan/evidence/h2-20261224-153720.json`、`h2-restart-resume-20261224-233858.json`。
+  - 收尾：`restore` 写回生产 conf sha `cf67e821…c74c9a5` 回读一致，PONG `tls=on hbcode=200 boot=6c5d`（**0 重启**）；dev 服务已 stop，8000 端口释放。
+- **I2 真实 NSZ 转换出数（23:49 CST，隔离 dev 库 `~/.tsb-local-lan/i2-dev`，端口 8010，空库无 seed）**：
+  - 真实 NSZ：生产数据卷只读取回 2048 homebrew NSP（331,480 B `5de4daa9…`），nsz 5.0.0 `-C -B -V` 压成 `2048.nsz` 220,966 B `f4349325…17353e`（verify 通过）。
+  - 服务后台 `sync_download_jobs` 真实执行 `convert_nsz_to_nsp`：`convert_state=done`，产物 331,468 B `15d62934…43e1b791`（= D29 阶段 A 产物）；`_aggregate_conversion` 输出 `sample_count=1, avg_duration_sec=0.0, peak_memory_rss=65,388,544, memory_sampling="rss"`。
+  - **顺带发现并修掉真实缺陷（commit `8b260aa`，迁移 033，r112）**：整包转换路径从未写 `convert_started_at` 且完成时清空，健康面板只在 `state=done && convert_started_at!=null` 计样本 → 真实任务永远出不了数。现在转换开始写 `convert_started_at`、完成写 `convert_finished_at`，耗时 = finished − started（与后续派发/安装解耦；旧行沿用兜底），`dispatched` 状态也计样本。门禁：pytest **635 passed**、ruff clean、readonly e2e 全过。
+- **r112 发版（23:52–23:54 CST）**：`/healthz` `r112 / 8b260aa / 0.18.0`（rev 251 running / desired 252）commit MATCH；线上 `health-panel` 迁移 33/33 latest `033_device_job_convert_finished` status ok，conversion 空态（生产暂无新转换任务）；settings 四项约束复核不变。证据 `~/.tsb-local-lan/evidence/i2-real-conversion-20261224-234957.json`。
+
