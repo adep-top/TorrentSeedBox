@@ -2222,3 +2222,11 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - **门禁**：pytest **632 passed**（基线 622 + 10）、无 skip；`ruff check app tests` clean；`npm run build` OK；`node e2e/readonly-audit.mjs` 输出「E2E 全部通过」。
 
 **剩余项**：未发版（待主代理统一上线）；线上管理员签名会话实拉三个向导接口、浏览器向导四步人工目检与真机首台上线自检待发版后补；本轮 0 设备侧动作（不连真机、不重启、不起本地 8099 链路）。
+
+### 51. I1/I2/I3 真实浏览器视觉 QA 与缺陷修复（2026-12-24，r111 已发版）
+
+- **方法**：本机 dev 链路（`tools/switch_local_lan.py start`，`http://127.0.0.1:8000`，未 switch 设备）+ Playwright chromium headless 管理员会话，桌面 1440×1000 与窄屏 390×844 双视口；截图 `~/.tsb-local-lan/qa/shots/qa4/`。dev 库种 2 条 QA job（done / failed-convert）与 8 条阶段事件。
+- **修复（commit `eca68b7`，r111）**：I1 筛选下拉默认「全部任务」、空下载显「—」、时间线展开容器放大；I2 存储趋势日聚合空时显示原始快照摘要；I3 状态 tag 改 `computed`（修 console `TypeError: t.replace is not a function`）、去文案反引号、超时秒数人性化（`_humanize_age`）。
+- **门禁**：pytest 634 passed、ruff clean、vite build 成功、readonly e2e 全过；生产 `/healthz` r111 / `eca68b7` / 0.17.0。0 设备重启。
+- **未完成**：H2 全量多年分片真机验证（`subdir=2020` 整年 + 中途重启 dev 服务游标续跑）未开始；本机 dev 真实 NSZ 转换让 health-panel 转换耗时/峰值内存非 null 的验证未开始（属正常留白：dev 库样本为 seeded，标注「seed 样本」）。
+
