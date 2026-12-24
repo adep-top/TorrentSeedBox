@@ -947,10 +947,11 @@
         <n-input
           v-model:value="mediaSubdir"
           size="small"
-          placeholder="子目录（可选，如 2026/12；留空枚举相册根）"
+          placeholder="子目录（可选，如 2026/12；留空枚举相册根做全量分片同步）"
           class="media-param"
         />
         <n-input-number v-model:value="mediaLimit" :min="1" :max="50" size="small" placeholder="单轮上限" class="media-param" />
+        <span class="rc-snapshot">留空子目录 = 全量分片同步；单轮上限只约束本轮批次，后台自动续跑。</span>
       </div>
       <div class="rc-toolbar rc-toolbar-stack">
         <div class="rc-toolbar-info">
@@ -959,16 +960,16 @@
           <span v-if="mediaStatus.total_bytes" class="rc-snapshot">已归档 {{ fmtBytes(mediaStatus.total_bytes) }}</span>
         </div>
         <div class="rc-toolbar-actions">
-          <n-button size="small" secondary :loading="mediaLoading" @click="loadMediaSync">刷新</n-button>
+          <n-button size="small" secondary :loading="mediaLoading" :disabled="mediaRunning" @click="loadMediaSync">手动刷新</n-button>
           <n-button
             v-if="canTransfer"
             size="small"
             type="primary"
             secondary
             :loading="mediaBusy"
-            :disabled="mediaStatus.state === 'running'"
+            :disabled="mediaRunning"
             @click="runMediaSync"
-          >拉取新相册素材 / 增量同步</n-button>
+          >{{ mediaBusy ? '正在发起…' : '拉取新相册素材 / 增量同步' }}</n-button>
           <n-button
             v-if="canTransfer"
             size="small"
@@ -982,7 +983,26 @@
 
       <div v-if="mediaError" class="rc-alert warn">{{ mediaError }}</div>
       <div v-if="mediaStatus.state === 'failed'" class="rc-alert warn">
-        同步未完成：{{ mediaStatus.error || '未知原因' }}（未伪造素材，可重试）
+        <div>同步未完成：{{ mediaStatus.error || '未知原因' }}（未伪造素材，可重试）</div>
+        <n-button v-if="canTransfer" size="tiny" secondary class="media-retry" @click="runMediaSync">重试（同参数）</n-button>
+      </div>
+
+      <div v-if="mediaRunning" class="media-progress">
+        <div class="media-progress-head">
+          <span class="media-stage">{{ mediaStageText }}</span>
+          <span class="rc-snapshot">已用时 {{ fmtDuration(mediaProgress.elapsed_sec) }}</span>
+        </div>
+        <div class="media-progress-grid">
+          <span>已枚举目录 <b>{{ mediaProgress.dirs_enumerated || 0 }}</b></span>
+          <span>待展开队列 <b>{{ mediaProgress.dirs_queued || 0 }}</b></span>
+          <span>已发现文件 <b>{{ mediaProgress.files_seen || 0 }}</b></span>
+          <span>已拉文件 <b>{{ mediaProgress.files_pulled || 0 }}</b></span>
+          <span>已拉字节 <b>{{ fmtBytes(mediaProgress.bytes_pulled) }}</b></span>
+          <span v-if="mediaProgress.current_subdir" class="media-progress-subdir">当前子目录 <b>{{ mediaProgress.current_subdir }}</b></span>
+          <span v-if="mediaProgress.dead_dirs" class="rc-snapshot">空目录跳过 {{ mediaProgress.dead_dirs }}</span>
+          <span v-if="mediaProgress.failed_dirs" class="rc-snapshot">失败目录 {{ mediaProgress.failed_dirs }}</span>
+        </div>
+        <div class="rc-snapshot">游标 #{{ mediaProgress.cursor || 0 }}（分片续跑，中断后下次继续）</div>
       </div>
 
       <div v-if="mediaLoading && !mediaItems.length" class="rc-empty">
@@ -1020,7 +1040,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   apiFetchBlob,
   apiGet,
@@ -2351,9 +2371,16 @@ const mediaStatus = ref({
   total_bytes: 0,
   items: [],
   summary: {},
+  progress: {},
 })
 const mediaItems = computed(() => mediaStatus.value.items || [])
+const mediaProgress = computed(() => mediaStatus.value.progress || {})
 const mediaPoll = ref(null)
+
+const MEDIA_ACTIVE_STAGES = new Set(['enumerating', 'dispatching'])
+const mediaRunning = computed(
+  () => mediaStatus.value.state === 'running' || MEDIA_ACTIVE_STAGES.has(mediaProgress.value.stage)
+)
 
 const MEDIA_STATE_LABELS = {
   idle: '未同步',
@@ -2362,6 +2389,19 @@ const MEDIA_STATE_LABELS = {
   failed: '失败',
   cleared: '已清理',
 }
+const MEDIA_STAGE_LABELS = {
+  idle: '未开始',
+  enumerating: '枚举目录',
+  dispatching: '拉取文件',
+  done: '已完成',
+  failed: '失败',
+}
+const mediaStageText = computed(
+  () =>
+    MEDIA_STAGE_LABELS[mediaProgress.value.stage] ||
+    MEDIA_STATE_LABELS[mediaStatus.value.state] ||
+    '处理中'
+)
 const MEDIA_ITEM_STATE_LABELS = {
   pending: '待同步',
   synced: '已归档',
@@ -2397,7 +2437,7 @@ async function loadMediaSync() {
 }
 
 async function runMediaSync() {
-  if (mediaBusy.value || mediaStatus.value.state === 'running') return
+  if (mediaBusy.value || mediaRunning.value) return
   mediaBusy.value = true
   mediaError.value = ''
   try {
@@ -2463,12 +2503,22 @@ watch(mediaShow, (open) => {
     loadMediaSync()
     stopMediaPoll()
     mediaPoll.value = setInterval(() => {
-      if (mediaStatus.value.state === 'running') loadMediaSync()
-    }, 3000)
+      if (!mediaShow.value) {
+        stopMediaPoll()
+        return
+      }
+      if (mediaRunning.value) {
+        loadMediaSync()
+      } else {
+        stopMediaPoll()
+      }
+    }, 2000)
   } else {
     stopMediaPoll()
   }
 })
+
+onBeforeUnmount(stopMediaPoll)
 
 // ---------- 系统控制 ----------
 const systemShow = ref(false)
@@ -3623,6 +3673,47 @@ function openTile(id) {
   font-size: 11px;
   color: #ffb3b3;
   overflow-wrap: anywhere;
+}
+.media-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(79, 140, 255, 0.22);
+  background: rgba(79, 140, 255, 0.08);
+}
+.media-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.media-stage {
+  font-size: 13px;
+  font-weight: 600;
+  color: #d9e6ff;
+}
+.media-progress-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.media-progress-grid b {
+  color: var(--text);
+  font-weight: 600;
+}
+.media-progress-subdir {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-retry {
+  margin-top: 6px;
 }
 
 /* ---- 相册大图预览 ---- */

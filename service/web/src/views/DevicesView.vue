@@ -337,6 +337,7 @@
           size="small"
           secondary
           :loading="diagLogRefreshId === dev.device_id"
+          :disabled="diagLogState[dev.device_id]?.waiting"
           @click="refreshDiagnosticLog(dev)"
         >
           刷新日志
@@ -349,6 +350,31 @@
         >
           导出诊断包
         </n-button>
+      </div>
+
+      <div v-if="diagLogState[dev.device_id]" class="diag-log-status" :class="diagLogState[dev.device_id].status">
+        <template v-if="diagLogState[dev.device_id].waiting">
+          <span>后台抓取中…已等待 {{ diagLogState[dev.device_id].elapsed }}s</span>
+        </template>
+        <template v-else-if="diagLogState[dev.device_id].status === 'success'">
+          <span>
+            日志已刷新：{{ diagLogState[dev.device_id].result.lines }} 行 /
+            {{ fmtBytes(diagLogState[dev.device_id].result.tail_bytes) }}
+            <template v-if="diagLogState[dev.device_id].result.elapsed_ms != null">
+              · 耗时 {{ diagLogState[dev.device_id].result.elapsed_ms }} ms
+            </template>
+            <template v-if="diagLogState[dev.device_id].result.stale"> · 缓存已过期</template>
+          </span>
+        </template>
+        <template v-else-if="diagLogState[dev.device_id].status === 'failed'">
+          <span>
+            日志刷新失败：{{ diagLogState[dev.device_id].reason }}<template v-if="diagLogState[dev.device_id].message"> — {{ diagLogState[dev.device_id].message }}</template>
+          </span>
+          <n-button v-if="isAdmin || canWrite" size="tiny" secondary @click="refreshDiagnosticLog(dev)">重试</n-button>
+        </template>
+        <template v-else>
+          <span>{{ diagLogState[dev.device_id].message || '日志刷新在后台进行中' }}</span>
+        </template>
       </div>
 
       <!-- 远程控制台：按设备权限显隐；只读瓦片需 view，安装/合集需 install，系统控制需 danger -->
@@ -570,6 +596,10 @@ const loading = ref(false)
 const rotatingId = ref(null)
 const diagPackId = ref(null)
 const diagLogRefreshId = ref(null)
+// 日志后台抓取状态：device_id -> { status, waiting, elapsed, result, reason, message }
+const diagLogState = ref({})
+const diagPollTimers = {}
+let diagElapsedTimer = null
 const guideOpen = ref(false)
 
 // 管理员全权；ACL 分级身份按设备授权。设备级写入口（传输/安装/危险）按权限显隐，
@@ -1079,30 +1109,129 @@ async function downloadDiagnosticPack(dev) {
   }
 }
 
-// G1 收口：后台异步刷新设备 sys25.log 脱敏缓存；完成后导出诊断包即可携带最新日志尾部。
-async function refreshDiagnosticLog(dev) {
-  diagLogRefreshId.value = dev.device_id
-  try {
-    const base = `/api/devices/${encodeURIComponent(dev.device_id)}/diagnostic-pack/log-refresh`
-    await apiPost(base, {})
+// G1 收口：后台异步刷新设备 sys25.log 脱敏缓存；等待态/计时/结果/失败重试展示在设备卡片。
+function setDiagState(deviceId, patch) {
+  diagLogState.value = { ...diagLogState.value, [deviceId]: patch }
+  if (patch.waiting && !diagElapsedTimer) {
+    diagElapsedTimer = setInterval(() => {
+      let anyWaiting = false
+      const next = { ...diagLogState.value }
+      for (const [id, s] of Object.entries(next)) {
+        if (s.waiting) {
+          next[id] = { ...s, elapsed: s.elapsed + 1 }
+          anyWaiting = true
+        }
+      }
+      diagLogState.value = next
+      if (!anyWaiting && diagElapsedTimer) {
+        clearInterval(diagElapsedTimer)
+        diagElapsedTimer = null
+      }
+    }, 1000)
+  }
+}
+
+function stopDiagPoll(deviceId) {
+  const timer = diagPollTimers[deviceId]
+  if (timer) {
+    clearTimeout(timer)
+    delete diagPollTimers[deviceId]
+  }
+}
+
+function stopAllDiagPoll() {
+  Object.values(diagPollTimers).forEach((timer) => clearTimeout(timer))
+  for (const key of Object.keys(diagPollTimers)) delete diagPollTimers[key]
+  if (diagElapsedTimer) {
+    clearInterval(diagElapsedTimer)
+    diagElapsedTimer = null
+  }
+}
+
+function waitDiagSnapshot(deviceId, base) {
+  return new Promise((resolve) => {
     const deadline = Date.now() + 70_000
-    let status = { status: 'pending' }
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      status = await apiGet(base)
-      if (status.status === 'success' || status.status === 'failed') break
+    const tick = async () => {
+      try {
+        const snapshot = await apiGet(base)
+        if (snapshot.status === 'success' || snapshot.status === 'failed') {
+          stopDiagPoll(deviceId)
+          resolve(snapshot)
+          return
+        }
+      } catch {
+        // 单次读取失败不中止轮询，等下一拍或到 deadline
+      }
+      if (Date.now() >= deadline) {
+        stopDiagPoll(deviceId)
+        resolve({ status: 'pending' })
+        return
+      }
+      diagPollTimers[deviceId] = setTimeout(tick, 1500)
     }
-    if (status.status === 'success') {
-      const result = status.result || {}
+    tick()
+  })
+}
+
+async function refreshDiagnosticLog(dev) {
+  const deviceId = dev.device_id
+  stopDiagPoll(deviceId)
+  diagLogRefreshId.value = deviceId
+  setDiagState(deviceId, { status: 'pending', waiting: true, elapsed: 0, result: null, reason: '', message: '' })
+  const base = `/api/devices/${encodeURIComponent(deviceId)}/diagnostic-pack/log-refresh`
+  try {
+    try {
+      await apiPost(base, {})
+    } catch (cause) {
+      // 409 pending = 任务在途，按在途继续轮询；其余错误直接失败收口
+      if (cause.status !== 409) throw cause
+    }
+    const snapshot = await waitDiagSnapshot(deviceId, base)
+    const current = diagLogState.value[deviceId] || {}
+    if (snapshot.status === 'success') {
+      const result = snapshot.result || {}
       const lines = Array.isArray(result.tail_lines) ? result.tail_lines.length : 0
-      message.success(`日志已刷新：${lines} 行 / ${result.tail_bytes || 0} B`)
-    } else if (status.status === 'failed') {
-      const reason = (status.result && status.result.reason) || '未知原因'
-      message.warning(`日志刷新失败：${reason}`)
+      const summary = {
+        lines,
+        tail_bytes: result.tail_bytes || 0,
+        elapsed_ms: result.elapsed_ms || null,
+        truncated: Boolean(result.truncated),
+        fetched_at: snapshot.fetched_at || null,
+        stale: Boolean(snapshot.stale),
+      }
+      setDiagState(deviceId, { status: 'success', waiting: false, elapsed: current.elapsed, result: summary, reason: '', message: '' })
+      message.success(`日志已刷新：${lines} 行 / ${fmtBytes(result.tail_bytes || 0)}`)
+    } else if (snapshot.status === 'failed') {
+      const result = snapshot.result || {}
+      setDiagState(deviceId, {
+        status: 'failed',
+        waiting: false,
+        elapsed: current.elapsed,
+        result: { elapsed_ms: result.elapsed_ms || null },
+        reason: result.reason || '未知原因',
+        message: result.message || '',
+      })
+      message.warning(`日志刷新失败：${result.reason || '未知原因'}`)
     } else {
+      setDiagState(deviceId, {
+        status: 'pending',
+        waiting: false,
+        elapsed: current.elapsed,
+        result: null,
+        reason: '',
+        message: '日志刷新仍在后台进行，稍后可导出诊断包查看',
+      })
       message.warning('日志刷新仍在后台进行，稍后可导出诊断包查看')
     }
   } catch (cause) {
+    setDiagState(deviceId, {
+      status: 'failed',
+      waiting: false,
+      elapsed: (diagLogState.value[deviceId] || {}).elapsed || 0,
+      result: null,
+      reason: '请求失败',
+      message: cause.message || '',
+    })
     message.error(cause.message || '刷新诊断日志失败')
   } finally {
     diagLogRefreshId.value = null
@@ -1287,6 +1416,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
+  stopAllDiagPoll()
 })
 </script>
 
@@ -1306,5 +1436,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 14px;
+}
+.diag-log-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.diag-log-status.pending {
+  color: #8fb8ff;
+}
+.diag-log-status.success {
+  color: #9de8bd;
+}
+.diag-log-status.failed {
+  color: #ffb3b3;
 }
 </style>

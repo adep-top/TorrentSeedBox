@@ -150,6 +150,22 @@ async function main() {
   assert.ok(distJs.includes('/media-sync'), '前端缺少 G3 素材同步接口调用')
   assert.ok(distJs.includes('拉取新相册素材 / 增量同步'), '前端缺少 G3 增量同步按钮文案')
   assert.ok(distJs.includes('清理平台副本'), '前端缺少 G3 平台副本清理按钮文案')
+  // H4 前端等待态与进度补全：消费 media-sync progress 字段；日志抓取等待态/失败重试文案进 bundle
+  for (const field of [
+    'dirs_enumerated',
+    'dirs_queued',
+    'current_subdir',
+    'files_seen',
+    'files_pulled',
+    'bytes_pulled',
+    'elapsed_sec',
+    'dead_dirs',
+    'failed_dirs',
+  ]) {
+    assert.ok(distJs.includes(field), `前端缺少素材同步进度字段 ${field}`)
+  }
+  assert.ok(distJs.includes('后台抓取中…已等待'), '前端缺少日志抓取等待态文案')
+  assert.ok(distJs.includes('重试（同参数）'), '前端缺少素材同步失败重试入口')
   // F3 定时维护与巡检：状态只读接口进 bundle；预览/执行/巡检写接口仅管理员可见
   assert.ok(distJs.includes('定时维护与存储巡检'), '前端缺少 F3 维护巡检面板')
   assert.ok(distJs.includes('/api/maintenance/status'), '前端缺少维护巡检状态接口调用')
@@ -306,6 +322,18 @@ async function main() {
     assert.equal(adminMedia.status, 200, `管理员素材同步状态查询失败：${JSON.stringify(adminMedia.data)}`)
     const missingMedia = await api('GET', '/api/devices/sw-missing/media-sync', undefined, READONLY_EMAIL)
     assert.equal(missingMedia.status, 404, '未知设备素材同步应 404')
+
+    // H4 日志刷新：触发抓取为写操作，只读 403；管理员 GET 状态返回 idle/pending/success/failed
+    const readonlyLogRefresh = await api(
+      'POST', `/api/devices/${fixtureDeviceId}/diagnostic-pack/log-refresh`, {}, READONLY_EMAIL
+    )
+    assert.equal(readonlyLogRefresh.status, 403, `只读刷新日志应 403：${JSON.stringify(readonlyLogRefresh.data)}`)
+    const adminLogStatus = await api('GET', `/api/devices/${fixtureDeviceId}/diagnostic-pack/log-refresh`)
+    assert.equal(adminLogStatus.status, 200, `管理员日志刷新状态查询失败：${JSON.stringify(adminLogStatus.data)}`)
+    assert.ok(
+      ['idle', 'pending', 'success', 'failed'].includes(adminLogStatus.data.status),
+      '日志刷新状态字段异常'
+    )
 
     // —— D46：种入重试链路夹具（瞬时可重试 / 确定性失败 / 危险动作）——
     const retryReg = await api('POST', '/api/devices/register', { device_id: 'sw-e2e-retry', firmware: 'v44' })
@@ -556,6 +584,8 @@ async function main() {
         '下载 SHA256SUMS',
         '导出诊断包',
         '刷新日志',
+        '拉取新相册素材 / 增量同步',
+        '清理平台副本',
       ],
       '/devices'
     )
