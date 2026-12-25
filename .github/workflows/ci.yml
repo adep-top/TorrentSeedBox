@@ -74,3 +74,76 @@ jobs:
 
       - name: Production build
         run: bun run build
+
+  e2e:
+    name: E2E · health panel (Playwright)
+    # 真跑健康面板视觉 E2E（隔离临时库夹具，不连真机、不读生产库）。
+    # CI 环境按降级口径运行：TSB_E2E_SINGLE_VIEWPORT=1（仅 1440×1000）+ TSB_E2E_ADMIN_ONLY=1
+    # （仅管理员身份），断言不删减；本地完整跑法见 README「运行测试」。
+    # 缺依赖/缺浏览器时脚本默认硬失败；TSB_E2E_ALLOW_SKIP=1 才会打印 SKIP 并退出 0。
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: service/web
+    env:
+      TSB_E2E_SINGLE_VIEWPORT: "1"
+      TSB_E2E_ADMIN_ONLY: "1"
+      TSB_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/ms-playwright
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Bun
+        run: |
+          curl -fsSL -o /tmp/bun.zip "https://gh-proxy.com/https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip"
+          sudo unzip -q -o /tmp/bun.zip -d /opt/bun
+          sudo ln -sf /opt/bun/bun-linux-x64/bun /usr/local/bin/bun
+          bun --version
+
+      - name: Set up Python 3.11
+        run: |
+          curl -fsSL -o /tmp/py311.tar.gz "https://gh-proxy.com/https://github.com/actions/python-versions/releases/download/3.11.18-40260280589/python-3.11.18-linux-24.04-x64.tar.gz"
+          sudo mkdir -p /opt/python3.11
+          sudo tar -xzf /tmp/py311.tar.gz -C /opt/python3.11
+          echo /opt/python3.11/lib | sudo tee /etc/ld.so.conf.d/python3.11.conf >/dev/null
+          sudo ldconfig
+          sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python
+          sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python3
+          printf '#!/bin/sh\nexec /opt/python3.11/bin/python3.11 -m pip "$@"\n' | sudo tee /usr/local/bin/pip >/dev/null
+          sudo chmod +x /usr/local/bin/pip
+          sudo cp /usr/local/bin/pip /usr/local/bin/pip3
+
+      - name: Install Python fixture deps
+        working-directory: service
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip
+          pip install \
+            "fastapi>=0.115,<1.0" "uvicorn>=0.30,<1.0" websockets==17.4 pillow==11.3.0 \
+            zstandard==0.26.0 pycryptodome==4.8.0 "httpx>=0.27,<1.0"
+
+      - name: Install frontend deps
+        run: bun install
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: ${{ runner.os }}-playwright-chromium-1.65.1
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium
+
+      - name: Production build
+        run: bun run build
+
+      - name: Run health-panel E2E
+        run: bun run e2e:health-panel
+
+      - name: Upload E2E artifacts (screenshots + report.json)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-health-panel
+          path: ${{ github.workspace }}/e2e-artifacts
