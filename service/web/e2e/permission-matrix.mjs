@@ -163,7 +163,7 @@ async function main() {
   let browser = null
   let failed = false
   // 运行期由 admin 流程种出的对象 id，供后续用例拼路径
-  const ids = { task: null, source: null, share: null, libraryGame: null, device: null, aclEntry: null }
+  const ids = { task: null, source: null, share: null, libraryGame: null, device: null, aclEntry: null, backupFile: null }
   let deviceId = ''
 
   try {
@@ -286,6 +286,7 @@ async function main() {
       { id: 'admin-read-device-acl', method: 'GET', path: `/api/devices/${deviceId}/acl` },
       { id: 'admin-read-diagnostic-pack', method: 'GET', path: `/api/devices/${deviceId}/diagnostic-pack?format=json` },
       { id: 'admin-read-diag-log-refresh', method: 'GET', path: `/api/devices/${deviceId}/diagnostic-pack/log-refresh` },
+      { id: 'admin-read-backups-status', method: 'GET', path: '/api/backups/status' },
     ]
     for (const item of adminReadCases) {
       const anon = await api(item.method, item.path)
@@ -446,6 +447,7 @@ async function main() {
       { id: 'write-maintenance-preview', method: 'POST', path: '/api/maintenance/cleanup/preview', body: {}, action: 'maintenance.cleanup_preview' },
       { id: 'write-maintenance-inspect', method: 'POST', path: '/api/maintenance/inspect/check', body: {}, action: 'maintenance.inspect_check' },
       { id: 'danger-maintenance-run', method: 'POST', path: '/api/maintenance/cleanup/run', body: { dry_run: true, confirmed: true }, action: 'maintenance.cleanup_run' },
+      { id: 'danger-backup-run', method: 'POST', path: '/api/backups/run', body: { confirmed: true }, action: 'backup.run' },
       { id: 'danger-publish-token-rotate', method: 'POST', path: '/api/publish/access-token/rotate', body: {}, action: 'publish.token.rotate' },
     ]
     for (const item of settingCases) {
@@ -457,7 +459,20 @@ async function main() {
       record({ id: item.id, method: item.method, path: item.path, category: 'danger' }, 'admin', 200, admin)
       assert.ok(admin.status === 200, `管理员 ${item.id} 失败：${JSON.stringify(admin.data)}`)
       if (item.action) await assertAudit(item.action, { label: item.id })
+      if (item.action === 'backup.run') ids.backupFile = admin.data.file
     }
+
+    // 4.4b 备份文件校验：匿名 401 / 只读 403 / 管理员 200（只读校验上一步生成的备份，不改库不删文件）
+    const verifyPath = ids.backupFile ? `/api/backups/${ids.backupFile}/verify` : '/api/backups/app-test.db/verify'
+    const verifyAnon = await api('POST', verifyPath)
+    record({ id: 'write-backup-verify', method: 'POST', path: verifyPath, category: 'danger' }, 'anon', 401, verifyAnon)
+    const verifyRo = await api('POST', verifyPath, { email: READONLY_EMAIL, body: {} })
+    record({ id: 'write-backup-verify', method: 'POST', path: verifyPath, category: 'danger' }, 'readonly', 403, verifyRo)
+    const verifyAdmin = await api('POST', verifyPath, { email: ADMIN_EMAIL, body: {} })
+    record({ id: 'write-backup-verify', method: 'POST', path: verifyPath, category: 'danger' }, 'admin', 200, verifyAdmin)
+    assert.ok(verifyAdmin.status === 200, `管理员校验备份失败：${JSON.stringify(verifyAdmin.data)}`)
+    assert.equal(verifyAdmin.data.ok, true, `备份校验结论非 ok：${JSON.stringify(verifyAdmin.data)}`)
+    await assertAudit('backup.verify', { target: ids.backupFile || '', label: '校验备份完整性' })
 
     // 4.5 设备管理：预配 → 重命名 → 重置 Token → 回滚 → 下发只读任务 → ACL 授权/撤销 → 删除
     const createDevicePath = '/api/devices'

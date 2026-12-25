@@ -492,8 +492,8 @@ async function main() {
           // /api/ws：夹具无法给 WebSocket 握手签名；/repos/*：顶栏 Star 徽标的同源代理在夹具里没有上游
           if (item === '/api/ws' || item.startsWith('/repos/')) return false
           if (role.writable) return true
-          // 只读身份：健康面板与下载任务接口本就拒绝（正是本轮要断言的权限边界）
-          return item !== '/api/health-panel' && item !== '/api/device-download-jobs'
+          // 只读身份：健康面板 / 下载任务 / 备份状态接口本就拒绝（正是本轮要断言的权限边界）
+          return item !== '/api/health-panel' && item !== '/api/device-download-jobs' && item !== '/api/backups/status'
         })
         assert.deepEqual(unexpectedForbidden, [], `${tag} 出现非预期 403 资源：${JSON.stringify(unexpectedForbidden)}`)
         assert.deepEqual(pageErrors, [], `${tag} 页面出现未捕获异常：${JSON.stringify(pageErrors)}`)
