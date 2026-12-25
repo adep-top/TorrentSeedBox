@@ -630,8 +630,8 @@ class ObservabilityService:
     _CHANNEL_NOTE = (
         "口径：分类只读 devices（status/last_seen_at）与 device_tasks（poll_gap_sec / picked_at / reported_at）。"
         "设计预算 = 长轮询 wait 18s + 空闲退避 cap 10s = 28s；"
-        "① sleeping=心跳不新鲜（last_seen 超时或 status=offline）且轮询间隔已远超预算（>5 分钟）→ 主机休眠/idle，唤醒自恢复，不是链路故障；"
-        "② suspect=心跳新鲜但 poll_gap 超 3× 预算（84s）或连续多次超预算 → 网络/服务异常；"
+        "① sleeping=心跳不新鲜（last_seen 超时或 status=offline）且最近一次轮询间隔已远超预算（>5 分钟，取该设备最近样本、不受窗口限制，避免休眠证据滑出窗口）→ 主机休眠/idle，唤醒自恢复，不是链路故障；"
+        "② suspect=心跳新鲜但轮询间隔超 3× 预算（84s）或连续多次超预算 → 网络/服务异常；心跳过期但没有停摆证据也按 suspect 保守提示（文案标明心跳过期）；"
         "③ backlog=拾取正常（p50 ≤ 3× 预算）但回包中位超阈值（默认 60s）或存在超预算未取走的派发任务 → 服务端/执行积压。"
         "阈值走 settings（channel.*），默认仅分类与站内提示，不放大外部推送。"
     )
@@ -639,6 +639,7 @@ class ObservabilityService:
         "ok": "轮询间隔在设计预算内，心跳新鲜",
         "sleeping": "主机休眠/空闲中：心跳与任务轮询已暂停，唤醒后自动恢复",
         "suspect": "心跳新鲜但轮询间隔明显超预算，疑似网络抖动或服务端异常",
+        "suspect_stale": "心跳已过期且未见轮询停摆证据，可能刚休眠或断网，暂按可疑提示",
         "backlog": "任务能正常拾取，但回包/执行偏慢，疑似服务端或任务执行积压",
     }
     _CHANNEL_SUGGEST = {
@@ -650,16 +651,25 @@ class ObservabilityService:
 
     @staticmethod
     def _channel_poll_gaps(
-        conn: sqlite3.Connection, device_id: str, start: int, limit: int = 50
+        conn: sqlite3.Connection, device_id: str, since: int | None = None, limit: int = 50
     ) -> list[int]:
-        """取窗口内该设备最近 limit 个 poll_gap 样本（按任务 id 倒序，即最近在前）。"""
+        """取该设备最近 limit 个 poll_gap 样本（按任务 id 倒序，即最近在前）。
+
+        since=None 表示不限时间窗口：休眠停摆证据不能随窗口滑动而丢失（O2 QA 发现：
+        生产 #95/#96 的 1848s gap 落出 30min 窗口后，离线设备会被降级成「可疑」）。
+        """
+        sql = (
+            "SELECT poll_gap_sec FROM device_tasks"
+            " WHERE device_id = ? AND poll_gap_sec IS NOT NULL"
+        )
+        params: list[Any] = [device_id]
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
         try:
-            rows = conn.execute(
-                "SELECT poll_gap_sec FROM device_tasks"
-                " WHERE device_id = ? AND created_at >= ? AND poll_gap_sec IS NOT NULL"
-                " ORDER BY id DESC LIMIT ?",
-                (device_id, start, limit),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError:  # 迁移 035 之前的库没有该列
             return []
         return [int(r["poll_gap_sec"]) for r in rows if r["poll_gap_sec"] is not None]
@@ -689,10 +699,12 @@ class ObservabilityService:
         report_samples: int,
         pending: dict[str, Any],
         cfg: dict[str, Any],
+        recent_gaps: list[int] | None = None,
     ) -> dict[str, Any]:
         """把单设备分类为 ok / sleeping / suspect / backlog（阈值全部来自 settings）。
 
-        gaps 为「最近在前」的 poll_gap 样本；pickup/report p50 为窗口内真实锚点口径聚合。
+        gaps 为窗口内「最近在前」的 poll_gap 样本；recent_gaps 为不限窗口的最近样本，
+        只用于「心跳停了但轮询也确实停摆」的休眠证据（避免证据滑出窗口后被误判可疑）。
         """
         budget = int(cfg["channel.gap_budget_sec"])
         suspect_gap = int(cfg["channel.suspect_gap_sec"])
@@ -705,6 +717,8 @@ class ObservabilityService:
         gap_p95 = _percentile([float(g) for g in gaps], 0.95) if gaps else None
         gap_max = float(max(gaps)) if gaps else None
         gap_last = float(gaps[0]) if gaps else None
+        stall_source = gaps if recent_gaps is None else recent_gaps
+        stall_gap_max = float(max(stall_source)) if stall_source else None
         anomalies = 0
         for gap in gaps:
             if gap > budget:
@@ -717,8 +731,8 @@ class ObservabilityService:
 
         state = "ok"
         if stale_heartbeat:
-            # 心跳都停了：只有轮询也确实停摆（或派发任务久等）才算休眠现场，否则仍按心跳异常提示
-            paused = (gap_max is not None and gap_max >= sleep_gap) or (
+            # 心跳都停了：轮询也确实停摆（或派发任务久等）才算休眠现场；否则按「心跳过期」可疑提示
+            paused = (stall_gap_max is not None and stall_gap_max >= sleep_gap) or (
                 oldest_pending is not None and oldest_pending >= sleep_gap
             )
             state = "sleeping" if paused else "suspect"
@@ -737,22 +751,37 @@ class ObservabilityService:
                 state = "suspect"
 
         detail: dict[str, Any] = {}
+        explain_key = state
         if state == "sleeping":
             seen = f"{last_seen_age_sec}s" if last_seen_age_sec is not None else "未知"
-            gap_txt = f"最近轮询间隔 {gap_max:.0f}s" if gap_max is not None else "无轮询样本"
+            if stall_gap_max is not None and stall_gap_max >= sleep_gap:
+                gap_txt = f"最近轮询间隔 {stall_gap_max:.0f}s"
+            elif gap_max is not None:
+                gap_txt = f"窗口内轮询最长 {gap_max:.0f}s"
+            else:
+                gap_txt = "无轮询样本"
             wait_txt = f"最早派发任务已等 {oldest_pending}s" if oldest_pending is not None else "无在途派发"
             detail["reason"] = (
                 f"{cls._CHANNEL_REASON['sleeping']}（最近心跳 {seen} 前，{gap_txt}，{wait_txt}）"
             )
         elif state == "suspect":
             bits = []
-            if not stale_heartbeat:
+            if stale_heartbeat:
+                # 心跳已过期但没有停摆证据：文案必须如实说「心跳过期」，不能说成「心跳新鲜」
+                explain_key = "suspect_stale"
+                seen = f"{last_seen_age_sec}s" if last_seen_age_sec is not None else "未知"
+                bits.append(f"最近心跳 {seen} 前")
+                if gap_p50 is not None:
+                    bits.append(f"窗口内轮询 p50 {gap_p50:.0f}s / 最长 {gap_max:.0f}s")
+                elif stall_gap_max is not None:
+                    bits.append(f"最近轮询间隔 {stall_gap_max:.0f}s（低于休眠阈值 {sleep_gap}s）")
+            else:
                 bits.append("心跳新鲜")
-            if gap_p50 is not None:
-                bits.append(f"轮询 p50 {gap_p50:.0f}s / 最长 {gap_max:.0f}s")
-            if anomalies:
-                bits.append(f"连续 {anomalies} 次超预算")
-            detail["reason"] = f"{cls._CHANNEL_REASON['suspect']}（" + "，".join(bits or ["阈值为空"] ) + "）"
+                if gap_p50 is not None:
+                    bits.append(f"轮询 p50 {gap_p50:.0f}s / 最长 {gap_max:.0f}s")
+                if anomalies:
+                    bits.append(f"连续 {anomalies} 次超预算")
+            detail["reason"] = f"{cls._CHANNEL_REASON[explain_key]}（" + "，".join(bits) + "）"
         elif state == "backlog":
             bits = []
             if report_p50_sec is not None:
@@ -772,7 +801,7 @@ class ObservabilityService:
 
         return {
             "state": state,
-            "explain": cls._CHANNEL_REASON[state],
+            "explain": cls._CHANNEL_REASON[explain_key],
             "reason": detail["reason"],
             "suggestion": cls._CHANNEL_SUGGEST[state],
             "consecutive_anomalies": anomalies,
@@ -780,6 +809,7 @@ class ObservabilityService:
                 "p50_sec": None if gap_p50 is None else round(gap_p50, 1),
                 "p95_sec": None if gap_p95 is None else round(gap_p95, 1),
                 "max_sec": gap_max,
+                "recent_max_sec": stall_gap_max,
                 "last_sec": gap_last,
                 "sample_count": len(gaps),
                 "budget_sec": budget,
@@ -801,6 +831,7 @@ class ObservabilityService:
             last_seen = int(dev["last_seen_at"] or 0)
             age = now - last_seen if last_seen else None
             gaps = self._channel_poll_gaps(conn, device_id, start)
+            recent_gaps = self._channel_poll_gaps(conn, device_id, None, 20)
             pending = self._channel_pending(conn, device_id, now)
             phases = latency_by_device.get(device_id, {})
             pickup = phases.get("pickup") or {}
@@ -809,6 +840,7 @@ class ObservabilityService:
                 online=str(dev["status"] or "") == "online",
                 last_seen_age_sec=age,
                 gaps=gaps,
+                recent_gaps=recent_gaps,
                 pickup_p50_sec=pickup.get("p50_sec"),
                 report_p50_sec=report.get("p50_sec"),
                 report_samples=int(report.get("sample_count") or 0),

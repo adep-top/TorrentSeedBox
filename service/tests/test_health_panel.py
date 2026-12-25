@@ -869,6 +869,79 @@ def test_channel_health_sleeping_takes_priority_over_stale_only(settings: Settin
     device = _channel_of(payload, "switch-quiet")
     assert device["state"] == "suspect"
     assert device["poll_gap"]["max_sec"] == 6
+    # O2 QA 修复：心跳过期的可疑文案不能自称「心跳新鲜」，也不该出现「阈值为空」这类兜底串
+    assert "心跳新鲜" not in device["explain"]
+    assert "心跳新鲜" not in device["reason"]
+    assert "心跳已过期" in device["explain"]
+    assert "阈值为空" not in device["reason"]
+    assert device["explain"] == "心跳已过期且未见轮询停摆证据，可能刚休眠或断网，暂按可疑提示"
+
+
+def test_channel_health_sleeping_survives_gap_sample_outside_window(settings: Settings) -> None:
+    """O2 QA：生产 #95/#96 的 1848s gap 落出 30 分钟窗口后，离线设备仍应判休眠而不是降级成可疑。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-sleeping-old", "offline", NOW - 3600)
+        _seed_latency_task(
+            conn,
+            device_id="switch-sleeping-old",
+            state="done",
+            created_at=NOW - 4200,
+            updated_at=NOW - 2352,
+            reported_at=NOW - 2352,
+            picked_at=NOW - 2352,
+            poll_gap_sec=1848,
+            clock_offset_sec=-19.0,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-sleeping-old")
+    assert device["state"] == "sleeping"
+    assert "休眠" in device["explain"]
+    assert "1848s" in device["reason"]
+    # 窗口统计保持窗口口径（0 样本），窗口外证据单独给出
+    assert device["poll_gap"]["sample_count"] == 0
+    assert device["poll_gap"]["max_sec"] is None
+    assert device["poll_gap"]["recent_max_sec"] == 1848
+    assert payload["summary"]["sleeping"] == 1
+    assert payload["summary"]["suspect"] == 0
+
+
+def test_channel_health_backlog_with_v48_proxy_anchors(settings: Settings) -> None:
+    """O2 QA：v48 无 picked_at 时按 updated/reported 代理锚点也应判 backlog（回包 88s）。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-backlog-proxy", "online", NOW - 5)
+        conn.execute("UPDATE devices SET firmware = 'v48' WHERE device_id = 'switch-backlog-proxy'")
+        for i in range(3):
+            c = NOW - 500 + i * 30
+            _seed_latency_task(
+                conn,
+                device_id="switch-backlog-proxy",
+                state="done",
+                created_at=c,
+                updated_at=c + 2,
+                reported_at=c + 90,
+                device_firmware="v48",
+                poll_gap_sec=4,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client)
+    device = _channel_of(payload, "switch-backlog-proxy")
+    assert device["state"] == "backlog"
+    assert device["dispatch_to_pickup_p50_sec"] == 2.0
+    assert device["pickup_to_report_p50_sec"] == 88.0
+    assert "积压" in device["explain"]
+    assert "回包 p50 88s" in device["reason"]
+    assert payload["summary"]["backlog"] == 1
 
 
 def test_channel_health_thresholds_come_from_settings(settings: Settings) -> None:

@@ -89,6 +89,12 @@
         </div>
       </div>
 
+      <div class="muted" style="margin-top: 8px">
+        设备健康口径：设备离线（device_offline 心跳超时通知）≠ 链路故障——主机休眠时心跳停了会先记为离线并走既有离线通知（冷却期内不重复），
+        通道健康再按最近轮询间隔区分「休眠中（正常，唤醒自恢复）」与「可疑（心跳过期且无停摆证据）」；
+        设备时钟偏差（time_sync）只是 Switch RTC 与服务器的差值，平台已按 device_now 折算，不影响延迟统计。
+      </div>
+
       <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px">
         <span>转换中位 {{ health.conversion.median_duration_sec == null ? '—' : fmtDuration(health.conversion.median_duration_sec) }}</span>
         <span>最长 {{ health.conversion.max_duration_sec == null ? '—' : fmtDuration(health.conversion.max_duration_sec) }}</span>
@@ -211,6 +217,9 @@
             <div class="muted channel-health-meta">
               轮询 p50 {{ d.poll_gap?.p50_sec ?? '—' }}s · 最长 {{ d.poll_gap?.max_sec ?? '—' }}s ·
               样本 {{ d.poll_gap?.sample_count ?? 0 }} · 连续超预算 {{ d.consecutive_anomalies ?? 0 }}
+              <template v-if="!d.poll_gap?.sample_count && d.poll_gap?.recent_max_sec != null">
+                · 窗口外最近一次 {{ d.poll_gap.recent_max_sec }}s
+              </template>
               <template v-if="d.suggestion"> · 建议：{{ d.suggestion }}</template>
             </div>
           </div>
@@ -715,6 +724,9 @@ const latencyFirmwareGroups = computed(() => {
     .sort((a, b) => {
       if (a.key === 'unknown') return 1
       if (b.key === 'unknown') return -1
+      const aCur = a.label.includes('当前固件')
+      const bCur = b.label.includes('当前固件')
+      if (aCur !== bCur) return aCur ? -1 : 1
       return a.key.localeCompare(b.key)
     })
 })
@@ -723,8 +735,16 @@ function fmtRatePct(value) {
   return value === null || value === undefined ? '—' : fmtPct(value)
 }
 
-// M1 通道健康：sleeping/suspect/backlog 分类与一句话解释
-const channelDevices = computed(() => health.value?.channel_health?.devices || [])
+// M1 通道健康：sleeping/suspect/backlog 分类与一句话解释；异常设备置顶（易耗现场对齐 Devices 页告警条）
+const CHANNEL_STATE_ORDER = { suspect: 0, backlog: 1, sleeping: 2, ok: 3 }
+const channelDevices = computed(() =>
+  [...(health.value?.channel_health?.devices || [])].sort((a, b) => {
+    const oa = CHANNEL_STATE_ORDER[a.state] ?? 9
+    const ob = CHANNEL_STATE_ORDER[b.state] ?? 9
+    if (oa !== ob) return oa - ob
+    return String(a.device_id || '').localeCompare(String(b.device_id || ''))
+  }),
+)
 
 const CHANNEL_STATE_LABELS = {
   ok: '正常',
