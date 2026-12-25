@@ -128,7 +128,7 @@ async function collectClipped(page, selector) {
     for (const el of root.querySelectorAll('*')) {
       const text = (el.textContent || '').trim()
       if (!text) continue
-      if (el.closest('.ux-scroll, .n-scrollbar-container')) continue
+      if (el.closest('.ux-scroll, .n-scrollbar-container, .channel-trend-scroll')) continue
       if (overflowX(el) && el.scrollWidth > el.clientWidth + 1) {
         issues.push({
           kind: 'text-clipped',
@@ -272,6 +272,20 @@ async function main() {
     assert.equal(channel.window_min, 30)
     assert.ok(channel.window_note && channel.window_note.includes('30 分钟'), '接口缺少 window_note（§P P2）')
     assert.equal(latency.time_sync.status, 'notice', `时钟偏差等级应为 notice：${JSON.stringify(latency.time_sync)}`)
+
+    // Q2 通道健康趋势：7 天桶齐全、份额自洽、时钟/轮询样本字段在位
+    const trend = panel.data.channel_trend
+    assert.ok(trend, '健康面板缺少 channel_trend')
+    assert.equal(trend.days, 7)
+    assert.equal(trend.timezone, 'Asia/Shanghai')
+    assert.equal(trend.buckets.length, trend.days, '趋势日格数与 days 不符（夹具应每天都有样本）')
+    for (const bucket of trend.buckets) {
+      const shareSum = Object.values(bucket.shares).reduce((sum, v) => sum + (v ?? 0), 0)
+      assert.ok(Math.abs(shareSum - 1) < 1e-3, `趋势日 ${bucket.day} 份额和不为 1：${shareSum}`)
+      assert.ok(bucket.poll_gap && 'sample_count' in bucket.poll_gap, `趋势日 ${bucket.day} 缺 poll_gap`)
+      assert.ok(bucket.time_sync && 'offset_sec' in bucket.time_sync, `趋势日 ${bucket.day} 缺 time_sync`)
+    }
+    log(`服务端事实：trend buckets=${trend.buckets.length} days=${trend.days}`)
     const fwKeys = Object.keys(latency.by_firmware || {})
     assert.ok(fwKeys.includes('unknown'), '夹具缺少历史未知固件分组')
     assert.ok(fwKeys.includes(latency.current_firmware), '夹具缺少当前固件分组')
@@ -377,6 +391,20 @@ async function main() {
           assert.equal(domOrder[0].state, 'suspect', '可疑设备未置顶')
           assert.equal(domOrder[domOrder.length - 1].state, 'ok', '正常设备未置底')
 
+          // Q2 通道健康趋势：日格数=days、sparkline 有点、窄屏卡片内横向滚动
+          const trendDayCount = await page.locator('.channel-trend-day').count()
+          assert.equal(trendDayCount, trend.buckets.length, '趋势日格数与服务端不符')
+          const sparkPoints = await page.locator('.channel-trend-spark circle').count()
+          assert.ok(sparkPoints > 0, '时钟偏差 sparkline 无数据点')
+          const trendScroll = await page.locator('.channel-trend-scroll').evaluate((el) => ({
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+          }))
+          assert.ok(trendScroll.scrollWidth >= trendScroll.clientWidth - 1, '趋势条容器宽度异常')
+          if (viewport.width < 500) {
+            assert.ok(trendScroll.scrollWidth > trendScroll.clientWidth, '窄屏趋势条应在卡片内横向滚动')
+          }
+
           // 固件分组：当前固件置顶、历史 unknown 最后
           const fwOrder = await page.$$eval('.latency-firmware-group', (nodes) =>
             nodes.map((node) => node.getAttribute('data-firmware-key'))
@@ -433,6 +461,8 @@ async function main() {
           await page.waitForTimeout(500)
           assert.equal(await page.locator('.health-panel').count(), 0, '只读账号不应看到健康面板')
           assert.equal(await page.locator('.channel-health-item').count(), 0, '只读账号不应看到通道健康明细')
+          assert.equal(await page.locator('.channel-trend-day').count(), 0, '只读账号不应看到通道趋势条')
+          assert.equal(await page.locator('.channel-trend-spark circle').count(), 0, '只读账号不应看到趋势 sparkline')
           const guestText = await page.locator('main.content').innerText()
           assert.ok(!guestText.includes('轮询 p50'), '只读账号不应看到轮询间隔内部数据')
           assert.ok(!guestText.includes('设备时钟偏差'), '只读账号不应看到设备时钟偏差')

@@ -119,6 +119,90 @@ def _seed_task(
     )
 
 
+def _seed_history_task(
+    conn,
+    *,
+    device_id: str,
+    created_at: int,
+    gap: int | None,
+    clock_offset: float | None,
+    picked_after: int = 2,
+    report_after: int = 1,
+    firmware: str | None = "v49",
+) -> None:
+    """种一条历史任务（channel_trend 按天聚合用）：锚点与时钟偏差显式落库。"""
+    picked = created_at + picked_after
+    reported = picked + report_after
+    conn.execute(
+        "INSERT INTO device_tasks (device_id, action, title_id, title, nsp_url, params, state,"
+        " result_code, result_msg, detail, retries, created_at, updated_at, reported_at,"
+        " device_firmware, picked_at, poll_gap_sec, clock_offset_sec)"
+        " VALUES (?, 'install', ?, 'E2E 趋势历史样本', '', '{}', 'done', 0, 'PUSH ok', '{}', 0,"
+        " ?, ?, ?, ?, ?, ?, ?)",
+        (
+            device_id,
+            "0100e2e00000000",
+            created_at,
+            reported,
+            reported,
+            firmware,
+            picked,
+            gap,
+            clock_offset,
+        ),
+    )
+
+
+def _seed_trend_history(conn, now: int) -> None:
+    """Q2：跨 7 天的通道趋势样本（ok/suspect/sleeping/backlog + 时钟偏差），供趋势条出数。
+
+    历史行均落在各设备当天的早段，不影响 30 分钟窗口的当下通道分类断言。
+    """
+    day_sec = 86400
+    for day_ago in range(6, -1, -1):
+        day_ts = now - day_ago * day_sec + 3600  # 当天 01:00（上海口径下稳定落在自然日）
+        # 正常样本 ×2（gap 4/6）+ 时钟偏差 −16s
+        for gap in (4, 6):
+            _seed_history_task(
+                conn,
+                device_id="sw-e2e-ok",
+                created_at=day_ts,
+                gap=gap,
+                clock_offset=-16.0,
+            )
+        # 3 天前：1 条可疑间隔（140s > 3× 预算 84s）
+        if day_ago == 3:
+            _seed_history_task(
+                conn,
+                device_id="sw-e2e-ok",
+                created_at=day_ts + 600,
+                gap=140,
+                clock_offset=-16.0,
+            )
+        # 5 天前：1 条停摆间隔（1848s ≥ 休眠阈值 300s）
+        if day_ago == 5:
+            _seed_history_task(
+                conn,
+                device_id="sw-e2e-ok",
+                created_at=day_ts + 600,
+                gap=1848,
+                clock_offset=-19.0,
+            )
+        # 2 天前：积压设备 3 条慢回包（90s > 60s 阈值，拾取 4s 正常；无 gap 样本）→ backlog 样本
+        if day_ago == 2:
+            for index in range(3):
+                _seed_history_task(
+                    conn,
+                    device_id="sw-e2e-backlog",
+                    created_at=day_ts + index * 300,
+                    gap=None,
+                    clock_offset=0.8,
+                    picked_after=4,
+                    report_after=90,
+                    firmware="v48",
+                )
+
+
 def seed_health_fixture(settings: Settings) -> None:
     now = int(time.time())
     conn = connect(settings.db_path)
@@ -298,6 +382,8 @@ def seed_health_fixture(settings: Settings) -> None:
                 ("sw-e2e-sleeping", "heartbeat_timeout", "warning", "设备心跳超时（休眠中）", "{}", "pending", "", now - 3500),
             ],
         )
+        # Q2 通道健康趋势：跨 7 天历史样本（在既有当下状态种子之后、提交之前种入）
+        _seed_trend_history(conn, now)
         conn.commit()
     finally:
         conn.close()
