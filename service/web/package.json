@@ -10,7 +10,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "e2e:readonly": "node e2e/readonly-audit.mjs",
-    "e2e:health-panel": "node e2e/health-panel-visual.mjs"
+    "e2e:health-panel": "node e2e/health-panel-visual.mjs",
+    "e2e:permission": "node e2e/permission-matrix.mjs"
   },
   "dependencies": {
     "naive-ui": "^2.41.0",

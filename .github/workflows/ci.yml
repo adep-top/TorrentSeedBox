@@ -147,3 +147,15 @@ jobs:
         with:
           name: e2e-health-panel
           path: ${{ github.workspace }}/e2e-artifacts
+
+      - name: Run permission matrix E2E
+        env:
+          TSB_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-perm-artifacts
+        run: bun run e2e:permission
+
+      - name: Upload permission matrix E2E artifacts (report.json + screenshots)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-permission-matrix
+          path: ${{ github.workspace }}/e2e-perm-artifacts
