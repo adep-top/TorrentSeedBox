@@ -2387,3 +2387,24 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **发版**：r118 / 0.24.0 / feat 提交 `68fc459`；`/healthz` `{"version":"0.24.0","build":{"ref":"r118","commit":"68fc4596a3faa9d82b85a2b4139ea85ab9651960"}}` commit MATCH；镜像 `sha256:86ae4b23…97dc`（tar 3,246,080 B，打包前挪开 `service/static`）、build id `d15c6959-5cc1-4e9e-a38d-6ab951fa720f`；生产只读复核：迁移 36/36、`channel_health(30min)=ok:1` 且带 `recent_max_sec=1848`、`time_sync=−17.0/notice/2 样本`、`alerts_active=[]`、`channel.*`/`clock.*` 默认、`automation`/`media.auto_sync_enabled` 未改。**0 次设备重启**（设备仍 v49、`boot=486a`，累计仍 11）。
 
 **剩余**：毫秒级延迟（ms 字段）按拍板**延后**，随下次有实质 sysmodule 需求一起做（未构建/部署 v50）；`channel_health` 大窗口（1440）会把历史休眠 gap 计入判 suspect（语义按窗口，前端与告警固定 30 分钟，已写 docs/05）；QA 脚本仍是一次性本地脚本未入库；生产 `time_sync` 目前只有 O1 的 2 个样本。
+
+## 四十二、§P P1 健康面板视觉 E2E 落库 / P2 通道健康窗口语义显式化 / P3 设备页折叠面板打磨（2026-12-25，r119 / 0.25.0）
+
+**需求**：§O 的双视口 QA 用的是一次性 `/tmp` 脚本，重启机器即失效，下次改健康面板没法回归；`channel_health?window_min=1440` 会把今天那次 1848s 休眠判 `suspect:1`，而前端/告警固定 30 分钟窗口判 `ok:1`，两处说法不一致却没有任何说明。本轮把 QA 沉淀进仓库、把窗口语义显式化，并顺带打磨设备页折叠子面板。
+
+**实现**
+- `service/web/e2e/serve_health_fixture.py`（新增）：隔离临时库健康面板夹具，种 4 类通道状态（`sw-e2e-ok/sleeping/suspect/backlog`，休眠用生产 #95/#96 的 1848s 停摆间隔回放且样本落在 30 分钟窗口外）、时钟三档（ok/notice/warn，配比让全局 `time_sync` 中位数落在 notice）、当前固件 v49 + 旧固件 v48 + `device_firmware` 为 NULL 的历史行，以及 `device_events`/`device_download_jobs`/stage events；合成种子注册进 `FakeTorrentEngine.set_snapshot`，避免任务被同步循环改回 `fetching_metadata`。
+- `service/web/e2e/health-panel-visual.mjs`（新增，`npm run e2e:health-panel`）：先取服务端事实再让浏览器比对；1440×1000 / 390×844 × admin/guest 断言面板存在、通道异常置顶 `suspect→backlog→sleeping→ok`、当前固件置顶且 `unknown` 最后、`window_note` 可见、无文字截断/横向溢出、`consoleErrors=[]`/`pageErrors=[]`、只读看不到健康面板与内部数据且无写请求、`/devices` 提示与折叠子面板展开无截断；失败保留截图 + `report.json`，成功自动清理临时库（`TSB_E2E_ARTIFACTS` 可指定输出，`TSB_E2E_KEEP=1` 保留）。
+- `service/app/observability.py`
+  - `_aggregate_channel_health(..., with_baseline=True)`：返回显式 `window_min` + `window_note`；`window_min` 按 1–1440 分钟钳制；请求窗口 ≠30 分钟时额外回 `baseline{window_min:30, summary, differs, changed[], note}`（内部 `with_baseline=False` 防递归）。
+- `service/web/src/views/SettingsView.vue`：通道健康标题下渲染 `window_note` / `baseline.note`（`.channel-window-note`）；「设备健康口径」补窗口一句；固件分组去掉重复的独立「当前固件」行（无分组时兜底）；时钟行「最大偏」→「单样本绝对值最大」；`.channel-health-item`/`.latency-firmware-group` 加 `data-*` 便于 e2e 断言顺序。
+- `service/web/src/views/DevicesView.vue`：任务行改「状态+标题+文件 / 进度+时间」两段式（`.job-row-head`/`.job-row-meta`），终态任务不再画满宽进度条（`jobInFlight()` 只给在途状态画）。
+- 测试：`test_channel_health_reports_window_and_note_for_each_window`、`test_channel_health_window_min_clamped_like_latency`、`test_channel_health_wide_window_suspect_but_baseline_ok`。
+
+**实测**
+- 新 e2e 首跑：`TSB_E2E_ARTIFACTS=~/.tsb-local-lan/qa/shots/p1` 出 16 张 png + `report.json`，4 组合（admin/guest × 1440/390）全通过；`admin` 侧 DOM 顺序 `suspect→backlog→sleeping→ok`、固件 `v49 → v48 → unknown`；`guest` 侧健康面板/通道明细/短提示均为 0、无写请求。
+- 生产 r119 只读复核：`channel_health(30min)=ok:1`、`(1440)=suspect:1` + `baseline.differs=true`、`changed=[{sw-qodznsrvkt, suspect→ok}]`；`time_sync(1440)=−17.0/notice/2 样本`（30 分钟窗口已滑出 → `null` 空态）；`alerts_active=[]`。
+
+**门禁**：pytest **682 passed**、ruff clean、`vite build` 通过、`readonly-audit` 首跑全通过、新 `e2e:health-panel` 首跑全通过。
+
+**发版**：r119 / 0.25.0，`/healthz` commit `a7c2dfcec30871f583c731aeb82bf9a014ecd52d` MATCH；镜像 `sha256:5ffea83e…9010c`（tar 3,287,040 B）、build id `1328a15e-5e34-4acf-b3ed-08d79b817931`；origin 与 github 均到 `a7c2dfc`（github release bot `v0.24.1` 以 merge 合入，版本保留 0.25.0）。**0 设备重启**（累计仍 11），未构建 v50，未改 automation 三项 / maintenance / J1。

@@ -452,3 +452,21 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 3. `device_latency.time_sync` 仍是窗口聚合：`window_min=30` 在样本滑出后回到空态（生产 30min 与 1440min 目前都还是 O1 的 2 个样本，因 1440 仍在窗口内）。
 4. QA 夹具/脚本（`/tmp/o2_seed_and_serve.py`、`/tmp/o2_shots.mjs`）为一次性本地脚本，未入库；如需常态化视觉回归应挪进 `service/web/e2e/`（本轮未做，避免扩大范围）。
 5. 生产 v48 旧行 `clock_offset_sec`/`poll_gap_sec` 与迁移 034 前固件 `unknown` 永远 NULL，不回填。
+
+## §P P1 健康面板视觉 E2E 落库 / P2 通道健康窗口语义对齐 / P3 设备页折叠面板打磨（2026-12-25，r119 / 0.25.0）
+
+约束：**0 重启设备**、不构建/部署 v50；不改 `automation` 三项 / maintenance 三开关 + `dry_run` / J1 `media.auto_sync_enabled`；生产最多只读（本轮仅 1 次容器内只读聚合）；e2e 全部用隔离临时库 + 本地 gateway 夹具，不依赖真机、不连生产库。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| P1 一次性 QA 脚本沉淀为仓库 e2e | P1 | `service/web/e2e/` 新增夹具 + 断言脚本，隔离临时库种 4 类通道状态（含窗口外 1848s 休眠 gap）+ 时钟三档 + 旧固件 unknown 行；Playwright headless 双视口 × 双身份，断言面板存在/异常置顶 `suspect→backlog→sleeping→ok`/当前固件置顶且 unknown 最后/无 clipped/`consoleErrors=[]`/只读看不到写操作与内部数据；失败落截图+摘要，跑完自清；README 一条命令 | **完成**（`e2e/serve_health_fixture.py` + `e2e/health-panel-visual.mjs` + `npm run e2e:health-panel`；首跑 4 组合全通过、16 张截图 + `report.json`；成功跑后 `$TMP` 无残留；README「运行测试」已写一条命令 + `TSB_E2E_ARTIFACTS`） |
+| P2 窗口语义对齐 | P1 | `channel_health` 显式回 `window_min` + `window_note`；前端卡片标题写清窗口来源，`1440` 与 30 分钟结论不同时给一行小字提示而不是让人以为故障；补双窗口单测 | **完成**（接口 `window_note` + 非 30 分钟窗口回 `baseline{window_min:30,summary,differs,changed,note}` + `window_min` 钳制 1–1440；前端 `.channel-window-note` 渲染 note/baseline；生产实测 1440=`suspect:1` / 30=`ok:1`，`baseline.changed=[{sw-qodznsrvkt, suspect→ok}]`；+3 单测） |
+| P3 设备页折叠子面板打磨 | P2 | 按 QA 截图修信息密度/截断，禁止 demo 式按钮堆叠 | **完成**（任务行两段式 `job-row-head`/`job-row-meta`；终态任务不再画满宽进度条，`jobInFlight()` 只给在途状态画；`overflow-wrap:anywhere` 防长标题/文件名挤压；390 视口 e2e 无截断） |
+| 门禁与发版 | P1 | pytest/ruff/vite build/readonly e2e/新 e2e 全过；发 r119 并核对 `/healthz` | **完成**（pytest **682 passed**、ruff clean、vite build 通过、readonly e2e 首跑全通过、新 `e2e:health-panel` 全通过；r119 / 0.25.0 / `a7c2dfc`；镜像 `sha256:5ffea83e…9010c`；迁移 36/36） |
+
+**§P 剩余项（观察/记债）**：
+1. **毫秒级延迟（ms 字段）仍延后**：按 §N 拍板，随下次有实质 sysmodule 需求一并加（`picked_at_ms`/`device_now_ms` + 迁移），不单独立项、不单独重启设备（本轮未构建 v50）。
+2. `e2e:health-panel` 依赖本机 Playwright 模块（仓库未声明 devDependency，沿用 `readonly-audit.mjs` 的解析约定：`PLAYWRIGHT_MODULE` → 本机 `node_modules` → 本机 adep pnpm 缓存）；换机器需自备 playwright 或设置该变量。
+3. `time_sync` 仍是窗口聚合：30 分钟窗口在无新设备任务时回到 `null` + `time_sync_note`（生产 r119 复核即是此态），不造假、不回填。
+4. 生产 `channel_health(1440)` 会长期显示 `suspect`（含历史 1848s 休眠 gap）；已由 `baseline` 与 `window_note` 显式解释，**不作为告警口径**，也不计划为此改分类逻辑。
+5. 只读账号可见「最近活动」折叠面板（只读信息、无写入口），本轮 e2e 已按此断言；若后续要求只读完全看不到设备活动，需产品拍板。
