@@ -2445,4 +2445,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **门禁**：pytest 697 passed、ruff clean、`bun run build` 通过、`e2e:readonly` 通过、`e2e:health-panel` 通过、`e2e:permission` 通过。
 
-**发版**：版本号 0.29.0（跳过 0.28.0：GitHub release bot 已占用该号；0.26.0 此前亦被占用）。**r121 发版记录由主代理补**；0 设备重启、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`、未删正式游戏、未向生产设备派任务，生产仅只读查询。
+**发版**：版本号 0.29.0（跳过 0.28.0：GitHub release bot 已占用该号；0.26.0 此前亦被占用）。0 设备重启、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`、未删正式游戏、未向生产设备派任务，生产仅只读查询。
+
+**发版 r121 记录（主代理补）**：`tools/package_service_tar.py` 打包 `/tmp/tsb-r121.tar` **3,358,720 B**（tar 内 `static/` 计数 0，打包时临时挪开 `service/static` 后已挪回，工作树干净）。adep Hub build `61b41512-eb54-4724-8b31-26ff381ad45d`（`BUILD_REF=r121`、`BUILD_COMMIT=f3c902f217d8483c30b423f0b16479b91cfc5b62`）**succeeded**（113s），镜像 `sha256:1495e015f7567eff03d6713d9330a96538f049ba9cf792a7a7bf7ecd056a0c6d`；`services deploy` → release 267/r120 之后 **desiredRevision 270 running**；`/healthz` = `{"version":"0.29.0","build":{"ref":"r121","commit":"f3c902f217d8483c30b423f0b16479b91cfc5b62"}}` **MATCH**。
+
+**R4 生产只读复核（r121，容器内管理员/只读签名 GET + 匿名无头 GET，全程无写请求）**：匿名抽样 15 条非公开路径**全部 `401 TSB_AUTH_MISSING`**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/health-panel?days=7`、`/api/settings`、`/api/device-assets`、`/api/devices/{id}/tasks|apps|diagnostic-pack` 等），`/healthz` 仍 **200**；只读身份抽样：读接口 **200**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/settings`、`/api/devices/{id}/tasks`、`/api/devices/{id}/apps`），管理员读 **403 `TSB_FORBIDDEN_READONLY`**（`/api/health-panel?days=7`、`/api/device-assets`、`/api/devices/{id}/diagnostic-pack`）；管理员对照这四条均 **200**。抽样中 3 条与矩阵无冲突的边界：`GET /api/devices/{id}` 本就无该路由（405，非权限）；`/api/session` 网关模式 404（登录关闭，docs/21 已记）；`/api/audit|/api/logs|/api/collections|/api/metrics` 为不存在的旧路径（404）。证据 `~/.tsb-local-lan/evidence/r4-prod-r121-20261225.json`。**0 设备重启**（累计仍 11）、**未派任何写/安装任务**。
+
