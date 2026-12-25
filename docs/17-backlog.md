@@ -501,4 +501,5 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 **§R 剩余项（顺延主代理 / 后续）**：
 1. **R4 生产只读复核**：**完成**（r121 线上抽样：匿名 15 条非公开路径全 `401 TSB_AUTH_MISSING`、`/healthz` 200；只读读接口 200（devices/alerts/metrics/settings/tasks/apps）、管理员读 403 `TSB_FORBIDDEN_READONLY`（health-panel/device-assets/diagnostic-pack）、管理员对照 200；`GET /api/devices/{id}` 无该路由 405、`/api/session` 网关模式 404、旧路径 404 三条边界与矩阵不冲突；全程无写请求、证据 `~/.tsb-local-lan/evidence/r4-prod-r121-20261225.json`）
 2. **R5 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，列为后续候选。
-3. 设备级 ACL 写路径的 `TSB_FORBIDDEN_DEVICE` 细分（已配置授权但缺动作权限）在本矩阵按 403 拒绝口径登记；多授权角色的组合用例待后续按真实 ACL 场景补 e2e。
+3. **origin 推送暂挂（环境阻塞，2026-12-25 12:5x）**：Gitea 宿主 `100.64.0.5`（hp）在本机与生产节点 `100.64.0.2` 上均 ping 100% 丢包、`git.a.jajabjbj.top:222` 连接超时，`git push origin HEAD` 报 `access rights / repository exists`；代码与文档已推到 github（`dd88320`+），本地 `main` 领先 origin，**恢复后只需 `git push origin HEAD`（无冲突、禁 force）**。不是权限或凭据问题（同一把 key 此前一直正常）。
+4. 设备级 ACL 写路径的 `TSB_FORBIDDEN_DEVICE` 细分（已配置授权但缺动作权限）在本矩阵按 403 拒绝口径登记；多授权角色的组合用例待后续按真实 ACL 场景补 e2e。
