@@ -66,6 +66,12 @@ _CFG_DEFAULTS: dict[str, Any] = {
     "channel.min_samples": 3,
     "channel.alert_enabled": True,  # 仅站内/既有渠道；静默走 alert.device_silenced
     "channel.alert_cooldown_minutes": 360,
+    # N1 设备时钟偏差（docs/17 §N）：offset = server now − device_now，带符号；
+    # 默认 notice 5s / warn 120s（真机实测 +16s 只落 notice，不应告警），冷却默认 12h。
+    "clock.notice_sec": 5,
+    "clock.warn_sec": 120,
+    "clock.alert_enabled": True,
+    "clock.alert_cooldown_minutes": 720,
 }
 
 _MAX_REASON_LEN = 120
@@ -182,6 +188,11 @@ class ObservabilityService:
         cfg["channel.backlog_report_sec"] = _clamp(cfg["channel.backlog_report_sec"], 5, 86400)
         cfg["channel.min_samples"] = _clamp(cfg["channel.min_samples"], 1, 100)
         cfg["channel.alert_cooldown_minutes"] = _clamp(cfg["channel.alert_cooldown_minutes"], 30, 10080)
+        cfg["clock.notice_sec"] = _clamp(int(cfg["clock.notice_sec"]), 0, 3600)
+        cfg["clock.warn_sec"] = _clamp(int(cfg["clock.warn_sec"]), 1, 86400)
+        cfg["clock.alert_cooldown_minutes"] = _clamp(
+            int(cfg["clock.alert_cooldown_minutes"]), 30, 10080
+        )
         return cfg
 
     def _validate_device_id(self, device_id: str | None) -> str | None:
@@ -376,6 +387,68 @@ class ObservabilityService:
         "新任务在派发时从 devices.firmware 快照设备固件版本。"
     )
 
+    # —— N1 设备时钟偏差（docs/17 §N，只读聚合 + 告警）——
+
+    _CLOCK_NOTE = (
+        "设备时钟偏差 = server now − device_now（秒，带符号，正=设备快于服务器；任务回包时按设备上报的 "
+        "device_now 计算，迁移 036）。offset_sec 取窗口内样本中位数、abs_max_sec 为最大绝对偏差；"
+        "status：|offset| < notice 阈值 → ok、< warn 阈值 → notice、≥ warn 阈值 → warn（阈值走 settings "
+        "clock.notice_sec / clock.warn_sec，默认 5s / 120s）；平台已按 device_now 把它折算后的锚点落库，"
+        "偏差本身不影响延迟统计。"
+    )
+    _CLOCK_NO_SAMPLE_NOTE = (
+        "窗口内无设备时钟偏差样本（v48 及更早不回 device_now，或迁移 036 之前的旧行），不回填、不估算。"
+    )
+    _CLOCK_ALERT_WINDOW_MIN = 1440  # 时钟偏差告警用 24h 窗口：设备 idle/休眠时不会误清空告警
+
+    @staticmethod
+    def _clock_status(abs_offset: float, cfg: dict[str, Any]) -> str:
+        if abs_offset >= float(cfg["clock.warn_sec"]):
+            return "warn"
+        if abs_offset >= float(cfg["clock.notice_sec"]):
+            return "notice"
+        return "ok"
+
+    def _time_sync_summary(
+        self, rows: list[sqlite3.Row], cfg: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """由窗口内任务行汇总设备时钟偏差（无样本返回 None，不伪造）。"""
+        samples: list[float] = []
+        last_at: int | None = None
+        for row in rows:
+            raw = _row_value(row, "clock_offset_sec")
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            samples.append(value)
+            ts = int(
+                _row_value(row, "reported_at")
+                or _row_value(row, "updated_at")
+                or row["created_at"]
+                or 0
+            )
+            last_at = ts if last_at is None else max(last_at, ts)
+        if not samples:
+            return None
+        median = _median(samples)
+        assert median is not None
+        abs_max = max(abs(v) for v in samples)
+        return {
+            "offset_sec": round(float(median), 1),
+            "abs_max_sec": round(float(abs_max), 1),
+            "sample_count": len(samples),
+            "last_at": last_at,
+            "status": self._clock_status(abs(median), cfg),
+            "thresholds": {
+                "notice_sec": cfg["clock.notice_sec"],
+                "warn_sec": cfg["clock.warn_sec"],
+            },
+            "note": self._CLOCK_NOTE,
+        }
+
     @staticmethod
     def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any]]:
         """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数 + 真实/代理锚点计数）。
@@ -481,11 +554,13 @@ class ObservabilityService:
         except (TypeError, ValueError):
             window_min = _LATENCY_DEFAULT_WINDOW_MIN
         start = _now() - window_min * 60
+        cfg = self._config(conn)
         rows = conn.execute(
             "SELECT created_at, updated_at, reported_at, state, device_firmware,"
-            " picked_at, poll_gap_sec FROM device_tasks WHERE created_at >= ?",
+            " picked_at, poll_gap_sec, clock_offset_sec FROM device_tasks WHERE created_at >= ?",
             (start,),
         ).fetchall()
+        time_sync = self._time_sync_summary(rows, cfg)
         cur_row = conn.execute(
             "SELECT firmware FROM devices WHERE firmware IS NOT NULL AND firmware != ''"
             " ORDER BY last_seen_at DESC LIMIT 1"
@@ -509,6 +584,8 @@ class ObservabilityService:
                 },
                 "poll_gap": None,
                 "by_firmware": {},
+                "time_sync": time_sync,
+                "time_sync_note": None if time_sync is not None else self._CLOCK_NO_SAMPLE_NOTE,
             }
 
         groups: dict[str, list[sqlite3.Row]] = {}
@@ -544,6 +621,8 @@ class ObservabilityService:
             "phases": phases,
             "poll_gap": poll_gap,
             "by_firmware": by_firmware,
+            "time_sync": time_sync,
+            "time_sync_note": None if time_sync is not None else self._CLOCK_NO_SAMPLE_NOTE,
         }
 
     # —— M1 设备通道健康分类（docs/17 §M M1，只读）——
@@ -738,6 +817,20 @@ class ObservabilityService:
             )
             state = classified["state"]
             summary[state] = summary.get(state, 0) + 1
+            clock_ts = self._time_sync_summary(
+                conn.execute(
+                    "SELECT clock_offset_sec, created_at, updated_at, reported_at FROM device_tasks"
+                    " WHERE device_id = ? AND created_at >= ? AND clock_offset_sec IS NOT NULL"
+                    " ORDER BY id DESC LIMIT 50",
+                    (device_id, start),
+                ).fetchall(),
+                cfg,
+            )
+            _clock_hint = {
+                "clock_offset_sec": None if clock_ts is None else clock_ts["offset_sec"],
+                "clock_status": None if clock_ts is None else clock_ts["status"],
+                "clock_sample_count": 0 if clock_ts is None else clock_ts["sample_count"],
+            }
             items.append(
                 {
                     "device_id": device_id,
@@ -749,6 +842,7 @@ class ObservabilityService:
                     **classified,
                     "dispatch_to_pickup_p50_sec": pickup.get("p50_sec"),
                     "pickup_to_report_p50_sec": report.get("p50_sec"),
+                    **_clock_hint,
                 }
             )
         return {
@@ -1250,6 +1344,39 @@ class ObservabilityService:
                         "device_id": device_id,
                     }
 
+            # N1 设备时钟偏差：仅 warn（|中位偏差| ≥ clock.warn_sec 且样本 ≥2）才告警，
+            # notice（真机 +16s 之类）只展示不动告警；去重键 device_clock_skew:{device_id}，冷却默认 12h。
+            # 用 24h 窗口而非 30 分钟：设备 idle/休眠时近期无样本，不该让已成立的偏差告警被误清空。
+            if cfg["clock.alert_enabled"]:
+                clock_rows = conn.execute(
+                    "SELECT clock_offset_sec, created_at, updated_at, reported_at FROM device_tasks"
+                    " WHERE device_id = ? AND created_at >= ? AND clock_offset_sec IS NOT NULL"
+                    " ORDER BY id DESC LIMIT 50",
+                    (device_id, now - self._CLOCK_ALERT_WINDOW_MIN * 60),
+                ).fetchall()
+                clock_ts = self._time_sync_summary(clock_rows, cfg)
+                if (
+                    clock_ts is not None
+                    and clock_ts["sample_count"] >= 2
+                    and clock_ts["status"] == "warn"
+                ):
+                    offset = float(clock_ts["offset_sec"])
+                    direction = "快" if offset > 0 else "慢"
+                    issues[f"device_clock_skew:{device_id}"] = {
+                        "type": "device_clock_skew",
+                        "level": "warning",
+                        "message": f"设备时钟偏差过大（{direction} {abs(offset):.0f}s，阈值 {cfg['clock.warn_sec']}s）",
+                        "detail": {
+                            "device_id": device_id,
+                            "offset_sec": clock_ts["offset_sec"],
+                            "abs_max_sec": clock_ts["abs_max_sec"],
+                            "sample_count": clock_ts["sample_count"],
+                            "last_at": clock_ts["last_at"],
+                            "thresholds": clock_ts["thresholds"],
+                        },
+                        "device_id": device_id,
+                    }
+
         # 崩溃事件：去重窗口内出现的 device_crash 告警（同错误码/Program ID 合并）。
         crash_window = max(60, cfg["alert.device_cooldown_minutes"] * 60)
         crashes = conn.execute(
@@ -1347,6 +1474,9 @@ class ObservabilityService:
                 # M1 通道健康：冷却默认 6h，避免休眠/网络抖动的通道告警反复刷屏
                 if str(key).startswith("channel_health:") or str(rule_type or "").startswith("channel_"):
                     return _clamp(cfg["channel.alert_cooldown_minutes"], 30, 10080)
+                # N1 设备时钟偏差：冷却默认 12h（偏差不会秒级变化，避免刷屏）
+                if str(key).startswith("device_clock_skew:") or str(rule_type or "") == "device_clock_skew":
+                    return _clamp(cfg["clock.alert_cooldown_minutes"], 30, 10080)
                 return cooldown_min
 
             for key, issue in issues.items():
@@ -1391,6 +1521,8 @@ class ObservabilityService:
                     message = "设备恢复在线（心跳恢复）"
                 if mode == "resolved" and str(issue.get("type") or "").startswith("channel_"):
                     message = "设备通道恢复（心跳与轮询间隔回到预算内）"
+                if mode == "resolved" and str(issue.get("type") or "") == "device_clock_skew":
+                    message = "设备时钟偏差恢复正常（|偏差| 回到阈值内）"
                 device_id = str(issue.get("device_id") or "")
                 persisted = False
                 if not cfg["alert.device_enabled"]:

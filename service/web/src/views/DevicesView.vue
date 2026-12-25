@@ -127,6 +127,9 @@
           {{ channelLabel(channelHint(dev).state) }}
         </n-tag>
         <span>{{ channelHint(dev).explain }}</span>
+        <span v-if="channelHint(dev).clock_offset_sec !== null && channelHint(dev).clock_offset_sec !== undefined" class="muted">
+          · 时钟偏差 {{ clockOffsetText(channelHint(dev).clock_offset_sec) }}（{{ channelHint(dev).clock_status === 'warn' ? '偏差过大' : channelHint(dev).clock_status === 'notice' ? '留意' : '正常' }}）
+        </span>
       </div>
 
       <div v-if="isAdmin || canWrite" class="actions-row device-actions device-actions-grouped">
@@ -1506,6 +1509,13 @@ function channelTagType(state) {
   if (state === 'suspect') return 'warning'
   if (state === 'backlog') return 'error'
   return 'default'
+}
+
+function clockOffsetText(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '—'
+  const sign = num > 0 ? '+' : num < 0 ? '−' : ''
+  return `${sign}${Math.abs(num).toFixed(1)}s`
 }
 
 function channelLabel(state) {

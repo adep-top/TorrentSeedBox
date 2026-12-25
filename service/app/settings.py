@@ -75,6 +75,11 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "channel.min_samples": ("int", 1, 100),
     "channel.alert_enabled": ("bool", None, None),
     "channel.alert_cooldown_minutes": ("int", 30, 10080),
+    # N1 设备时钟偏差（server now − device_now）：notice/warn 阈值 + 告警开关与冷却
+    "clock.notice_sec": ("int", 0, 3600),
+    "clock.warn_sec": ("int", 1, 86400),
+    "clock.alert_enabled": ("bool", None, None),
+    "clock.alert_cooldown_minutes": ("int", 30, 10080),
     # F3 定时维护与存储巡检（默认关闭 / 保守阈值；清理默认 dry-run）
     "maintenance.cleanup_enabled": ("bool", None, None),
     "maintenance.dry_run": ("bool", None, None),
@@ -155,6 +160,10 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "channel.min_samples": 3,
     "channel.alert_enabled": True,
     "channel.alert_cooldown_minutes": 360,
+    "clock.notice_sec": 5,
+    "clock.warn_sec": 120,
+    "clock.alert_enabled": True,
+    "clock.alert_cooldown_minutes": 720,
     "maintenance.cleanup_enabled": False,
     "maintenance.dry_run": True,
     "maintenance.retention_days": 14,

@@ -163,6 +163,24 @@
             </span>
           </template>
         </div>
+        <div class="meta-row" style="margin-top: 8px; flex-wrap: wrap; gap: 8px">
+          <span>设备时钟偏差</span>
+          <template v-if="health.device_latency.time_sync">
+            <n-tag :type="clockTagType(health.device_latency.time_sync.status)" size="small" :bordered="false">
+              {{ clockStatusLabel(health.device_latency.time_sync.status) }}
+            </n-tag>
+            <span>{{ clockOffsetText(health.device_latency.time_sync) }}</span>
+            <span class="muted">
+              样本 {{ health.device_latency.time_sync.sample_count }} ·
+              最大偏 {{ health.device_latency.time_sync.abs_max_sec }}s
+              <template v-if="health.device_latency.time_sync.last_at">
+                · 最近 {{ fmtTime(health.device_latency.time_sync.last_at) }}
+              </template>
+            </span>
+            <span class="muted">{{ clockExplain(health.device_latency.time_sync) }}</span>
+          </template>
+          <span v-else class="muted">{{ health.device_latency.time_sync_note || '暂无设备时钟偏差样本。' }}</span>
+        </div>
         <div v-if="health.device_latency.by_firmware?.unknown?.note" class="muted" style="margin-top: 4px">
           {{ health.device_latency.by_firmware.unknown.note }}
         </div>
@@ -717,6 +735,37 @@ const CHANNEL_STATE_LABELS = {
 
 function channelStateLabel(state) {
   return CHANNEL_STATE_LABELS[state] || state || '未知'
+}
+
+// N1 设备时钟偏差（server now − device_now）：带符号秒数 + 等级标签 + 一句人话
+const CLOCK_STATUS_LABELS = { ok: '正常', notice: '留意', warn: '偏差过大' }
+
+function clockStatusLabel(status) {
+  return CLOCK_STATUS_LABELS[status] || status || '未知'
+}
+
+function clockTagType(status) {
+  if (status === 'ok') return 'success'
+  if (status === 'notice') return 'warning'
+  if (status === 'warn') return 'error'
+  return 'default'
+}
+
+function clockOffsetText(ts) {
+  if (!ts || ts.offset_sec === null || ts.offset_sec === undefined) return '—'
+  const value = Number(ts.offset_sec)
+  const sign = value > 0 ? '+' : value < 0 ? '−' : ''
+  return `${sign}${Math.abs(value).toFixed(1)}s`
+}
+
+function clockExplain(ts) {
+  if (!ts || ts.offset_sec === null || ts.offset_sec === undefined) return ''
+  const value = Number(ts.offset_sec)
+  const abs = Math.abs(value).toFixed(1)
+  if (Math.abs(value) < 0.05) return '设备时钟与服务器一致，平台按回包时刻折算延迟，不影响统计'
+  const side = value > 0 ? `比服务器慢 ${abs}s` : `比服务器快 ${abs}s`
+  const tail = ts.status === 'warn' ? '偏差已超告警阈值，建议校时' : '平台已按回包时刻折算延迟，不影响统计'
+  return `Switch 时钟${side}，${tail}`
 }
 
 function channelTagType(state) {

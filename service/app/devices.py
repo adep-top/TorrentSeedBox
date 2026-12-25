@@ -164,8 +164,8 @@ def _sanitize_task_anchors(
     created_at: Any,
     now: int,
     device_now: Any = None,
-) -> tuple[int | None, int | None]:
-    """收敛设备回包里的真实拾取锚点（L1，迁移 035），返回 `(picked_at, poll_gap_sec)`。
+) -> tuple[int | None, int | None, float | None]:
+    """收敛设备回包里的真实拾取锚点（L1，迁移 035），返回 `(picked_at, poll_gap_sec, clock_offset_sec)`。
 
     只做可信度收敛，不回填、不猜测：设备 v49+ 在真正取走任务时记录 epoch 秒并随回包带上；
     旧固件（v48 及更早）不带该字段 → 返回 None，聚合侧回退 updated_at 代理锚点。
@@ -177,13 +177,22 @@ def _sanitize_task_anchors(
     - 折算后 picked_at 必须落在 `[created_at−1, now+60]`，否则丢弃，避免污染窗口；
     - poll_gap 是设备端「上次回包 → 本次取任务」的秒数（设备内差值，不受时基影响），
       仅用于验证空闲退避，合法区间 `[0, 86400]`，越界丢弃。
+
+    N1（迁移 036）：返回值第三项是 `clock_offset_sec = server now − device_now`（带符号秒），
+    偏差 ≤ ±1h 才留档（超阈值与锚点一起整条丢弃）；设备未带 device_now（v48 及更早）→ None。
     """
     picked = _coerce_epoch(picked_at)
+    clock_offset: float | None = None
+    dev_now = _coerce_epoch(device_now)
+    if dev_now is not None:
+        offset = int(now) - dev_now
+        if abs(offset) <= 3600:
+            clock_offset = float(offset)
     if picked is not None:
-        dev_now = _coerce_epoch(device_now)
-        if dev_now is not None:
-            offset = int(now) - dev_now
-            picked = None if abs(offset) > 3600 else picked + offset
+        if dev_now is not None and clock_offset is None:
+            picked = None  # 偏差超 ±1h：设备时钟不可信，锚点整体丢弃
+        elif dev_now is not None:
+            picked = picked + int(clock_offset)
         if picked is not None:
             lower = int(created_at) - 1 if created_at is not None else 0
             if picked < lower or picked > now + 60:
@@ -192,9 +201,10 @@ def _sanitize_task_anchors(
     if gap is not None and gap > 86400:
         gap = None
     if picked is None:
-        # 锚点不可信时，间隔样本也失去参照，一并丢弃（不写半真数据）。
-        return None, None
-    return picked, gap
+        # 锚点不可信时，间隔样本也失去参照，一并丢弃（不写半真数据）；
+        # 但时钟偏差本身来自 device_now（与 picked_at 无关），可独立留档（偏差超 ±1h 已在上面置 None）。
+        return None, None, clock_offset
+    return picked, gap, clock_offset
 
 
 def _coerce_nonneg_seconds(value: Any) -> int | None:
@@ -1382,7 +1392,7 @@ class DeviceService:
             row = conn.execute("SELECT * FROM device_tasks WHERE id = ? AND device_id = ?", (task_pk, device_id)).fetchone()
             if row is None:
                 raise ApiError(404, "TSB_TASK_NOT_FOUND", "任务不存在或不属于该设备")
-            picked_epoch, gap_sec = _sanitize_task_anchors(
+            picked_epoch, gap_sec, clock_offset_sec = _sanitize_task_anchors(
                 picked_at, poll_gap, row["created_at"], int(_now()), device_now
             )
             if state == "done":
@@ -1402,9 +1412,13 @@ class DeviceService:
             conn.execute(
                 "UPDATE device_tasks SET state = ?, result_code = ?, result_msg = ?, detail = ?,"
                 " updated_at = ?, reported_at = COALESCE(?, reported_at),"
-                " picked_at = COALESCE(?, picked_at), poll_gap_sec = COALESCE(?, poll_gap_sec)"
+                " picked_at = COALESCE(?, picked_at), poll_gap_sec = COALESCE(?, poll_gap_sec),"
+                " clock_offset_sec = COALESCE(?, clock_offset_sec)"
                 " WHERE id = ?",
-                (state, result_code, result_msg, detail_text, now, reported, picked_epoch, gap_sec, task_pk),
+                (
+                    state, result_code, result_msg, detail_text, now, reported,
+                    picked_epoch, gap_sec, clock_offset_sec, task_pk,
+                ),
             )
             conn.execute(
                 "UPDATE devices SET last_seen_at = ?, status = 'online' WHERE device_id = ?",

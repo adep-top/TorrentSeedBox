@@ -1030,3 +1030,146 @@ def test_channel_health_backlog_alert_and_no_alert_when_disabled(settings: Setti
         conn.close()
     disabled = svc.evaluate_alerts()
     assert key not in disabled["active"]
+
+
+# —— N1 设备时钟偏差告警：仅 warn 触发、去重（12h 冷却）、恢复 ——
+
+
+def _seed_clock_offset_task(conn, *, device_id: str, created_at: int, offset: float) -> None:
+    conn.execute(
+        "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
+        " created_at, updated_at, reported_at, detail, clock_offset_sec)"
+        " VALUES (?, 'power_info', 'done', 0, '', 0, ?, ?, ?, '{}', ?)",
+        (device_id, created_at, created_at + 2, created_at + 2, offset),
+    )
+
+
+def test_clock_skew_alert_only_on_warn_with_denoise_and_recovery(settings: Settings, monkeypatch) -> None:
+    from app import observability as obs_mod
+
+    clock = {"v": 1_800_200_000}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-clock", status="online", last_seen=clock["v"] - 5)
+        # notice 级（+16s，真机实测值）：只展示不动告警
+        for _ in range(3):
+            _seed_clock_offset_task(conn, device_id="switch-clock", created_at=clock["v"] - 300, offset=16.0)
+        conn.commit()
+    finally:
+        conn.close()
+
+    svc = ObservabilityService(settings)
+    key = "device_clock_skew:switch-clock"
+    notice = svc.evaluate_alerts()
+    assert key not in notice["active"]
+    assert [e for e in notice["events"] if e["key"] == key] == []
+
+    # warn 级但只有 1 个样本：不告警（要求最近 ≥2 样本）
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-clock'")
+        _seed_clock_offset_task(conn, device_id="switch-clock", created_at=clock["v"] - 300, offset=300.0)
+        conn.commit()
+    finally:
+        conn.close()
+    single = svc.evaluate_alerts()
+    assert key not in single["active"]
+
+    # warn 级 + 2 样本 → triggered
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-clock'")
+        for _ in range(2):
+            _seed_clock_offset_task(conn, device_id="switch-clock", created_at=clock["v"] - 300, offset=300.0)
+        conn.commit()
+    finally:
+        conn.close()
+    first = svc.evaluate_alerts()
+    assert key in first["active"]
+    assert first["active"][key]["type"] == "device_clock_skew"
+    events = [e for e in first["events"] if e["key"] == key]
+    assert events and events[0]["transition"] == "triggered"
+    assert "快" in events[0]["message"]
+
+    # 冷却期（默认 720 分钟）：条件仍在也不重复外发
+    clock["v"] += 600
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE devices SET status = 'online', last_seen_at = ? WHERE device_id = 'switch-clock'",
+            (clock["v"] - 5,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    second = svc.evaluate_alerts()
+    assert key in second["active"]
+    assert [e for e in second["events"] if e["key"] == key] == []
+
+    # 过冷却（12h）：样本仍在 24h 窗口内 → reminder
+    clock["v"] += 720 * 60
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-clock'")
+        for _ in range(2):
+            _seed_clock_offset_task(conn, device_id="switch-clock", created_at=clock["v"] - 300, offset=300.0)
+        conn.commit()
+    finally:
+        conn.close()
+    third = svc.evaluate_alerts()
+    reminders = [e for e in third["events"] if e["key"] == key]
+    assert reminders and reminders[0]["transition"] == "reminder"
+
+    # 恢复：新样本回到阈值内（过冷却后）→ resolved 文案为时钟恢复，active 清空
+    clock["v"] += 720 * 60
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-clock'")
+        for _ in range(2):
+            _seed_clock_offset_task(conn, device_id="switch-clock", created_at=clock["v"] - 300, offset=2.0)
+        conn.commit()
+    finally:
+        conn.close()
+    resolved = svc.evaluate_alerts()
+    assert key not in resolved["active"]
+    resolved_events = [e for e in resolved["events"] if e["key"] == key]
+    assert resolved_events and resolved_events[0]["transition"] == "resolved"
+    assert "时钟偏差恢复" in resolved_events[0]["message"]
+
+
+def test_clock_skew_alert_respects_settings_threshold_and_switch(settings: Settings, monkeypatch) -> None:
+    from app import observability as obs_mod
+
+    clock = {"v": 1_800_300_000}
+    monkeypatch.setattr(obs_mod, "_now", lambda: clock["v"])
+
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-clock2", status="online", last_seen=clock["v"] - 5)
+        for _ in range(2):
+            _seed_clock_offset_task(conn, device_id="switch-clock2", created_at=clock["v"] - 300, offset=16.0)
+        # 把 warn 阈值调到 10s：+16s 从 notice 变 warn → 应告警
+        write_settings(conn, {"clock.warn_sec": 10})
+        conn.commit()
+    finally:
+        conn.close()
+
+    svc = ObservabilityService(settings)
+    key = "device_clock_skew:switch-clock2"
+    tuned = svc.evaluate_alerts()
+    assert key in tuned["active"]
+
+    # 关掉开关后不再 active（但激活项保留逻辑由 evaluate 统一维护）
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"clock.alert_enabled": False})
+        conn.commit()
+    finally:
+        conn.close()
+    clock["v"] += 720 * 60 + 60
+    off = svc.evaluate_alerts()
+    assert key not in off["active"]

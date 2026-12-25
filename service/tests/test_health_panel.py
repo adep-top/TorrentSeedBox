@@ -122,12 +122,16 @@ def _seed_latency_task(
     device_firmware: str | None = None,
     picked_at: int | None = None,
     poll_gap_sec: int | None = None,
+    clock_offset_sec: float | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO device_tasks (device_id, action, state, result_code, result_msg, retries,"
-        " created_at, updated_at, reported_at, detail, device_firmware, picked_at, poll_gap_sec)"
-        " VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}', ?, ?, ?)",
-        (device_id, state, created_at, updated_at, reported_at, device_firmware, picked_at, poll_gap_sec),
+        " created_at, updated_at, reported_at, detail, device_firmware, picked_at, poll_gap_sec,"
+        " clock_offset_sec) VALUES (?, 'install', ?, 0, '', 0, ?, ?, ?, '{}', ?, ?, ?, ?)",
+        (
+            device_id, state, created_at, updated_at, reported_at, device_firmware,
+            picked_at, poll_gap_sec, clock_offset_sec,
+        ),
     )
 
 
@@ -203,7 +207,7 @@ def test_health_panel_aggregates_real_rows(settings: Settings, client: TestClien
     # 迁移状态：代码清单 vs 已应用
     migrations = body["migrations"]
     assert migrations["applied_count"] == migrations["code_count"]
-    assert migrations["latest_applied"] == "035_device_task_picked_anchor"
+    assert migrations["latest_applied"] == "036_device_task_clock_offset"
     assert migrations["status"] == "ok"
     assert migrations["missing_in_db"] == []
     assert migrations["extra_in_db"] == []
@@ -905,3 +909,160 @@ def test_channel_health_thresholds_come_from_settings(settings: Settings) -> Non
     with TestClient(create_app(settings)) as client:
         strict = _channel_of(_channel_health(client), "switch-tuned")
     assert strict["state"] == "suspect"
+
+
+# —— N1 设备时钟偏差（time_sync）——
+
+
+def _latency_of(client: TestClient, window_min: int = 30) -> dict[str, Any]:
+    resp = client.get(
+        f"/api/health-panel?window_min={window_min}",
+        headers=sign_headers(method="GET", path=f"/api/health-panel?window_min={window_min}"),
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["device_latency"]
+
+
+def test_time_sync_null_without_samples(settings: Settings, client: TestClient) -> None:
+    """无时钟偏差样本（旧行 NULL / 无任务）：time_sync=null + note，不伪造 0。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-old", "online", NOW - 5)
+        # v48 旧任务：无 device_now → clock_offset_sec 为 NULL，不应被当成 0 偏差样本
+        _seed_latency_task(
+            conn,
+            device_id="switch-old",
+            state="done",
+            created_at=NOW - 60,
+            updated_at=NOW - 50,
+            reported_at=NOW - 50,
+            picked_at=NOW - 50,
+            poll_gap_sec=4,
+            clock_offset_sec=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    latency = _latency_of(client)
+    assert latency["time_sync"] is None
+    assert latency["time_sync_note"] and "不回填" in latency["time_sync_note"]
+
+
+def test_time_sync_median_absmax_and_null_rows_excluded(settings: Settings) -> None:
+    """中位数/最大绝对偏差来自真实样本；NULL 旧行被排除，不参与计数。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-r46", "online", NOW - 5)
+        for offset in (16.0, 16.0, 18.0):
+            _seed_latency_task(
+                conn,
+                device_id="switch-r46",
+                state="done",
+                created_at=NOW - 120,
+                updated_at=NOW - 100,
+                reported_at=NOW - 100,
+                picked_at=NOW - 100,
+                poll_gap_sec=4,
+                clock_offset_sec=offset,
+            )
+        # 旧行（NULL）不该被计入 sample_count
+        _seed_latency_task(
+            conn,
+            device_id="switch-r46",
+            state="done",
+            created_at=NOW - 90,
+            updated_at=NOW - 80,
+            reported_at=NOW - 80,
+            clock_offset_sec=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        latency = _latency_of(client)
+    ts = latency["time_sync"]
+    assert ts is not None
+    assert ts["sample_count"] == 3
+    assert ts["offset_sec"] == 16.0  # 中位数
+    assert ts["abs_max_sec"] == 18.0
+    assert ts["status"] == "notice"  # +16s 只落 notice，不告警
+    assert ts["thresholds"] == {"notice_sec": 5, "warn_sec": 120}
+    assert ts["last_at"] == NOW - 100
+    assert "server now − device_now" in ts["note"]
+
+
+def test_time_sync_status_boundaries(settings: Settings) -> None:
+    """ok / notice / warn 边界：4→ok、5→notice、119→notice、120→warn（负偏差取绝对值）。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-b", "online", NOW - 5)
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _with_offsets(offsets: list[float]) -> dict[str, Any]:
+        conn = connect(settings.db_path)
+        try:
+            conn.execute("DELETE FROM device_tasks WHERE device_id = 'switch-b'")
+            for offset in offsets:
+                _seed_latency_task(
+                    conn,
+                    device_id="switch-b",
+                    state="done",
+                    created_at=NOW - 120,
+                    updated_at=NOW - 100,
+                    reported_at=NOW - 100,
+                    clock_offset_sec=offset,
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        with TestClient(create_app(settings)) as client:
+            return _latency_of(client)["time_sync"]
+
+    assert _with_offsets([4.0, 4.0])["status"] == "ok"
+    assert _with_offsets([5.0, 5.0])["status"] == "notice"
+    assert _with_offsets([119.0, 119.0])["status"] == "notice"
+    assert _with_offsets([120.0, 120.0])["status"] == "warn"
+    assert _with_offsets([-130.0, -130.0])["status"] == "warn"
+    assert _with_offsets([-130.0, -130.0])["offset_sec"] == -130.0
+
+
+def test_time_sync_thresholds_come_from_settings(settings: Settings) -> None:
+    """阈值走 settings：notice 调到 20s 后 +16s 变 ok；warn 调到 10s 后变 warn。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-tuned-clock", "online", NOW - 5)
+        for _ in range(2):
+            _seed_latency_task(
+                conn,
+                device_id="switch-tuned-clock",
+                state="done",
+                created_at=NOW - 120,
+                updated_at=NOW - 100,
+                reported_at=NOW - 100,
+                clock_offset_sec=16.0,
+            )
+        write_settings(conn, {"clock.notice_sec": 20})
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        relaxed = _latency_of(client)["time_sync"]
+    assert relaxed["status"] == "ok"
+    assert relaxed["thresholds"] == {"notice_sec": 20, "warn_sec": 120}
+
+    conn = connect(settings.db_path)
+    try:
+        write_settings(conn, {"clock.notice_sec": 5, "clock.warn_sec": 10})
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        strict = _latency_of(client)["time_sync"]
+    assert strict["status"] == "warn"
+    assert strict["thresholds"]["warn_sec"] == 10

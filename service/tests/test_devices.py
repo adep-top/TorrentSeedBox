@@ -130,20 +130,25 @@ def test_picked_anchor_compensates_device_clock_skew() -> None:
     now = 1798134800
     created = now - 30
     # 设备时钟快 20s：真机取走发生在平台时基 now-5，设备侧看到的是 now+15
-    picked, gap = _sanitize_task_anchors(
+    picked, gap, offset = _sanitize_task_anchors(
         picked_at=now + 15, poll_gap=4, created_at=created, now=now, device_now=now + 20
     )
-    assert picked == now - 5 and gap == 4
-    # 设备时钟慢 20s 同理
-    picked2, _ = _sanitize_task_anchors(
+    assert picked == now - 5 and gap == 4 and offset == -20.0
+    # 设备时钟慢 40s（device_now 落后 server 40s → offset 为正）
+    picked2, _, offset2 = _sanitize_task_anchors(
         picked_at=now - 45, poll_gap=0, created_at=created, now=now, device_now=now - 40
     )
-    assert picked2 == now - 5
-    # 偏差超过 1 h：设备时钟不可信，锚点整体丢弃（聚合回退代理）
-    picked3, gap3 = _sanitize_task_anchors(
+    assert picked2 == now - 5 and offset2 == 40.0
+    # 偏差超过 1 h：设备时钟不可信，锚点与偏差整体丢弃（聚合回退代理）
+    picked3, gap3, offset3 = _sanitize_task_anchors(
         picked_at=now - 5000, poll_gap=4, created_at=created, now=now, device_now=now - 7200
     )
-    assert picked3 is None and gap3 is None
+    assert picked3 is None and gap3 is None and offset3 is None
+    # 无 device_now（v48 及更早）：偏差为 None
+    picked4, gap4, offset4 = _sanitize_task_anchors(
+        picked_at=None, poll_gap=None, created_at=created, now=now, device_now=None
+    )
+    assert picked4 is None and gap4 is None and offset4 is None
 
 
 def test_report_rejects_implausible_picked_anchor(client: TestClient, settings: Any) -> None:
@@ -177,6 +182,62 @@ def test_report_rejects_implausible_picked_anchor(client: TestClient, settings: 
     finally:
         conn.close()
     assert row["picked_at"] is None and row["poll_gap_sec"] is None
+
+
+def test_report_records_clock_offset_from_device_now(client: TestClient, settings: Any) -> None:
+    """N1（迁移 036）：回包带 device_now → clock_offset_sec = server now − device_now 落库；不带 → NULL。"""
+    from app.db import connect
+    from app.devices import _now
+
+    reg = _register(client)
+    token = reg["token"]
+    path = "/api/devices/switch-01/dispatch"
+
+    # 设备快 16s（真机实测值）：device_now = server now + 16 → offset = −16
+    resp = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    task_id = resp.json()["task"]["id"]
+    before = _now()
+    rep = client.post(
+        f"/api/devices/me/tasks/{task_id}/report",
+        json={
+            "state": "done",
+            "result_code": 0,
+            "result_msg": "PONG ok",
+            "picked_at": before - 1 + 16,
+            "poll_gap": 2,
+            "device_now": before + 16,
+        },
+        headers={"X-Device-Token": token},
+    )
+    assert rep.status_code == 200, rep.text
+    conn = connect(settings.db_path)
+    try:
+        row = conn.execute(
+            "SELECT picked_at, clock_offset_sec FROM device_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["picked_at"] is not None
+    assert row["clock_offset_sec"] is not None
+    assert -18.0 <= float(row["clock_offset_sec"]) <= -14.0  # ≈ −16（允许测试跨秒）
+
+    # 旧固件（不带 device_now）：clock_offset_sec 保持 NULL，不写 0
+    resp2 = client.post(path, json={"action": "power_info"}, headers=_signed("POST", path))
+    task_id2 = resp2.json()["task"]["id"]
+    rep2 = client.post(
+        f"/api/devices/me/tasks/{task_id2}/report",
+        json={"state": "done", "result_code": 0, "result_msg": "PONG ok"},
+        headers={"X-Device-Token": token},
+    )
+    assert rep2.status_code == 200, rep2.text
+    conn = connect(settings.db_path)
+    try:
+        row2 = conn.execute(
+            "SELECT clock_offset_sec FROM device_tasks WHERE id = ?", (task_id2,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row2["clock_offset_sec"] is None
 
 
 def test_pending_requires_device_token(client: TestClient) -> None:
