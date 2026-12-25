@@ -12,10 +12,11 @@
  * 运行前提：
  * - 已构建前端：`cd service/web && bun run build`（产出 service/web/dist）
  * - Python 依赖：`service/.venv/bin/python` 可用 uvicorn / fastapi
- * - Playwright 模块：通过 `PLAYWRIGHT_MODULE` 指定 index.mjs，或本机可解析 `playwright`，
- *   脚本也会尝试本机 adep 仓库的 pnpm 缓存路径；浏览器优先使用本机 Chrome。
+ * - Playwright 依赖已随 `bun install` 安装（devDependencies 锁定 1.65.1）；模块寻源与缺依赖
+ *   兜底逻辑共用 `e2e/lib/playwright.mjs`：`PLAYWRIGHT_MODULE` → 本机 node_modules → adep pnpm
+ *   缓存（遗留兜底）；浏览器优先使用本机 Chrome（`TSB_E2E_CHROME` 覆盖）。
  * 用法：`cd service/web && node e2e/readonly-audit.mjs`
- * 可用环境变量：TSB_E2E_PYTHON、TSB_E2E_CHROME、PLAYWRIGHT_MODULE、TSB_E2E_KEEP=1
+ * 可用环境变量：TSB_E2E_PYTHON、TSB_E2E_CHROME、PLAYWRIGHT_MODULE、TSB_E2E_KEEP、TSB_E2E_ALLOW_SKIP
  */
 
 import assert from 'node:assert/strict'
@@ -25,7 +26,15 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import {
+  resolveChromium,
+  findChrome,
+  browserBinaryMissing,
+  classifyLaunchError,
+  failOrSkip,
+  PlaywrightUnavailable,
+} from './lib/playwright.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.resolve(__dirname, '..')
@@ -40,46 +49,6 @@ const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 function log(message) {
   console.log(`[readonly-audit] ${message}`)
-}
-
-async function loadPlaywright() {
-  const candidates = []
-  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE)
-  candidates.push('playwright')
-  const adepPnpm = path.join(os.homedir(), 'works', 'adep', 'node_modules', '.pnpm')
-  if (fs.existsSync(adepPnpm)) {
-    for (const entry of fs.readdirSync(adepPnpm)) {
-      if (entry.startsWith('playwright@')) {
-        candidates.push(path.join(adepPnpm, entry, 'node_modules', 'playwright', 'index.mjs'))
-      }
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      const target = candidate.startsWith('/') ? pathToFileURL(candidate).href : candidate
-      const mod = await import(target)
-      const chromium = mod.chromium || (mod.default && mod.default.chromium)
-      if (chromium) return chromium
-    } catch {
-      // try next candidate
-    }
-  }
-  throw new Error(
-    '未找到 Playwright 模块：请设置 PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs，或在 service/web 安装 playwright'
-  )
-}
-
-function findChrome() {
-  const explicit = process.env.TSB_E2E_CHROME
-  if (explicit && fs.existsSync(explicit)) return explicit
-  const candidates = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ]
-  return candidates.find((item) => fs.existsSync(item)) || null
 }
 
 function freePort() {
@@ -192,6 +161,23 @@ async function main() {
   assert.ok(distJs.includes('在途重试并发上限'), '前端缺少重试并发上限配置文案')
   const python = process.env.TSB_E2E_PYTHON || path.join(SERVICE_DIR, '.venv', 'bin', 'python')
   assert.ok(fs.existsSync(python), `缺少 Python 环境：${python}`)
+
+  // 缺依赖/缺浏览器在此 fail-fast：硬失败（默认）或按 TSB_E2E_ALLOW_SKIP=1 记录 SKIP 退出 0
+  let chromium = null
+  let chromePath = null
+  try {
+    ({ chromium } = await resolveChromium())
+    chromePath = findChrome()
+    if (browserBinaryMissing(chromium, chromePath)) {
+      throw new PlaywrightUnavailable(
+        'browser',
+        '未找到可用浏览器二进制：既无本机 Chrome/Chromium，Playwright 自带 Chromium 也未下载'
+      )
+    }
+  } catch (error) {
+    if (error instanceof PlaywrightUnavailable) failOrSkip(error)
+    throw error
+  }
 
   const port = await freePort()
   const baseUrl = `http://127.0.0.1:${port}`
@@ -444,13 +430,18 @@ async function main() {
     )
     assert.equal(deniedSetting.status, 403, `只读写设置应为 403：${JSON.stringify(deniedSetting.data)}`)
 
-    const chromium = await loadPlaywright()
-    const chromePath = findChrome()
-    browser = await chromium.launch({
-      headless: true,
-      ...(chromePath ? { executablePath: chromePath } : {}),
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    })
+    let launchError = null
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        ...(chromePath ? { executablePath: chromePath } : {}),
+        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      })
+    } catch (error) {
+      launchError = classifyLaunchError(error)
+      if (launchError instanceof PlaywrightUnavailable) failOrSkip(launchError)
+      throw launchError
+    }
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
     let identity = READONLY_EMAIL
     let writes = []

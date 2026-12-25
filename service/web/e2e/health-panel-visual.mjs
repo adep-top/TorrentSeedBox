@@ -13,15 +13,19 @@
  * 3. `/onboarding` 与设备详情入口可用；
  * 4. 只读身份：健康面板与其内部数据（轮询间隔/时钟偏差）不可见、不产生写请求。
  *
- * 运行前提：`cd service/web && npm run build`（产出 service/web/dist）与
- * `service/.venv/bin/python`（uvicorn/fastapi）。Playwright 解析顺序同 `readonly-audit.mjs`：
- * `PLAYWRIGHT_MODULE` → 本机 node_modules → 本机 adep pnpm 缓存；浏览器优先用本机 Chrome。
+ * 运行前提：`cd service/web && bun run build`（产出 service/web/dist）与
+ * `service/.venv/bin/python`（uvicorn/fastapi）。Playwright 依赖已随 `bun install` 安装
+ * （devDependencies 锁定 1.65.1）；模块寻源与缺依赖兜底共用 `e2e/lib/playwright.mjs`：
+ * `PLAYWRIGHT_MODULE` → 本机 node_modules → adep pnpm 缓存（遗留兜底）；浏览器优先本机 Chrome。
  *
- * 用法：`cd service/web && npm run e2e:health-panel`
+ * 用法：`cd service/web && bun run e2e:health-panel`
  * 环境变量：
  * - `TSB_E2E_ARTIFACTS`：截图与摘要输出目录（缺省落临时目录；失败时保留并打印路径）
  * - `TSB_E2E_KEEP=1`：成功也保留临时库与截图（排查用）
  * - `TSB_E2E_PYTHON` / `TSB_E2E_CHROME` / `PLAYWRIGHT_MODULE`：覆盖解释器与浏览器路径
+ * - `TSB_E2E_ALLOW_SKIP=1`：缺依赖/缺浏览器时打印 `SKIP: <原因>` 并 exit 0（默认硬失败 exit 1）
+ * - `TSB_E2E_SINGLE_VIEWPORT=1`：降级为仅 1440×1000 单视口（CI 网络/磁盘受限时用；断言不删减）
+ * - `TSB_E2E_ADMIN_ONLY=1`：降级为仅管理员身份（CI 受限时用；只读身份断言不在本次组合内）
  */
 
 import assert from 'node:assert/strict'
@@ -31,7 +35,15 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import {
+  resolveChromium,
+  findChrome,
+  browserBinaryMissing,
+  classifyLaunchError,
+  failOrSkip,
+  PlaywrightUnavailable,
+} from './lib/playwright.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.resolve(__dirname, '..')
@@ -42,55 +54,23 @@ const SECRET = 'e2e-gateway-secret-0123456789'
 const ADMIN_EMAIL = 'admin@e2e.test'
 const READONLY_EMAIL = 'guest@e2e.test'
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const VIEWPORTS = [
+const ALL_VIEWPORTS = [
   { name: '1440x1000', width: 1440, height: 1000 },
   { name: '390x844', width: 390, height: 844 },
 ]
+// CI 网络/磁盘受限时可用 TSB_E2E_SINGLE_VIEWPORT=1 降级为仅 1440×1000 单视口（断言不删减）
+const VIEWPORTS = process.env.TSB_E2E_SINGLE_VIEWPORT === '1' ? [ALL_VIEWPORTS[0]] : ALL_VIEWPORTS
+const ALL_ROLES = [
+  { name: 'admin', email: ADMIN_EMAIL, writable: true },
+  { name: 'guest', email: READONLY_EMAIL, writable: false },
+]
+// CI 受限时可用 TSB_E2E_ADMIN_ONLY=1 降级为仅管理员身份（只读组合断言不在本次运行内）
+const ROLES = process.env.TSB_E2E_ADMIN_ONLY === '1' ? ALL_ROLES.slice(0, 1) : ALL_ROLES
 // 通道健康异常置顶顺序（与 SettingsView 的 CHANNEL_STATE_ORDER 一致）
 const STATE_ORDER = { suspect: 0, backlog: 1, sleeping: 2, ok: 3 }
 
 function log(message) {
   console.log(`[health-panel-visual] ${message}`)
-}
-
-async function loadPlaywright() {
-  const candidates = []
-  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE)
-  candidates.push('playwright')
-  const adepPnpm = path.join(os.homedir(), 'works', 'adep', 'node_modules', '.pnpm')
-  if (fs.existsSync(adepPnpm)) {
-    for (const entry of fs.readdirSync(adepPnpm)) {
-      if (entry.startsWith('playwright@')) {
-        candidates.push(path.join(adepPnpm, entry, 'node_modules', 'playwright', 'index.mjs'))
-      }
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      const target = candidate.startsWith('/') ? pathToFileURL(candidate).href : candidate
-      const mod = await import(target)
-      const chromium = mod.chromium || (mod.default && mod.default.chromium)
-      if (chromium) return chromium
-    } catch {
-      // 试下一个候选
-    }
-  }
-  throw new Error(
-    '未找到 Playwright 模块：请设置 PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs，或在 service/web 安装 playwright'
-  )
-}
-
-function findChrome() {
-  const explicit = process.env.TSB_E2E_CHROME
-  if (explicit && fs.existsSync(explicit)) return explicit
-  const candidates = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ]
-  return candidates.find((item) => fs.existsSync(item)) || null
 }
 
 function freePort() {
@@ -194,7 +174,7 @@ function isIgnorableConsoleError(text, url = '') {
 }
 
 async function main() {
-  assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), '请先构建前端：cd service/web && npm run build')
+  assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), '请先构建前端：cd service/web && bun run build')
   const python = process.env.TSB_E2E_PYTHON || path.join(SERVICE_DIR, '.venv', 'bin', 'python')
   assert.ok(fs.existsSync(python), `缺少 Python 环境：${python}`)
 
@@ -207,7 +187,40 @@ async function main() {
     : path.join(dataRoot, 'artifacts')
   fs.mkdirSync(artifactsDir, { recursive: true })
   const logs = []
-  const summary = { started_at: stamp, base_url: baseUrl, viewports: VIEWPORTS.map((v) => v.name), steps: [], issues: [] }
+  const summary = {
+    started_at: stamp,
+    base_url: baseUrl,
+    viewports: VIEWPORTS.map((v) => v.name),
+    roles: ROLES.map((r) => r.name),
+    steps: [],
+    issues: [],
+  }
+  const reportSummary = (fields) => {
+    Object.assign(summary, fields)
+    summary.finished_at = new Date().toISOString()
+    try {
+      fs.writeFileSync(path.join(artifactsDir, 'report.json'), JSON.stringify(summary, null, 2))
+    } catch {
+      // 落盘失败不阻断 skip 路径
+    }
+  }
+
+  // 缺依赖/缺浏览器在此 fail-fast：硬失败（默认）或按 TSB_E2E_ALLOW_SKIP=1 记 SKIP 并写 report.json
+  let chromium = null
+  let chromePath = null
+  try {
+    ({ chromium } = await resolveChromium())
+    chromePath = findChrome()
+    if (browserBinaryMissing(chromium, chromePath)) {
+      throw new PlaywrightUnavailable(
+        'browser',
+        '未找到可用浏览器二进制：既无本机 Chrome/Chromium，Playwright 自带 Chromium 也未下载'
+      )
+    }
+  } catch (error) {
+    if (error instanceof PlaywrightUnavailable) failOrSkip(error, { report: reportSummary })
+    throw error
+  }
 
   const child = spawn(python, [FIXTURE_SCRIPT, String(port), dataRoot, DIST_DIR], {
     env: { ...process.env, TSB_E2E_SECRET: SECRET, PYTHONUNBUFFERED: '1' },
@@ -275,18 +288,20 @@ async function main() {
     const guestPanel = await api('GET', '/api/health-panel?window_min=30', READONLY_EMAIL)
     assert.equal(guestPanel.status, 403, `只读账号不应读到健康面板：${guestPanel.status}`)
 
-    const chromium = await loadPlaywright()
-    const chromePath = findChrome()
-    browser = await chromium.launch({
-      headless: true,
-      ...(chromePath ? { executablePath: chromePath } : {}),
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    })
+    let launchError = null
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        ...(chromePath ? { executablePath: chromePath } : {}),
+        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      })
+    } catch (error) {
+      launchError = classifyLaunchError(error)
+      if (launchError instanceof PlaywrightUnavailable) failOrSkip(launchError, { report: reportSummary })
+      throw launchError
+    }
 
-    for (const role of [
-      { name: 'admin', email: ADMIN_EMAIL, writable: true },
-      { name: 'guest', email: READONLY_EMAIL, writable: false },
-    ]) {
+    for (const role of ROLES) {
       for (const viewport of VIEWPORTS) {
         const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } })
         const writes = []
