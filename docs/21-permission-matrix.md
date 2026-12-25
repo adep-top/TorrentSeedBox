@@ -115,6 +115,9 @@
 | POST | `/api/maintenance/cleanup/preview` | 写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 |  |
 | POST | `/api/maintenance/cleanup/run` | 危险写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 |  |
 | POST | `/api/maintenance/inspect/check` | 写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 |  |
+| GET | `/api/backups/status` | 管理员读 | 401 / 401 | 403 / 403 | 200 / 200 | 一致 | 仅管理员可见；备份状态/保留份数/下次预计 |
+| POST | `/api/backups/run` | 危险写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 | 需 `confirmed=true`；审计 `backup.run`；不提供在线覆盖/恢复入口 |
+| POST | `/api/backups/{name}/verify` | 写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 | 只读校验既有备份（integrity_check + 迁移数），不改库、不改文件、不删；审计 `backup.verify` |
 | POST | `/api/devices` | 写 | 401 / 401 | 403 / 403 | 2xx / 400 | 一致 | 目标缺失/参数校验，业务层 4xx（门禁已放行） |
 | PATCH | `/api/devices/{dev}` | 写 | 401 / 401 | 403 / 403 | 2xx / 400 | 一致 | 目标缺失/参数校验，业务层 4xx（门禁已放行） |
 | POST | `/api/devices/{dev}/token/rotate` | 危险写 | 401 / 401 | 403 / 403 | 2xx / 200 | 一致 |  |

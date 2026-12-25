@@ -540,6 +540,28 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 **巡检语义**：存储水位基于 `device_storage_snapshots` 最近一条心跳快照（`sd_free/sd_total/sd_mounted`）；未挂载单列 `maintenance_storage_unmounted`；离线问题按设备心跳年龄判定。告警键 `maintenance:storage:{device_id}` / `maintenance:offline:{device_id}`，复用 `NotificationService.notify` 去重键与限流/脱敏；状态持久化在 settings `maintenance.inspect.state`（`active/sent/last_check`），触发/变更/到期提醒/恢复按既有 transition 口径，不与既有观测告警双发。
 
+### SQLite 在线备份（§S S1）
+
+> 平台侧 SQLite 在线备份；**不提供在线覆盖/恢复接口**，恢复为运维手工步骤（见 docs/06 备份 runbook）。仅管理员：匿名 401 `TSB_AUTH_*`、只读身份 403 `TSB_FORBIDDEN_READONLY`。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/backups/status` | admin | 备份配置与最近一轮状态：`enabled/interval_minutes/keep_days/dir/dir_display/alert_cooldown_minutes/last_success_at/last_file/last_size_bytes/last_integrity/last_migrations/last_duration_ms/last_error/last_trigger/next_run_at/retained_count/retained_bytes/running`；只读列举备份目录，不触发备份 |
+| POST | `/api/backups/run` | admin | 立即执行一轮在线备份；body `{confirmed: true}`，缺则 400 `TSB_CONFIRM_REQUIRED`；返回 `ok/file/size_bytes/integrity/migrations/user_version/duration_ms/removed`；写审计 `backup.run`；备份失败 500 `TSB_BACKUP_FAILED` |
+| POST | `/api/backups/{name}/verify` | admin | 对既有备份文件只读校验（`integrity_check` + 迁移数 + `user_version` + 大小）；不改库、不改文件、不删；`name` 严格匹配 `^app-\d{8}-\d{6}Z\.db$` 且解析后须在备份目录内，拒 `..`/绝对路径（400 `TSB_INVALID_REQUEST`），不存在 404 `TSB_BACKUP_NOT_FOUND`；写审计 `backup.verify` |
+
+**备份设置键（经 `PUT /api/settings` 写入；默认关闭/保守）**：
+
+| 键 | 类型 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- | --- |
+| `backup.enabled` | bool | false | — | 定时备份开关；**默认关闭**；关闭时后台 tick 不产生备份 |
+| `backup.interval_minutes` | int | 1440 | 5–10080 | 两次成功备份最小间隔（分钟）；后台 5s 循环到期判定，未到点立即返回 |
+| `backup.keep_days` | int | 7 | 1–3650 | 备份保留天数（按文件 mtime / UTC 文件名时间戳）；过期的匹配文件删除 |
+| `backup.dir` | str | `""` | 路径 | 备份目录；留空 = 当前库所在目录下 `backups/`；可填外部绝对路径 |
+| `backup.alert_cooldown_minutes` | int | 30 | 1–1440 | 备份失败告警冷却（分钟）；复用 `NotificationService`，去重键 `db_backup:fail` |
+
+**备份语义**：用 `sqlite3.Connection.backup()` 在线逐页复制（WAL 安全、不阻塞写，不用 `shutil.copy` 直拷在写库文件）；文件名 `app-YYYYMMDD-HHMMSSZ.db`（UTC，避免本地时区歧义）；先写临时名再原子 `os.replace`，失败不破坏既有旧备份；写完即校验 `PRAGMA integrity_check` 必须 `ok` 并读取 `schema_migrations` 迁移数与 `user_version`；校验失败只删临时文件、不更新「最近成功」、发失败告警。双重轮转：`keep_days` 过期删除 + 数量上限 `max(keep_days*2, 14)`；只删自身命名规则的文件，目录内其他文件不动。调度复用既有 5s `_device_jobs_loop`（不新起线程/ task）；状态持久化在 settings `backup.state`。
+
 ### 系统与事件
 
 | 方法 | 路径 | 说明 |

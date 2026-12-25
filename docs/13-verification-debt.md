@@ -842,6 +842,17 @@
 | 硬约束遵守 | **通过** | 0 设备重启；未构建 / 部署固件；未执行 adep Hub build/deploy；未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；生产仅只读查询；三处版本号 0.29.0（跳过 0.28.0，0.26.0 此前亦被占用），README 生产版本行未动 |
 | 剩余（顺延主代理 / 后续） | — | **R4 生产只读复核**：r121 部署后用管理员会话对矩阵中管理员读 / 危险写接口做线上只读核对（不派发写任务）；**R5 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，列为后续候选。本轮未发版，r121 发版记录由主代理补 |
 
+## §51 §S S1 SQLite 在线备份 / S2 恢复演练（2026-12-25，未发版 / 0.31.0）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| S1 后端备份模块 | **通过** | `service/app/backups.py`：`Connection.backup()` 在线逐页复制（WAL 安全、不阻塞写）；UTC 文件名 + 临时名原子替换；写完 `integrity_check=ok` + 迁移数 / `user_version` 入状态；校验失败不更新最近成功、不破坏旧备份；`keep_days` + 数量上限 `max(keep_days*2,14)` 双重轮转；调度复用既有 5s tick，关闭 / 未到点零开销返回；失败告警去重键 `db_backup:fail`、冷却可配。单测 `tests/test_backups.py` **14 例**：生成 / 可打开 / integrity / 迁移数 / 轮转（过期删除 + 容量上限 + 非备份文件保留）/ 默认关闭门控 / 到点判定 / 审计 `backup.run`（actor/role/target）/ 缺 confirmed 400 / 只读 403 / 匿名 401 / verify 穿越拒绝 + 404 / 校验失败路径（最近成功不变、旧备份完好、无 `.tmp` 残留）/ 冷却抑制重复告警 |
+| S2 本机隔离恢复演练 | **通过** | 本机 dev 库隔离拷贝为源（未碰生产库）：实例 A 在线备份 `app-20261225-112207Z.db` **724,992 B**、`integrity=ok`、迁移 **36/36**；备份文件拷到全新目录作为恢复库，实例 B `/healthz` 200；**33 表逐表行数与基线一致**（业务表零差异、settings 键集与值零差异）；逐表：`devices=1`、`device_tasks=86`、`alert_events=52`、`audit_logs=154`、`device_events=30`、`device_storage_snapshots=25`、`device_job_stage_events=15`、`device_transfers=5`、`device_transfer_samples=5`、`device_download_jobs=2`、`device_media_items=1`、`device_media_sync=1`、`catalog_sources=1`、`rate_limit_events=7`。证据 `~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`；临时目录 / 临时库已删 |
+| 前端备份面板 | **通过** | Settings 维护区「数据备份（§S）」卡：配置回显 + 最近备份 / 校验结论 / 迁移数 / 下次预计 / 保留份数；立即备份仅管理员可见（确认弹窗）；390 视口换行不溢出；`e2e:permission` 覆盖 status（管理员读）/ run（危险写 + 审计 `backup.run`）/ verify（200 + `ok=true` + 审计 `backup.verify`）三身份门禁 |
+| 既有覆盖回归 | **通过** | 后端全量 pytest 回归通过（数字见提交说明）；ruff clean；`bun run build` 通过；`e2e:readonly` / `e2e:health-panel` / `e2e:permission` 回归通过 |
+| 硬约束遵守 | **通过** | 0 设备重启；未构建 / 部署固件；未执行 adep Hub build/deploy；未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；生产未做任何写入；三处版本号 0.31.0，README 生产版本行未动 |
+| 剩余（顺延主代理 / 后续） | — | **S3 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，与 R5 合并候选；**生产是否开启备份**待用户拍板（建议先每日一次、保留 7 天）；**生产侧 `/tmp` 目标演练**由主代理在 r122 部署后做（只读源 + `/tmp` 目标）；本轮未发版，r122 发版记录由主代理补 |
+
 ## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
 
 用途：把散在 `~/.tsb-local-lan/qa/shots/` 与 `~/.tsb-local-lan/evidence/` 的截图与 JSON 证据按轮次登记一行，方便回溯「这条结论当时看的是什么」。**这些文件在仓库外**（本机家目录），不入库；仓库里只保留生成它们的脚本。

@@ -2451,3 +2451,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **R4 生产只读复核（r121，容器内管理员/只读签名 GET + 匿名无头 GET，全程无写请求）**：匿名抽样 15 条非公开路径**全部 `401 TSB_AUTH_MISSING`**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/health-panel?days=7`、`/api/settings`、`/api/device-assets`、`/api/devices/{id}/tasks|apps|diagnostic-pack` 等），`/healthz` 仍 **200**；只读身份抽样：读接口 **200**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/settings`、`/api/devices/{id}/tasks`、`/api/devices/{id}/apps`），管理员读 **403 `TSB_FORBIDDEN_READONLY`**（`/api/health-panel?days=7`、`/api/device-assets`、`/api/devices/{id}/diagnostic-pack`）；管理员对照这四条均 **200**。抽样中 3 条与矩阵无冲突的边界：`GET /api/devices/{id}` 本就无该路由（405，非权限）；`/api/session` 网关模式 404（登录关闭，docs/21 已记）；`/api/audit|/api/logs|/api/collections|/api/metrics` 为不存在的旧路径（404）。证据 `~/.tsb-local-lan/evidence/r4-prod-r121-20261225.json`。**0 设备重启**（累计仍 11）、**未派任何写/安装任务**。
 
+
+## 四十五、§S S1 SQLite 在线备份 / S2 恢复演练（2026-12-25，未发版 / 0.31.0）
+
+**需求**：平台内置 SQLite 在线备份（WAL 安全、写完即校验、双重轮转、失败告警不破坏旧备份），本机隔离库走一遍备份→恢复闭环并留证据；本轮**不发版**（r122 由主代理部署），不碰固件、不部署平台、不向生产设备派任务、生产只读。
+
+**实现**
+- **S1 后端**：新增 `service/app/backups.py`（`BackupService`，结构对齐 `maintenance.py`）。备份用 `sqlite3.Connection.backup()` 在线逐页复制（不用 `shutil.copy` 直拷在写库）；目录取 `backup.dir`，留空则库所在目录 `backups/`，自动 `mkdir -p`；文件名 `app-YYYYMMDD-HHMMSSZ.db`（UTC），先写临时名再原子 `os.replace`；写完 `PRAGMA integrity_check` 必须 `ok` 并读 `schema_migrations` 迁移数 / `user_version`，结果记入 settings `backup.state`；校验失败只删临时文件、不更新「最近成功」、不破坏旧备份。双重轮转：`keep_days` 过期删除 + 数量上限 `max(keep_days*2, 14)`，只删自身命名规则文件。调度复用既有 5s `_device_jobs_loop`（`backups.run_scheduled` 加入 `to_thread` 列表，不新起线程 / task），关闭 / 未到点立即返回（不扫目录）。失败告警复用 `NotificationService`，去重键 `db_backup:fail`，冷却 `backup.alert_cooldown_minutes`。
+- **设置键**：`backup.enabled`（bool，默认 **false**）、`backup.interval_minutes`（int，1440，5–10080）、`backup.keep_days`（int，7，1–3650）、`backup.dir`（str，`""`）、`backup.alert_cooldown_minutes`（int，30，1–1440）；三处登记 `EDITABLE_SETTINGS` / `SETTING_DEFAULTS` / `db.default_settings` + clamp。生产默认值一律未动。
+- **接口（仅管理员）**：`GET /api/backups/status`（管理员只读，匿名 401 / 只读 403）；`POST /api/backups/run`（管理员 + `confirmed=true`，缺则 400 `TSB_CONFIRM_REQUIRED`，审计 `backup.run`，失败 500 `TSB_BACKUP_FAILED`）；`POST /api/backups/{name}/verify`（只读校验既有备份，不改库 / 不改文件 / 不删；文件名严格正则 + 目录内解析防穿越，400 `TSB_INVALID_REQUEST` / 404 `TSB_BACKUP_NOT_FOUND`，审计 `backup.verify`）。**未提供任何在线覆盖 / 恢复接口**，恢复走 docs/06 手工 runbook。
+- **前端**：`SettingsView.vue` 维护区新增「数据备份（§S）」小卡：开关 / 间隔 / 保留天数 / 目录 / 告警冷却配置，最近备份时间、文件与大小、校验结论、迁移数、下次预计、保留份数与字节；「立即备份」仅管理员可见（确认弹窗后调 run）；390 视口换行不溢出。`api.js` 补 `getBackupStatus` / `runBackupNow` / `verifyBackup`。
+- **单测**：新增 `service/tests/test_backups.py` **14 例**，覆盖生成 / 可打开 / integrity ok / 迁移数可读 / 双重轮转（过期匹配删除 + 数量上限 + 非备份命名文件保留）/ 默认关闭门控 / 到点判定 / 手动 run 审计落库（action/actor/role/target）/ 缺 confirmed 400 / 只读 403 / 匿名 401 / verify 穿越拒绝与 404 / 校验失败路径（不更新最近成功、告警去重键 `db_backup:fail`、旧备份完好、无 `.tmp` 残留）/ 失败冷却窗口内不重复告警。e2e 权限矩阵补 3 条路由：status 入管理员读、run 入危险写（审计 `backup.run`）、verify 管理员 200 + `ok=true` + 审计 `backup.verify`；`docs/21` 同步 3 行。
+
+**S2 本机隔离演练（2026-12-25）**：以本机 dev 库隔离拷贝为源（未碰生产库），实例 A（127.0.0.1:18099）在线备份 → 备份文件拷到全新目录作为恢复库 → 实例 B（127.0.0.1:18098）起服务。备份 `app-20261225-112207Z.db` **724,992 B**，`integrity_check=ok`、迁移 **36/36**；实例 B `/healthz` 200；**33 张表逐表行数与基线一致**（业务表零差异，settings 键集与值零差异；`audit_logs`/`sqlite_sequence` 单列运行期系统表）。逐表：`devices=1`、`device_tasks=86`、`alert_events=52`、`audit_logs=154`、`device_events=30`、`device_storage_snapshots=25`、`device_job_stage_events=15`、`device_transfers=5`、`device_transfer_samples=5`、`device_download_jobs=2`、`device_media_items=1`、`device_media_sync=1`、`catalog_sources=1`、`rate_limit_events=7`，其余 0；备份墙钟约 11 ms（库内 4 ms）。证据 `~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`；临时目录与临时库已删，证据保留。生产侧 `/tmp` 目标演练由主代理在 r122 部署后做。
+
+**门禁**：pytest 见本轮收尾记录；ruff clean、`bun run build` 通过、`e2e:readonly` / `e2e:health-panel` / `e2e:permission` 回归通过（具体数字见提交说明）。
+
+**发版 r122 记录（主代理补）**：本轮仅本地实现与隔离演练，未自行构建 / 部署；版本号 **0.31.0**（`0.30.0` 留给 GitHub release bot，避免撞号）。0 设备重启、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`、未删正式游戏、未派生产任务。

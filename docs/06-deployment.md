@@ -314,10 +314,31 @@ bun run e2e:health-panel    # 健康面板视觉回归（双视口 × 双身份�
 ## 备份与运维
 
 - **Hub**：每日备份现有 adep 数据卷（`/opt/adep` 的 `adep_app-data` / `/app/data`）与配置；TLS 证书由 1Panel OpenResty 管理并纳入备份与到期监控；备份不含游戏数据。不要与现有 `/opt/adep` 生产配置冲突，变更前备份 compose 与数据卷。
-- **NAS Volume**：`/vol1/adep/volumes/torrentseedbox/config/`（`config.toml`、`app.db`、`state/`）每日 SQLite 在线备份到同卷或另一磁盘；`data/` 视重要性备份或保留原盘；`cache/`、`exports/` 可重建。
-- **监控**：Hub 控制台展示节点在线、Service 健康、Volume 剩余、中转流量与预算；Service 界面展示磁盘剩余、任务数、速率、目录同步失败提示。
-- **升级**：Hub 更新镜像重启；Agent 更新镜像重启后自动重连并对账；Service 新 release 由 Agent 重建容器（保留 Volume），失败回滚上一 release。
-- **故障恢复**：Agent 失联时 Service 继续做种；Hub 恢复后对账；NAS 重启后 Agent 与 Service 自动拉起，fastresume 恢复；Volume 删除默认延迟清理，可从回收目录恢复。
+- **NAS Volume / SQLite 在线备份（§S S1，2026-12-25 落地；生产默认关闭，待拍板开启）**：平台内置 SQLite 在线备份，源库为容器内 `/var/lib/torrentseedbox/config/app.db`（WAL 模式）。
+  - **机制**：用 `sqlite3.Connection.backup()` 在线逐页复制（WAL 安全、不阻塞写；**不**用 `shutil.copy` 直拷正在写的库文件）。备份目录：`backup.dir` 非空时用配置的外部路径，否则默认库所在目录下 `backups/`；目录不存在自动创建。文件名 `app-YYYYMMDD-HHMMSSZ.db`（UTC 时间戳，避免本地时区歧义）；写入先落临时名再原子 `os.replace`，失败不破坏既有旧备份。写完立即校验：`PRAGMA integrity_check` 必须 `ok`，并读取 `schema_migrations` 迁移数与 `user_version`，结果记入状态（最近文件/大小/校验结论/迁移数/耗时）；校验失败只删临时文件、**不更新「最近成功」**、复用既有通知通道发失败告警（去重键 `db_backup:fail`，冷却 `backup.alert_cooldown_minutes`）。
+  - **保留策略（双重轮转）**：按 `backup.keep_days`（文件 mtime / UTC 文件名时间戳）删除过期匹配文件；另设数量上限 `max(keep_days*2, 14)` 兜底，防止一天内疯狂备份撑爆磁盘。只删自身命名规则的备份文件，目录内其他文件一律不动。
+  - **配置项（经 `PUT /api/settings`，默认关闭/保守）**：
+
+    | 键 | 类型 | 默认 | 范围 | 说明 |
+    | --- | --- | --- | --- | --- |
+    | `backup.enabled` | bool | **false** | — | 定时备份开关；关闭时后台 tick 不产生备份。**生产尚未开启，是否开启待用户拍板**（建议：先开每日一次、保留 7 天） |
+    | `backup.interval_minutes` | int | 1440 | 5–10080 | 两次成功备份最小间隔（分钟）；复用既有 5s tick 循环到期判定，未到点立即返回 |
+    | `backup.keep_days` | int | 7 | 1–3650 | 备份保留天数 |
+    | `backup.dir` | str | `""` | 路径 | 备份目录；留空 = 库所在目录 `backups/`；可填外部绝对路径 |
+    | `backup.alert_cooldown_minutes` | int | 30 | 1–1440 | 失败告警冷却窗口 |
+
+  - **调度**：复用既有 5s `_device_jobs_loop`（不新起线程 / 新起 task）；`run_scheduled` 先判 `backup.enabled`，再按上次成功时间与间隔判断是否到点，未到点立即返回（不扫目录、不统计文件）。
+  - **手工恢复 runbook（平台不提供在线覆盖/恢复接口，恢复只能运维手工执行）**：
+    1. **停服务**：在维护窗口停止 Service（Hub 停 release / 容器 `docker stop`），确认进程已退出、库文件无连接占用。
+    2. **选备份并校验**：从备份目录选最近一轮 `integrity=ok` 的 `app-YYYYMMDD-HHMMSSZ.db`；CLI 复核：`sqlite3 <备份文件> "PRAGMA integrity_check; SELECT COUNT(*) FROM schema_migrations;"`，期望 `ok` 与迁移数（当前基线 36）。
+    3. **兜底现库**：把当前 `app.db`（连同 `app.db-wal` / `app.db-shm`）复制到 `/tmp/app.db.bak-<UTC时间戳>`，便于回滚。
+    4. **替换库文件**：把备份文件拷为容器数据卷内 `config/app.db`；删除残留的 `app.db-wal` / `app.db-shm`（避免旧 WAL 回滚覆盖新库）。
+    5. **起服务并核对**：拉起 Service；`/healthz` 返回 200；`GET /api/backups/status` 或 CLI 核对迁移数、关键表行数；设备列表 / 任务 / 告警面板抽样确认业务正常。
+    6. **回滚**：若启动后异常，停服务 → 用第 3 步兜底库替换回 `app.db` → 删除 WAL/SHM 残留 → 重新起服务。
+  - **本机隔离演练结果（2026-12-25，§S S2）**：以本机 dev 库（隔离拷贝，未碰生产库）为源走完整链路：隔离实例 A 在线备份 → 备份文件拷到全新目录作为恢复库 → 隔离实例 B 起服务。备份文件 `app-20261225-112207Z.db`，**724,992 B**，`integrity_check=ok`，迁移数 **36/36**；恢复实例 `/healthz` 200；**33 张表逐表行数与基线一致**（业务表零差异；`settings` 键集与值零差异；`audit_logs`/`sqlite_sequence` 为运行期系统表单列）。逐表行数：`devices=1`、`device_tasks=86`、`alert_events=52`、`audit_logs=154`、`device_events=30`、`device_storage_snapshots=25`、`device_job_stage_events=15`、`device_transfers=5`、`device_transfer_samples=5`、`device_download_jobs=2`、`device_media_items=1`、`device_media_sync=1`、`catalog_sources=1`、`rate_limit_events=7`，其余 0；备份一轮墙钟约 11 ms（库内耗时 4 ms）。证据：`~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`。生产侧 `/tmp` 目标演练由主代理在 r122 部署后做（只读源 + `/tmp` 目标），本轮未对生产做任何写入。
+- **监控**：Hub 控制台展示节点在线、Service 健康、Volume 剩余、中转流量与预算；Service 界面展示磁盘剩余、任务数、速率、目录同步失败提示；备份失败走既有通知通道（去重键 `db_backup:fail`）。
+- **升级**：Hub 更新镜像重启；Agent 更新镜像重启后自动重连并对账；Service 新 release 由 Agent 重建容器（保留 Volume），失败回滚上一 release。升级前确认最近一轮备份 `integrity=ok`。
+- **故障恢复**：Agent 失联时 Service 继续做种；Hub 恢复后对账；NAS 重启后 Agent 与 Service 自动拉起，fastresume 恢复；Volume 删除默认延迟清理，可从回收目录恢复；库损坏/误操作按上方手工恢复 runbook 从最近备份回滚。
 
 ## 目录权限
 
