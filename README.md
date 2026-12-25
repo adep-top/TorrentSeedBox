@@ -162,6 +162,9 @@ cd service
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check app tests
 
+# 文档一致性静态校验（设置键 / API 路由 / 迁移文件 / 审计动作标签 vs 代码注册项，有差异退出码 1）
+.venv/bin/python ../tools/check_docs_consistency.py
+
 # 2) 前端依赖安装（Playwright 1.65.1 已声明为 devDependencies；锁文件 bun.lock）
 cd web
 bun install
