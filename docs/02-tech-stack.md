@@ -22,7 +22,7 @@
 | 数据库 | Drizzle ORM + SQLite（单机默认）/ PostgreSQL（可选） | Hub 只存节点、Service、Volume、BuildJob、端口与事件等元数据；不存游戏数据 |
 | 控制台 | Nuxt 4 / Vue 3 + Naive UI | 沿用 adep 控制台；新增「工作节点」「服务」「存储卷」「构建」面板 |
 | 登录鉴权 | adep 现有 OIDC/账号体系 + 管理员白名单 | TorrentSeedBox 复用平台登录，不自建管理员密码 |
-| 边缘/网关 | **现有 1Panel OpenResty**（复用 80/443，不新增 Caddy）+ Hub gateway 扩展 | `adep.<域名>`/`box.<域名>` 转发、TLS、透传 Range/304/WS；不做响应缓冲；大文件分享默认直连 IPv6（Hub 代理 `share.hub_proxy_enabled=false`） |
+| 边缘/网关 | **现有 1Panel OpenResty**（复用 80/443，不新增 Caddy）+ Hub gateway 扩展 | `adep.<域名>`/`box.<域名>` 转发、TLS、透传 Range/304/WS；不做响应缓冲；大文件分享默认直连 IPv6（Hub 代理默认关闭） |
 | 隧道汇聚 | `server/domains/tunnel` 或独立进程 `adep-hub-relay` | Phase 1 可同机进程，独立部署留作 Phase 2/3 |
 | 镜像/制品 | 无内置 registry（Phase 1） | Agent 本地构建并 `--load`；跨节点镜像同步/外部 registry 后置 |
 | CLI | 扩展现有 `packages/cli` | `adep nodes ...`、`adep services ...`、`adep agent join` |

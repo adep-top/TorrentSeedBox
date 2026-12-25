@@ -2480,3 +2480,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 源：生产宿主卷 `/vol1/adep/volumes/torrentseedbox-data/config/app.db`（容器内 `/var/lib/torrentseedbox/config/app.db`），`mode=ro` 只读打开，源 `app.db` **76,800,000 B**（+ `app.db-wal` 77,917,472 B）；目标：节点宿主 `/tmp/tsb-drill-20261225-200318.db`（容器内 `/tmp` 是 64M tmpfs，不可用；首次容器内尝试 `database or disk is full`，半成品已清）。
 - 结果：`sqlite3.Connection.backup()` 耗时 **99.1 ms**，目标 **76,800,000 B**；`PRAGMA integrity_check = ok`；`user_version=0`；迁移 **36/36**（latest = code max = `036_device_task_clock_offset`）；**39 张表逐表行数与源一致（`tables_equal=true`,`diff_tables={}`）**；关键行 `devices=1, device_tasks=95, audit_logs=217, alert_events=39, settings=82, schema_migrations=36`（`share_links=1, tasks=7, sqlite_sequence=18`）。
 - 演练前后 `healthz` 均为 r121（部署 r122 前执行）无变化；`/tmp` 演练文件与 `-shm`/`-wal` 残留已删；证据 `~/.tsb-local-lan/evidence/s2-prod-backup-drill-20261225.json`。
+
+**S3 文档一致性校验（2026-12-25，本地门禁，未发版）**
+- 新增可复跑静态检查 `tools/check_docs_consistency.py`（纯标准库，不连库不起服务）：比对 docs 中的 settings 键（设置表口径）、`/api/...` 路由、迁移 `.sql` 文件名、审计/限流动作标签与代码注册项；输出差异表并分 `DOC_DRIFT`（文档漂移，改文档）/ `CODE_GAP`（代码缺漏，只报告不改代码语义）/ INFO，有差异退出码 1。自测 `service/tests/test_docs_consistency.py` 5 例（漂移为 0、已知种子缺口清单锁定、迁移/路由对齐、路径归一化与文件名过滤）。
+- 实测结果：可编辑设置键 74；代码注册 `/api` 路由 115 条，docs 精确列出 115 条；迁移 36/36；`doc_drift=0`、`code_gap=4`、INFO 130 条。`code_gap` 为既有登记缺口、本轮未改代码：`automation.retry_devices / retry_actions / retry_window_sec / retry_max_concurrent` 未进 db.py 种子（运行时由 `SETTING_DEFAULTS` 兜底，留待后续代码侧补登）。
+- 文档漂移清理：移除 docs 中已从服务侧下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为「Hub 文件代理默认关闭、大文件走节点 IPv6 直连」的拓扑事实；未改 production 默认值、未动 automation 三项 / maintenance / J1、未派生产任务。
+- 门禁：pytest **716 passed**（基线 711 + 新增 5）、ruff clean；脚本用法见 README 测试段。

@@ -101,7 +101,7 @@ Phase 0 已完成，结论 **调整后 Go**；实测证据详见 `11-phase0-vali
 
 | # | 实测发现 | 对方案的调整 | 涉及文档 |
 | --- | --- | --- | --- |
-| 1 | 阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），入方向 ≥10 Mbps；Mac/NAS 两路 HTTPS 与 SSH 结果一致 | **大文件不走 Hub 代理**：HTTP 分享默认返回 NAS IPv6 直连 URL（`http://[IPv6]:18080/s/...`），`share.hub_proxy_enabled=false`；BT TCP 中转只作兜底，默认 `max_kbps=1024`、`monthly_budget_gb=100`；目录源经 Hub 但 21.8 MB 首次约 48 s、304 后流量小，另支持 IPv6 直连地址 | 01/02/03/05/06/09/11 |
+| 1 | 阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），入方向 ≥10 Mbps；Mac/NAS 两路 HTTPS 与 SSH 结果一致 | **大文件不走 Hub 代理**：HTTP 分享默认返回 NAS IPv6 直连 URL（`http://[IPv6]:18080/s/...`），Hub 文件代理默认关闭；BT TCP 中转只作兜底，默认 `max_kbps=1024`、`monthly_budget_gb=100`；目录源经 Hub 但 21.8 MB 首次约 48 s、304 后流量小，另支持 IPv6 直连地址 | 01/02/03/05/06/09/11 |
 | 2 | IPv6 外部 TCP 入站通过（路由器加临时 nft 规则后 TCPLab 18080/18081 返回 open）；LAN 前缀租期约 2.8 天、NAS DHCPv6 地址会续租变化；旧静态规则已失效；Docker `-p [::]` 为 IPv6-only | `ipv6_direct=true` 默认启用但**有条件**：Phase 1 必须实现路由器按 NAS MAC/DUID 动态 nft set（只放行 6881 tcp/udp + 18080 tcp）+ Agent 周期上报地址与变化刷新；需 LAN IPv4 时双绑定 `0.0.0.0` + `[::]`；未就绪时关闭 `ipv6_direct` 降级；不写死 IPv6 地址 | 01/02/03/05/06/07/09/11 |
 | 3 | NAS 实为 x86_64/amd64，Docker 28.5.2 / buildx 0.29.1，0.85 s 构建成功；`/vol1` 可用 395 GB（80% used）、`/vol02` CIFS 5 TB；文档原写 `/volume1/adep` 与部分 arm64 示例 | 数据根统一改为 `/vol1/adep`（可配）；构建示例与目标平台改 `linux/amd64`；保留 btrfs/50 GB 阈值；CIFS 不做默认数据根；长期需扩容或规划冷归档 | 01/02/03/04/06/07/09/11 |
 | 4 | 阿里云 available 内存 ~596 MiB、现有 `adep-app` RSS ~347 MiB、根盘可用 9.2 GB（Docker 镜像 7.5 GB 可回收）；80/443 已被 1Panel OpenResty 占用 | 复用现有 `/opt/adep` 的 adep-app 与 OpenResty，**不新增 Caddy/独立 DB**；Hub 扩展控制 RSS 增量（~100 MiB 内）；上线前可清镜像/停空闲 pool 容器或升配；`16881/tcp` 安全组未放行，需控制台添加后才能验收中转 | 01/02/06/07/09/11 |

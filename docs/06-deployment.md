@@ -300,7 +300,7 @@ bun run e2e:health-panel    # 健康面板视觉回归（双视口 × 双身份�
 
 1. **Hub 登录**：启用 adep 账号/OIDC 登录并配置管理员白名单；除白名单外访问管理 API 返回 403；首次部署即设置强密码/绑定 OIDC，不暴露默认凭据。
 2. **Service 网关注入签名**：Hub 剥离客户端伪造的 `X-Adep-*`；注入带时间戳的 HMAC 签名；Service 校验签名与时间窗；**Phase 1a 共享密钥** `BOX_GATEWAY_SECRET`（Hub）= `ADEP_GATEWAY_SECRET`（Agent 仅当 Service `secretRefs` 声明时注入），缺失 fail loud，不写日志、不入库明文、不入仓库；Phase 1a 不做按 Service 生成/轮换（Phase 2）。公开路由注入 `X-Adep-Direct-Base` + 短签名头，Service 校验时间窗与 HMAC，失败回退相对链接。
-3. **公开路由最小化**：`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录且只读；**`/assets/*` 仅静态资源对匿名只读放行**（清债 D1b）；其余路径必须登录。IPv6 直连暴露的宿主机 `18080`（容器 `8080`）同样只能访问公开路由，管理 API 无签名被拒；直连为明文 HTTP（风险已接受）。Hub 大文件分享代理默认关闭（`share.hub_proxy_enabled=false`），只经 Hub 返回分享页与元数据。
+3. **公开路由最小化**：`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz` 免登录且只读；**`/assets/*` 仅静态资源对匿名只读放行**（清债 D1b）；其余路径必须登录。IPv6 直连暴露的宿主机 `18080`（容器 `8080`）同样只能访问公开路由，管理 API 无签名被拒；直连为明文 HTTP（风险已接受）。Hub 大文件分享代理默认关闭，只经 Hub 返回分享页与元数据。
 4. **Agent/Docker 权限收敛**：使用 docker-socket-proxy；只操作 `adep.*` 标签资源；专属数据目录白名单；Agent 容器非 privileged、无 host network/PID、capabilities 裁剪、根文件系统只读（除 `/adep`）；此风险为自用已接受项，平台化前需 rootless BuildKit/gVisor 等强化。
 5. **Service 容器**：非 root 运行、只读根文件系统（除 Volume 与临时目录）、drop capabilities、no-new-privileges；服务 8080 默认只在 `adep-net` 内可达；仅显式声明的 IPv6/BT 端口发布到宿主（宿主机 `18080`、`6881`）；动态 IPv6 防火墙默认拒绝其他入站。
 6. **构建安全**：构建上下文与临时目录隔离；构建日志不打印 secret；节点密钥不进入构建上下文；构建超时与取消；不可信 Dockerfile 在自用阶段可接受，平台化前需更强隔离。

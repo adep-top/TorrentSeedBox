@@ -203,7 +203,7 @@ ss -lntup | grep -E ':(80|443|16881)\b' || true
 ### 关键补充事实与风险
 
 1. **Hub 内存是首要瓶颈**：available 仅约 596 MiB，现有生产 `adep-app` 已占约 347 MiB；阿里云 80/443 已由 1Panel OpenResty 占用，不能再起一个新 Caddy。Phase 1 Hub 必须复用 `/opt/adep` 现有部署与 OpenResty vhost，不新增独立数据库/边缘容器，扩展后的 RSS 增量需控制在约 100 MiB 内；若不足，先清理无用 Docker 镜像（可回收 ~7.5 GB）/停掉空闲 `adep-pool` 容器，或升级阿里云内存。
-2. **阿里云出方向 ~3.6 Mbps 决定数据面不能走云**：3.6 Mbps ≈ 0.45 MB/s，10 GB 文件经阿里云需约 6.2 小时，HTTP 分享与 BT 中转都不可作为主路径。主路径改为「NAS IPv6 直连 + 出站做种」；阿里云只负责控制面、管理 API、目录元数据与小文件；HTTP 分享默认返回 IPv6 直连 URL，Hub 文件代理默认关闭（`share.hub_proxy_enabled=false`），仅在明确开关下对极小文件/测试启用并限速。目录整包约 21.8 MB，首次经 Hub 拉取约 48 秒、命中 304 后流量很小，可保留 Hub 域名作客户端兼容地址，也支持 IPv6 直连备用地址。
+2. **阿里云出方向 ~3.6 Mbps 决定数据面不能走云**：3.6 Mbps ≈ 0.45 MB/s，10 GB 文件经阿里云需约 6.2 小时，HTTP 分享与 BT 中转都不可作为主路径。主路径改为「NAS IPv6 直连 + 出站做种」；阿里云只负责控制面、管理 API、目录元数据与小文件；HTTP 分享默认返回 IPv6 直连 URL，Hub 文件代理默认关闭，仅在明确开关下对极小文件/测试启用并限速。目录整包约 21.8 MB，首次经 Hub 拉取约 48 秒、命中 304 后流量很小，可保留 Hub 域名作客户端兼容地址，也支持 IPv6 直连备用地址。
 3. **IPv6 可用但地址是动态的**：外部 TCP 入站已验证通过，但路由器原静态 IPv6 规则已过期失效，NAS 地址/前缀会变化。Phase 1 必须实现：（a）路由器侧动态放行（按 NAS MAC/DUID 维护 nft set，只放行固定 BT 6881 TCP/UDP 与 Service HTTP 公开端口，默认拒绝其他入站）；（b）Agent 周期采集并上报当前全局 IPv6（仅使用默认路由所在接口地址）；（c）Hub 展示与分享链接自动跟随最新地址（或提示地址更新）。若动态更新未就绪，将 `ipv6_direct` 置为 `false`，退回「出站做种 + 低限速 TCP 中转」，不阻塞 Phase 1 其他功能。
 4. **Docker 发布细节**：`-p '[::]:port:containerPort'` 在这台 Docker 上是 IPv6-only；若需 LAN IPv4 访问，同时发布 `0.0.0.0` 与 `[::]` 两个 host binding（Phase 1 实测确认无端口冲突），或让 Service 自己监听双栈。公网 HTTP 分享保持只走 IPv6，避免管理 API 暴露。
 5. **上游目录源**：当前在 NAS 上所有测试过的 GitHub raw 及免费镜像均不可用或极慢；Phase 1 必须把 `local_file` 上游作为一等路径，并支持自建/代理镜像（例如把 `ZH_Hans_catalog.json` 上传到 NAS 本地或自建 Gitea/对象存储提供 URL）。默认官方地址保留为可选但不应作为唯一来源；验收时明确使用可用上游。

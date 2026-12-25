@@ -217,12 +217,12 @@ X-Adep-Direct-Signature: hex(HMAC-SHA256(gateway_secret, "direct-base\n" + X-Ade
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?, download_limit?, max_concurrent?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`password` 为 1~128 字符可选访问密码（PBKDF2-HMAC-SHA256 加盐存 hash，明文不入库）；`download_limit` 为单分享限速字节/秒（0 跟随 `share.global_download_limit`，两者均非零取较小值）；`max_concurrent` 为单分享下载并发上限（0 跟随全局 `share.max_concurrent_downloads`）；`hub_proxy_enabled=false` 时不由 Hub 代理文件字节 |
+| POST | `/api/tasks/{id}/share` | 创建分享：`{expires_in_days?, max_downloads?, password?, download_limit?, max_concurrent?}` → 返回 `page_url`（稳定的 `https://box.<域名>/s/{token}`）、`direct_url`（Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}`，默认主下载路径；节点无 IPv6 时为空）与令牌；`password` 为 1~128 字符可选访问密码（PBKDF2-HMAC-SHA256 加盐存 hash，明文不入库）；`download_limit` 为单分享限速字节/秒（0 跟随 `share.global_download_limit`，两者均非零取较小值）；`max_concurrent` 为单分享下载并发上限（0 跟随全局 `share.max_concurrent_downloads`）；Hub 不代理文件字节，大文件走节点 IPv6 直连 |
 | GET | `/api/shares` | 全部分享及下载次数、流量、状态（区分直连流量与 Hub 代理流量）；`direct_url` 按请求时节点最新 IPv6 动态拼出 |
 | DELETE | `/api/shares/{id}` | 撤销分享；请求体须 `confirmed=true`，缺/假 400 `TSB_CONFIRM_REQUIRED` |
 | — | 公开 `GET /s/{token}` | 分享页/元数据：标题、文件列表与大小、状态；页面内下载链接一律用相对路径跟随当前访问地址（`https://box.<域名>` 访问 → IPv4/Hub 转发；`http://[IPv6]:18080` 访问 → IPv6 直连），不取网关注入的 `X-Adep-Direct-Base`（2026-12-19 r20）；有密码且未验证时仅返回验证入口（不泄露标题/文件列表/链接） |
 | — | 公开 `POST /s/{token}/verify` | 已实现：接受 form（`password`）或 JSON `{password}`；错误 401（form 返回带错误提示 HTML，JSON 返回 `TSB_SHARE_PASSWORD_INVALID`）；窗口内失败达阈值（5 次/10 分钟，内存计数）后再尝试返回 429 `TSB_SHARE_PASSWORD_LOCKED`（form 返回锁定提示 HTML）；成功验证后清空该分享失败计数；无密码分享直接 303 回分享页；成功 303 回 `/s/{token}` 并种 `tsb_s_<id>` Cookie（`HttpOnly; SameSite=lax; Path=/s/{token}; Max-Age=604800`，https/`X-Forwarded-Proto: https` 时加 `Secure`；值为 `HMAC(ADEP_GATEWAY_SECRET, "share-auth:v1:"+token+":"+password_hash)`，Cookie 值不含口令）；JSON 请求返回 `{verified:true,password_required:true}` |
-| — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量；该分享并发下载会话达上限时返回 429 `TSB_SHARE_CONCURRENCY_LIMIT`。Hub 仅在显式开启 `share.hub_proxy_enabled` 时经隧道转发（默认关闭，因阿里云出方向仅 ~3.6 Mbps） |
+| — | 公开 `GET/HEAD /s/{token}/{path}` | 下载：默认在 Service IPv6 直连（宿主 18080）提供 `HEAD`、`Range`（206/416）、`If-Range`；受密码保护且未验证（Cookie 无效/缺失）返回 401 `TSB_SHARE_PASSWORD_REQUIRED`；流式、按单分享/全局限速较小值节流、记录流量；该分享并发下载会话达上限时返回 429 `TSB_SHARE_CONCURRENCY_LIMIT`。Hub 默认不代理文件字节（大文件走节点 IPv6 直连；阿里云出方向仅 ~3.6 Mbps） |
 
 响应头：`Accept-Ranges: bytes`、`Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`、`Content-Length` / `Content-Range`。
 
@@ -595,7 +595,7 @@ WebSocket 消息示例：
 ## 四、网关与中转流量控制接口
 
 - Hub 配置项（配置文件/环境变量，非 Service API）：`bt_relay.enabled`（**实验项，默认 `false`**；16881 已从默认 compose/1a/1c 移除，仅保留默认关闭的实验开关，不属 Phase 1 验收）、`bt_relay.public_port=16881`、`bt_relay.max_kbps=1024`、`bt_relay.monthly_budget_gb=100`、`bt_relay.port`（指向目标 Service 6881）。2026-12-19 审查结论：该中转缺少对等发现机制且固定单端口，无法作为 IPv4-only 用户的入站兜底；IPv4-only 用户接受仅出站做种。
-- 网关文件代理：`share.hub_proxy_enabled=false` 默认关闭（大文件只走 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。IPv4-only 用户无 HTTP 分享兜底。
+- 网关文件代理：默认关闭（大文件只走节点 IPv6 直连）；开启时按 Service/令牌桶限速并计费统计。IPv4-only 用户无 HTTP 分享兜底。
 - 分享直连限速：IPv6 直连流量不经过 Hub，需在 Service `share.global_download_limit` / 单令牌限速自行控制；Hub 仅统计上报的流量。
 
 ## 五、运维增强接口（2026-12-19 r25/r26）

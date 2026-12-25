@@ -853,6 +853,16 @@
 | 硬约束遵守 | **通过** | 0 设备重启；未构建 / 部署固件；未执行 adep Hub build/deploy；未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；生产未做任何写入；三处版本号 0.31.0，README 生产版本行未动 |
 | 剩余（顺延主代理 / 后续） | — | **S3 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，与 R5 合并候选；**生产是否开启备份**待用户拍板（建议先每日一次、保留 7 天）；**生产侧 `/tmp` 目标演练**由主代理在 r122 部署后做（只读源 + `/tmp` 目标）；本轮未发版，r122 发版记录由主代理补 |
 
+## §52 §S S3 文档一致性校验（2026-12-25，本地门禁，未发版）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| 静态校验脚本 | **通过** | `tools/check_docs_consistency.py`（纯标准库、不连库不起服务）：比对 docs 设置表键 / `/api` 路由 / 迁移 `.sql` / 审计·限流动作标签 vs 代码注册项；`DOC_DRIFT` 文档漂移、`CODE_GAP` 代码缺漏、INFO 三档，有差异退出码 1。自测 `service/tests/test_docs_consistency.py` 5 例：漂移为 0、已知种子缺口清单锁定、迁移/路由对齐、路径占位归一化、文件名后缀过滤 |
+| 实测对齐 | **通过** | 可编辑设置键 74；代码注册 `/api` 路由 115 条与 docs 精确列出 115 条对齐；迁移 36/36；`doc_drift=0`、`code_gap=4`、INFO 130 条。INFO 为字段名 / 历史叙述 / 未在设置表点名的 10 个 `channel.*`/`clock.*` 键（家族口径在 prose 引用），非漂移 |
+| 遗留代码侧登记缺口（未改代码） | **挂账** | 4 个可编辑键未进 db.py 种子：`automation.retry_devices`、`automation.retry_actions`、`automation.retry_window_sec`、`automation.retry_max_concurrent`；运行时 `SettingsService._read` 在缺行时回退 `SETTING_DEFAULTS`，不影响现有行为。后续代码侧补登种子时同步把脚本 `test_docs_consistency.py` 里的 `KNOWN_SEED_GAP_KEYS` 清单移除；本轮按约束不改代码语义 / production 默认值 |
+| 文档漂移清理 | **通过** | 移除 docs 中已下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为拓扑事实；未动生产库 / 生产设置、未派生产任务 |
+| 门禁 | **通过** | pytest 716 passed（基线 711 + 新增 5）；ruff clean；脚本用法写入 README 测试段 |
+
 ## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
 
 用途：把散在 `~/.tsb-local-lan/qa/shots/` 与 `~/.tsb-local-lan/evidence/` 的截图与 JSON 证据按轮次登记一行，方便回溯「这条结论当时看的是什么」。**这些文件在仓库外**（本机家目录），不入库；仓库里只保留生成它们的脚本。

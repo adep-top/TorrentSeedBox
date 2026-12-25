@@ -506,17 +506,17 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 ## §S SQLite 在线备份 / 恢复演练（2026-12-25，已发版 r122 / 0.31.0）
 
-约束：**0 重启设备**、不构建 v50 固件、不改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1、不改 production 默认值（`backup.enabled` 保持 false）；生产最多只读查询 + 节点 `/tmp` 做一次备份演练（不动线上库文件、不派任务）。S1/S2 已跑完并随 r122 上线；S3 文档一致性校验顺延后续。
+约束：**0 重启设备**、不构建 v50 固件、不改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1、不改 production 默认值（`backup.enabled` 保持 false）；生产最多只读查询 + 节点 `/tmp` 做一次备份演练（不动线上库文件、不派任务）。S1/S2 已跑完并随 r122 上线；S3 文档一致性校验已收口（见下表）。
 
 | 任务 | 优先级 | 范围与验收 | 状态 |
 | --- | --- | --- | --- |
 | S1 平台内置 SQLite 在线备份 | P1 | `Connection.backup()` 在线逐页备份（WAL 安全、不阻塞写）；UTC 文件名 + 临时名原子替换；写完校验 `integrity_check=ok` + 迁移数入状态；`keep_days` + 数量上限双重轮转；失败告警去重键 `db_backup:fail`、冷却可配；调度复用既有 5s tick；仅管理员接口（status / run 二次确认 + 审计 `backup.run` / verify 只读校验）；无在线覆盖/恢复接口；前端「数据备份」卡，立即备份仅管理员可见 | **完成**（`app/backups.py` + 5 个 `backup.*` 设置键 + 3 条路由 + 审计标签；`tests/test_backups.py` 14 例；e2e 矩阵补 3 条路由） |
 | S2 恢复演练（本机隔离库 + 生产只读 `/tmp`） | P1 | 隔离实例备份 → 备份文件拷到全新目录作为恢复库 → 新实例起服务；`/healthz` 200、迁移数 36/36、逐表行数与源库一致；证据落 JSON，临时目录/库清理 | **完成**（① 本机：dev 库隔离拷贝，备份 724,992 B / ok / 36 迁移 / 33 表零差异，恢复实例 `/healthz` 200；证据 `~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`。② 生产只读源 + 节点宿主 `/tmp` 目标：源 `app.db` 76,800,000 B（+WAL 77,917,472 B）→ 备份 **76,800,000 B / 99.1 ms / integrity `ok` / 迁移 36/36 / 39 表逐表全等（diff 空）**，关键行 `devices=1, device_tasks=95, audit_logs=217, alert_events=39, settings=82, schema_migrations=36`；演练文件已删、`/healthz` 无变化；证据 `~/.tsb-local-lan/evidence/s2-prod-backup-drill-20261225.json`） |
-| S3 文档一致性校验 | P2 | docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本；与 §R R5 合并候选 | **pending**（后续） |
+| S3 文档一致性校验 | P2 | 静态比对 docs 的 settings 键 / API 路径 / 迁移文件名 / 审计动作标签 vs 代码注册项，输出差异表并区分「文档漂移（改文档）」与「代码缺漏（只报告，不改代码语义/production 默认值）」；有差异退出码 1 | **完成**（`tools/check_docs_consistency.py`；自测 `service/tests/test_docs_consistency.py` 5 例。实测：可编辑设置键 74、代码注册 `/api` 路由 115 条与 docs 精确列出 115 条对齐、迁移 36/36；`doc_drift=0`、`code_gap=4`、INFO 130 条。`code_gap` 为既有登记缺口、只报告未改代码：`automation.retry_devices / retry_actions / retry_window_sec / retry_max_concurrent` 未进 db.py 种子，运行时由 `SETTING_DEFAULTS` 兜底；INFO 为字段名/历史叙述/未在设置表点名的 10 个 `channel.*`/`clock.*` 键等非漂移项。顺手清掉历史漂移：docs 中已从服务侧移除的 `share.hub_proxy_enabled` 引用 13 处（01/02/03/05/06/09/10/11）改写为拓扑事实；pytest 716 passed、ruff clean） |
 
 **发版记录（r122，2026-12-25，主代理）**：三处版本 `0.31.0`；HEAD `a7bbdcf`（`a7bbdcf2bce7226ddf5c53bebf55c374df62eaaf`）；镜像 `adep/torrentseedbox:r122` / `sha256:adad4f329e3e559397ac5bea1a19a72bcbb76dc9527fb9b5dd05098f2505e892`（build `f972f1ea-2f9d-491a-ae84-1252bea5470d`，前三次 build 在 build 节点 `pip install` 读 `files.pythonhosted.org` 超时失败，第四次成功）；release rev 271 → deploy → 272 `running`；`/healthz` = `0.31.0` / `ref r122` / `commit a7bbdcf…` MATCH。生产只读复核：匿名 `/api/backups/status` 401；settings 表 `backup.enabled=false`、`interval_minutes=1440`、`keep_days=7`、`dir=""`、`alert_cooldown_minutes=30`；`schema_migrations=36`。详细记录见 `docs/12` 四十五。
 
 **§S 剩余项（顺延主代理 / 后续）**：
 1. **生产是否开启备份待用户拍板**：本轮部署后 `backup.enabled` 仍为 **false**（未擅自打开）。建议：**先开每日一次**（`interval_minutes=1440`）+ **保留 7 天**（`keep_days=7`）+ 目录先用默认 `backups/`（数据卷内，随卷一起被快照/备份）；打开后观察一轮（成功写入 + 轮转 + `GET /api/backups/status` 校验 `ok` + 失败告警通道）再决定是否改外部路径或缩短间隔。理由：生产库 76.8 MB（+WAL 77.9 MB）、在线备份实测 99 ms，每 24h 一次开销可忽略；7 天保留 ≈ 7×~77 MB ≈ 0.55 GB，占卷空间小。等用户拍板后再开，不擅自改线上设置。
 2. **生产侧 `/tmp` 目标演练**：**完成**（2026-12-25 20:03，只读源 + 节点宿主 `/tmp` 目标，数字见上表 S2 行；`/tmp` 演练文件及 `-shm`/`-wal` 残留已删）。
-3. **S3 文档一致性校验**：随 R5 一起补脚本（设置键三处登记、接口文档与路由、审计标签与动作键一致）。
+3. **S3 文档一致性校验**：**完成**（2026-12-25，脚本与数字见上表 S3 行；4 个 automation.retry_* 种子登记缺口留作后续代码侧补登，本轮不改代码语义）。

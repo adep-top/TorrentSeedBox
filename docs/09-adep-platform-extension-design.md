@@ -19,7 +19,7 @@
 - **TorrentSeedBox Service**：运行在 NAS 上的常驻容器（Python 3.11 + libtorrent + FastAPI + Vue 3 SPA）；Volume 落在 NAS 大磁盘；业务数据与文件不经过阿里云磁盘。
 - **公网路径**：
   - 管理/元数据/目录源：客户端 → 阿里云 443（OpenResty → `box.<域名>` Hub 网关，登录校验 + 签名头）→ WSS 隧道 → NAS Agent → Service 8080（流式，不缓冲）。**大文件分享默认不走 Hub 代理**（阿里云出方向仅 ~3.6 Mbps）。
-  - HTTP 分享文件：分享页/元数据经 Hub；`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入 `X-Adep-Direct-Base`（短签名），页面链接为 `http://[NAS IPv6]:18080/s/...` 直连（不占阿里云带宽）；`share.hub_proxy_enabled=false` 默认关闭；仅小文件/测试显式开启并限速。IPv4-only 用户无 HTTP 分享兜底。
+  - HTTP 分享文件：分享页/元数据经 Hub；`direct_url` 由 Hub 按节点最新 IPv6 动态生成并注入 `X-Adep-Direct-Base`（短签名），页面链接为 `http://[NAS IPv6]:18080/s/...` 直连（不占阿里云带宽）；Hub 文件代理默认关闭；仅小文件/测试显式开启并限速。IPv4-only 用户无 HTTP 分享兜底。
   - BT 入站：以 `[NAS IPv6]:6881` TCP/UDP 直连为主（Phase 0 已通过，路由器 `tsb_nas6` 动态放行已安装并实测 TCP 18080/6881 外部可达，Agent 周期上报已实现）；出站做种始终可用。**IPv4 兜底中转（`16881/tcp`）降级为默认关闭的实验项**（缺对等发现机制且固定单端口，不能作为 IPv4-only 兜底）；IPv4-only 用户接受仅出站做种。
 - **安全边界**：Agent 挂载 Docker 通道接近宿主 root 权限，属于自用场景明确接受的残余风险；通过 docker-socket-proxy、标签白名单、专属目录、非特权容器等收敛，平台化前需 rootless BuildKit/gVisor 等强化。
 
@@ -111,7 +111,7 @@
 | Service 管理（新域 `services` + `builds`） | services/releases/instances/ports/events、`build_jobs`；Phase 1 单节点调度与 reconcile；多节点 Phase 2 |
 | Volume 元数据（新域 `volumes`） | 卷绑定节点、挂载关系、用量、删除保护；配额/快照 Phase 2 |
 | Tunnel Hub（`tunnel` 域或独立进程 `adep-hub-relay`） | 接受 Agent WSS；维护节点连接与流表；为 HTTP 网关与 BT TCP 中转打开流；流控、限速、流量统计。Phase 1 可同机进程，内存受限；Phase 2/3 可拆独立进程/独立 VPS |
-| HTTP 网关 + 鉴权（`gateway` + `deploy/edge`） | `box.<域名>` 路由、Hub 登录检查、剥离伪造头、注入签名头、流式转发、WS 升级；目录 JSON 不 gzip；**大文件分享代理默认关闭**（`share.hub_proxy_enabled=false`），仅返回分享页/元数据与直连 URL |
+| HTTP 网关 + 鉴权（`gateway` + `deploy/edge`） | `box.<域名>` 路由、Hub 登录检查、剥离伪造头、注入签名头、流式转发、WS 升级；目录 JSON 不 gzip；**大文件分享代理默认关闭**，仅返回分享页/元数据与直连 URL |
 | BT TCP 中转（Hub 或 relay 进程内） | **实验项，默认关闭**：固定端口（默认 16881）监听 → 查服务映射 → 隧道 `tcp` 流（尚未实现）→ Service 6881；`max_kbps=1024`、`monthly_budget_gb=100`、开关、统计。已从默认 compose/1a/1c 移除，仅保留默认关闭的实验开关；安全组历史已放行并实测可达 |
 | 控制台 | adep 控制台新增「工作节点」「服务」「存储卷」「构建/日志」面板（中转面板随实验项后置）；TorrentSeedBox SPA 由 Service 自己托管 |
 | 镜像/制品 | Phase 1 无 registry：Agent 本地构建并 `--load`；Agent 镜像本身提前构建后 `docker load`/私有 registry；Phase 2 增跨节点同步或外部 registry |
@@ -206,7 +206,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 - 流式零缓冲，透传 `Range/If-Range/Content-Range/Content-Length/Content-Disposition/ETag/If-None-Match/Last-Modified`、长连接、WebSocket；目录 JSON 不 gzip；路由超时独立于普通 API。
 - 公开路由白名单：`/s/*`、`/catalog/*`、`/c/{token}/*`、`/healthz`、以及匿名分享页加载 SPA 所需的 `/assets/*`（免登录、只读，清债 D1b）；其他路径（含 `/api/*`、受保护 SPA 路由）需要登录。未登录访问 `/api/*` 由网关直接 401/跳转，不进入隧道。
 - **直连基地址注入（2026-12-19 新增，清债 D1）**：网关对**所有** box 请求（含公开路由）注入 `X-Adep-Direct-Base`（按节点最新 IPv6 拼 `http://[IPv6]:18080`）、`X-Adep-Direct-Ts`、`X-Adep-Direct-Signature`（短签名，见 `05-api-design.md`）；无可用 IPv6 时不下发。Service 校验后用于分享页/目录页链接，失败回退 Hub 相对链接；直连 18080 页面用相对链接。`direct_url` 由 Hub 动态生成，不落库、不持久化。
-- 大文件分享：`share.hub_proxy_enabled=false` 默认关闭；`page_url` 稳定为 `https://box.<域名>/s/{token}`；`direct_url` 为 Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}/{path}`（Range 由 Service 处理并限速）。接受明文 HTTP 与 IPv6 变化后旧链接失效；IPv4-only 用户无 HTTP 分享兜底。若未来在独立大带宽 relay 上开启 Hub 代理，必须单独限速/预算，不在当前 3.6 Mbps 阿里云上承载。
+- 大文件分享：Hub 文件代理默认关闭；`page_url` 稳定为 `https://box.<域名>/s/{token}`；`direct_url` 为 Hub 按节点最新 IPv6 动态生成的 `http://[IPv6]:18080/s/{token}/{path}`（Range 由 Service 处理并限速）。接受明文 HTTP 与 IPv6 变化后旧链接失效；IPv4-only 用户无 HTTP 分享兜底。若未来在独立大带宽 relay 上开启 Hub 代理，必须单独限速/预算，不在当前 3.6 Mbps 阿里云上承载。
 
 **IPv6 直连（Phase 0 已通过，默认启用，有条件）**：
 - Phase 0 实测：路由器临时放行后，外部经 TCPLab 访问 NAS 18080/18081 均为 open；Docker `-p '[::]:18081:80'` 为 IPv6-only，IPv4 本地不可达；NAS IPv6 出站正常。
@@ -282,7 +282,7 @@ Agent 主动连接 `wss://adep.<域名>/api/v1/agent/tunnel`（443 出站，穿�
 | 下载 / 做种 / fastresume | Service 容器（Python 3.11 + libtorrent），Volume 挂 `/var/lib/torrentseedbox` |
 | BT 连通 | 出站做种 + IPv6 直连（Phase 0 已通过，默认有条件启用，依赖动态 IPv6 防火墙与 Agent 上报）；**IPv4 兜底中转降级为默认关闭的实验项**（1024 kbps / 100 GB / 开关，16881 历史已放行但 `tcp` 流未实现）；IPv4-only 用户仅出站做种 |
 | 数据管理 | Service 读写 Volume；删除/清理在节点本地；Hub 只做 Volume 删除确认 |
-| HTTP 分享 `/s/{token}` | 分享页/元数据经 Hub 443；`page_url` 稳定为 `https://box.<域名>/s/{token}`；`direct_url` 由 Hub 按节点最新 IPv6 动态生成（`http://[IPv6]:18080/s/...`，页面通过注入 `X-Adep-Direct-Base` 拼出，Range 由 Service 吐流并限速）；Hub 大文件代理默认关闭（`share.hub_proxy_enabled=false`）；接受明文 HTTP 与旧直连链接失效；IPv4-only 无 HTTP 分享兜底 |
+| HTTP 分享 `/s/{token}` | 分享页/元数据经 Hub 443；`page_url` 稳定为 `https://box.<域名>/s/{token}`；`direct_url` 由 Hub 按节点最新 IPv6 动态生成（`http://[IPv6]:18080/s/...`，页面通过注入 `X-Adep-Direct-Base` 拼出，Range 由 Service 吐流并限速）；Hub 大文件代理默认关闭；接受明文 HTTP 与旧直连链接失效；IPv4-only 无 HTTP 分享兜底 |
 | 目录源 `/catalog/{lang}/...` | 经 Hub 443（客户端兼容；首次整包 ~21.8 MB 约 48 s，ETag/304、不 gzip）；`public_base_url` 为稳定 Hub 前缀，IPv6 直连地址由 Hub 用注入基地址拼出 |
 | 镜像构建与部署 | Hub 发 build_jobs → 隧道 → Agent buildx → 本地镜像 → reconcile 启动 |
 | 重启/升级/回滚 | Hub 发布 release → Agent 重建容器（保留 Volume）→ 健康检查 → fastresume 恢复做种；失败回滚旧 release |

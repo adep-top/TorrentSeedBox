@@ -108,7 +108,7 @@
 1. `GET https://box.<域名>/s/{token}` → 网关放行（公开路由）→ 隧道 → Service 返回分享页/元数据；**分享页内下载链接一律用相对路径跟随当前访问地址**：经 `https://box.<域名>` 访问 → 链接解析回域名（IPv4，经 Hub 隧道转发）；经 `http://[IPv6]:18080` 直连访问 → 相对链接自然解析为 IPv6 直连。不再使用 `X-Adep-Direct-Base` 改写页面链接（2026-12-19 r20）；`direct_url` 仍由 Hub 按节点最新 IPv6 动态生成（API/直连入口展示），Service 不持久化它；`page_url` 是稳定的 `https://box.<域名>/s/{token}`。
 2. **默认文件下载走 IPv6 直连**：`GET http://[IPv6]:18080/s/{token}/{path}` 支持 `HEAD`、`Range`（206/416）、`If-Range`，响应头透传 `Accept-Ranges`、`Content-Length`、`Content-Range`、`Content-Disposition`；Service 按令牌/全局限速并统计流量，不经过阿里云。经 Hub 打开的分享页内下载链接为直连绝对地址；经直连 18080 打开的页面使用相对链接（避免写死已失效的 IPv6）。
 3. 目录源兼容经 Hub：`GET https://box.<域名>/catalog/zh_hans/ZH_Hans_catalog.json` 与 `/catalog/zh_hans/catalog_diff.json`，透传 `ETag`、`Last-Modified`、`If-None-Match` → 304，并支持 `Accept-Encoding: gzip`（静态文件用同目录 `.gz` 预压缩缓存，整包/diff 约 19.5 MB → 7.4 MB；304 后流量可忽略）；也可提供 IPv6 直连目录地址。Hub 公网出方向硬上限 3 Mbps（~0.4 MB/s），大包下载耗时主要受此约束。
-4. **Hub 大文件代理默认关闭**（`share.hub_proxy_enabled=false`）：Phase 0 实测阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），经云代理大文件不可用且产生流量成本；仅显式开启时供小文件/测试并独立限速。管理仍走 Hub。
+4. **Hub 大文件代理默认关闭**：Phase 0 实测阿里云公网出方向仅 ~3.6 Mbps（~0.45 MB/s），经云代理大文件不可用且产生流量成本；仅显式开启时供小文件/测试并独立限速。管理仍走 Hub。
 5. 带宽控制：Service 对 IPv6 直连分享按令牌/全局限速；BT TCP 中转独立限速（1024 kbps）与月预算（100 GB，见流程 4）；IP 直连流量不经过 Hub，不计入阿里云。
 
 ### 4. BT 连通：IPv6 直连为主，IPv4 兜底降级为实验项
