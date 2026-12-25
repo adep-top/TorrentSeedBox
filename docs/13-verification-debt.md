@@ -829,3 +829,51 @@
 | 生产只读复核 | **部分（环境受限）** | 本机到 `box.adep.top` 链路抖动（healthz 偶发 200、偶发超时）；面板无管理员会话返回 `BOX_UNAUTHORIZED`，本环境无生产 SSH/网关签名凭据，未读取线上 trend 明细。线上唯一设备 v49 长期休眠、历史任务样本稀疏，趋势预期为空/样本不足；待主代理 r120 部署后用管理员会话复核 |
 | 硬约束遵守 | **通过** | 0 设备重启；未构建/部署固件；未改 automation 三项 / maintenance 三开关 / `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；未执行 adep Hub build/deploy、未动部署脚本；三处版本号 0.27.0（跳过 0.26.0），README 版本行未动 |
 | 剩余（观察/记债） | — | ① 生产趋势首启样本积累中，长时间维度历史样本稀疏时日桶偏少；② 趋势 backlog 暂不含「派发久等」分支，待在途任务历史快照可回溯后补；③ 历史心跳序列缺失导致 sleeping 无法给停留时长，后续若落心跳时序表可升级时长口径 |
+
+## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
+
+用途：把散在 `~/.tsb-local-lan/qa/shots/` 与 `~/.tsb-local-lan/evidence/` 的截图与 JSON 证据按轮次登记一行，方便回溯「这条结论当时看的是什么」。**这些文件在仓库外**（本机家目录），不入库；仓库里只保留生成它们的脚本。
+
+### A.1 截图目录 `~/.tsb-local-lan/qa/shots/`
+
+| 目录 | 用途 | 内容 |
+| --- | --- | --- |
+| `o2/` | §O O2 双视口真浏览器 QA（一次性脚本） | 20 张 png + `report.json`；`admin/guest` × `1440x1000/390x844` 的 settings-full、settings-health-panel、devices-full、devices-detail-expanded、devices-hint、onboarding-modal |
+| `p1/` | §P P1 健康面板视觉 e2e 首跑（已入仓库脚本） | 16 张 png + `report.json`；同上组合，多 `devices-subpanel`（P3 折叠面板两段式）、无 `devices-hint` |
+| `q1/` | §Q Q1 e2e 工程债门禁复跑 | 16 张 png + `report.json`；P1 同构，用于确认抽公共寻源模块后视觉无回归 |
+| `q2/` | §Q Q2 channel_trend 趋势条 | 16 张 png + `report.json`；健康面板截图含 7 日趋势条（四色堆叠 + 时钟偏差 sparkline），390 视口验证容器内横滚 |
+| `j3/` | §J J3 接入向导四步演练 | `j3-desktop-step1..4.png`（桌面四步芯片） |
+| `qa1/`–`qa4/` | 早期快速看板走查（§I/§J 期间一次性截图） | 桌面 1440 各区块截图 + `meta.json` |
+
+命名约定：`<角色>-<宽>x<高>-<页面>-<区块>.png`，`report.json` 内含断言结果、`consoleErrors`、viewports 与生成时间。复跑命令见 README「运行测试」段。
+
+### A.2 证据 JSON `~/.tsb-local-lan/evidence/`
+
+| 文件（轮次前缀） | 顶部字段 | 用途 |
+| --- | --- | --- |
+| `h2-*.json`（5 份） | `kind/started_at/device_id/lan_ip/base_url/subdir/limit/sync` | §H2 设备端下载/同步真机记录（`kind` 区分场景） |
+| `h2-restart-resume-*.json` | `restarts/pre_state/tx_baseline/post_http/before_kill` | 重启后续传恢复现场 |
+| `h3-*.json`（5 份） | `cold_await_log/warm_await_log/fast_export` | §H3 冷/热启动等待与镜像导出耗时 |
+| `i2-real-conversion-*.json`（2 份） | `nsz/nsp_source_sha256/job_id/wall_ms` | §I2 真实 NSZ→NSP 转换端到端（含源哈希与耗时） |
+| `j1-auto-sync-live-*.json` | `before/enable_code/config_code/run1/run2/audits` | §J1 `media.auto_sync_enabled` 真机联调（默认仍关闭） |
+| `j2-device-latency-*.json` | `device/tasks/device_latency/window_hours` | §J2 `device_latency` 首版样本 |
+| `j3-onboarding-rehearsal-*.json` | `meta/steps/defects` | §J3 接入向导演练与缺陷清单 |
+| `k1-firmware-latency-*.json` | `task_ids/new_rows/old_rows/migrations/device_latency` | §K1 迁移 034 `device_firmware` + 按固件分组延迟 |
+| `l1-picked-anchor-*.json`（2 份） | `migrations/task_ids/new_rows/device_latency` | §L1 sysmodule v49 真实拾取锚点（`picked_at`/`poll_gap`/`device_now`） |
+| `l2-prod-v48-latency-*.json` | `latency_30/latency_1440/_note` | §L2 生产 v48 旧固件样本基线 |
+| `n1-clock-offset-*.json` | `migrations/device/task_ids/rows_with_clock_offset_null/time_sync` | §N N1 时钟偏差（真机 dev 实测 −16.0s / notice / 未告警），对应迁移 036 |
+| `o1-prod-timesync-*.json` | `device_before/channel_before/dispatch_power_info/dispatch_app_list/wait_seconds` | §O O1 生产只读 `time_sync` 真样本（−17.0s / notice） |
+| `o2-qa-report-*.json` | `shots_dir/shots_count/report/findings/retest_after_fix` | §O O2 QA 结论摘要（4 条真实缺陷 + 修后复跑） |
+| `o3-prod-r118-*.json` | `version/migrations/channel_30/channel_1440/time_sync_*` | §O O3 生产 r118 只读快照 |
+| `p1-prod-r119-*.json` | `version/migrations/window_note_30/1440/baseline_1440/channel_*/time_sync_*` | §P P1 生产 r119 只读复核（`window_note`/`baseline`/`alerts_active=[]`） |
+
+### A.3 仓库内的生成脚本
+
+| 路径 | 作用 |
+| --- | --- |
+| `service/web/e2e/lib/playwright.mjs` | Playwright 寻源与缺依赖兜底（Q1） |
+| `service/web/e2e/health-panel-visual.mjs` | 健康面板双视口 × 双身份断言（支持 `TSB_E2E_SINGLE_VIEWPORT` / `TSB_E2E_ADMIN_ONLY` 降级、`TSB_E2E_ARTIFACTS` 输出目录、`TSB_E2E_KEEP` 保留临时库） |
+| `service/web/e2e/serve_health_fixture.py` | 隔离临时库健康面板夹具（4 类通道状态 + 时钟三档 + 旧固件 unknown + 7 天趋势历史样本） |
+| `service/web/e2e/readonly-audit.mjs` / `serve_fixture.py` | 只读角色审计（无写请求 / 403 矩阵 / 页面可见性） |
+
+**回溯提示**：证据只证明「当时那次」的事实；结论以 docs/12/13 对应小节文字为准，证据文件用于复核数字，不是长期监控数据源。

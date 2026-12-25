@@ -2425,4 +2425,9 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **门禁**：pytest 691 passed、ruff clean、`bun run build` 通过、`readonly-audit` 通过、`e2e:health-panel` 通过。
 
-**发版**：版本号 0.27.0（跳过 0.26.0：GitHub release bot 已占用该号，tag 指向不含本轮功能的树、从未部署）。**发版记录由主代理在 r120 部署后补**；本轮未执行 adep Hub build/deploy、未动部署脚本、0 设备重启、未改 automation 三项 / maintenance 开关 / `dry_run` / `media.auto_sync_enabled`。
+**发版**：版本号 0.27.0（跳过 0.26.0：GitHub release bot 已占用该号，tag 指向不含本轮功能的树、从未部署）。0 设备重启、未改 automation 三项 / maintenance 开关 / `dry_run` / `media.auto_sync_enabled`。
+
+**发版 r120 记录（主代理补）**：`tools/package_service_tar.py` 打包 `/tmp/tsb-r120.tar` **3,317,760 B / 113 文件（assets=6，tar 内 `static/` 计数 0**，打包前把 `service/static` 临时挪开，打包后立即挪回）。adep Hub `POST /projects/{id}/builds`（`imageRef=adep/torrentseedbox:r120`、`BUILD_REF=r120`、`BUILD_COMMIT=2d87826fdb4d0a76aff6c476634965f06731aebd`）——python urllib 与该端 TLS 反复 `SSL: UNEXPECTED_EOF_WHILE_READING`，改用 **curl `--http1.1` 重试**，第 4 次拿到 201（build `3b63acec-057d-46d9-98ba-b3e405dbc11e`），51s 后 `succeeded`，镜像 `sha256:15b685395b79c604584e9411819eeae80df1958e5bb7178e9d305816a6783506`；`services deploy` baseline release 265/r119 → declared 267 → **running（desiredRevision 268）**。`/healthz` 返回 `{"version":"0.27.0","build":{"ref":"r120","commit":"2d87826fdb4d0a76aff6c476634965f06731aebd"}}` **MATCH**。
+
+**生产只读复核（容器内管理员签名 GET + `mode=ro` SQL，未写库）**：`channel_trend?days=7` 返回 `days=7`/`timezone=Asia/Shanghai`/`day_range 2026-12-19~2026-12-25`/`empty=false`，仅 **2026-12-25 出桶**：`sw-qodznsrvkt` 4 样本 → `ok 2 / sleeping 2`（`shares 0.5/0.5`），`poll_gap p50 932s / p95 1848s`，`time_sync offset −17.0s`（2 样本）；`days=1` 同样 1 桶，`days=0→1`、`days=99→30` 钳制生效；`channel_health(30min)=ok:1`、`time_sync(30min)=null`、`alerts_active=[]`。旧日不出桶的原因与新口径自洽：`poll_gap_sec` 由 v49/迁移 035 起才落库，此前 v48 行 `NULL` 不参与归类，故不补 0（`device_tasks` 共 95 行、时间跨度仅 3.3 天，证据不足的日期一律不出桶）。迁移 36/36 `status=ok`；`automation` 三项 `none/false/3600`、`max_retries=1`、`media.auto_sync_enabled=false`、maintenance 三开关 `false` + `dry_run=true`、`channel.*`/`clock.*` 全默认。证据 `~/.tsb-local-lan/evidence/q2-prod-r120-20261225.json`。**0 设备重启**（累计仍 11）。
+

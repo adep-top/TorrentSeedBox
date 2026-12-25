@@ -471,18 +471,19 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 4. 生产 `channel_health(1440)` 会长期显示 `suspect`（含历史 1848s 休眠 gap）；已由 `baseline` 与 `window_note` 显式解释，**不作为告警口径**，也不计划为此改分类逻辑。
 5. 只读账号可见「最近活动」折叠面板（只读信息、无写入口），本轮 e2e 已按此断言；若后续要求只读完全看不到设备活动，需产品拍板。
 
-## §Q Q1 e2e 工程债 / Q2 通道健康趋势 channel_trend / Q3 安全与权限回归 / Q4 文档一致性校验（2026-12-25，r120 前串行队列）
+## §Q Q1 e2e 工程债 / Q2 通道健康趋势 channel_trend / Q3 可视化与 e2e 证据索引（2026-12-25，r120 / 0.27.0）
 
-约束：**0 重启设备**、不构建/部署固件、不改 production 默认值；e2e 全部隔离临时库 + 本地夹具，不连真机、不读生产库。串行队列：Q1 → Q2 → Q3 → Q4，同一时刻只跑一项。
+约束：**0 重启设备**、不构建/部署固件、不改 production 默认值；e2e 全部隔离临时库 + 本地夹具，不连真机、不读生产库（Q2 发版后生产只读复核为 GET + `mode=ro` SQL）。串行队列 Q1 → Q2 → Q3 已跑完；安全与权限回归、文档一致性校验顺延为后续候选（见剩余项，未拍板启动）。
 
 | 任务 | 优先级 | 范围与验收 | 状态 |
 | --- | --- | --- | --- |
 | Q1 e2e 工程债 | P1 | playwright 显式声明 `service/web` devDependency（锁 1.65.1，`bun.lock` 同步，bun 为实际包管理器）；两脚本共用 `e2e/lib/playwright.mjs` 寻源（本机 `node_modules` 优先，adep pnpm 绝对路径仅遗留兜底）；缺依赖/缺浏览器默认硬失败 exit 1 + 可复制修复命令（装包 + `npx playwright install chromium` + `TSB_E2E_CHROME` 复用本机 Chrome + 浏览器约百兆提示），`TSB_E2E_ALLOW_SKIP=1` 打印 `SKIP: <原因>` exit 0 并写 `report.json`；CI 真跑 `e2e:health-panel`（降级单视口/仅管理员，Chromium 缓存 + 失败/成功上传截图与 `report.json` artifact）；README + docs/06 写清新机器一条命令；docs/13 追加验证记录 | **完成**（playwright 1.65.1 经 `bun install` 入 `node_modules` 与 `bun.lock`；两脚本共用寻源模块；缺依赖实测默认 exit 1 + 修复命令、`ALLOW_SKIP=1` 时 `SKIP:` exit 0 且 report 回调落原因；`ci.yml` 新增 `e2e` job；pytest/ruff/vite build/两条 e2e 全过；未发版、version 仍 0.25.0、0 重启） |
 | Q2 通道健康趋势 channel_trend | P1 | `/api/health-panel` 增近 7 天（`?days=` 1–30 钳制）按天聚合：四态样本占比 + 时钟偏差日中位数 + poll_gap p50/p95；Asia/Shanghai 自然日切桶；空态空数组+note；前端紧凑趋势条（四色堆叠 + sparkline，窄屏卡片内横滚）；纯诊断不告警 | **完成**（样本占比口径，sleeping/backlog 局限写进 note；单测 9 例覆盖切分/空态/钳制/UTC 边界/中位数·p95；pytest 691 passed、ruff clean、build/readonly-audit/e2e 4 组合全通过；生产明细待 r120 后管理员会话复核；未发版 0.27.0、0 重启） |
-| Q3 安全与权限回归 | P1 | 只读/管理员/匿名三身份矩阵回归：写接口 403/401、只读面板与内部数据隐藏、审计日志落库；告警/限流/Token 回滚路径补 e2e 或单测；越权/跨设备隔离用例补齐 | pending |
-| Q4 文档一致性校验 | P2 | 代码/配置/文档口径交叉核对：设置项键名、默认值、环境变量、端口/路径与 docs/01/05/06/12/13 一致；AGENTS.md 提交前三问自检入库，过期说法同步修订 | pending |
+| Q3 可视化与 e2e 证据索引 | P2 | `docs/13` 增附录：把 `~/.tsb-local-lan/qa/shots/`（o2/p1/q1/q2/j3/qa1–qa4）与 `~/.tsb-local-lan/evidence/`（h2/h3/i2/j1–j3/k1/l1/l2/n1/o1/o2/o3/p1）按轮次登记用途与字段，附仓库内生成脚本清单，便于回溯 | **完成**（`docs/13` 附录 A：A.1 截图目录表 6 行、A.2 证据 JSON 表 15 行逐份写顶部字段与用途、A.3 生成脚本表 4 行；明确「证据在仓库外不入库、只证明当时那次」） |
 
 **§Q 剩余项（观察/记债）**：
 1. CI e2e job 当前按降级口径（单视口 1440×1000 + 仅管理员）运行；若 GitHub Actions 网络/磁盘允许，可放宽为双视口 × 双身份全量跑。
 2. `readonly-audit.mjs` 暂未接入 CI（夹具依赖与 health-panel 同源，后续可并入同一 e2e job）。
 3. Playwright 浏览器二进制未进仓库；CI 走 `PLAYWRIGHT_BROWSERS_PATH` 缓存，本机可用 `TSB_E2E_CHROME` 复用系统 Chrome。
+4. **顺延未做（原队列候选项，未拍板启动）**：① 安全与权限回归（只读/管理员/匿名三身份写接口 403/401 矩阵、单设备 ACL、限流共享 SQLite、审计 `ACTION_LABELS` 覆盖、Token 轮换门禁端到端）；② 文档一致性校验脚本（docs 交叉引用 + README 生产版本行与 `/healthz` 口径）。
+5. **阻塞项（需用户拍板或外部条件，均未静默跳过）**：① D33 真机合集端到端 / D35 真实加密 NCA 样本——需合法真实多件样本，上游不可得；② 毫秒级延迟字段——需固件 v50 + 一次重启，已拍板延后，随下次有实质 sysmodule 需求一并做；③ J1 `media.auto_sync_enabled` 生产启用——默认保持关闭，是否开启待用户拍板；④ 生产 `sw-qodznsrvkt` 长期休眠属常态，`sleeping` 分类不是故障，勿据此告警。
