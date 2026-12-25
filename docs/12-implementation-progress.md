@@ -2487,7 +2487,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 文档漂移清理：移除 docs 中已从服务侧下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为「Hub 文件代理默认关闭、大文件走节点 IPv6 直连」的拓扑事实；未改 production 默认值、未动 automation 三项 / maintenance / J1、未派生产任务。
 - 门禁：pytest **716 passed**（基线 711 + 新增 5）、ruff clean；脚本用法见 README 测试段。
 
-## 四十六、§T T2 种子缺口收口 / T3 备份可观测（2026-12-25，本地门禁通过，未发版 / 0.33.1）
+## 四十六、§T T1 生产开启备份 / T2 种子缺口收口 / T3 备份可观测（2026-12-25，r123 / 0.33.1）
 
 **需求**：T1（生产开启 `backup.enabled=true` 并观察首轮调度备份成功）由主代理执行；本轮子代理只做 T2 收口 S3 遗留的 4 条种子登记 code_gap、T3 在健康面板补备份只读可观测小节 + 前端状态标签。不构建、不部署、不碰生产库 / 生产设置、不派生产任务。
 
@@ -2503,3 +2503,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 单测：`test_backups.py` 新增 5 例（disabled / ok / stale / failed / 空态 null）；`test_health_panel.py` 新增 1 例（响应含 `backup` 小节、字段齐全、默认 disabled、匿名 401）。
 
 **门禁（本地复跑数字）**：pytest **724 passed**（基线 716 + 新增 8）、ruff clean；`bun run build` 通过；e2e 三条 `readonly-audit` / `health-panel-visual`（artifacts `~/.tsb-local-lan/qa/shots/t3`）/ `permission-matrix` 全部通过；docs 一致性脚本退出 0。版本三处 bump `0.33.1`（bot 已自动发版 v0.33.0，0.32.x 序列跳过，取下一补丁号）。
+
+**T1 生产开启数据备份并观察首轮（2026-12-25 22:05，主代理执行；只读查询 + 备份为唯一写操作）**
+- **改前只读核对**（容器内 `tsb_admin.py GET /api/settings` + 宿主只读打开 `app.db`）：`backup.enabled=false`、`backup.interval_minutes=1440`、`backup.keep_days=7`、`backup.dir=""`、`backup.alert_cooldown_minutes=30`；automation：`retry_failed=false`、`max_retries=1`、`timeout_cleanup_sec=3600`、`on_install_done_action=none`、`retry_devices=[]`、`retry_actions=[]`、`retry_window_sec=0`、`retry_max_concurrent=2`；maintenance：`cleanup_enabled=false`、`dry_run=true`、`storage_enabled=false`、`offline_enabled=false`；`media.auto_sync_enabled=false`；`audit_logs` 共 217 行（最大 id 217）；`/api/backups/status` 为 `enabled=false` 全空态。
+- **开启方式**：在容器内用 `tsb_admin.py`（读容器内 `ADEP_GATEWAY_SECRET` 签名，走真实 FastAPI `PUT /api/settings` 路由）提交 `{"settings":{"backup.enabled":true,"backup.interval_minutes":1440,"backup.keep_days":7,"backup.dir":""},"confirmed":true}` → **HTTP 200**；审计落库 `audit_logs` id **218**：`action=settings.update`、`actor_email=adep@foxmail.com`、`actor_user_id=admin-local`、`actor_role=admin`、`created_at=1798207515`；仅这 4 个键被改，其余条目一一比对未变（automation 三项 / maintenance 三开关+`dry_run` / `media.auto_sync_enabled` / J1 全未动）。
+- **首轮执行=调度自动**（非手工 run）：`backup.enabled` 落库后 5s tick 调 `backups.run_scheduled`，因 `last_success_at` 缺失即到点，`last_trigger=scheduled`/`last_actor=scheduled`。结果：文件 `app-20261225-140515Z.db`、**76,800,000 B**、`last_integrity=ok`、`last_migrations=36`、`last_duration_ms=154`、`last_error=null`、`retained_count=1`、`retained_bytes=76800000`、`next_run_at=1798293915`（= last_success_at + 86400s → 2026-12-26 22:05:15 +0800）。
+- **宿主只读复核**（`/vol1/adep/volumes/torrentseedbox-data/config/backups/`）：`ls -l` 仅 1 个文件 76,800,000 B；python `mode=ro` 打开备份：`integrity_check=ok`、`schema_migrations=36`、`user_version=0`、39 张表；关键行与线上一致（`devices=1`、`device_tasks=95`、`audit_logs=218`、`alert_events=47`、`schema_migrations=36`）；唯一表差异 `settings` 线上 88 vs 备份 87（快照先于 `backup.state` 写回，属预期）。复核打开的只读连接在备份旁生成的 `-shm`(32,768 B)/`-wal`(0 B) 副文件已删，backups 目录恢复为仅 1 个 `.db`。
+- **告警通道**：`alert_events` 中 `key/message` 含 `backup` 的行为 **0**（无 `db_backup:fail`），最近告警仍是既有的 `catalog_sources`。
+- **轮转验证（隔离 dev 库拷贝，非生产）**：`keep_days=2`（数量上限 `max(2*2,14)=14`），造 3 个 10 天前过期文件 + 18 个近文件 + `notes.txt`，跑一轮 `run_backup(trigger=drill)`：删除 8 个（3 个过期 + 5 个最旧近文件），留存 backup-like **14** 个（含新文件 724,992 B / ok / 36 迁移 / 4 ms），`notes.txt` 保留；证据 `~/.tsb-local-lan/evidence/t1-rotation-drill-20261225.json`（脚本 `t1-rotation-drill.py`）。
+- **证据**：`~/.tsb-local-lan/evidence/t1-prod-backup-first-20261225.json`（含改前后快照、status、宿主校验、审计行、轮转演练）。
+
+**发版 r123 记录（2026-12-25，主代理）**
+- 版本三处 **0.33.1**（release bot 已自动发版 v0.33.0 → 取下一补丁号）；HEAD `177768a`（`177768ac1b7f91f803b37c37b5a8b168c9777423`）。
+- 构建：adep Hub project `b192aaf7-5c51-4956-acde-51c0a9ca59f5` / `torrentseedbox`，镜像 `adep/torrentseedbox:r123`；build `96f6ba83-f81c-410f-a4f8-8c5a7984d118` → `succeeded`，image `sha256:0121dbe1ee90c6d3d0981fea312ef57b9a90c3976621464ebd85a179e6b27643`（从生产节点 `100.64.0.2` 提交/部署，本机到 adep.top TLS 抖动）。
+- 部署：声明 release rev 273 → deploy → desired 274 → `running`；`/healthz` = `{"status":"ok","version":"0.33.1","build":{"ref":"r123","commit":"177768ac1b7f91f803b37c37b5a8b168c9777423","time":"2026-12-25T22:20:55+0800"}}`，commit MATCH。
+- **部署后只读复核（r123 起来后）**：`/api/backups/status` 仍 `enabled=true`、`last_file=app-20261225-140515Z.db`、`last_size_bytes=76800000`、`last_integrity=ok`、`last_migrations=36`、`last_duration_ms=154`、`last_trigger=scheduled`、`next_run_at=1798293915`、`retained_count=1`（重启不丢状态、不重置 next_run、未重复触发）；`/api/health-panel` 新 `backup` 小节 = `{"enabled":true,"last_success_at":1798207515,"last_age_sec":1093,"last_size_bytes":76800000,"last_integrity":"ok","status":"ok","retention_kept":1,"note":"备份正常"}`；迁移 `36 ok`；匿名 `GET /api/backups/status` → **401**；`backups/` 目录仍只有那 1 个 76,800,000 B 文件。
+- **T2 种子生效**：r123 启动 `INSERT OR IGNORE` 后 `settings` 行数 88 → **92**（+4 键），读回 `automation.retry_devices=[]`、`retry_actions=[]`、`retry_window_sec=0`、`retry_max_concurrent=2`；`automation.retry_failed=false` 等其余行为键未变；`audit_logs` 仍 218 行（种子不写审计）。
+- **约束核对**：0 设备重启（累计仍 11）、未构建 v50、未改 automation 三项 / maintenance / J1 的 production 默认值、未派生产任务。

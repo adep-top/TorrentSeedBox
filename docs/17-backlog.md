@@ -521,14 +521,18 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 2. **生产侧 `/tmp` 目标演练**：**完成**（2026-12-25 20:03，只读源 + 节点宿主 `/tmp` 目标，数字见上表 S2 行；`/tmp` 演练文件及 `-shm`/`-wal` 残留已删）。
 3. **S3 文档一致性校验**：**完成**（2026-12-25，脚本与数字见上表 S3 行；4 个 automation.retry_* 种子登记缺口已在 §T T2 收口，见下节）。
 
-## §T T1 生产备份开启 / T2 种子缺口收口 / T3 备份可观测（2026-12-25，本地门禁通过，未发版 / 0.33.1）
+## §T T1 生产备份开启 / T2 种子缺口收口 / T3 备份可观测（2026-12-25，已发版 r123 / 0.33.1）
 
 约束：**0 重启设备**、不构建 v50、不部署平台、不改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1 的 production 默认值、不碰生产库 / 生产设置、不派生产任务。T1 由主代理执行并复核生产备份，本子代理只交付 T2/T3 代码与门禁。
 
 | 任务 | 优先级 | 范围与验收 | 状态 |
 | --- | --- | --- | --- |
-| T1 生产开启备份并观察首轮调度成功 | P1 | 生产 `backup.enabled=true` 后观察一轮调度备份：成功写入 + 状态 `ok` + 轮转与告警通道可用 | **完成（主代理）**：生产已开启 `backup.enabled=true` 并观察到首轮调度备份成功；结论归主代理记录，本轮未复核生产库 |
+| T1 生产开启备份并观察首轮调度成功 | P1 | 生产 `backup.enabled=true` 后观察一轮调度备份：成功写入 + 状态 `ok` + 轮转与告警通道可用 | **完成（主代理）**：`PUT /api/settings` `confirmed:true` 开 `backup.enabled=true`（interval 1440 / keep_days 7 / dir 默认），审计 `settings.update` id 218；5s tick **调度自动**首轮成功：`app-20261225-140515Z.db` **76,800,000 B**、`integrity=ok`、迁移 **36/36**、耗时 **154 ms**、`next_run_at` 2026-12-26 22:05:15 +0800、`retained_count=1`；宿主只读校验 39 表（settings 快照差 1 = `backup.state` 后写）；`alert_events` 无 `db_backup:fail`；轮转在隔离 dev 库验证（keep_days 2 → 删 3 过期 + 5 超限，留存 14，`notes.txt` 保留）；其余三组设置改前后一致未动 |
 | T2 收口 4 条种子登记 code_gap | P1 | `automation.retry_devices / retry_actions / retry_window_sec / retry_max_concurrent` 补进 db.py 种子，默认值与 `SETTING_DEFAULTS` / `retry_policy.py` 兜底一致，不改行为；补单测；docs 一致性脚本 `code_gap=0`、退出 0；CI 加门禁 step | **完成**（db.py `default_settings()` 补 4 键，`INSERT OR IGNORE`；`retry_actions=[]` 仍走 `DEFAULT_RETRYABLE_ACTIONS`；`test_db.py` +2 例；`test_docs_consistency.py` 清空已知缺口清单并断言 `code_gap==[]`/`doc_drift==[]`；复跑 `doc_drift=0 code_gap=0 info=130`；ci.yml backend job 增设 Docs consistency check） |
 | T3 备份健康可观测 | P2 | `/api/health-panel` 增只读 `backup` 小节（`enabled/last_success_at/last_age_sec/last_size_bytes/last_integrity/status/retention_kept/note`；`ok/stale/failed/disabled`，空态 null+note）；前端备份卡状态标签 + 人话；单测覆盖四态与空态 | **完成**（`BackupService.health_summary()` 只读聚合，handler 合并 `panel["backup"]`，不写 settings / 不触发备份 / 不新增线程；SettingsView 卡用 health-panel `backup` 小节出 n-tag 状态标签；`test_backups.py` +5 例、`test_health_panel.py` +1 例；e2e 三条回归通过） |
 
-**门禁（本地复跑）**：pytest **724 passed**（基线 716 + 新增 8）、ruff clean、`bun run build` 通过、e2e `readonly-audit` / `health-panel-visual`（artifacts `~/.tsb-local-lan/qa/shots/t3`）/ `permission-matrix` 全过；docs 一致性脚本退出 0。版本三处 bump `0.33.1`（bot 已自动发版 v0.33.0，0.32.x 序列跳过，取下一补丁号）。r123 构建部署由主代理执行。
+**门禁（本地复跑）**：pytest **724 passed**（基线 716 + 新增 8）、ruff clean、`bun run build` 通过、e2e `readonly-audit` / `health-panel-visual`（artifacts `~/.tsb-local-lan/qa/shots/t3`）/ `permission-matrix` 全过；docs 一致性脚本退出 0（`doc_drift=0 code_gap=0 info=130`）。版本三处 bump `0.33.1`（bot 已自动发版 v0.33.0，0.32.x 序列跳过，取下一补丁号）。
+
+**发版记录（r123，2026-12-25，主代理）**：HEAD `177768a`（`177768ac1b7f91f803b37c37b5a8b168c9777423`）；镜像 `adep/torrentseedbox:r123` / `sha256:0121dbe1ee90c6d3d0981fea312ef57b9a90c3976621464ebd85a179e6b27643`（build `96f6ba83-f81c-410f-a4f8-8c5a7984d118`，从生产节点 `100.64.0.2` 提交/部署）；release rev 273 → 274 `running`；`/healthz` = `0.33.1` / `r123` / `177768a` MATCH。部署后只读复核：`backup.enabled=true` 持久、`next_run_at=1798293915` 未重置、`retained_count=1`；`/api/health-panel` `backup` 小节 `status=ok`/`last_age_sec=1093`/`note=备份正常`；`settings` 88 → 92 行（T2 四键种子落库）、`automation.retry_*` 行为键未变；匿名 `/api/backups/status` 401。`audit_logs` 218 行。详细记录见 `docs/12` 四十六与 `docs/13` §53。
+
+**§T 剩余项**：无阻塞项。生产备份已开启（每日 1 次、保留 7 天、卷内 `backups/`），下次自动执行 `next_run_at=1798293915`（2026-12-26 22:05:15 +0800）；后续可观察首轮次日自动执行与首轮轮转。

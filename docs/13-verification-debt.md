@@ -863,6 +863,20 @@
 | 文档漂移清理 | **通过** | 移除 docs 中已下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为拓扑事实；未动生产库 / 生产设置、未派生产任务 |
 | 门禁 | **通过** | T2/T3 收口后复跑：pytest 724 passed（基线 716 + 新增 8）；ruff clean；脚本用法写入 README 测试段与 CI（backend job 增设 Docs consistency check step） |
 
+## §53 §T T1 生产开启备份首轮 / T2 种子缺口收口 / T3 备份可观测（2026-12-25，r123 / 0.33.1）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| T1 开启前只读基线 | **已核对** | `backup.enabled=false`、`interval=1440`、`keep_days=7`、`dir=""`、`cooldown=30`；automation `retry_failed=false`/`max_retries=1`/`timeout_cleanup_sec=3600`/`on_install_done_action=none`/`retry_devices=[]`/`retry_actions=[]`/`retry_window_sec=0`/`retry_max_concurrent=2`；maintenance `cleanup_enabled=false`/`dry_run=true`/`storage_enabled=false`/`offline_enabled=false`；`media.auto_sync_enabled=false`；`audit_logs` 217 行；匿名 `GET /api/backups/status` 401；`tsb_admin.py GET /api/settings` + 宿主 `mode=ro` 只读 |
+| T1 写入（唯一写操作：设置 + 备份） | **通过** | 容器内 `tsb_admin.py PUT /api/settings` `{"settings":{backup.enabled:true, interval_minutes:1440, keep_days:7, dir:""},"confirmed":true}` → HTTP 200；审计 `audit_logs` id 218 `action=settings.update` actor `adep@foxmail.com`/`admin-local`/`admin` created_at 1798207515；改后逐键复核其余项未变 |
+| T1 首轮（调度自动，非手工） | **通过** | 5s tick 触发 `run_scheduled`（`last_trigger=scheduled`）；文件 `app-20261225-140515Z.db` 76,800,000 B，`last_integrity=ok`、`last_migrations=36`、`last_duration_ms=154`、`last_error=null`、`retained_count=1`、`next_run_at=1798293915`（2026-12-26 22:05:15 +0800）；宿主 `ls -l` 仅 1 个 76,800,000 B 文件；宿主只读打开：integrity `ok`、迁移 36、`user_version=0`、39 表；关键行 `devices=1/device_tasks=95/audit_logs=218/alert_events=47/schema_migrations=36`；唯一差异 `settings` 88 vs 87（`backup.state` 快照后写入，预期）；只读打开产生的 `-shm/-wal` 副文件已删 |
+| T1 告警通道 | **通过** | `alert_events` 含 `backup` 的行 0 条（无 `db_backup:fail`），最近告警仍是既有 `catalog_sources` |
+| T1 轮转（隔离 dev 库，非生产） | **通过** | `keep_days=2` → 上限 `max(4,14)=14`；造 3 过期 + 18 近文件 + `notes.txt`；一轮后删 8（3 过期 + 5 最旧近），留存 backup-like 14（新文件 724,992 B / ok / 36 迁移 / 4 ms），`notes.txt` 保留；`~/.tsb-local-lan/evidence/t1-rotation-drill-20261225.json` |
+| T2 种子缺口 | **已归零** | `tools/check_docs_consistency.py`：`doc_drift=0`、`code_gap=0`、INFO 130、退出码 0；生产 r123 启动后 `settings` 88 → 92 行，读回 4 键 `[]`/`[]`/`0`/`2`；行为键未变；CI 增设 Docs consistency check step |
+| T3 健康面板 backup 小节 | **通过** | 生产 `/api/health-panel` 返回 `backup={"enabled":true,"last_success_at":1798207515,"last_age_sec":1093,"last_size_bytes":76800000,"last_integrity":"ok","status":"ok","retention_kept":1,"note":"备份正常"}`；单测四态 + 空态；e2e 三条回归通过 |
+| r123 发版 | **通过** | build `96f6ba83-f81c-410f-a4f8-8c5a7984d118` → image `sha256:0121dbe1ee90c6d3d0981fea312ef57b9a90c3976621464ebd85a179e6b27643`；release rev 273 → 274 `running`；`/healthz` `0.33.1` / `r123` / `177768a` MATCH；重启后 `backup.enabled=true` 持久、`next_run_at` 未重置、未重复触发；0 设备重启（累计 11） |
+| 证据 | — | `~/.tsb-local-lan/evidence/t1-prod-backup-first-20261225.json`、`t1-rotation-drill-20261225.json` |
+
 ## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
 
 用途：把散在 `~/.tsb-local-lan/qa/shots/` 与 `~/.tsb-local-lan/evidence/` 的截图与 JSON 证据按轮次登记一行，方便回溯「这条结论当时看的是什么」。**这些文件在仓库外**（本机家目录），不入库；仓库里只保留生成它们的脚本。
