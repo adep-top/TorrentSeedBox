@@ -858,10 +858,10 @@
 | 项目 | 结论 | 证据 |
 | --- | --- | --- |
 | 静态校验脚本 | **通过** | `tools/check_docs_consistency.py`（纯标准库、不连库不起服务）：比对 docs 设置表键 / `/api` 路由 / 迁移 `.sql` / 审计·限流动作标签 vs 代码注册项；`DOC_DRIFT` 文档漂移、`CODE_GAP` 代码缺漏、INFO 三档，有差异退出码 1。自测 `service/tests/test_docs_consistency.py` 5 例：漂移为 0、已知种子缺口清单锁定、迁移/路由对齐、路径占位归一化、文件名后缀过滤 |
-| 实测对齐 | **通过** | 可编辑设置键 74；代码注册 `/api` 路由 115 条与 docs 精确列出 115 条对齐；迁移 36/36；`doc_drift=0`、`code_gap=4`、INFO 130 条。INFO 为字段名 / 历史叙述 / 未在设置表点名的 10 个 `channel.*`/`clock.*` 键（家族口径在 prose 引用），非漂移 |
-| 遗留代码侧登记缺口（未改代码） | **挂账** | 4 个可编辑键未进 db.py 种子：`automation.retry_devices`、`automation.retry_actions`、`automation.retry_window_sec`、`automation.retry_max_concurrent`；运行时 `SettingsService._read` 在缺行时回退 `SETTING_DEFAULTS`，不影响现有行为。后续代码侧补登种子时同步把脚本 `test_docs_consistency.py` 里的 `KNOWN_SEED_GAP_KEYS` 清单移除；本轮按约束不改代码语义 / production 默认值 |
+| 实测对齐 | **通过** | 可编辑设置键 74；代码注册 `/api` 路由 115 条与 docs 精确列出 115 条对齐；迁移 36/36；T2 收口后复跑 `doc_drift=0`、`code_gap=0`、INFO 130 条。INFO 为字段名 / 历史叙述 / 未在设置表点名的 10 个 `channel.*`/`clock.*` 键（家族口径在 prose 引用），非漂移 |
+| 遗留代码侧登记缺口 | **已收口（2026-12-25 T2）** | 4 个可编辑键 `automation.retry_devices`、`automation.retry_actions`、`automation.retry_window_sec`、`automation.retry_max_concurrent` 已补进 db.py 种子（`INSERT OR IGNORE`，默认值与 `SETTING_DEFAULTS` 及 `retry_policy.py` 运行时兜底一致，未改变行为；`retry_actions=[]` 仍走 `DEFAULT_RETRYABLE_ACTIONS` 语义）；`test_docs_consistency.py` 的已知缺口清单已清空，断言 `code_gap == []`；复跑 `code_gap=0`。上线后生产仅多 4 行默认种子，不改变既有行为 |
 | 文档漂移清理 | **通过** | 移除 docs 中已下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为拓扑事实；未动生产库 / 生产设置、未派生产任务 |
-| 门禁 | **通过** | pytest 716 passed（基线 711 + 新增 5）；ruff clean；脚本用法写入 README 测试段 |
+| 门禁 | **通过** | T2/T3 收口后复跑：pytest 724 passed（基线 716 + 新增 8）；ruff clean；脚本用法写入 README 测试段与 CI（backend job 增设 Docs consistency check step） |
 
 ## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
 

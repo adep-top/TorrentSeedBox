@@ -1727,7 +1727,10 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             days = int(raw_days) if raw_days else 7
         except ValueError as cause:
             raise ApiError(400, "TSB_INVALID_REQUEST", "days 须为整数") from cause
-        return request.app.state.observability.health_panel(window_min=window_min, days=days)
+        panel = request.app.state.observability.health_panel(window_min=window_min, days=days)
+        # T3 备份可观测：只读汇总并入面板（不写 settings、不触发备份、不新增线程）。
+        panel["backup"] = request.app.state.backups.health_summary()
+        return panel
 
     @app.get("/api/devices/alerts")
     def api_device_alerts(request: Request) -> dict[str, Any]:

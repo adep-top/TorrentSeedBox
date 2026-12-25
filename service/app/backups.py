@@ -406,6 +406,65 @@ class BackupService:
             },
         }
 
+    # —— 健康面板只读汇总（T3，不写 settings、不触发备份、不新增线程） ——
+
+    def health_summary(self) -> dict[str, Any]:
+        """只读备份健康状态，供 `/api/health-panel` 合并展示。
+
+        口径（缺失数据给 null + note，不伪造）：
+        - `disabled`：`backup.enabled=false`；
+        - `failed`：最近一次尝试晚于最近成功（`last_failed_at > last_success_at`，
+          含从未成功但有失败的情形）；
+        - `stale`：有成功记录，但最近成功距今 > 2 × 备份间隔；
+        - `ok`：启用、有成功记录且在 2 × 间隔内；
+        - 启用但从未尝试成功（无 state）：`status=null`，字段 null + note。
+        """
+        conn = self._connect()
+        try:
+            cfg = self._config(conn)
+            state = read_setting(conn, _STATE_KEY)
+        finally:
+            conn.close()
+        if not isinstance(state, dict):
+            state = {}
+
+        enabled = bool(cfg["backup.enabled"])
+        interval_sec = int(cfg["backup.interval_minutes"]) * 60
+        last_success = int(state.get("last_success_at") or 0)
+        last_failed = int(state.get("last_failed_at") or 0)
+        last_success_at = state.get("last_success_at")
+        last_size = state.get("last_size_bytes")
+        last_integrity = state.get("last_integrity")
+        retained = len(self._list_backups(cfg))
+
+        if not enabled:
+            status: str | None = "disabled"
+            note = "备份未开启"
+        elif last_failed > last_success:
+            status = "failed"
+            note = str(state.get("last_error") or "最近一次备份失败")
+        elif last_success == 0:
+            status = None
+            note = "已开启，尚未完成首轮备份"
+        elif _now() - last_success > 2 * interval_sec:
+            status = "stale"
+            note = "已超过 2 个备份周期没有成功备份"
+        else:
+            status = "ok"
+            note = "备份正常"
+
+        last_age_sec = (_now() - last_success) if last_success else None
+        return {
+            "enabled": enabled,
+            "last_success_at": last_success_at,
+            "last_age_sec": last_age_sec,
+            "last_size_bytes": last_size,
+            "last_integrity": last_integrity,
+            "status": status,
+            "retention_kept": retained,
+            "note": note,
+        }
+
     def verify(self, name: str) -> dict[str, Any]:
         """对既有备份文件做只读校验（integrity_check + 迁移数）；不改库、不改文件、不删。"""
         if not _FILE_RE.fullmatch(name):

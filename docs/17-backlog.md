@@ -519,4 +519,16 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 **§S 剩余项（顺延主代理 / 后续）**：
 1. **生产是否开启备份待用户拍板**：本轮部署后 `backup.enabled` 仍为 **false**（未擅自打开）。建议：**先开每日一次**（`interval_minutes=1440`）+ **保留 7 天**（`keep_days=7`）+ 目录先用默认 `backups/`（数据卷内，随卷一起被快照/备份）；打开后观察一轮（成功写入 + 轮转 + `GET /api/backups/status` 校验 `ok` + 失败告警通道）再决定是否改外部路径或缩短间隔。理由：生产库 76.8 MB（+WAL 77.9 MB）、在线备份实测 99 ms，每 24h 一次开销可忽略；7 天保留 ≈ 7×~77 MB ≈ 0.55 GB，占卷空间小。等用户拍板后再开，不擅自改线上设置。
 2. **生产侧 `/tmp` 目标演练**：**完成**（2026-12-25 20:03，只读源 + 节点宿主 `/tmp` 目标，数字见上表 S2 行；`/tmp` 演练文件及 `-shm`/`-wal` 残留已删）。
-3. **S3 文档一致性校验**：**完成**（2026-12-25，脚本与数字见上表 S3 行；4 个 automation.retry_* 种子登记缺口留作后续代码侧补登，本轮不改代码语义）。
+3. **S3 文档一致性校验**：**完成**（2026-12-25，脚本与数字见上表 S3 行；4 个 automation.retry_* 种子登记缺口已在 §T T2 收口，见下节）。
+
+## §T T1 生产备份开启 / T2 种子缺口收口 / T3 备份可观测（2026-12-25，本地门禁通过，未发版 / 0.33.1）
+
+约束：**0 重启设备**、不构建 v50、不部署平台、不改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1 的 production 默认值、不碰生产库 / 生产设置、不派生产任务。T1 由主代理执行并复核生产备份，本子代理只交付 T2/T3 代码与门禁。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| T1 生产开启备份并观察首轮调度成功 | P1 | 生产 `backup.enabled=true` 后观察一轮调度备份：成功写入 + 状态 `ok` + 轮转与告警通道可用 | **完成（主代理）**：生产已开启 `backup.enabled=true` 并观察到首轮调度备份成功；结论归主代理记录，本轮未复核生产库 |
+| T2 收口 4 条种子登记 code_gap | P1 | `automation.retry_devices / retry_actions / retry_window_sec / retry_max_concurrent` 补进 db.py 种子，默认值与 `SETTING_DEFAULTS` / `retry_policy.py` 兜底一致，不改行为；补单测；docs 一致性脚本 `code_gap=0`、退出 0；CI 加门禁 step | **完成**（db.py `default_settings()` 补 4 键，`INSERT OR IGNORE`；`retry_actions=[]` 仍走 `DEFAULT_RETRYABLE_ACTIONS`；`test_db.py` +2 例；`test_docs_consistency.py` 清空已知缺口清单并断言 `code_gap==[]`/`doc_drift==[]`；复跑 `doc_drift=0 code_gap=0 info=130`；ci.yml backend job 增设 Docs consistency check） |
+| T3 备份健康可观测 | P2 | `/api/health-panel` 增只读 `backup` 小节（`enabled/last_success_at/last_age_sec/last_size_bytes/last_integrity/status/retention_kept/note`；`ok/stale/failed/disabled`，空态 null+note）；前端备份卡状态标签 + 人话；单测覆盖四态与空态 | **完成**（`BackupService.health_summary()` 只读聚合，handler 合并 `panel["backup"]`，不写 settings / 不触发备份 / 不新增线程；SettingsView 卡用 health-panel `backup` 小节出 n-tag 状态标签；`test_backups.py` +5 例、`test_health_panel.py` +1 例；e2e 三条回归通过） |
+
+**门禁（本地复跑）**：pytest **724 passed**（基线 716 + 新增 8）、ruff clean、`bun run build` 通过、e2e `readonly-audit` / `health-panel-visual`（artifacts `~/.tsb-local-lan/qa/shots/t3`）/ `permission-matrix` 全过；docs 一致性脚本退出 0。版本三处 bump `0.33.1`（bot 已自动发版 v0.33.0，0.32.x 序列跳过，取下一补丁号）。r123 构建部署由主代理执行。

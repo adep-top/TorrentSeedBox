@@ -15,7 +15,7 @@
 
 | Job | 环境 | 步骤 | 阻断条件 |
 | --- | --- | --- | --- |
-| `backend` | Ubuntu + Python 3.11 | 装运行/测试依赖（不做 editable 安装、不装 libtorrent）→ `ruff check app` → `pytest -q` | lint 或测试失败即阻断 |
+| `backend` | Ubuntu + Python 3.11 | 装运行/测试依赖（不做 editable 安装、不装 libtorrent）→ `ruff check app` → `pytest -q` → 文档一致性静态校验 `tools/check_docs_consistency.py` | lint、测试或文档漂移/登记缺口即阻断 |
 | `frontend` | Ubuntu + Bun 1.3.14 | `bun install` → `bun run build` | 构建失败即阻断 |
 
 - 后端单测注入 `FakeTorrentEngine`，不依赖真实 libtorrent 会话；libtorrent 仅在真实运行时装。
@@ -28,6 +28,7 @@
 - **ruff 已纳入阻断**：历史告警已清（未用导入/变量、重复字典键、未定义名、typing 现代导入、
   可折叠 if、三元等价替换等）；`SIM105`（try/except/pass 容错兜底）在 pyproject 显式忽略，
   `tasks.py` 内 sqlite3.Row 的列名判断用 `row.keys()`，对 SIM118 做了文件级豁免。
+- **文档一致性校验已纳入阻断**：`tools/check_docs_consistency.py`（纯标准库、不连库不起服务）静态比对 docs 的 settings 键、`/api` 路由、迁移 `.sql`、审计·限流动作标签 vs 代码注册项；分 `DOC_DRIFT`（文档漂移，改文档）/`CODE_GAP`（代码登记缺漏，只报告不改代码语义）/INFO 三档，有差异退出码 1。本地复跑：`cd service && .venv/bin/python ../tools/check_docs_consistency.py`；CI backend job 同一步骤作为门禁。
 
 ### 1.2 Release 作业
 

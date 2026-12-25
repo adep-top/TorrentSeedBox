@@ -53,6 +53,11 @@ jobs:
       - name: Run tests
         run: .venv/bin/python -m pytest -q
 
+      - name: Docs consistency check
+        # S3 静态比对：docs 的 settings 键 / API 路径 / 迁移文件 vs 代码注册项；
+        # 有 DOC_DRIFT 或 CODE_GAP 即失败退出（脚本纯标准库，路径相对仓库根定位）。
+        run: .venv/bin/python ../tools/check_docs_consistency.py
+
   frontend:
     name: Frontend · build
     runs-on: ubuntu-latest

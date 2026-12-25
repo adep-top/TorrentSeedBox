@@ -698,6 +698,13 @@
         </div>
       </div>
 
+      <div v-if="health && health.backup" class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 8px; align-items: center">
+        <n-tag :type="backupTagType(health.backup.status)" size="small" :bordered="false">
+          {{ backupStatusLabel(health.backup.status) }}
+        </n-tag>
+        <span class="muted">{{ health.backup.note }}</span>
+      </div>
+
       <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 4px 12px">
         <span v-if="backupStatus.last_success_at">
           最近备份：{{ fmtTime(backupStatus.last_success_at) }}
@@ -953,6 +960,21 @@ function channelTagType(state) {
   if (state === 'sleeping') return 'default'
   if (state === 'suspect') return 'warning'
   if (state === 'backlog') return 'error'
+  return 'default'
+}
+
+// T3 备份健康状态（数据来自 /api/health-panel 的 backup 小节；只读，不触发备份）
+const BACKUP_STATUS_LABELS = { ok: '备份正常', stale: '备份滞后', failed: '备份失败', disabled: '未开启' }
+
+function backupStatusLabel(status) {
+  return BACKUP_STATUS_LABELS[status] || '暂无记录'
+}
+
+function backupTagType(status) {
+  if (status === 'ok') return 'success'
+  if (status === 'stale') return 'warning'
+  if (status === 'failed') return 'error'
+  if (status === 'disabled') return 'default'
   return 'default'
 }
 

@@ -2486,3 +2486,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 - 实测结果：可编辑设置键 74；代码注册 `/api` 路由 115 条，docs 精确列出 115 条；迁移 36/36；`doc_drift=0`、`code_gap=4`、INFO 130 条。`code_gap` 为既有登记缺口、本轮未改代码：`automation.retry_devices / retry_actions / retry_window_sec / retry_max_concurrent` 未进 db.py 种子（运行时由 `SETTING_DEFAULTS` 兜底，留待后续代码侧补登）。
 - 文档漂移清理：移除 docs 中已从服务侧下线的 `share.hub_proxy_enabled` 历史引用 13 处（01/02/03/05/06/09/10/11），改写为「Hub 文件代理默认关闭、大文件走节点 IPv6 直连」的拓扑事实；未改 production 默认值、未动 automation 三项 / maintenance / J1、未派生产任务。
 - 门禁：pytest **716 passed**（基线 711 + 新增 5）、ruff clean；脚本用法见 README 测试段。
+
+## 四十六、§T T2 种子缺口收口 / T3 备份可观测（2026-12-25，本地门禁通过，未发版 / 0.33.1）
+
+**需求**：T1（生产开启 `backup.enabled=true` 并观察首轮调度备份成功）由主代理执行；本轮子代理只做 T2 收口 S3 遗留的 4 条种子登记 code_gap、T3 在健康面板补备份只读可观测小节 + 前端状态标签。不构建、不部署、不碰生产库 / 生产设置、不派生产任务。
+
+**T2 种子缺口收口（不改代码语义 / 不改 production 默认值）**
+- `service/app/db.py` `default_settings()` 补登 4 个可编辑键：`automation.retry_devices=[]`、`automation.retry_actions=[]`、`automation.retry_window_sec=0`、`automation.retry_max_concurrent=2`；默认值与 `settings.py` `SETTING_DEFAULTS` 及 `retry_policy.py` 运行时兜底完全一致。种子写入仍走 `INSERT OR IGNORE`，上线后生产仅多 4 行默认种子；`retry_actions=[]` 空列表仍走 `DEFAULT_RETRYABLE_ACTIONS` 语义，行为不变。
+- 单测：`test_db.py` 新增 2 例——种子键集覆盖 `EDITABLE_SETTINGS` 全部且值与 `SETTING_DEFAULTS` 一致；4 键种子落库后读回值与默认值一致。
+- `test_docs_consistency.py` 清空已知种子缺口清单，改为断言 `code_gap == []`、`doc_drift == []`；复跑 `tools/check_docs_consistency.py`：`doc_drift=0`、`code_gap=0`、INFO 130 条、退出码 0。
+- CI：`.github/workflows/ci.yml` backend job 在 pytest 后增设 Docs consistency check step（`tools/check_docs_consistency.py`，有漂移 / 缺口即失败）。
+
+**T3 备份可观测（只读、不写 settings、不触发备份、不新增线程）**
+- 后端 `BackupService` 新增只读 `health_summary()`：字段 `enabled/last_success_at/last_age_sec/last_size_bytes/last_integrity/status/retention_kept/note`。判定口径：`enabled=false` → `disabled`；`last_failed_at > last_success_at`（含从未成功但有失败）→ `failed`；有成功记录但距今 > 2 × `interval_minutes` → `stale`；启用且有成功且在 2 个间隔内 → `ok`；启用但无任何 state → `status=null`、字段 null + note，不伪造。`/api/health-panel` handler 合并 `panel["backup"]`（只读聚合，未改 settings、未起线程）。
+- 前端 `SettingsView.vue` 「数据备份」卡新增状态标签 + 一句人话：数据来自 `/api/health-panel` 的 `backup` 小节；`ok` 备份正常 / `stale` 备份滞后（已超过 2 个备份周期没有成功备份）/ `failed` 备份失败（最近一次备份失败）/ `disabled` 未开启；390 视口换行不溢出；只读身份 401/403 拿不到健康面板，标签整体隐藏。
+- 单测：`test_backups.py` 新增 5 例（disabled / ok / stale / failed / 空态 null）；`test_health_panel.py` 新增 1 例（响应含 `backup` 小节、字段齐全、默认 disabled、匿名 401）。
+
+**门禁（本地复跑数字）**：pytest **724 passed**（基线 716 + 新增 8）、ruff clean；`bun run build` 通过；e2e 三条 `readonly-audit` / `health-panel-visual`（artifacts `~/.tsb-local-lan/qa/shots/t3`）/ `permission-matrix` 全部通过；docs 一致性脚本退出 0。版本三处 bump `0.33.1`（bot 已自动发版 v0.33.0，0.32.x 序列跳过，取下一补丁号）。

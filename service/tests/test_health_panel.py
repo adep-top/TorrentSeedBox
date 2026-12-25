@@ -1225,3 +1225,34 @@ def test_channel_health_wide_window_suspect_but_baseline_ok(settings: Settings) 
     ]
     assert "不一致" in baseline["note"]
     assert "不代表当前故障" in baseline["note"]
+
+
+def test_health_panel_exposes_backup_summary(client: TestClient) -> None:
+    # T3：健康面板并入只读备份汇总；默认关闭 → disabled，字段齐全且不伪造。
+    resp = client.get(
+        "/api/health-panel",
+        headers=sign_headers(method="GET", path="/api/health-panel"),
+    )
+    assert resp.status_code == 200, resp.text
+    backup = resp.json()["backup"]
+    assert set(backup.keys()) == {
+        "enabled",
+        "last_success_at",
+        "last_age_sec",
+        "last_size_bytes",
+        "last_integrity",
+        "status",
+        "retention_kept",
+        "note",
+    }
+    assert backup["enabled"] is False
+    assert backup["status"] == "disabled"
+    assert backup["last_success_at"] is None
+    assert backup["last_age_sec"] is None
+    assert backup["last_size_bytes"] is None
+    assert backup["last_integrity"] is None
+    assert backup["retention_kept"] == 0
+    assert backup["note"] == "备份未开启"
+
+    anonymous = client.get("/api/health-panel")
+    assert anonymous.status_code == 401

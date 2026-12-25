@@ -3,7 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.config import Settings
-from app.db import apply_migrations, connect, initialize_database, read_setting, write_settings
+from app.db import (
+    apply_migrations,
+    connect,
+    default_settings,
+    initialize_database,
+    read_setting,
+    seed_settings,
+    write_settings,
+)
+from app.settings import EDITABLE_SETTINGS, SETTING_DEFAULTS
 
 TEST_SECRET = "test-gateway-secret-0123456789"
 
@@ -217,5 +226,30 @@ def test_apply_migrations_ignores_appledouble_files(tmp_path: Path) -> None:
         assert apply_migrations(conn, migrations) == ["001_demo"]
         assert conn.execute("SELECT COUNT(*) FROM demo").fetchone()[0] == 0
         assert apply_migrations(conn, migrations) == []
+    finally:
+        conn.close()
+
+
+def test_seed_covers_all_editable_settings_and_values_match_defaults(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    seed = default_settings(settings)
+    assert set(EDITABLE_SETTINGS) <= set(seed)
+    for key in EDITABLE_SETTINGS:
+        assert seed[key] == SETTING_DEFAULTS[key], f"seed/default 不一致: {key}"
+
+
+def test_seed_persists_retry_scope_keys_with_default_values(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        seed_settings(conn, settings)
+        for key in (
+            "automation.retry_devices",
+            "automation.retry_actions",
+            "automation.retry_window_sec",
+            "automation.retry_max_concurrent",
+        ):
+            assert read_setting(conn, key) == SETTING_DEFAULTS[key], key
     finally:
         conn.close()

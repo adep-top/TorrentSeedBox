@@ -346,3 +346,74 @@ def test_failure_cooldown_suppresses_repeat_alert(
     assert first["ok"] is False
     assert second["ok"] is False
     assert len(spy.events) == 1, "冷却窗口内重复失败不应再次告警"
+
+
+# —— T3 健康面板备份汇总（health_summary，只读、不写 settings、不触发备份） ——
+
+
+def _write_state(settings: Settings, state: dict[str, Any] | None) -> None:
+    _set(settings, {"backup.state": state})
+
+
+def test_health_summary_disabled_when_off(service: BackupService) -> None:
+    summary = service.health_summary()
+    assert summary["enabled"] is False
+    assert summary["status"] == "disabled"
+    assert summary["note"] == "备份未开启"
+    assert summary["last_success_at"] is None
+    assert summary["last_age_sec"] is None
+    assert summary["last_size_bytes"] is None
+    assert summary["last_integrity"] is None
+    assert summary["retention_kept"] == 0
+
+
+def test_health_summary_ok_when_fresh_success(settings: Settings) -> None:
+    initialize_database(settings)
+    _set(settings, {"backup.enabled": True})
+    _write_state(settings, {"last_success_at": NOW, "last_size_bytes": 1024, "last_integrity": "ok"})
+    svc = BackupService(settings, notifier=_SpyNotifier())
+    summary = svc.health_summary()
+    assert summary["status"] == "ok"
+    assert summary["note"] == "备份正常"
+    assert summary["last_age_sec"] is not None
+    assert summary["last_age_sec"] < 60
+    assert summary["last_size_bytes"] == 1024
+    assert summary["last_integrity"] == "ok"
+
+
+def test_health_summary_stale_beyond_two_intervals(settings: Settings) -> None:
+    initialize_database(settings)
+    _set(settings, {"backup.enabled": True})
+    _write_state(settings, {"last_success_at": OLD, "last_size_bytes": 1024, "last_integrity": "ok"})
+    svc = BackupService(settings, notifier=_SpyNotifier())
+    summary = svc.health_summary()
+    assert summary["status"] == "stale"
+    assert summary["last_age_sec"] is not None
+    assert summary["last_age_sec"] > 2 * 1440 * 60
+
+
+def test_health_summary_failed_when_last_attempt_later(settings: Settings) -> None:
+    initialize_database(settings)
+    _set(settings, {"backup.enabled": True})
+    _write_state(
+        settings,
+        {"last_success_at": OLD, "last_failed_at": NOW, "last_error": "完整性校验失败：corrupt"},
+    )
+    svc = BackupService(settings, notifier=_SpyNotifier())
+    summary = svc.health_summary()
+    assert summary["status"] == "failed"
+    assert "完整性校验失败" in summary["note"]
+    assert summary["last_success_at"] == OLD
+
+
+def test_health_summary_empty_state_when_enabled_no_attempt(settings: Settings) -> None:
+    initialize_database(settings)
+    _set(settings, {"backup.enabled": True})
+    svc = BackupService(settings, notifier=_SpyNotifier())
+    summary = svc.health_summary()
+    assert summary["status"] is None
+    assert summary["last_success_at"] is None
+    assert summary["last_age_sec"] is None
+    assert summary["last_size_bytes"] is None
+    assert summary["last_integrity"] is None
+    assert "尚未完成首轮备份" in summary["note"]

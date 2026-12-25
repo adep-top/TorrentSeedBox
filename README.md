@@ -215,7 +215,7 @@ cd service
 
 ## CI 与发版
 
-- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：推送到 `main` 或提 PR 时跑后端 pytest 与前端生产构建。
+- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：推送到 `main` 或提 PR 时跑后端 pytest、ruff、文档一致性静态校验（`tools/check_docs_consistency.py`，有差异即失败）与前端生产构建。
 - **Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：推送到 `main` 后**自动发版**——按 Conventional Commits 定版（`feat` 升 minor、`fix`/`perf` 升 patch，仅文档/测试不发版），过测试门禁后自动提交版本号、打 `v*` tag 并创建 Release；也支持推 `v*` tag 或 Actions 手动触发。设备端二进制（`.nsp` / `.nro`）不进仓库，自动发版沿用上一个 Release 的产物重新打包分发——其中 `tseed-sdcard-vXX.zip` 是给用户的「SD 卡一键安装包」（解压后整目录拖到卡根目录即可）；设备端有新二进制时用 `tools/publish_release.sh` 本地发版。
 - 发版流程、定版规则、资产清单与校验和核对见 [`docs/16-release-and-ci.md`](docs/16-release-and-ci.md)。
 
