@@ -812,3 +812,20 @@
 | 文档回填 | **通过** | README「运行测试」扩为新机器一条命令（venv → `bun install` → build → 两条 e2e）+ 环境变量表（`TSB_E2E_ARTIFACTS/KEEP/PYTHON/CHROME/PLAYWRIGHT_MODULE/ALLOW_SKIP/SINGLE_VIEWPORT/ADMIN_ONLY`）+ CI 降级口径说明；docs/06 §7 补本地测试与 E2E 回归一节；docs/17 新增 §Q 串行队列（Q1 完成，Q2–Q4 pending）；docs/13 §47 剩余项②与 docs/17 §P 剩余项②的「未声明 devDependency」旧口径已同步修订 |
 | 硬约束遵守 | **通过** | **0 设备重启**（未 deploy 固件、未构建 v50、未跑 `switch_local_lan`）；未改 `automation` 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`；生产只读未连、未下发设备命令、未改生产库；未改 version、未发版（r120 随后续 `channel_trend` 一起发） |
 | 剩余（观察/记债） | — | ① CI e2e 为降级口径（单视口 + 仅管理员）， Actions 网络/磁盘允许后可放宽全量；② `readonly-audit.mjs` 暂未入 CI；③ Playwright 浏览器二进制不进仓库，CI 走缓存、本机可复用系统 Chrome；④ `bun.lock` 按仓库既有约定 gitignore，锁版本以 package.json 精确 pin 为准 |
+
+## §49 §Q Q2 通道健康趋势 channel_trend（2026-12-25，未发版 / 0.27.0）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| 口径选择 | **通过** | 选**样本占比**而非停留时长：历史心跳明细不落库（`devices.status/last_seen_at` 仅当前快照，无时间序列），无法还原任一天 sleeping/suspect 时长；`device_tasks` 历史行为样本逐条复用 `channel.*` 阈值归类，`shares`=该类样本数/当日已归类样本数，份额和为 1（e2e 容差 1e-3，后端 4 位小数四舍五入） |
+| 证据来源与局限 | **通过** | ① `sleeping` 仅由 `poll_gap ≥ sleep_gap_sec` 停摆间隔推导，不区分真休眠/断网重试、不代表停留时长；② 无历史心跳快照，`suspect_stale` 历史不可复现；③ `backlog` 的「派发久等」分支在途任务历史快照不可得，趋势只看回包 p50；④ 无样本日期不出桶，不补 0/回填/估算。局限全部写入接口 `note` 与 docs/05 |
+| 空态行为 | **通过** | 全区间无样本：`buckets=[]`、`empty=true`、note「近 N 天没有通道样本，唤醒设备派一个只读任务后开始积累」；部分天有数据：只出有证据的日桶，缺失日期不补零；单测覆盖全空 / 部分天 / 时钟 NULL 不当中位数 |
+| 按天切分与时区 | **通过** | 固定锚点单测：UTC 15:59:59 → 上海前一天 23:59:59，UTC 16:00:00 → 上海次日 00:00:00，分别落正确日桶；`timezone=Asia/Shanghai`；`days` 越界钳制（0/负数→1，99999→30），非整数入参 400 |
+| 聚合数值 | **通过** | 单测断言：四态计数、份额和≈1、`poll_gap` p50/p95、`time_sync` 中位数；偶数样本中位数取两值均值（4 样本 gap p50=73.0、4 样本 offset 中位数 −16.5）；NULL 偏差/间隔不进样本、不当 0 |
+| 单测 | **通过** | 新增 `tests/test_channel_trend.py` 9 例：切分/空态/钳制/边界/中位数·p95/份额和/只读不写库/权限矩阵；后端全量 **pytest 691 passed**（54.64s，`service/static` 挪开跑、跑完挪回；1 条 starlette deprecation 既有警告）；`ruff check app tests` **All checks passed** |
+| 前端趋势条 | **通过** | 1440×1000：7 个日格全可见，四色堆叠 + sparkline 折线与数据点；390×844：趋势条在 `.channel-trend-scroll` 卡片内横向滚动（scrollWidth>clientWidth），页面无横向溢出、文字无截断；空态人话文案；guest 侧健康面板不渲染，趋势条/sparkline 均为 0、无写请求 |
+| E2E | **通过** | `serve_health_fixture.py` 种跨 7 天四态 + 时钟偏差历史行（12-20 休眠、12-22 可疑、12-23 积压、其余正常）；`health-panel-visual.mjs` 断言日格数=days=7、sparkline 有点、窄屏容器内可滚动、guest 趋势 0、无写请求；4 组合（admin/guest × 1440/390）全通过，截图落 `~/.tsb-local-lan/qa/shots/q2/` |
+| 前端构建 / 只读审计 | **通过** | `bun run build` 通过（2696 modules，3.30s）；`readonly-audit.mjs` 全部通过 exit 0 |
+| 生产只读复核 | **部分（环境受限）** | 本机到 `box.adep.top` 链路抖动（healthz 偶发 200、偶发超时）；面板无管理员会话返回 `BOX_UNAUTHORIZED`，本环境无生产 SSH/网关签名凭据，未读取线上 trend 明细。线上唯一设备 v49 长期休眠、历史任务样本稀疏，趋势预期为空/样本不足；待主代理 r120 部署后用管理员会话复核 |
+| 硬约束遵守 | **通过** | 0 设备重启；未构建/部署固件；未改 automation 三项 / maintenance 三开关 / `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；未执行 adep Hub build/deploy、未动部署脚本；三处版本号 0.27.0（跳过 0.26.0），README 版本行未动 |
+| 剩余（观察/记债） | — | ① 生产趋势首启样本积累中，长时间维度历史样本稀疏时日桶偏少；② 趋势 backlog 暂不含「派发久等」分支，待在途任务历史快照可回溯后补；③ 历史心跳序列缺失导致 sleeping 无法给停留时长，后续若落心跳时序表可升级时长口径 |

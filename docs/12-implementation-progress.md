@@ -2408,3 +2408,21 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **门禁**：pytest **682 passed**、ruff clean、`vite build` 通过、`readonly-audit` 首跑全通过、新 `e2e:health-panel` 首跑全通过。
 
 **发版**：r119 / 0.25.0，`/healthz` commit `a7c2dfcec30871f583c731aeb82bf9a014ecd52d` MATCH；镜像 `sha256:5ffea83e…9010c`（tar 3,287,040 B）、build id `1328a15e-5e34-4acf-b3ed-08d79b817931`；origin 与 github 均到 `a7c2dfc`（github release bot `v0.24.1` 以 merge 合入，版本保留 0.25.0）。**0 设备重启**（累计仍 11），未构建 v50，未改 automation 三项 / maintenance / J1。
+
+## 四十三、§Q Q2 通道健康趋势 channel_trend（2026-12-25，未发版 / 0.27.0）
+
+**需求**：健康面板只有 30 分钟当下现场，看不到通道状态随时间的走向；本轮在 `/api/health-panel` 增 `channel_trend`（默认近 7 天，`?days=` 1–30 钳制），按天聚合四态样本占比、时钟偏差日中位数、poll_gap 日 p50/p95；纯展示/诊断，不触发通知、不改 settings、不新增生产强告警。
+
+**实现**
+- `service/app/observability.py`：`_aggregate_channel_trend` 按 `Asia/Shanghai` 自然日切桶（存储 epoch 秒/UTC）；口径选**样本占比**而非停留时长——历史心跳明细不落库（`devices.status/last_seen_at` 仅当前快照），无法还原任一天 sleeping/suspect 时长；以 `device_tasks` 历史行为样本逐条复用 `channel.*` 阈值归类，`shares`=该类样本数/当日已归类样本数。日桶出 `poll_gap` p50/p95/样本数、`time_sync` 中位数/样本数，`devices` 为每设备日明细、外层跨设备聚合。无样本日期不出桶，不补 0、不回填；整段空态返回 `buckets=[]` + 人话 note。
+- 证据与局限（写进接口 `note` 与 docs/05）：`sleeping` 仅由 `poll_gap ≥ sleep_gap_sec` 停摆间隔证据推导，不能区分真休眠与断网重试、不代表停留时长；无历史心跳快照，`suspect_stale`（心跳过期但无停摆证据）历史不可复现；`backlog` 的「派发久等」分支因在途任务历史快照不可得，趋势只看回包 p50。
+- `service/app/main.py`：`/api/health-panel?days=` 入参解析（非整数 400），透传 `health_panel(days=...)`。
+- 前端 `SettingsView.vue` + `styles.css`：通道健康卡下方紧凑趋势条——每日一格四色堆叠 + 时钟偏差 sparkline；390 窄屏在卡片内横向滚动、不撑破页面；空态人话文案；面板对 guest 不渲染（趋势条随之不可见）。
+- 夹具 `serve_health_fixture.py` 种跨 7 天多状态 + 时钟偏差历史行；`health-panel-visual.mjs` 断言日格数=days、sparkline 有点、390 容器内可滚动且页面无横向溢出、guest 趋势条 0、无写请求。
+- 单测 `tests/test_channel_trend.py`：按天切分、全空/部分天空态、days 钳制、UTC↔上海跨日边界（UTC 16:00 = 上海次日 00:00）、中位数/p95 数值、份额和为 1、只读不写库、权限矩阵。
+
+**实测**：单测 9 例通过；后端全量 pytest 691 passed；ruff clean；vite build 通过；`readonly-audit` 全通过；`e2e:health-panel` 4 组合（admin/guest × 1440/390）全通过，夹具 7 桶齐全、四态在周内均有样本。
+
+**门禁**：pytest 691 passed、ruff clean、`bun run build` 通过、`readonly-audit` 通过、`e2e:health-panel` 通过。
+
+**发版**：版本号 0.27.0（跳过 0.26.0：GitHub release bot 已占用该号，tag 指向不含本轮功能的树、从未部署）。**发版记录由主代理在 r120 部署后补**；本轮未执行 adep Hub build/deploy、未动部署脚本、0 设备重启、未改 automation 三项 / maintenance 开关 / `dry_run` / `media.auto_sync_enabled`。
