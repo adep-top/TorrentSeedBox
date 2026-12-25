@@ -157,19 +157,45 @@ bun run dev        # http://localhost:5173
 运行测试：
 
 ```bash
+# 1) 后端全量单测（无需安装 libtorrent，使用 FakeTorrentEngine）
 cd service
-.venv/bin/python -m pytest          # 后端全量单测（无需安装 libtorrent，使用 FakeTorrentEngine）
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check app tests
 
-# 前端构建 + 只读权限控件级 E2E 回归（Playwright，可用系统 Chrome；详见 service/web/e2e/readonly-audit.mjs）
-cd web && bun run build && bun run e2e:readonly
+# 2) 前端依赖安装（Playwright 1.65.1 已声明为 devDependencies；锁文件 bun.lock）
+cd web
+bun install
 
-# 设备健康面板视觉 E2E（隔离临时库种子 + 1440×1000 / 390×844 双视口 + 管理员/只读双身份；
+# 3) 生产构建
+bun run build
+
+# 4a) 只读权限控件级 E2E 回归（Playwright，优先复用本机系统 Chrome）
+bun run e2e:readonly
+
+# 4b) 设备健康面板视觉 E2E（隔离临时库种子 + 1440×1000 / 390×844 双视口 + 管理员/只读双身份；
 # 断言通道健康异常置顶、固件分组当前置顶、无截断、console 无 error、只读不可见内部数据）
-cd web && bun run build && bun run e2e:health-panel
+bun run e2e:health-panel
 
 # 失败时截图与摘要落 TSB_E2E_ARTIFACTS 指定目录（缺省落临时目录并保留），成功时自动清理不留垃圾
 TSB_E2E_ARTIFACTS=~/.tsb-local-lan/qa/e2e bun run e2e:health-panel
 ```
+
+新机器从零跑齐：先 `cd service && .venv/bin/python -m venv .venv && .venv/bin/pip install -r requirements.txt`（后端依赖），再按上面 2)→4) 执行。E2E 缺 Playwright 模块或浏览器二进制时**默认硬失败（退出码 1）**并打印可直接复制的修复命令（`bun install` + `npx playwright install chromium`，浏览器约百兆；也可用 `TSB_E2E_CHROME` 复用本机 Chrome 免下载）；应急或 CI 可选步骤可设 `TSB_E2E_ALLOW_SKIP=1`，此时打印 `SKIP: <原因>` 并退出 0，原因同时写进 `report.json`。
+
+E2E 环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `TSB_E2E_ARTIFACTS` | 截图 + `report.json` 输出目录（缺省落临时目录；失败保留并打印路径） |
+| `TSB_E2E_KEEP=1` | 成功也保留临时库与截图（排查用） |
+| `TSB_E2E_PYTHON` | 覆盖夹具 Python 解释器路径（缺省 `service/.venv/bin/python`） |
+| `TSB_E2E_CHROME` | 复用本机已装 Chrome 的可执行文件路径，免下载 Playwright 自带 Chromium |
+| `PLAYWRIGHT_MODULE` | 覆盖 playwright 模块入口（`index.mjs` 绝对路径，调试用） |
+| `TSB_E2E_ALLOW_SKIP=1` | 缺依赖/缺浏览器时打印 `SKIP: <原因>` 退出 0；默认硬失败退出 1 |
+| `TSB_E2E_SINGLE_VIEWPORT=1` | 降级：健康面板 E2E 只跑 1440×1000 单视口（CI 受限时用；断言不删减） |
+| `TSB_E2E_ADMIN_ONLY=1` | 降级：健康面板 E2E 只跑管理员身份（只读组合不在本次运行内） |
+
+> CI（`.github/workflows/ci.yml`）的 e2e job 按降级口径（单视口 + 仅管理员）真跑 `e2e:health-panel`，Playwright Chromium 走缓存，失败/成功均上传截图与 `report.json` 为 artifact；本地默认双视口 × 双身份全量跑。
 
 生成管理员密码哈希（不保存明文密码时使用）：
 

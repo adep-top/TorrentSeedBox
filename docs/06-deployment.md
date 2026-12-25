@@ -246,6 +246,30 @@ secrets:
 - 真机取证脚本 `tools/switch_local_evidence.py`（同样只读设备、只写 `<home>/evidence/`）：`h3` 子命令重启 dev 服务清空进程内诊断日志缓存后跑 `diagnostic-pack?format=json&await_log=true` 冷启动并记录耗时/行数/字节/`retried`/脱敏残留，再跑一次热态对比并走 `log-refresh` 202 异步计时；`h2` 子命令触发 `subdir=2020`（可覆盖）后台分层同步并轮询 `progress`，核对归档条目/字节/SHA-256 与设备源只读回比（控制台 `LS`/`GET`）、重复触发不新增传输、下载回取哈希一致、`cleanup confirmed:true` 仅删平台副本且设备源仍在。证据 JSON/Markdown 落在 `<home>/evidence/`（0600，不含 token），可直接回填 `docs/13 §29/§30`。
 - 使用顺序：`start` → `status` → `switch` → （`evidence h3` / `evidence h2`）→ `restore` → `stop` → `status` 确认回生产心跳。
 
+### 7. 本地测试与 E2E 回归（新机器一条命令）
+
+本机开发机（macOS arm64）跑齐后端单测、前端构建与两条 E2E 的顺序：
+
+```bash
+# 后端依赖（service/.venv）
+cd service
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check app tests
+
+# 前端依赖（bun 为本仓 web 实际包管理器，锁文件 bun.lock；playwright 1.65.1 锁定在 devDependencies）
+cd web
+bun install
+bun run build
+bun run e2e:readonly        # 只读权限控件级回归
+bun run e2e:health-panel    # 健康面板视觉回归（双视口 × 双身份，本地默认全量）
+```
+
+- E2E 夹具起在 `127.0.0.1` 隔离临时库，不连真机、不读生产库；截图与 `report.json` 落 `TSB_E2E_ARTIFACTS`（缺省临时目录，成功自清）。
+- 缺 Playwright 模块或浏览器二进制时**默认硬失败（退出码 1）**，报错带可复制修复命令：`bun install` 装依赖、`npx playwright install chromium` 下载自带 Chromium（约百兆）；也可 `TSB_E2E_CHROME=<本机 Chrome 路径>` 复用本机 Chrome 免下载。`TSB_E2E_ALLOW_SKIP=1` 仅作应急/CI 可选开关：打印 `SKIP: <原因>` 退出 0，原因写进 `report.json`，不允许静默跳过。
+- CI 降级口径：`TSB_E2E_SINGLE_VIEWPORT=1`（仅 1440×1000）+ `TSB_E2E_ADMIN_ONLY=1`（仅管理员），断言不删减；见 `.github/workflows/ci.yml` 的 `e2e` job（Chromium 走缓存，产物上传 artifact）。
+- 其余 E2E 环境变量（`TSB_E2E_KEEP` / `TSB_E2E_PYTHON` / `PLAYWRIGHT_MODULE` 等）见 README「运行测试」环境变量表。
+
 ## 网络要求
 
 | 项目 | 默认（Phase 1） | 启用 IPv6 直连（Phase 0 已通过，有条件） | 说明 |

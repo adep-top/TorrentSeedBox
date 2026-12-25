@@ -466,7 +466,23 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 
 **§P 剩余项（观察/记债）**：
 1. **毫秒级延迟（ms 字段）仍延后**：按 §N 拍板，随下次有实质 sysmodule 需求一并加（`picked_at_ms`/`device_now_ms` + 迁移），不单独立项、不单独重启设备（本轮未构建 v50）。
-2. `e2e:health-panel` 依赖本机 Playwright 模块（仓库未声明 devDependency，沿用 `readonly-audit.mjs` 的解析约定：`PLAYWRIGHT_MODULE` → 本机 `node_modules` → 本机 adep pnpm 缓存）；换机器需自备 playwright 或设置该变量。
+2. ~~`e2e:health-panel` 依赖本机 Playwright 模块（仓库未声明 devDependency…）~~ **已由 §Q Q1 收口**：playwright 1.65.1 显式声明为 `service/web` devDependencies 并锁定 `bun.lock`，两脚本共用 `e2e/lib/playwright.mjs` 寻源与缺依赖兜底。
 3. `time_sync` 仍是窗口聚合：30 分钟窗口在无新设备任务时回到 `null` + `time_sync_note`（生产 r119 复核即是此态），不造假、不回填。
 4. 生产 `channel_health(1440)` 会长期显示 `suspect`（含历史 1848s 休眠 gap）；已由 `baseline` 与 `window_note` 显式解释，**不作为告警口径**，也不计划为此改分类逻辑。
 5. 只读账号可见「最近活动」折叠面板（只读信息、无写入口），本轮 e2e 已按此断言；若后续要求只读完全看不到设备活动，需产品拍板。
+
+## §Q Q1 e2e 工程债 / Q2 设备页功能完整度 / Q3 安全与权限回归 / Q4 文档一致性校验（2026-12-25，r120 前串行队列）
+
+约束：**0 重启设备**、不构建/部署固件、不改 production 默认值；e2e 全部隔离临时库 + 本地夹具，不连真机、不读生产库。串行队列：Q1 → Q2 → Q3 → Q4，同一时刻只跑一项。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| Q1 e2e 工程债 | P1 | playwright 显式声明 `service/web` devDependency（锁 1.65.1，`bun.lock` 同步，bun 为实际包管理器）；两脚本共用 `e2e/lib/playwright.mjs` 寻源（本机 `node_modules` 优先，adep pnpm 绝对路径仅遗留兜底）；缺依赖/缺浏览器默认硬失败 exit 1 + 可复制修复命令（装包 + `npx playwright install chromium` + `TSB_E2E_CHROME` 复用本机 Chrome + 浏览器约百兆提示），`TSB_E2E_ALLOW_SKIP=1` 打印 `SKIP: <原因>` exit 0 并写 `report.json`；CI 真跑 `e2e:health-panel`（降级单视口/仅管理员，Chromium 缓存 + 失败/成功上传截图与 `report.json` artifact）；README + docs/06 写清新机器一条命令；docs/13 追加验证记录 | **完成**（playwright 1.65.1 经 `bun install` 入 `node_modules` 与 `bun.lock`；两脚本共用寻源模块；缺依赖实测默认 exit 1 + 修复命令、`ALLOW_SKIP=1` 时 `SKIP:` exit 0 且 report 回调落原因；`ci.yml` 新增 `e2e` job；pytest/ruff/vite build/两条 e2e 全过；未发版、version 仍 0.25.0、0 重启） |
+| Q2 设备页功能完整度 | P1 | 设备页按高级产品级标准走查：状态卡片/操作抽屉/折叠子面板/接入向导入口齐全，禁止「按钮 + 任务记录」式 demo 实现；补缺失操作入口与状态呈现，交互文案与既有口径对齐 | pending |
+| Q3 安全与权限回归 | P1 | 只读/管理员/匿名三身份矩阵回归：写接口 403/401、只读面板与内部数据隐藏、审计日志落库；告警/限流/Token 回滚路径补 e2e 或单测；越权/跨设备隔离用例补齐 | pending |
+| Q4 文档一致性校验 | P2 | 代码/配置/文档口径交叉核对：设置项键名、默认值、环境变量、端口/路径与 docs/01/05/06/12/13 一致；AGENTS.md 提交前三问自检入库，过期说法同步修订 | pending |
+
+**§Q 剩余项（观察/记债）**：
+1. CI e2e job 当前按降级口径（单视口 1440×1000 + 仅管理员）运行；若 GitHub Actions 网络/磁盘允许，可放宽为双视口 × 双身份全量跑。
+2. `readonly-audit.mjs` 暂未接入 CI（夹具依赖与 health-panel 同源，后续可并入同一 e2e job）。
+3. Playwright 浏览器二进制未进仓库；CI 走 `PLAYWRIGHT_BROWSERS_PATH` 缓存，本机可用 `TSB_E2E_CHROME` 复用系统 Chrome。
