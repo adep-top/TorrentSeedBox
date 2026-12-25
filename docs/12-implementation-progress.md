@@ -2345,3 +2345,20 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **排障记录（值得记一笔）**：M1 前端写完 `vite build` 通过，但 `e2e/readonly-audit.mjs` 卡在管理员 `/settings` 的 `.health-panel` 5s 不可见，而 `/api/health-panel` 是 200。临时给 e2e 加 `page.on('console')` 抓浏览器侧日志，定位到 `TypeError: Cannot read properties of undefined (reading 'gap_budget_sec')`——服务端 `thresholds` 是带 `channel.` 前缀的平铺键（`thresholds["channel.gap_budget_sec"]`），模板却按 `thresholds.channel.gap_budget_sec` 读，运行时抛错打断整段渲染。修法：服务端把键剥掉 `channel.` 前缀（对外短键），前端按短键读，并加单测「`thresholds` 不含点号键」防回归。教训：Vue 渲染期异常不走 `pageerror`，只进 console，e2e 断言超时时先抓 console 比猜模板更快。
 
 **验证**：pytest 670 passed、ruff clean、vite build 通过、e2e 全通过；生产只读复核 `sleeping` 分类命中（`last_seen_age 204s` + `poll_gap 1848s` + v49），阈值逐项等于默认；发版 r116 / 0.22.0 / `c46c83f4…`，镜像 `sha256:0cadffce…39cf5c`。**本轮 0 次设备重启**（累计仍 11），生产未派发任何任务，`automation`/maintenance/J1 未动。
+
+## 四十、§N N1 设备时钟偏差诊断（2026-12-25，r117 / 0.23.0）
+
+**需求**：L1 发现 Switch RTC 比服务器快 ~16s，平台已按 `device_now` 折算后落库，但「偏差本身」没留档也没展示。N1 把偏差留档、聚合成 `device_latency.time_sync`、给前端一行人话解释，并对「偏差过大」做去重告警（+16s 不该报警）。
+
+**实现**
+- 迁移 `036_device_task_clock_offset.sql`：`device_tasks.clock_offset_sec REAL`（= server now − device_now，带符号秒；旧行 NULL 不回填）。
+- `service/app/devices.py`：`_sanitize_task_anchors` 返回三元组 `(picked_at, poll_gap_sec, clock_offset_sec)`；`device_now` 缺省 → offset None；`|offset| > 3600` → 沿用 L1 策略把锚点/间隔/offset 一起丢；`report_task` 用 `COALESCE(?, clock_offset_sec)` 落库（多轮上报不覆盖已有值）。注意 offset 来自 `device_now`，与 `picked_at` 是否可信无关，所以 `picked_at` 缺失时 offset 仍可留档。
+- `service/app/observability.py`：`time_sync` 由 `_time_sync_summary()` 汇总（中位数 offset、最大绝对偏差、样本数、last_at、status、阈值、note），窗口跟随 `?window_min=`；无样本返回 `time_sync=null` + `time_sync_note`；`_aggregate_device_latency` 两个分支（有/无终态样本）都带这两个键；`channel_health.devices[]` 增 `clock_offset_sec/clock_status/clock_sample_count`（该设备窗口内最近 50 样本）。
+- settings：`clock.notice_sec=5`、`clock.warn_sec=120`、`clock.alert_enabled=true`、`clock.alert_cooldown_minutes=720`（observability `_CFG_DEFAULTS` + clamp、settings `EDITABLE_SETTINGS`/`SETTING_DEFAULTS`、db `default_settings` 三处）。
+- 告警：`_evaluate_rules()` 内每设备取 **24h** 窗口样本（不用 30 分钟：设备 idle/休眠时近期无样本，不该把已成立的偏差告警误清空）；仅 `status == warn` 且样本 ≥2 才发，key `device_clock_skew:{device_id}`、type `device_clock_skew`，冷却走 `clock.alert_cooldown_minutes`（12h），resolved 文案「设备时钟偏差恢复正常（|偏差| 回到阈值内）」。
+- 前端：`SettingsView.vue` 延迟卡片加「设备时钟偏差」行（等级标签 正常/留意/偏差过大 + 带符号秒数 + 样本/最大偏/最近时间 + 一句人话，例「Switch 时钟比服务器快 16.0s，平台已按回包时刻折算延迟，不影响统计」），窄屏 flex-wrap；`DevicesView.vue` 通道提示里补一行小字时钟偏差（不新增大块）。
+- 符号约定：`offset_sec = server now − device_now`，负值=设备快。真机 dev 实测 `−16.0`（Switch 快 16s），UI 用「比服务器快 16.0s」表达。
+
+**验证**：pytest 677 passed（新增 7 条：time_sync 4 + 落库 1 + 告警 2）、ruff clean、vite build 通过、e2e 全通过。真机 dev 链路（v49，`boot=486a` 未变）：3 个只读任务 → `clock_offset_sec` −17/−16/−16、`time_sync.offset_sec −16.0`、`status=notice`、`abs_max 17.0`、`sample_count 3`，`/api/devices/alerts/check` 无任何告警（含 `device_clock_skew`）；dev 库 83 条旧行仍 NULL。收尾 restore（conf sha `cf67e821…c74c9a5`）+ stop。生产 r117 只读复核：迁移 36/36、`clock.*` 四项=默认、`time_sync=null`+note（正确空态）、`channel_health` 30min `ok:1`、alerts active 空。**本轮 0 次设备重启**。
+
+**剩余**：生产要出 `time_sync` 真样本需等下一次 v49 任务进生产（旧行不回填）；N2（与离线/通道健康文案合卡、毫秒级延迟需要固件 v50 + 一次重启的拍板项）未做。

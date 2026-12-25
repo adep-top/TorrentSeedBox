@@ -746,3 +746,17 @@
 | 发版 | **通过** | `/healthz` `{"version":"0.22.0","build":{"ref":"r116","commit":"c46c83f4f0d5e448f4a45a96b0cd72002b271230","time":"2026-12-25T04:05:57+0800"}}` commit MATCH；镜像 `sha256:0cadffce54cce504ddab67266db7bfaee85627a6a2d7c040b984901e6f39cf5c`（tar 3,225,600 B）、build id `cfc017a4-2b62-4f3d-82d9-37a7a349b5b1` |
 | 硬约束遵守 | **通过** | **0 设备重启**（未 deploy 固件，累计仍 11）；生产只做只读查询、**未派发任何任务**（含只读）；`automation` 三项 / maintenance 三开关 + `dry_run=true` / J1 `media.auto_sync_enabled` 未改；未删设备文件、未开外部推送 |
 | 剩余（观察） | — | ① `sleeping` 不单独发通知（由 `device_offline` 覆盖），如需「休眠也给一条」待确认；② 心跳不新鲜但无停摆证据保守判 `suspect`；③ 迁移 035 前旧行 `poll_gap_sec` 永久 NULL、不回填；④ M2 毫秒级延迟/服务端时间对比字段未做；⑤ 生产设备长期休眠，`sleeping` 是常态 |
+
+## §45 §N N1 设备时钟偏差诊断（2026-12-25，r117 / 0.23.0）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| time_sync 聚合单测 | **通过** | `service/tests/test_health_panel.py` +4：无样本 → `time_sync=null` + `time_sync_note`（含「不回填」）；中位数/abs_max（16/16/18 → 16.0 / 18.0）+ NULL 旧行被排除（sample_count=3 而非 4）；ok/notice/warn 边界（4→ok、5→notice、119→notice、120→warn、−130→warn）；阈值来自 settings（`clock.notice_sec=20` → +16s 变 ok；`clock.warn_sec=10` → 变 warn，回包 thresholds 同步） |
+| 落库单测（迁移 036） | **通过** | `service/tests/test_devices.py`：回包带 `device_now`（设备快 16s）→ `clock_offset_sec ≈ −16` 且 `picked_at` 仍按 L1 折算落库；不带 `device_now` → 保持 NULL（不写 0）；`_sanitize_task_anchors` 3 元组边界（偏差 >±1h → 锚点、poll_gap、offset 全丢） |
+| 告警单测 | **通过** | `service/tests/test_observability.py` +2：notice 级（+16s ×3 样本）不产生任何事件；warn 级仅 1 样本不告警；2 样本 → triggered（文案含「快」）；冷却 12h 内不外发 → 过冷却 reminder → 样本回到阈值内（过冷却）→ resolved 且文案含「时钟偏差恢复」；`clock.warn_sec=10` 使 +16s 变 warn 并告警；`clock.alert_enabled=False` 后不再 active |
+| 门禁 | **通过** | `pytest` **677 passed**（`service/static` 移开后跑）、`ruff check app tests` clean、`vite build` 通过、`e2e/readonly-audit.mjs` 全通过 |
+| 真机 dev 链路实测（v49） | **通过** | `switch_local_lan.py start → switch` 切到本机 dev（device `sw-pddupufl5c`，fw v49，`boot=486a` 未变 → **未重启**）；派发 3 个只读任务 `power_info #84`、`app_list #85`、`power_info #86` 全 done，`clock_offset_sec` = **−17.0 / −16.0 / −16.0**（负=设备快于服务器：server−device）；`time_sync = {offset_sec: −16.0, abs_max_sec: 17.0, sample_count: 3, status: "notice", thresholds:{notice_sec:5, warn_sec:120}}`；`POST /api/devices/alerts/check` 后 active 为空（**未误触发任何告警**）；dev 库 83 条旧行 `clock_offset_sec` 仍 NULL（不回填）。证据 `~/.tsb-local-lan/evidence/n1-clock-offset-20261225-084344.json` |
+| 收尾 | **通过** | `restore` 回写生产 conf，回读 sha256 = `cf67e8219812232627b0a6f8e2df839df9d596eace261fc0369d681f3c74c9a5`（tls=on、`hbcode=200`）；`stop` 停 dev 服务；`status` 判定 production |
+| 生产发版与只读复核 | **通过** | `/healthz` `{"version":"0.23.0","build":{"ref":"r117","commit":"e42395f452ead4d75476479a48ec2f0dff547f3b","time":"2026-12-25T08:44:27+0800"}}` commit MATCH；镜像 `sha256:dc0d595a838de3e169a5ba813754980f5b9e5025e9bc9bb40fe05f4830c5cbcd`（tar 3,235,840 B）、build id `93ad5b65-f63b-4b15-a392-55191a2e8f40`。容器内只读：迁移 **36/36** latest `036_device_task_clock_offset`；`clock.*` settings 四项等于默认（5/120/true/720）；`device_latency.time_sync = null` + `time_sync_note`（生产旧行无 device_now，正确空态不回填）；`channel_health`（30min 窗口）`ok:1`；`/api/devices/alerts` active 为空、无 `device_clock_skew` 告警 |
+| 硬约束遵守 | **通过** | **0 设备重启**（未 deploy 固件，boot 仍 `486a`，累计仍 11）；生产只读查询、未派发任务；`automation` 三项 / maintenance / J1 未改；未构建 v50；未开外部推送 |
+| 剩余（观察） | — | ① 生产 `time_sync` 目前是空态：迁移 036 之前的 v49 行（#95/#96）`clock_offset_sec` 永久 NULL，只读样本要等生产下次派发 v49 任务后才有（不回填）；② 毫秒级偏移（当前秒级整数）与「时钟偏差 → 本地时间」展示未做；③ N2（`time_sync` 与 `device_offline`/通道健康文案合并 + 毫秒级延迟需 v50 + 一次重启的拍板项）未做 |

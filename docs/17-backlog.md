@@ -407,3 +407,23 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 3. 生产 v48/迁移 035 之前的旧行 `poll_gap_sec` 永久 NULL，`poll_gap` 统计只覆盖 v49+ 样本，不回填。
 4. 毫秒级拾取延迟（M2）与 `device_latency` 对服务端时间偏移的诊断字段未做。
 5. 生产唯一设备长期处于控制台休眠/idle，`sleeping` 是常态而非故障；若后续接了常在线主机需重新校准 `stale_last_seen_sec`。
+
+
+## §N N1 设备时钟偏差诊断（2026-12-25，r117 / 0.23.0）
+
+约束：**0 重启设备**（未 deploy 固件、未构建 v50）；不改 `automation` 三项 / maintenance / J1；真机只走本机局域网 dev 链路，生产只读查询、未派发任务；不改生产默认值。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| N1 偏差留档（迁移 036） | P1 | `device_tasks.clock_offset_sec REAL` = server now − device_now（回包时算，带符号秒，正=设备慢）；旧行/旧固件 NULL 不回填；\|offset\|>1h 沿用 L1 整条丢弃 | **完成**（`_sanitize_task_anchors` 返回 `(picked_at, poll_gap_sec, clock_offset_sec)`；`report_task` 用 `COALESCE` 落库，多轮上报不覆盖；真机 dev 实测 −17/−16/−16） |
+| N1 `device_latency.time_sync` | P1 | `{offset_sec(中位数), abs_max_sec, sample_count, last_at, status: ok\|notice\|warn, thresholds:{notice_sec,warn_sec}, note}`；无样本 null + note，不回填不造假；阈值走 settings（notice 5s / warn 120s） | **完成**（`_time_sync_summary()`；窗口跟随 `?window_min=`；无样本 `time_sync=null` + `time_sync_note`；真机 dev `−16.0 / notice / 3 样本`；生产当前空态） |
+| N1 告警 | P1 | 仅 warn（\|中位偏差\| ≥ warn_sec 且样本 ≥2）触发，去重键 `device_clock_skew:{device_id}`，冷却默认 12h，恢复发 resolved，走既有 notifications | **完成**（`clock.notice_sec=5 / clock.warn_sec=120 / clock.alert_enabled / clock.alert_cooldown_minutes=720` 三处登记 + clamp；告警用 24h 窗口防 idle 误清空；真机 +16s 只落 notice、`/api/devices/alerts/check` active 为空） |
+| N1 前端 | P1 | Settings 延迟卡片加「设备时钟偏差」一行（带符号秒 + 等级标签 + 样本数 + 一句人话），窄屏可换行；DevicesView 不新增大块，通道提示补小字 | **完成**（`clockStatusLabel/clockTagType/clockOffsetText/clockExplain`；DevicesView 仅在通道非 ok 的提示里追加「· 时钟偏差 −16.0s（留意）」） |
+| N1 门禁与发版 | P1 | 单测覆盖无样本/null、旧行排除、中位数/abs_max、ok/notice/warn 边界、settings 阈值生效、告警去重/冷却/恢复/notice 不告警；pytest/ruff/vite/e2e 全过；发版 r117 并核对 `/healthz` | **完成**（pytest **677 passed**、ruff clean、vite build + e2e 全通过；r117 / 0.23.0 / `e42395f`；迁移 36/36） |
+| N2 文案合卡 + 毫秒级延迟拍板项 | P2 | `time_sync` 与 `device_offline`/通道健康合到同一张「设备健康」小卡对齐文案；毫秒级延迟（固件 v50 + 一次设备重启）写成待拍板项 | **未做**（本轮明确不做、不构建/部署 v50） |
+
+**§N 剩余项**：
+1. 生产 `time_sync` 目前是空态（迁移 036 前旧行永久 NULL，不回填）：要出生产样本需等下一次生产派发 v49 只读任务；本轮按要求未在生产派发任务。
+2. 偏差分辨率是**秒级整数**（`device_now`/`picked_at` 都是 epoch 秒）；要亚秒/毫秒偏差需固件 v50 带毫秒字段 + 一次设备重启 → 列入待用户拍板项（N2）。
+3. N2（`time_sync` 与 `device_offline`/通道健康合卡、文案对齐避免重复解释）未做。
+4. 告警用 24h 窗口：偏差被校正后，旧的高偏差样本仍会在 24h 内被中位数稀释（2 个新样本即可把中位数拉回阈值内），正常情况下 30 分钟内可 resolved；极端样本量下可能滞后。
