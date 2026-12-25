@@ -2362,3 +2362,28 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **验证**：pytest 677 passed（新增 7 条：time_sync 4 + 落库 1 + 告警 2）、ruff clean、vite build 通过、e2e 全通过。真机 dev 链路（v49，`boot=486a` 未变）：3 个只读任务 → `clock_offset_sec` −17/−16/−16、`time_sync.offset_sec −16.0`、`status=notice`、`abs_max 17.0`、`sample_count 3`，`/api/devices/alerts/check` 无任何告警（含 `device_clock_skew`）；dev 库 83 条旧行仍 NULL。收尾 restore（conf sha `cf67e821…c74c9a5`）+ stop。生产 r117 只读复核：迁移 36/36、`clock.*` 四项=默认、`time_sync=null`+note（正确空态）、`channel_health` 30min `ok:1`、alerts active 空。**本轮 0 次设备重启**。
 
 **剩余**：生产要出 `time_sync` 真样本需等下一次 v49 任务进生产（旧行不回填）；N2（与离线/通道健康文案合卡、毫秒级延迟需要固件 v50 + 一次重启的拍板项）未做。
+
+## 四十一、§O O1 生产 time_sync 真样本 / O2 双视口真浏览器 QA / O3 文案合卡（2026-12-25，r118 / 0.24.0）
+
+**需求**：N1 发版时生产 `time_sync` 还是空态；M1/M2/N1 新增的健康面板界面只在单测与 e2e 断言里过，没有在真实浏览器里两视口逐张看过；同一台休眠设备在「在线率/通道健康/离线通知」三处说法不统一。本轮：O1 用生产只读任务产出真实 `time_sync` 样本；O2 用 Playwright headless 在 1440×1000 与 390×844、管理员/只读两角色走查并修缺陷；O3 把 `time_sync`/`device_offline`/通道健康在设置页同一区域对齐解释；顺带补 §N 的拍板记录（毫秒级延迟不做独立 v50）。
+
+**实现（O2 修复）**
+- `service/app/observability.py`
+  - `_channel_poll_gaps(conn, device_id, since=None, limit=50)`：`since=None` 取**不限窗口**的最近样本（最多 20 个），只作为「心跳不新鲜且最近一次轮询间隔 ≥ `sleep_gap_sec`」的休眠停摆证据；窗口统计（`poll_gap.p50/p95/max/last/sample_count`、`consecutive_anomalies`）口径不变；告警路径不传 `recent_gaps`（回退 `gaps`），告警行为零变化。
+  - `_classify_channel_state(..., recent_gaps=None)`：新增 `stall_gap_max`；`stale_heartbeat` 分支改用它判 `sleeping`；`suspect` 细分两种文案——心跳新鲜沿用 `_CHANNEL_REASON['suspect']`，心跳过期用新的 `suspect_stale`（「心跳已过期且未见轮询停摆证据，可能刚休眠或断网，暂按可疑提示」），并删掉原「（阈值为空）」兜底串；`poll_gap` 增 `recent_max_sec`。
+  - `_CHANNEL_NOTE` 口径补：休眠证据取该设备最近样本、不受窗口限制；`suspect` 含「心跳过期但无停摆证据」的保守提示。
+- `service/web/src/views/SettingsView.vue`
+  - 通道健康列表改为 `suspect→backlog→sleeping→ok` 排序置顶（异常优先）；`poll_gap.sample_count=0` 且有 `recent_max_sec` 时补「· 窗口外最近一次 1848s」。
+  - `latencyFirmwareGroups` 排序：当前固件置顶，再按版本字典序，`unknown` 永远最后。
+  - 统计卡下新增一行「设备健康口径」：设备离线（`device_offline`）≠链路故障 → 休眠先记离线走既有离线通知（冷却期内不重复）→ 通道健康按最近轮询间隔区分「休眠中（正常，唤醒自恢复）」/「可疑」→ `time_sync` 只是 Switch RTC 与服务器差值、平台已按 `device_now` 折算、不影响延迟统计。
+- 测试：`service/tests/test_health_panel.py` +2（窗口外 1848s gap 判 sleeping、v48 代理锚点回包 88s 判 backlog），保守 suspect 用例补文案断言（不含「心跳新鲜」/「阈值为空」，含「心跳已过期」）。
+
+**O1 生产实测（只读）**：派发 `power_info #97`、`app_list #98`（v49，`machine_state=idle`），6.0s 内均 done；`clock_offset_sec` 均为 **−17.0**（server−device，设备快约 +17s），`poll_gap` 16 / 3；`time_sync(30min)=time_sync(1440)={offset_sec:−17.0, abs_max_sec:17.0, sample_count:2, status:"notice", thresholds:{5,120}}`；`channel_health(30min)={ok:1}`；`alerts_active=[]`（无 `device_clock_skew`）；`rows_clock_offset_null=93`。证据 `~/.tsb-local-lan/evidence/o1-prod-timesync-20261225-085100.json`。
+
+**O2 QA**：隔离 dev 库（`~/.tsb-local-lan/qa/o2/data`）+ 本地 gateway 服务（8771，admin/readonly 两身份）回放 4 类样本（ok/sleeping/suspect/backlog + 时钟 note/warn + 旧固件 unknown + device_events/jobs），Playwright headless 两视口×两角色 → 20 张截图 + `report.json`（`~/.tsb-local-lan/qa/shots/o2/`）。发现并修掉 4 条真实缺陷（休眠被判可疑/文案矛盾+「阈值为空」/异常卡不置顶/固件分组顺序），2 条经核实为夹具或既有设计（只读可见接入向导=e2e 明确断言；首轮 `expandBtns=0` 是夹具未种数据）。修后复跑 consoleErrors=[]、无横向溢出、无 clipped，只读 `hasPanel=0`/`hints=0`。摘要证据 `~/.tsb-local-lan/evidence/o2-qa-report-20261225-090440.json`。
+
+**门禁**：pytest **679 passed**（`static` 移开跑）、ruff clean、vite build 通过、readonly e2e 首跑全通过。
+
+**发版**：r118 / 0.24.0 / feat 提交 `68fc459`；`/healthz` `{"version":"0.24.0","build":{"ref":"r118","commit":"68fc4596a3faa9d82b85a2b4139ea85ab9651960"}}` commit MATCH；镜像 `sha256:86ae4b23…97dc`（tar 3,246,080 B，打包前挪开 `service/static`）、build id `d15c6959-5cc1-4e9e-a38d-6ab951fa720f`；生产只读复核：迁移 36/36、`channel_health(30min)=ok:1` 且带 `recent_max_sec=1848`、`time_sync=−17.0/notice/2 样本`、`alerts_active=[]`、`channel.*`/`clock.*` 默认、`automation`/`media.auto_sync_enabled` 未改。**0 次设备重启**（设备仍 v49、`boot=486a`，累计仍 11）。
+
+**剩余**：毫秒级延迟（ms 字段）按拍板**延后**，随下次有实质 sysmodule 需求一起做（未构建/部署 v50）；`channel_health` 大窗口（1440）会把历史休眠 gap 计入判 suspect（语义按窗口，前端与告警固定 30 分钟，已写 docs/05）；QA 脚本仍是一次性本地脚本未入库；生产 `time_sync` 目前只有 O1 的 2 个样本。

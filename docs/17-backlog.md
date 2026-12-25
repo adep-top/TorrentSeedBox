@@ -427,3 +427,28 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 2. 偏差分辨率是**秒级整数**（`device_now`/`picked_at` 都是 epoch 秒）；要亚秒/毫秒偏差需固件 v50 带毫秒字段 + 一次设备重启 → 列入待用户拍板项（N2）。
 3. N2（`time_sync` 与 `device_offline`/通道健康合卡、文案对齐避免重复解释）未做。
 4. 告警用 24h 窗口：偏差被校正后，旧的高偏差样本仍会在 24h 内被中位数稀释（2 个新样本即可把中位数拉回阈值内），正常情况下 30 分钟内可 resolved；极端样本量下可能滞后。
+
+**§N 拍板记录（2026-12-25，§O 轮补记）**：
+- **毫秒级延迟不做独立 v50：延后——随下次有实质 sysmodule 需求时一并加入 ms 字段**（`picked_at_ms`/`device_now_ms`）。依据：真实拾取已到秒级 0–1s、无亚秒决策需求，为 ms 单独出固件 + 一次设备重启收益低；本轮未构建/部署 v50（设备仍 v49，重启累计仍 11）。
+- N2 的文案合卡已在 §O O3 完成（Settings 健康面板统计卡下「设备健康口径」同区对齐 `device_offline`/通道健康/`time_sync`）。
+
+
+## §O O1 生产 time_sync 真样本 / O2 双视口真实浏览器 QA / O3 文案合卡（2026-12-25，r118 / 0.24.0）
+
+约束：**0 重启设备**（未 deploy 固件、未构建 v50；设备仍 v49、`remote.conf` 仍生产 sha `cf67e821…c74c9a5`，未执行 `switch_local_lan start/switch`）；不改 `automation` 三项 / maintenance 三开关 + `dry_run` / J1 `media.auto_sync_enabled`；生产只派发只读任务（`power_info`/`app_list`），不改生产默认值；QA 用**隔离 dev 库 + 本地 gateway 服务（127.0.0.1:8771）**回放样本，不触生产库。
+
+| 任务 | 优先级 | 范围与验收 | 状态 |
+| --- | --- | --- | --- |
+| O1 生产 `time_sync` 真样本（只读） | P1 | 生产派 1–2 个只读 `power_info`/`app_list`，核对 `device_latency.time_sync` 出真实样本（预期 offset≈−17s、notice、abs_max≤20）、`channel_health` 分类、无 `device_clock_skew` 告警，证据落 evidence | **完成**（`power_info #97`、`app_list #98` 等待 6.0s 即 done；`poll_gap` 16/3、`clock_offset_sec` 均 **−17.0**（= server−device，负=设备快于服务器）/ 设备 RTC 快约 +17s；`time_sync(30min)=time_sync(1440)={offset_sec:−17.0, abs_max_sec:17.0, sample_count:2, status:"notice", thresholds:{5,120}}`；`channel_health=ok:1`；`alerts_active` 与 `clock_alerts_active` 均为空（**无 device_clock_skew 告警**）；`rows_clock_offset_null=93`（旧行不回填）；证据 `~/.tsb-local-lan/evidence/o1-prod-timesync-20261225-085100.json`） |
+| O2 双视口 QA | P1 | Playwright headless 1440×1000 + 390×844 × admin/readonly 走查 Settings 健康面板（通道健康卡 + 时钟偏差行 + 延迟分组）、Devices 页（通道提示 + 时钟小字）、接入向导（`/onboarding` 等价入口，仓库无该路由）、设备详情（磁力任务/最近活动折叠面板）；逐张截图记录问题并修 | **完成**（20 张截图 + `report.json` 落 `~/.tsb-local-lan/qa/shots/o2/`；发现问题 4 条真实缺陷 + 2 条非缺陷，见 docs/13 §46；修后复跑 consoleErrors=[]、无横向溢出、无 clipped、只读 hints=0/hasPanel=0） |
+| O2 修复项 | P1 | 休眠证据不随窗口丢失、可疑文案如实、异常卡片置顶、当前固件置顶 | **完成**（后端 `_channel_poll_gaps(since=None)` + `recent_gaps/stall_gap_max` + `poll_gap.recent_max_sec` + `suspect_stale` 文案 + 删「阈值为空」；前端通道卡片 suspect→backlog→sleeping→ok 置顶、固件分组当前固件置顶、补「窗口外最近一次 Xs」；+2 单测 → **679 passed**） |
+| O3 文案合卡对齐 | P2 | `time_sync`/`device_offline`/通道健康在设置页同一区域统一解释，避免同一休眠设备互相矛盾 | **完成**（统计卡下新增一行「设备健康口径」：离线≠链路故障 → 休眠先记离线走既有通知（冷却期内不重复）→ 通道健康按最近轮询间隔区分休眠中/可疑 → time_sync 只是 RTC 差值、不影响延迟统计） |
+| 拍板：毫秒级延迟 | — | 固件 v50 + 一次重启是否值得 | **不做独立 v50**：延后，随下次有实质 sysmodule 需求时一并加入 ms 字段（见 §N 拍板记录）；本轮未构建/部署 |
+| 门禁与发版 | P1 | pytest/ruff/vite build/readonly e2e 全过；发 r118 并核对 `/healthz` | **完成**（pytest **679 passed**、ruff clean、vite build 通过、readonly e2e 全通过；r118 / 0.24.0 / `68fc459`；迁移 36/36；镜像 `sha256:86ae4b23…97dc`） |
+
+**§O 剩余项（观察/记债）**：
+1. **毫秒级延迟（ms 字段）延后**：随下次有实质 sysmodule 需求时一并加（`picked_at_ms`/`device_now_ms` + 迁移），不单独立项、不单独重启设备。
+2. `channel_health` 语义按窗口：前端与告警固定 30 分钟窗口（当下现场）；`?window_min=1440` 会把历史休眠 gap 计入而判 `suspect`（生产 r118 复核实测：30min=`ok`、1440min=`suspect`，因 24h 内有 1848s 休眠 gap 且心跳新鲜），属历史统计，不作为告警口径。
+3. `device_latency.time_sync` 仍是窗口聚合：`window_min=30` 在样本滑出后回到空态（生产 30min 与 1440min 目前都还是 O1 的 2 个样本，因 1440 仍在窗口内）。
+4. QA 夹具/脚本（`/tmp/o2_seed_and_serve.py`、`/tmp/o2_shots.mjs`）为一次性本地脚本，未入库；如需常态化视觉回归应挪进 `service/web/e2e/`（本轮未做，避免扩大范围）。
+5. 生产 v48 旧行 `clock_offset_sec`/`poll_gap_sec` 与迁移 034 前固件 `unknown` 永远 NULL，不回填。
