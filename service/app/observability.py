@@ -25,7 +25,9 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from . import __version__
 from .config import Settings
@@ -82,6 +84,12 @@ _MAX_SNAPSHOT_POINTS = 500
 # J2 设备通道延迟可观测（docs/17 §J J2）：聚合窗口（分钟），默认 30、上限 1440。
 _LATENCY_DEFAULT_WINDOW_MIN = 30
 _LATENCY_WINDOW_MIN_RANGE = (1, 1440)
+
+# Q2 通道健康趋势（channel_trend）：默认近 7 天，钳制 1–30 天；按 Asia/Shanghai 自然日切桶。
+_TREND_DEFAULT_DAYS = 7
+_TREND_DAYS_RANGE = (1, 30)
+_TREND_TZ_NAME = "Asia/Shanghai"
+_TREND_STATE_KEYS = ("ok", "sleeping", "suspect", "backlog")
 
 
 def _now() -> int:
@@ -254,7 +262,12 @@ class ObservabilityService:
 
     # —— I2 平台与设备健康面板（只读聚合）——
 
-    def health_panel(self, *, window_min: int = _LATENCY_DEFAULT_WINDOW_MIN) -> dict[str, Any]:
+    def health_panel(
+        self,
+        *,
+        window_min: int = _LATENCY_DEFAULT_WINDOW_MIN,
+        days: int = _TREND_DEFAULT_DAYS,
+    ) -> dict[str, Any]:
         """I2 平台与设备健康只读聚合（docs/17 §I I2）。
 
         全部来自既有数据源：版本/build 读包版本与 ``TSB_BUILD_*`` 环境变量；迁移状态读
@@ -275,6 +288,7 @@ class ObservabilityService:
             devices = self._device_online_summary(conn)
             latency = self._aggregate_device_latency(conn, window_min)
             channel_health = self._aggregate_channel_health(conn, window_min, cfg)
+            channel_trend = self._aggregate_channel_trend(conn, cfg, days)
         finally:
             conn.close()
         logs = diag_log_cache.summary()
@@ -297,6 +311,7 @@ class ObservabilityService:
             "storage": metrics["storage"],
             "device_latency": latency,
             "channel_health": channel_health,
+            "channel_trend": channel_trend,
             "logs": logs,
         }
 
@@ -952,6 +967,215 @@ class ObservabilityService:
                 "note": note,
             }
         return payload
+
+    # —— Q2 通道健康趋势（channel_trend，按天聚合，只读诊断，不触发告警）——
+
+    _TREND_NOTE = (
+        "口径：按 Asia/Shanghai 自然日切桶（存储为 epoch 秒/UTC）；样本来自 device_tasks 历史行，"
+        "每条参与归类的样本复用 channel.* 阈值归入 ok/sleeping/suspect/backlog，份额=该类样本数/当日已归类样本数。"
+        "局限：历史心跳明细不落库（devices.status/last_seen_at 仅当前快照），趋势中的 sleeping 只由 "
+        "poll_gap ≥ sleep_gap_sec 的停摆间隔证据推导，不能区分真休眠与断网重试，也不代表休眠停留时长；"
+        "心跳过期但无停摆证据的 suspect_stale 现场在历史序列中不可复现；backlog 的「派发任务久等」分支"
+        "因在途任务历史快照不可得，趋势口径只看回包 p50。区间内无样本的日期不出桶，不补 0、不回填、不估算。"
+    )
+
+    @staticmethod
+    def _trend_day_bounds(now: int, days: int) -> tuple[list[str], dict[str, tuple[int, int]]]:
+        """返回 [今天-(days-1), 今天] 的上海自然日标签与各自 [00:00, 24:00) epoch 边界。"""
+        tz = ZoneInfo(_TREND_TZ_NAME)
+        today = datetime.fromtimestamp(now, tz).date()
+        labels = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+        bounds: dict[str, tuple[int, int]] = {}
+        for label in labels:
+            day = datetime.fromisoformat(label)
+            lo = datetime(day.year, day.month, day.day, tzinfo=tz)
+            bounds[label] = (int(lo.timestamp()), int((lo + timedelta(days=1)).timestamp()))
+        return labels, bounds
+
+    def _aggregate_channel_trend(
+        self, conn: sqlite3.Connection, cfg: dict[str, Any], days: int
+    ) -> dict[str, Any]:
+        """Q2：近 N 天通道健康趋势（样本占比口径，只读；不评估告警、不写库）。
+
+        口径与局限见 ``_TREND_NOTE``。无任何样本时 ``buckets=[]`` + 空态 note，不补 0、不回填。
+        """
+        lo_d, hi_d = _TREND_DAYS_RANGE
+        try:
+            days = _TREND_DEFAULT_DAYS if days is None else _clamp(int(days), lo_d, hi_d)
+        except (TypeError, ValueError):
+            days = _TREND_DEFAULT_DAYS
+        now = _now()
+        labels, bounds = self._trend_day_bounds(now, days)
+        start_epoch = bounds[labels[0]][0]
+
+        rows = conn.execute(
+            "SELECT device_id, created_at, updated_at, reported_at, picked_at,"
+            " poll_gap_sec, clock_offset_sec FROM device_tasks WHERE created_at >= ?",
+            (start_epoch,),
+        ).fetchall()
+
+        grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        tz = ZoneInfo(_TREND_TZ_NAME)
+        for row in rows:
+            ts = int(row["created_at"] or 0)
+            label = datetime.fromtimestamp(ts, tz).date().isoformat()
+            if label not in bounds:
+                continue
+            grouped.setdefault((label, str(row["device_id"])), []).append(row)
+
+        budget = int(cfg["channel.gap_budget_sec"])
+        suspect_gap = int(cfg["channel.suspect_gap_sec"])
+        sleep_gap = int(cfg["channel.sleep_gap_sec"])
+        backlog_report = int(cfg["channel.backlog_report_sec"])
+        min_samples = int(cfg["channel.min_samples"])
+
+        def _pickup_report(r: sqlite3.Row) -> tuple[float | None, float | None]:
+            created = int(r["created_at"] or 0)
+            reported = _row_value(r, "reported_at")
+            picked = _row_value(r, "picked_at")
+            updated = int(_row_value(r, "updated_at") or 0)
+            if reported is None:
+                return None, None
+            reported = int(reported)
+            if picked is not None and created <= int(picked) <= reported:
+                return float(int(picked) - created), float(reported - int(picked))
+            if updated >= created and updated <= reported:
+                return float(updated - created), float(reported - updated)
+            return None, None
+
+        day_devices: dict[str, list[dict[str, Any]]] = {}
+        day_totals: dict[str, dict[str, Any]] = {}
+        for label in labels:
+            day_devices[label] = []
+            day_totals[label] = {
+                "gaps": [],
+                "clock": [],
+                "counts": {k: 0 for k in _TREND_STATE_KEYS},
+                "classified": 0,
+            }
+
+        for (label, device_id), drows in grouped.items():
+            gaps: list[float] = []
+            clock: list[float] = []
+            pickups: list[float] = []
+            reports: list[float] = []
+            for r in drows:
+                gap = _row_value(r, "poll_gap_sec")
+                if gap is not None and int(gap) >= 0:
+                    gaps.append(float(int(gap)))
+                offset = _row_value(r, "clock_offset_sec")
+                if offset is not None:
+                    try:
+                        clock.append(float(offset))
+                    except (TypeError, ValueError):
+                        pass
+                pickup, report = _pickup_report(r)
+                if pickup is not None:
+                    pickups.append(pickup)
+                    reports.append(report)
+
+            pickup_p50 = _median(pickups)
+            report_p50 = _percentile(reports, 0.5)
+            backlog = (
+                len(reports) >= min_samples
+                and report_p50 is not None
+                and report_p50 > backlog_report
+                and (pickup_p50 is None or pickup_p50 <= suspect_gap)
+            )
+            anomalies = sum(1 for g in gaps if g > budget)
+            counts = {k: 0 for k in _TREND_STATE_KEYS}
+            classified = 0
+            for r in drows:
+                gap = _row_value(r, "poll_gap_sec")
+                if gap is not None:
+                    g = int(gap)
+                    if g >= sleep_gap:
+                        state = "sleeping"
+                    elif g > suspect_gap:
+                        state = "suspect"
+                    elif g > budget:
+                        state = "suspect" if anomalies >= min_samples else "ok"
+                    else:
+                        state = "ok"
+                elif backlog:
+                    state = "backlog"
+                else:
+                    continue
+                counts[state] += 1
+                classified += 1
+
+            shares = (
+                {k: round(counts[k] / classified, 4) for k in _TREND_STATE_KEYS}
+                if classified
+                else {k: None for k in _TREND_STATE_KEYS}
+            )
+            entry: dict[str, Any] = {
+                "device_id": device_id,
+                "state_counts": counts,
+                "sample_count": classified,
+                "shares": shares,
+                "poll_gap": {
+                    "p50_sec": round(_median(gaps), 1) if gaps else None,
+                    "p95_sec": round(_percentile(gaps, 0.95), 1) if gaps else None,
+                    "sample_count": len(gaps),
+                },
+                "time_sync": {
+                    "offset_sec": round(_median(clock), 1) if clock else None,
+                    "sample_count": len(clock),
+                },
+            }
+            day_devices[label].append(entry)
+
+            total = day_totals[label]
+            total["gaps"].extend(gaps)
+            total["clock"].extend(clock)
+            total["classified"] += classified
+            for k in _TREND_STATE_KEYS:
+                total["counts"][k] += counts[k]
+
+        buckets: list[dict[str, Any]] = []
+        for label in labels:
+            total = day_totals[label]
+            if not total["gaps"] and not total["clock"] and total["classified"] == 0:
+                continue  # 当日无任何通道证据：不出桶，不补 0
+            day_shares = (
+                {k: round(total["counts"][k] / total["classified"], 4) for k in _TREND_STATE_KEYS}
+                if total["classified"]
+                else {k: None for k in _TREND_STATE_KEYS}
+            )
+            buckets.append(
+                {
+                    "day": label,
+                    "devices": day_devices[label],
+                    "state_counts": total["counts"],
+                    "sample_count": total["classified"],
+                    "shares": day_shares,
+                    "poll_gap": {
+                        "p50_sec": round(_median(total["gaps"]), 1) if total["gaps"] else None,
+                        "p95_sec": round(_percentile(total["gaps"], 0.95), 1) if total["gaps"] else None,
+                        "sample_count": len(total["gaps"]),
+                    },
+                    "time_sync": {
+                        "offset_sec": round(_median(total["clock"]), 1) if total["clock"] else None,
+                        "sample_count": len(total["clock"]),
+                    },
+                }
+            )
+
+        empty = not buckets
+        note = (
+            f"近 {days} 天没有通道样本，唤醒设备派一个只读任务后开始积累。"
+            if empty
+            else self._TREND_NOTE
+        )
+        return {
+            "days": days,
+            "timezone": _TREND_TZ_NAME,
+            "day_range": {"start": labels[0], "end": labels[-1]},
+            "empty": empty,
+            "buckets": buckets,
+            "note": note,
+        }
 
     def _device_latency_phase_summary(
         self, conn: sqlite3.Connection, start: int
