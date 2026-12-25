@@ -2452,7 +2452,7 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 **R4 生产只读复核（r121，容器内管理员/只读签名 GET + 匿名无头 GET，全程无写请求）**：匿名抽样 15 条非公开路径**全部 `401 TSB_AUTH_MISSING`**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/health-panel?days=7`、`/api/settings`、`/api/device-assets`、`/api/devices/{id}/tasks|apps|diagnostic-pack` 等），`/healthz` 仍 **200**；只读身份抽样：读接口 **200**（`/api/devices`、`/api/devices/alerts`、`/api/devices/metrics`、`/api/settings`、`/api/devices/{id}/tasks`、`/api/devices/{id}/apps`），管理员读 **403 `TSB_FORBIDDEN_READONLY`**（`/api/health-panel?days=7`、`/api/device-assets`、`/api/devices/{id}/diagnostic-pack`）；管理员对照这四条均 **200**。抽样中 3 条与矩阵无冲突的边界：`GET /api/devices/{id}` 本就无该路由（405，非权限）；`/api/session` 网关模式 404（登录关闭，docs/21 已记）；`/api/audit|/api/logs|/api/collections|/api/metrics` 为不存在的旧路径（404）。证据 `~/.tsb-local-lan/evidence/r4-prod-r121-20261225.json`。**0 设备重启**（累计仍 11）、**未派任何写/安装任务**。
 
 
-## 四十五、§S S1 SQLite 在线备份 / S2 恢复演练（2026-12-25，未发版 / 0.31.0）
+## 四十五、§S S1 SQLite 在线备份 / S2 恢复演练（2026-12-25，r122 / 0.31.0）
 
 **需求**：平台内置 SQLite 在线备份（WAL 安全、写完即校验、双重轮转、失败告警不破坏旧备份），本机隔离库走一遍备份→恢复闭环并留证据；本轮**不发版**（r122 由主代理部署），不碰固件、不部署平台、不向生产设备派任务、生产只读。
 
@@ -2467,4 +2467,16 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **门禁**：pytest 见本轮收尾记录；ruff clean、`bun run build` 通过、`e2e:readonly` / `e2e:health-panel` / `e2e:permission` 回归通过（具体数字见提交说明）。
 
-**发版 r122 记录（主代理补）**：本轮仅本地实现与隔离演练，未自行构建 / 部署；版本号 **0.31.0**（`0.30.0` 留给 GitHub release bot，避免撞号）。0 设备重启、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`、未删正式游戏、未派生产任务。
+**发版 r122 记录（主代理补，2026-12-25）**
+- **版本**：三处 `0.31.0`（`0.30.0` 留给 GitHub release bot，避免撞号）；HEAD = `a7bbdcf`（`a7bbdcf2bce7226ddf5c53bebf55c374df62eaaf`）。
+- **构建**：adep Hub project `b192aaf7-5c51-4956-acde-51c0a9ca59f5` / service `torrentseedbox`，镜像 `adep/torrentseedbox:r122`。前三次 build（`4d92911b…`、`86799054…`、`f972f1ea-2f9d-491a-ae84-1252bea5470d`）均在 build 节点 `pip install --no-cache-dir -r requirements.txt` 阶段因 `files.pythonhosted.org` ReadTimeout 失败（exit=2，非代码问题，历史上 r91 同类）；第四次提交同一 payload 成功，build `f972f1ea-2f9d-491a-ae84-1252bea5470d` → `succeeded`，image `sha256:adad4f329e3e559397ac5bea1a19a72bcbb76dc9527fb9b5dd05098f2505e892`。提交/轮询/部署均从生产节点 `100.64.0.2` 执行（本机到 adep.top 的 TLS 持续 `SSL_ERROR_SYSCALL`/`UNEXPECTED_EOF` 抖动）。
+- **部署**：声明 release rev 271（`adep/torrentseedbox:r122`）→ deploy → desired rev 272 → `running`。
+- **`/healthz` 核对（部署后）**：`{"status":"ok","service":"torrentseedbox","version":"0.31.0","build":{"ref":"r122","commit":"a7bbdcf2bce7226ddf5c53bebf55c374df62eaaf","time":"2026-12-25T19:33:13+0800"}}`，commit MATCH。
+- **生产只读复核**：匿名 `GET /api/backups/status` → **401**；宿主只读打开 `app.db`（`mode=ro`）settings 表：`backup.enabled=false`、`backup.interval_minutes=1440`、`backup.keep_days=7`、`backup.dir=""`、`backup.alert_cooldown_minutes=30`，`schema_migrations=36`（36/36）。生产 `backup.enabled` 保持 **false**（是否开启见 docs/17 §S 建议项，待用户拍板）。
+- **生产 `/tmp` 备份演练（只读源 + 节点宿主 `/tmp` 目标，不动线上库）**：见下条。演练文件已删、`/healthz` 前后无变化。
+- **约束核对**：0 设备重启（累计仍 11）、未构建 v50、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1、未删正式游戏、未派生产任务。
+
+**S2 生产只读备份演练（2026-12-25 20:03，主代理执行）**
+- 源：生产宿主卷 `/vol1/adep/volumes/torrentseedbox-data/config/app.db`（容器内 `/var/lib/torrentseedbox/config/app.db`），`mode=ro` 只读打开，源 `app.db` **76,800,000 B**（+ `app.db-wal` 77,917,472 B）；目标：节点宿主 `/tmp/tsb-drill-20261225-200318.db`（容器内 `/tmp` 是 64M tmpfs，不可用；首次容器内尝试 `database or disk is full`，半成品已清）。
+- 结果：`sqlite3.Connection.backup()` 耗时 **99.1 ms**，目标 **76,800,000 B**；`PRAGMA integrity_check = ok`；`user_version=0`；迁移 **36/36**（latest = code max = `036_device_task_clock_offset`）；**39 张表逐表行数与源一致（`tables_equal=true`,`diff_tables={}`）**；关键行 `devices=1, device_tasks=95, audit_logs=217, alert_events=39, settings=82, schema_migrations=36`（`share_links=1, tasks=7, sqlite_sequence=18`）。
+- 演练前后 `healthz` 均为 r121（部署 r122 前执行）无变化；`/tmp` 演练文件与 `-shm`/`-wal` 残留已删；证据 `~/.tsb-local-lan/evidence/s2-prod-backup-drill-20261225.json`。

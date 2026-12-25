@@ -501,20 +501,22 @@ D 2021 0...`）、#3 `album_list` `done`；#7/#8 `install` 重试后仍 `failed`
 **§R 剩余项（顺延主代理 / 后续）**：
 1. **R4 生产只读复核**：**完成**（r121 线上抽样：匿名 15 条非公开路径全 `401 TSB_AUTH_MISSING`、`/healthz` 200；只读读接口 200（devices/alerts/metrics/settings/tasks/apps）、管理员读 403 `TSB_FORBIDDEN_READONLY`（health-panel/device-assets/diagnostic-pack）、管理员对照 200；`GET /api/devices/{id}` 无该路由 405、`/api/session` 网关模式 404、旧路径 404 三条边界与矩阵不冲突；全程无写请求、证据 `~/.tsb-local-lan/evidence/r4-prod-r121-20261225.json`）
 2. **R5 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，列为后续候选。
-3. **origin 推送暂挂（环境阻塞，2026-12-25 12:5x）**：Gitea 宿主 `100.64.0.5`（hp）在本机与生产节点 `100.64.0.2` 上均 ping 100% 丢包、`git.a.jajabjbj.top:222` 连接超时，`git push origin HEAD` 报 `access rights / repository exists`；代码与文档已推到 github（`dd88320`+），本地 `main` 领先 origin，**恢复后只需 `git push origin HEAD`（无冲突、禁 force）**。不是权限或凭据问题（同一把 key 此前一直正常）。
+3. **origin 推送已恢复（复核 2026-12-25 19:xx）**：此前 12:5x Gitea 宿主 `100.64.0.5`（hp）不可达（本机与 `100.64.0.2` 均 ping 100% 丢包），`git push origin` 失败；后续 `git ls-remote origin main` 复核返回 `50d6850e…` 与本地 HEAD 一致（说明 `§R` 的 4 个提交已同步到 origin），此后 `§S` 的 `eb68c72/2f0744a/ab7a927/a7bbdcf` 均正常推送 origin，origin 与 github 一致、工作树干净。`100.64.0.5` 的 ICMP 仍不通不影响 git 经其他路径同步。
 4. 设备级 ACL 写路径的 `TSB_FORBIDDEN_DEVICE` 细分（已配置授权但缺动作权限）在本矩阵按 403 拒绝口径登记；多授权角色的组合用例待后续按真实 ACL 场景补 e2e。
 
-## §S SQLite 在线备份 / 恢复演练（2026-12-25，未发版 / 0.31.0）
+## §S SQLite 在线备份 / 恢复演练（2026-12-25，已发版 r122 / 0.31.0）
 
-约束：**0 重启设备**、不构建/部署固件、不部署平台、不改 production 默认值；备份演练隔离临时库 + 本地夹具，不连真机、不读生产库。S1/S2 已跑完；S3 文档一致性校验顺延后续。
+约束：**0 重启设备**、不构建 v50 固件、不改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled` / J1、不改 production 默认值（`backup.enabled` 保持 false）；生产最多只读查询 + 节点 `/tmp` 做一次备份演练（不动线上库文件、不派任务）。S1/S2 已跑完并随 r122 上线；S3 文档一致性校验顺延后续。
 
 | 任务 | 优先级 | 范围与验收 | 状态 |
 | --- | --- | --- | --- |
 | S1 平台内置 SQLite 在线备份 | P1 | `Connection.backup()` 在线逐页备份（WAL 安全、不阻塞写）；UTC 文件名 + 临时名原子替换；写完校验 `integrity_check=ok` + 迁移数入状态；`keep_days` + 数量上限双重轮转；失败告警去重键 `db_backup:fail`、冷却可配；调度复用既有 5s tick；仅管理员接口（status / run 二次确认 + 审计 `backup.run` / verify 只读校验）；无在线覆盖/恢复接口；前端「数据备份」卡，立即备份仅管理员可见 | **完成**（`app/backups.py` + 5 个 `backup.*` 设置键 + 3 条路由 + 审计标签；`tests/test_backups.py` 14 例；e2e 矩阵补 3 条路由） |
-| S2 本机隔离库恢复演练 | P1 | 隔离实例备份 → 备份文件拷到全新目录作为恢复库 → 新实例起服务；`/healthz` 200、迁移数 36/36、逐表行数与源库一致；证据落 JSON，临时目录/库清理 | **完成**（dev 库隔离拷贝；备份 724,992 B / ok / 36 迁移 / 33 表零差异；证据 `~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`） |
+| S2 恢复演练（本机隔离库 + 生产只读 `/tmp`） | P1 | 隔离实例备份 → 备份文件拷到全新目录作为恢复库 → 新实例起服务；`/healthz` 200、迁移数 36/36、逐表行数与源库一致；证据落 JSON，临时目录/库清理 | **完成**（① 本机：dev 库隔离拷贝，备份 724,992 B / ok / 36 迁移 / 33 表零差异，恢复实例 `/healthz` 200；证据 `~/.tsb-local-lan/evidence/s1-backup-drill-1798197727.json`。② 生产只读源 + 节点宿主 `/tmp` 目标：源 `app.db` 76,800,000 B（+WAL 77,917,472 B）→ 备份 **76,800,000 B / 99.1 ms / integrity `ok` / 迁移 36/36 / 39 表逐表全等（diff 空）**，关键行 `devices=1, device_tasks=95, audit_logs=217, alert_events=39, settings=82, schema_migrations=36`；演练文件已删、`/healthz` 无变化；证据 `~/.tsb-local-lan/evidence/s2-prod-backup-drill-20261225.json`） |
 | S3 文档一致性校验 | P2 | docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本；与 §R R5 合并候选 | **pending**（后续） |
 
+**发版记录（r122，2026-12-25，主代理）**：三处版本 `0.31.0`；HEAD `a7bbdcf`（`a7bbdcf2bce7226ddf5c53bebf55c374df62eaaf`）；镜像 `adep/torrentseedbox:r122` / `sha256:adad4f329e3e559397ac5bea1a19a72bcbb76dc9527fb9b5dd05098f2505e892`（build `f972f1ea-2f9d-491a-ae84-1252bea5470d`，前三次 build 在 build 节点 `pip install` 读 `files.pythonhosted.org` 超时失败，第四次成功）；release rev 271 → deploy → 272 `running`；`/healthz` = `0.31.0` / `ref r122` / `commit a7bbdcf…` MATCH。生产只读复核：匿名 `/api/backups/status` 401；settings 表 `backup.enabled=false`、`interval_minutes=1440`、`keep_days=7`、`dir=""`、`alert_cooldown_minutes=30`；`schema_migrations=36`。详细记录见 `docs/12` 四十五。
+
 **§S 剩余项（顺延主代理 / 后续）**：
-1. **生产是否开启备份待用户拍板**：`backup.enabled` 默认 false，本轮未擅自打开；建议先每日一次（`interval_minutes=1440`）、保留 7 天（`keep_days=7`），目录先用默认 `backups/`，观察一轮失败告警与轮转后再调外部路径。
-2. **生产侧 `/tmp` 目标演练**：r122 部署后由主代理在生产节点做（只读源 + `/tmp` 目标），核对线上备份文件 `integrity=ok`、迁移数与保留份数；本轮未对生产做任何写入。
+1. **生产是否开启备份待用户拍板**：本轮部署后 `backup.enabled` 仍为 **false**（未擅自打开）。建议：**先开每日一次**（`interval_minutes=1440`）+ **保留 7 天**（`keep_days=7`）+ 目录先用默认 `backups/`（数据卷内，随卷一起被快照/备份）；打开后观察一轮（成功写入 + 轮转 + `GET /api/backups/status` 校验 `ok` + 失败告警通道）再决定是否改外部路径或缩短间隔。理由：生产库 76.8 MB（+WAL 77.9 MB）、在线备份实测 99 ms，每 24h 一次开销可忽略；7 天保留 ≈ 7×~77 MB ≈ 0.55 GB，占卷空间小。等用户拍板后再开，不擅自改线上设置。
+2. **生产侧 `/tmp` 目标演练**：**完成**（2026-12-25 20:03，只读源 + 节点宿主 `/tmp` 目标，数字见上表 S2 行；`/tmp` 演练文件及 `-shm`/`-wal` 残留已删）。
 3. **S3 文档一致性校验**：随 R5 一起补脚本（设置键三处登记、接口文档与路由、审计标签与动作键一致）。
