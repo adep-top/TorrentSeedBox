@@ -96,6 +96,12 @@ EDITABLE_SETTINGS: dict[str, tuple[str, int | None, int | None]] = {
     "media.auto_sync_interval_minutes": ("int", 5, 1440),
     "media.auto_sync_subdir": ("str_opt", None, None),
     "media.auto_sync_limit": ("int", 0, 50),
+    # §S S1 SQLite 在线备份（默认关闭；间隔/保留天数/目录/失败告警冷却保守）
+    "backup.enabled": ("bool", None, None),
+    "backup.interval_minutes": ("int", 5, 10080),
+    "backup.keep_days": ("int", 1, 3650),
+    "backup.dir": ("str_opt", None, None),
+    "backup.alert_cooldown_minutes": ("int", 1, 1440),
 }
 
 # 重试范围限定键：开关开启期间调整这些键同样视为扩大/变更重试范围，须二次确认。
@@ -178,6 +184,11 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "media.auto_sync_interval_minutes": 360,
     "media.auto_sync_subdir": "",
     "media.auto_sync_limit": 0,
+    "backup.enabled": False,
+    "backup.interval_minutes": 1440,
+    "backup.keep_days": 7,
+    "backup.dir": "",
+    "backup.alert_cooldown_minutes": 30,
 }
 
 

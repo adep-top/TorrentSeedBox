@@ -97,6 +97,8 @@ ACTION_LABELS: dict[str, str] = {
     "media.auto_sync_enabled": "开启定时相册同步",
     "media.auto_sync_disabled": "关闭定时相册同步",
     "media.auto_sync_config": "修改定时相册同步参数",
+    "backup.run": "手动触发 SQLite 在线备份",
+    "backup.verify": "校验备份文件完整性",
     "notify.test": "测试通知发送",
     "api.write": "写操作",
 }
@@ -156,6 +158,8 @@ _RULES: list[tuple[str, re.Pattern[str], str, int | None]] = [
     ("POST", re.compile(r"^/api/maintenance/cleanup/preview$"), "maintenance.cleanup_preview", None),
     ("POST", re.compile(r"^/api/maintenance/cleanup/run$"), "maintenance.cleanup_run", None),
     ("POST", re.compile(r"^/api/maintenance/inspect/check$"), "maintenance.inspect_check", None),
+    ("POST", re.compile(r"^/api/backups/run$"), "backup.run", None),
+    ("POST", re.compile(r"^/api/backups/([^/]+)/verify$"), "backup.verify", 1),
     ("POST", re.compile(r"^/api/devices$"), "device.create", None),
     ("PATCH", re.compile(r"^/api/devices/([^/]+)$"), "device.rename", 1),
     ("POST", re.compile(r"^/api/devices/([^/]+)/token/rotate$"), "device.token.rotate", 1),

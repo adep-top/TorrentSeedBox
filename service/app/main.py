@@ -59,6 +59,7 @@ from .auth import (
     verify_gateway_request,
     verify_session_token,
 )
+from .backups import BackupService
 from .bundles import BundleService
 from .catalog import CatalogService
 from .config import ConfigError, Settings, load_settings
@@ -204,6 +205,7 @@ async def _device_jobs_loop(
     maintenance: MaintenanceService,
     media_sync: MediaSyncService,
     auto_sync: MediaAutoSyncService,
+    backups: BackupService,
 ) -> None:
     """设备远程任务循环：推进磁力下载 -> 生成安装任务，同步设备任务终态，并评估设备告警。"""
     while True:
@@ -213,6 +215,7 @@ async def _device_jobs_loop(
             await asyncio.to_thread(devices.automation_maintenance)
             await asyncio.to_thread(observability.evaluate_alerts)
             await asyncio.to_thread(maintenance.run_scheduled)
+            await asyncio.to_thread(backups.run_scheduled)
             await asyncio.to_thread(media_sync.advance_all)
             await asyncio.to_thread(auto_sync.run_scheduled)
         except asyncio.CancelledError:
@@ -486,6 +489,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         app.state.acl = AclService(resolved)
         app.state.observability = ObservabilityService(resolved, notifier=notify_service)
         app.state.maintenance = MaintenanceService(resolved, notifier=notify_service)
+        app.state.backups = BackupService(resolved, notifier=notify_service)
         app.state.media_sync = MediaSyncService(resolved, devices=app.state.devices, notifier=notify_service)
         app.state.media_auto_sync = MediaAutoSyncService(
             resolved,
@@ -515,6 +519,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
                     app.state.maintenance,
                     app.state.media_sync,
                     app.state.media_auto_sync,
+                    app.state.backups,
                 )
             )
         try:
@@ -1804,6 +1809,48 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
     def api_maintenance_inspect_check(request: Request) -> dict[str, Any]:
         _require_admin(request)
         return request.app.state.maintenance.evaluate_inspection()
+
+    # —— §S S1 SQLite 在线备份（docs/17 §S；无在线恢复/覆盖入口）——
+
+    @app.get("/api/backups/status")
+    def api_backups_status(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return request.app.state.backups.status()
+
+    @app.post("/api/backups/run")
+    async def api_backups_run(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        svc: BackupService = request.app.state.backups
+        payload = await _optional_json_body(request)
+        confirmed = bool(payload.get("confirmed", False))
+        if not confirmed:
+            raise ApiError(
+                400,
+                "TSB_CONFIRM_REQUIRED",
+                "手动备份为管理员操作，须二次确认（confirmed=true）",
+            )
+        result = svc.run_backup(trigger="manual", actor=_actor_key(request))
+        identity = getattr(request.state, "identity", None)
+        record_event(
+            resolved.db_path,
+            action="backup.run",
+            method=request.method,
+            path=request.url.path,
+            target=str(result.get("file") or result.get("last_file") or ""),
+            status_code=200 if result.get("ok") else 500,
+            actor_email=str(getattr(identity, "email", "") or ""),
+            actor_user_id=str(getattr(identity, "user_id", "") or ""),
+            actor_role="admin" if getattr(request.state, "is_admin", False) else "readonly",
+            detail=f"触发 {result.get('file') or result.get('reason')}；ok={bool(result.get('ok'))}",
+        )
+        if not result.get("ok"):
+            raise ApiError(500, "TSB_BACKUP_FAILED", result.get("error") or result.get("reason") or "备份失败")
+        return result
+
+    @app.post("/api/backups/{name}/verify")
+    async def api_backups_verify(request: Request, name: str) -> dict[str, Any]:
+        _require_admin(request)
+        return request.app.state.backups.verify(name)
 
     @app.post("/api/devices", status_code=201)
     async def api_device_create(request: Request) -> JSONResponse:
