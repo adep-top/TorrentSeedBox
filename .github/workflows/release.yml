@@ -53,14 +53,13 @@ jobs:
           curl -fsSL -o /tmp/py311.tar.gz "https://gh-proxy.com/https://github.com/actions/python-versions/releases/download/3.11.18-40260280589/python-3.11.18-linux-24.04-x64.tar.gz"
           sudo mkdir -p /opt/python3.11
           sudo tar -xzf /tmp/py311.tar.gz -C /opt/python3.11
-          sudo ln -sf /opt/python3.11/bin/python3.11 /opt/python3.11/bin/python
-          sudo ln -sf /opt/python3.11/bin/python3.11 /opt/python3.11/bin/python3
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /opt/python3.11/bin/pip
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /opt/python3.11/bin/pip3
+          echo /opt/python3.11/lib | sudo tee /etc/ld.so.conf.d/python3.11.conf >/dev/null
+          sudo ldconfig
           sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python
           sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python3
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /usr/local/bin/pip
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /usr/local/bin/pip3
+          printf '#!/bin/sh\nexec /opt/python3.11/bin/python3.11 -m pip "$@"\n' | sudo tee /usr/local/bin/pip >/dev/null
+          sudo chmod +x /usr/local/bin/pip
+          sudo cp /usr/local/bin/pip /usr/local/bin/pip3
 
       - name: Resolve release target
         id: target
@@ -134,14 +133,13 @@ jobs:
           curl -fsSL -o /tmp/py311.tar.gz "https://gh-proxy.com/https://github.com/actions/python-versions/releases/download/3.11.18-40260280589/python-3.11.18-linux-24.04-x64.tar.gz"
           sudo mkdir -p /opt/python3.11
           sudo tar -xzf /tmp/py311.tar.gz -C /opt/python3.11
-          sudo ln -sf /opt/python3.11/bin/python3.11 /opt/python3.11/bin/python
-          sudo ln -sf /opt/python3.11/bin/python3.11 /opt/python3.11/bin/python3
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /opt/python3.11/bin/pip
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /opt/python3.11/bin/pip3
+          echo /opt/python3.11/lib | sudo tee /etc/ld.so.conf.d/python3.11.conf >/dev/null
+          sudo ldconfig
           sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python
           sudo ln -sf /opt/python3.11/bin/python3.11 /usr/local/bin/python3
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /usr/local/bin/pip
-          sudo ln -sf /opt/python3.11/bin/pip3.11 /usr/local/bin/pip3
+          printf '#!/bin/sh\nexec /opt/python3.11/bin/python3.11 -m pip "$@"\n' | sudo tee /usr/local/bin/pip >/dev/null
+          sudo chmod +x /usr/local/bin/pip
+          sudo cp /usr/local/bin/pip /usr/local/bin/pip3
 
       - name: Backend test gate
         working-directory: service
