@@ -70,6 +70,11 @@ export const checkMaintenanceInspection = () => apiPost('/api/maintenance/inspec
 // J1 相册定时增量自动同步（docs/17 §J J1）
 export const getMediaAutoSyncStatus = () => apiGet('/api/media-auto-sync/status')
 
+// §S S1 SQLite 在线备份（docs/17 §S）
+export const getBackupStatus = () => apiGet('/api/backups/status')
+export const runBackupNow = (body) => apiPost('/api/backups/run', body)
+export const verifyBackup = (name) => apiPost(`/api/backups/${encodeURIComponent(name)}/verify`, {})
+
 function _throwHttp(resp, data) {
   if (resp.ok) return
   if (resp.status === 401) window.dispatchEvent(new CustomEvent('tsb-auth-required'))

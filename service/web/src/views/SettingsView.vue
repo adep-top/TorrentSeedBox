@@ -668,6 +668,60 @@
       </div>
     </div>
 
+    <div id="settings-backup" class="panel ux-section">
+      <h2 class="panel-title">数据备份（§S）</h2>
+      <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+        用 SQLite 在线备份 API 逐页复制当前库（WAL 安全、不阻塞写），写完即做完整性校验并记录迁移数；
+        默认关闭。恢复为手工运维步骤（停服务 → 取备份 → 校验 → 替换 → 起服务），见 docs/06 备份 runbook；
+        本面板不提供在线覆盖 / 恢复入口。
+      </n-alert>
+      <div class="form-grid">
+        <div class="form-row">
+          <span class="form-label">启用定期备份（默认关闭）</span>
+          <n-switch v-model:value="form.bEnabled" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">备份间隔（分钟，5–10080，默认 1440）</span>
+          <n-input-number v-model:value="form.bIntervalMinutes" :min="5" :max="10080" :show-button="false" placeholder="1440" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">备份保留天数（1–3650，默认 7）</span>
+          <n-input-number v-model:value="form.bKeepDays" :min="1" :max="3650" :show-button="false" placeholder="7" :disabled="!canWrite" />
+        </div>
+        <div class="form-row full">
+          <span class="form-label">备份目录（留空 = 库所在目录 backups/，可填外部绝对路径）</span>
+          <n-input v-model:value="form.bDir" placeholder="留空 = 默认 backups/" :disabled="!canWrite" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">失败告警冷却（分钟，1–1440，默认 30）</span>
+          <n-input-number v-model:value="form.bAlertCooldownMinutes" :min="1" :max="1440" :show-button="false" placeholder="30" :disabled="!canWrite" />
+        </div>
+      </div>
+
+      <div class="meta-row" style="margin-top: 12px; flex-wrap: wrap; gap: 4px 12px">
+        <span v-if="backupStatus.last_success_at">
+          最近备份：{{ fmtTime(backupStatus.last_success_at) }}
+        </span>
+        <span v-else>最近备份：暂无记录</span>
+        <span v-if="backupStatus.last_file">
+          文件：{{ backupStatus.last_file }} · {{ fmtBytes(backupStatus.last_size_bytes) }}
+        </span>
+        <span v-if="backupStatus.last_integrity">
+          校验：{{ backupStatus.last_integrity === 'ok' ? '通过' : backupStatus.last_integrity }}
+          <template v-if="backupStatus.last_migrations != null">· 迁移 {{ backupStatus.last_migrations }}</template>
+        </span>
+        <span v-if="backupStatus.next_run_at">下次预计：{{ fmtTime(backupStatus.next_run_at) }}</span>
+        <span>已保留：{{ backupStatus.retained_count || 0 }} 份 · {{ fmtBytes(backupStatus.retained_bytes) }}</span>
+      </div>
+      <div v-if="backupStatus.last_error" class="error-text" style="margin-top: 8px">
+        最近失败：{{ backupStatus.last_error }}
+      </div>
+
+      <div class="actions-row" style="margin-top: 12px">
+        <n-button v-if="canWrite" size="small" secondary :loading="runningBackup" @click="runBackupNow">立即备份</n-button>
+      </div>
+    </div>
+
     <div id="settings-media-auto-sync" class="panel ux-section">
       <h2 class="panel-title">定时相册同步（J1）</h2>
       <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
@@ -726,6 +780,8 @@ import {
   runMaintenanceCleanup,
   checkMaintenanceInspection,
   getMediaAutoSyncStatus,
+  getBackupStatus,
+  runBackupNow as apiRunBackup,
 } from '../api'
 import { message, dialog } from '../ui'
 import { canWrite } from '../auth'
@@ -743,6 +799,7 @@ const sections = [
   { id: 'settings-alerts', label: '运行告警' },
   { id: 'settings-notify', label: '通知与自动化' },
   { id: 'settings-maintenance', label: '定时维护' },
+  { id: 'settings-backup', label: '数据备份' },
   { id: 'settings-media-auto-sync', label: '定时相册同步' },
 ]
 
@@ -925,6 +982,8 @@ const maintenanceReport = ref(null)
 const previewingCleanup = ref(false)
 const runningCleanup = ref(false)
 const checkingInspection = ref(false)
+const backupStatus = ref({})
+const runningBackup = ref(false)
 const autoSyncStatus = ref({})
 const cleanupScopeOptions = [
   { label: '转换产物目录（data/convert 终态过期产物）', value: 'convert_products' },
@@ -995,6 +1054,11 @@ const form = reactive({
   mAutoSyncIntervalMinutes: 360,
   mAutoSyncSubdir: '',
   mAutoSyncLimit: 0,
+  bEnabled: false,
+  bIntervalMinutes: 1440,
+  bKeepDays: 7,
+  bDir: '',
+  bAlertCooldownMinutes: 30,
 })
 
 function apply(settings) {
@@ -1054,6 +1118,11 @@ function apply(settings) {
   form.mAutoSyncIntervalMinutes = Number(settings['media.auto_sync_interval_minutes'] ?? 360)
   form.mAutoSyncSubdir = String(settings['media.auto_sync_subdir'] || '')
   form.mAutoSyncLimit = Number(settings['media.auto_sync_limit'] ?? 0)
+  form.bEnabled = Boolean(settings['backup.enabled'])
+  form.bIntervalMinutes = Number(settings['backup.interval_minutes'] ?? 1440)
+  form.bKeepDays = Number(settings['backup.keep_days'] ?? 7)
+  form.bDir = String(settings['backup.dir'] || '')
+  form.bAlertCooldownMinutes = Number(settings['backup.alert_cooldown_minutes'] ?? 30)
   loadedSettings.value = settings
   savedFormJson.value = JSON.stringify(form)
 }
@@ -1104,7 +1173,7 @@ async function load() {
   try {
     const data = await apiGet('/api/settings')
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance(), loadHealth(), loadMediaAutoSync()])
+    await Promise.all([loadAlerts(), loadNotify(), loadMaintenance(), loadHealth(), loadMediaAutoSync(), loadBackupStatus()])
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载设置失败')
   } finally {
@@ -1125,6 +1194,17 @@ async function loadMediaAutoSync() {
     autoSyncStatus.value = await getMediaAutoSyncStatus()
   } catch (cause) {
     if (cause.status !== 401) message.error(cause.message || '加载定时相册同步状态失败')
+  }
+}
+
+async function loadBackupStatus() {
+  try {
+    backupStatus.value = await getBackupStatus()
+  } catch (cause) {
+    // 401/403：匿名或只读身份无权访问备份状态，面板留空不打扰
+    if (cause.status !== 401 && cause.status !== 403) {
+      message.error(cause.message || '加载备份状态失败')
+    }
   }
 }
 
@@ -1243,11 +1323,16 @@ async function save() {
         'media.auto_sync_interval_minutes': Math.min(1440, Math.max(5, Math.round(Number(form.mAutoSyncIntervalMinutes || 360)))),
         'media.auto_sync_subdir': String(form.mAutoSyncSubdir || '').trim(),
         'media.auto_sync_limit': Math.min(50, Math.max(0, Math.round(Number(form.mAutoSyncLimit || 0)))),
+        'backup.enabled': Boolean(form.bEnabled),
+        'backup.interval_minutes': Math.min(10080, Math.max(5, Math.round(Number(form.bIntervalMinutes || 1440)))),
+        'backup.keep_days': Math.min(3650, Math.max(1, Math.round(Number(form.bKeepDays || 7)))),
+        'backup.dir': String(form.bDir || '').trim(),
+        'backup.alert_cooldown_minutes': Math.min(1440, Math.max(1, Math.round(Number(form.bAlertCooldownMinutes || 30)))),
       },
     }
     const data = await apiPut('/api/settings', payload)
     apply(data.settings || {})
-    await Promise.all([loadAlerts(), loadMaintenance(), loadMediaAutoSync()])
+    await Promise.all([loadAlerts(), loadMaintenance(), loadMediaAutoSync(), loadBackupStatus()])
     message.success('设置已保存并应用')
   } catch (cause) {
     message.error(cause.message || '保存设置失败')
@@ -1336,6 +1421,33 @@ async function refreshInspection() {
     message.error(cause.message || '巡检失败')
   } finally {
     checkingInspection.value = false
+  }
+}
+
+async function runBackupNow() {
+  if (!canWrite.value) return
+  const approved = await new Promise((resolve) => {
+    dialog.warning({
+      title: '确认立即备份',
+      content: '将用 SQLite 在线备份 API 复制当前库到备份目录并做完整性校验；不覆盖、不恢复现有库。确认执行？',
+      positiveText: '确认备份',
+      negativeText: '取消',
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+    })
+  })
+  if (!approved) return
+  runningBackup.value = true
+  try {
+    const data = await apiRunBackup({ confirmed: true })
+    await loadBackupStatus()
+    if (data.ok) message.success(`备份完成：${data.file} · ${fmtBytes(data.size_bytes)} · 校验通过`)
+    else message.error(data.error || '备份失败')
+  } catch (cause) {
+    message.error(cause.message || '备份失败')
+  } finally {
+    runningBackup.value = false
   }
 }
 
