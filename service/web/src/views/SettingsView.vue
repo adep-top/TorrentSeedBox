@@ -242,6 +242,52 @@
         </div>
       </template>
 
+      <template v-if="health.channel_trend">
+        <div class="meta-row" style="margin-top: 14px; flex-wrap: wrap; gap: 8px">
+          <span>通道健康趋势（近 {{ health.channel_trend.days }} 天 · {{ health.channel_trend.timezone }}）</span>
+          <span v-if="trendBuckets.length" class="muted">
+            正常 {{ trendStateTotal('ok') }} · 休眠 {{ trendStateTotal('sleeping') }} ·
+            可疑 {{ trendStateTotal('suspect') }} · 积压 {{ trendStateTotal('backlog') }}
+          </span>
+        </div>
+        <div v-if="!trendBuckets.length" class="muted channel-trend-empty">{{ health.channel_trend.note }}</div>
+        <div v-else class="channel-trend-scroll">
+          <div class="channel-trend">
+            <div v-for="b in trendBuckets" :key="b.day" class="channel-trend-day" :data-day="b.day">
+              <div class="channel-trend-bar" :title="trendBarTitle(b)">
+                <div
+                  v-for="seg in trendSegments(b)"
+                  :key="seg.key"
+                  class="trend-seg"
+                  :class="`trend-${seg.key}`"
+                  :style="{ flexGrow: seg.value }"
+                ></div>
+              </div>
+              <div class="channel-trend-day-label">{{ b.day.slice(5) }}</div>
+            </div>
+          </div>
+          <svg class="channel-trend-spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-label="时钟偏差趋势">
+            <polyline
+              v-if="trendSpark.points.length > 1"
+              :points="trendSpark.polyline"
+              fill="none"
+              stroke="var(--accent)"
+              stroke-width="1.5"
+              vector-effect="non-scaling-stroke"
+            />
+            <circle
+              v-for="(p, idx) in trendSpark.points"
+              :key="idx"
+              :cx="p[0]"
+              :cy="p[1]"
+              r="1.6"
+              fill="var(--accent)"
+            />
+          </svg>
+        </div>
+        <div v-if="health.channel_trend.note" class="muted channel-window-note">{{ health.channel_trend.note }}</div>
+      </template>
+
       <div class="ux-scroll-head" style="margin-top: 12px">
         <span class="muted">设备存储趋势{{ health.storage.daily.length ? `（日聚合，最近 ${health.storage.daily.length} 天）` : "（日聚合尚未生成）" }}</span>
       </div>
@@ -765,6 +811,50 @@ const CHANNEL_STATE_LABELS = {
   suspect: '可疑',
   backlog: '积压',
 }
+
+// Q2 通道健康趋势：每日四色堆叠份额 + 时钟偏差 sparkline（数据来自 channel_trend 接口）
+const TREND_STATE_KEYS = ['ok', 'sleeping', 'suspect', 'backlog']
+const trendBuckets = computed(() => health.value?.channel_trend?.buckets || [])
+
+function trendSegments(bucket) {
+  const shares = bucket.shares || {}
+  const segs = TREND_STATE_KEYS.map((key) => ({ key, value: Number(shares[key] ?? 0) }))
+  const total = segs.reduce((sum, s) => sum + s.value, 0)
+  if (total <= 0) return [{ key: 'none', value: 1 }]
+  return segs.filter((s) => s.value > 0)
+}
+
+function trendStateTotal(key) {
+  return trendBuckets.value.reduce((sum, b) => sum + (b.state_counts?.[key] ?? 0), 0)
+}
+
+function trendBarTitle(bucket) {
+  const parts = TREND_STATE_KEYS.map((key) => `${channelStateLabel(key)} ${bucket.state_counts?.[key] ?? 0}`)
+  const sync = bucket.time_sync?.offset_sec == null ? '无时钟样本' : `偏差 ${bucket.time_sync.offset_sec}s`
+  return `${bucket.day} · ${parts.join(' / ')} · ${sync}`
+}
+
+const trendSpark = computed(() => {
+  const buckets = trendBuckets.value
+  const sampled = buckets
+    .map((b, i) => ({ b, i, offset: b.time_sync?.offset_sec }))
+    .filter((p) => p.offset != null)
+  if (!sampled.length) return { points: [], polyline: '' }
+  const offsets = sampled.map((p) => p.offset)
+  const min = Math.min(...offsets)
+  const max = Math.max(...offsets)
+  const range = max - min || 1
+  const w = 100
+  const h = 24
+  const pad = 3
+  const last = Math.max(1, buckets.length - 1)
+  const points = sampled.map(({ b, i, offset }) => {
+    const x = (i / last) * w
+    const y = pad + (1 - (offset - min) / range) * (h - pad * 2)
+    return [Number(x.toFixed(2)), Number(y.toFixed(2)), b.day]
+  })
+  return { points, polyline: points.map((p) => `${p[0]},${p[1]}`).join(' ') }
+})
 
 function channelStateLabel(state) {
   return CHANNEL_STATE_LABELS[state] || state || '未知'
