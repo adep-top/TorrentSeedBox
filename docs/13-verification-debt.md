@@ -830,6 +830,18 @@
 | 硬约束遵守 | **通过** | 0 设备重启；未构建/部署固件；未改 automation 三项 / maintenance 三开关 / `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；未执行 adep Hub build/deploy、未动部署脚本；三处版本号 0.27.0（跳过 0.26.0），README 版本行未动 |
 | 剩余（观察/记债） | — | ① 生产趋势首启样本积累中，长时间维度历史样本稀疏时日桶偏少；② 趋势 backlog 暂不含「派发久等」分支，待在途任务历史快照可回溯后补；③ 历史心跳序列缺失导致 sleeping 无法给停留时长，后续若落心跳时序表可升级时长口径 |
 
+## §50 §R 权限矩阵盘点 / 三身份 e2e / 单测补齐（2026-12-25，未发版 / 0.29.0）
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| 权限矩阵盘点（R1） | **通过** | 通读 `service/app/main.py` 全量用户面路由，按公开 / 读 / 管理员读 / 写 / 危险写 / 自助写 / 设备自服务归档；`docs/21-permission-matrix.md` 主表逐条给方法、路径、分类、三身份期望与实测状态码、结论（一致 / 实现错 / 断言错），末尾「发现的不一致」引代码行说明。本轮未发现实现错误，也未发现历史断言与安全语义冲突；`404` 先判资源缺失防 IDOR、网关模式登录 `404` 关闭等边界行为已在文档注明，未放宽安全语义 |
+| 三身份 e2e（R2） | **通过** | `e2e/serve_permission_fixture.py` 隔离临时库 + 本地 gateway，预配 provisioned 设备 / 合成任务 / 本地上游 json；`e2e/permission-matrix.mjs` 复用 `lib/playwright.mjs` 寻源，缺依赖 / 缺浏览器硬失败；匿名非公开路由 `401`、公开 `/healthz` `200`；只读读接口 2xx、写与危险写 `403 TSB_FORBIDDEN_READONLY` 且拦截页面写请求；管理员写 / 危险写放行并断言审计 `action/actor/target`；`report.json` + 失败截屏，临时库跑完清理；CI `e2e` job 增步骤并 always 上传制品 |
+| 单测补齐（R3） | **通过** | 新增 `tests/test_permission_matrix.py` 6 例：`/api/device-assets`、`/onboarding/conf`、维护预演 / 执行 / 巡检、Token 轮换 / 回滚（确认门禁 + 审计 `actor_email/actor_role/target`）、诊断包下载、任务重试的匿名 `401` / 只读 `403` / 管理员放行 + 审计落库；后端全量 **pytest 697 passed**（基线 691 + 新增 6） |
+| 既有覆盖回归 | **通过** | Token 轮换确认门禁 / 旧 token 失效 / 不落明文（`test_security_tokens.py`）、诊断包只读 `403` / ACL / 脱敏（`test_diagnostic_pack.py`）、向导 conf 三身份 + 审计（`test_onboarding.py`）、维护只读 `403`（`test_maintenance.py`）、任务重试确认门禁 + 审计（`test_devices.py`）、匿名平台写 `401` 广覆盖（`test_public_access.py`）均保持通过 |
+| 前端构建 / 只读审计 | **通过** | `bun run build` 通过；`e2e:readonly` 全部通过 exit 0；`e2e:health-panel` 回归通过；`e2e:permission` **210 例全通过**（anon 74 / readonly 68 / admin 68，`report.json` `passed=210/failed=0`） |
+| 硬约束遵守 | **通过** | 0 设备重启；未构建 / 部署固件；未执行 adep Hub build/deploy；未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`；未删正式游戏、未向真机下发写命令；生产仅只读查询；三处版本号 0.29.0（跳过 0.28.0，0.26.0 此前亦被占用），README 生产版本行未动 |
+| 剩余（顺延主代理 / 后续） | — | **R4 生产只读复核**：r121 部署后用管理员会话对矩阵中管理员读 / 危险写接口做线上只读核对（不派发写任务）；**R5 文档一致性校验**：docs 交叉引用 + README 生产版本行与 `/healthz` 口径一致性脚本，列为后续候选。本轮未发版，r121 发版记录由主代理补 |
+
 ## 附录 A 可视化与 e2e 证据索引（Q3，2026-12-25）
 
 用途：把散在 `~/.tsb-local-lan/qa/shots/` 与 `~/.tsb-local-lan/evidence/` 的截图与 JSON 证据按轮次登记一行，方便回溯「这条结论当时看的是什么」。**这些文件在仓库外**（本机家目录），不入库；仓库里只保留生成它们的脚本。

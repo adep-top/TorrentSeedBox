@@ -2431,3 +2431,18 @@ TS`），失败/过期/伪造/非法基地址静默回退相对链接 `/s/{token
 
 **生产只读复核（容器内管理员签名 GET + `mode=ro` SQL，未写库）**：`channel_trend?days=7` 返回 `days=7`/`timezone=Asia/Shanghai`/`day_range 2026-12-19~2026-12-25`/`empty=false`，仅 **2026-12-25 出桶**：`sw-qodznsrvkt` 4 样本 → `ok 2 / sleeping 2`（`shares 0.5/0.5`），`poll_gap p50 932s / p95 1848s`，`time_sync offset −17.0s`（2 样本）；`days=1` 同样 1 桶，`days=0→1`、`days=99→30` 钳制生效；`channel_health(30min)=ok:1`、`time_sync(30min)=null`、`alerts_active=[]`。旧日不出桶的原因与新口径自洽：`poll_gap_sec` 由 v49/迁移 035 起才落库，此前 v48 行 `NULL` 不参与归类，故不补 0（`device_tasks` 共 95 行、时间跨度仅 3.3 天，证据不足的日期一律不出桶）。迁移 36/36 `status=ok`；`automation` 三项 `none/false/3600`、`max_retries=1`、`media.auto_sync_enabled=false`、maintenance 三开关 `false` + `dry_run=true`、`channel.*`/`clock.*` 全默认。证据 `~/.tsb-local-lan/evidence/q2-prod-r120-20261225.json`。**0 设备重启**（累计仍 11）。
 
+
+## 四十四、§R 权限矩阵盘点 / 三身份 e2e / 单测补齐（2026-12-25，未发版 / 0.29.0）
+
+**需求**：对后端全量路由做匿名 / 只读 / 管理员三身份权限矩阵盘点，补齐可复跑的三身份 e2e 与漏测路由单测；本轮**不发版**（r121 由主代理部署），不碰固件、不部署平台、不向生产设备派任务。
+
+**实现**
+- **R1 权限矩阵**：通读 `service/app/main.py` 全量路由，按公开 / 读 / 管理员读 / 写 / 危险写 / 自助写 / 设备自服务归档；新建 `docs/21-permission-matrix.md`，主表逐条给方法、路径、分类、三身份期望与实测状态码、结论（一致 / 实现错 / 断言错），末尾「发现的不一致」逐条引代码行说明。本轮盘点**未发现实现错误**，也未发现历史断言与安全语义冲突；边界行为（下载任务重试 `404` 先判资源缺失防 IDOR、网关模式登录 `404` 关闭、HEAD 二进制不解析 JSON）已在文档说明，均不放宽安全语义。
+- **R2 三身份 e2e**：新增 `service/web/e2e/serve_permission_fixture.py`（隔离临时库 + FakeTorrentEngine + 本地 gateway，预配 provisioned 设备 + 合成任务 + 本地上游 json）与 `service/web/e2e/permission-matrix.mjs`（复用 `lib/playwright.mjs` 依赖解析，缺依赖 / 缺浏览器硬失败；匿名非公开路由期望 `401`、公开 `/healthz` 期望 `200`；只读读接口 2xx、写与危险写 `403 TSB_FORBIDDEN_READONLY` 且拦截页面写请求；管理员写 / 危险写放行并断言 `audit_logs` 落 `action/actor/target`）。结果写 `report.json` + 失败截屏，临时库跑完清理（`TSB_E2E_KEEP=1` 保留、`TSB_E2E_ARTIFACTS` 指定输出）。`package.json` 增 `e2e:permission` 脚本；CI `e2e` job 增「Run permission matrix E2E」步骤并 always 上传 `report.json` 与截图制品。
+- **R3 单测补齐**：新增 `service/tests/test_permission_matrix.py`（6 例），覆盖 `/api/device-assets`、`/onboarding/conf`、维护预演 / 执行 / 巡检、Token 轮换 / 回滚（含确认门禁与审计 `actor_email/actor_role/target`）、诊断包下载、设备任务重试的匿名 `401` / 只读 `403` / 管理员放行与审计落库。
+
+**实测**：后端全量 pytest **697 passed**（基线 691 + 本轮新增 6）；`e2e:permission` **210 例全通过**（anon 74 / readonly 68 / admin 68，`report.json` 记录 `passed=210/failed=0`）；ruff / bun build / `e2e:readonly` / `e2e:health-panel` 回归通过。
+
+**门禁**：pytest 697 passed、ruff clean、`bun run build` 通过、`e2e:readonly` 通过、`e2e:health-panel` 通过、`e2e:permission` 通过。
+
+**发版**：版本号 0.29.0（跳过 0.28.0：GitHub release bot 已占用该号；0.26.0 此前亦被占用）。**r121 发版记录由主代理补**；0 设备重启、未改 automation 三项 / maintenance 三开关 + `dry_run` / `media.auto_sync_enabled`、未删正式游戏、未向生产设备派任务，生产仅只读查询。

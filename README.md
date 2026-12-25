@@ -176,8 +176,13 @@ bun run e2e:readonly
 # 断言通道健康异常置顶、固件分组当前置顶、无截断、console 无 error、只读不可见内部数据）
 bun run e2e:health-panel
 
+# 4c) 权限矩阵三身份 E2E（隔离临时库 + 本地 gateway；匿名/只读/管理员对读/写/危险写/公开路由
+# 打真实 HTTP 状态码并断言审计落库；只读身份额外拦截页面写请求；失败截屏 + report.json）
+bun run e2e:permission
+
 # 失败时截图与摘要落 TSB_E2E_ARTIFACTS 指定目录（缺省落临时目录并保留），成功时自动清理不留垃圾
 TSB_E2E_ARTIFACTS=~/.tsb-local-lan/qa/e2e bun run e2e:health-panel
+TSB_E2E_ARTIFACTS=~/.tsb-local-lan/qa/e2e bun run e2e:permission
 ```
 
 新机器从零跑齐：先 `cd service && .venv/bin/python -m venv .venv && .venv/bin/pip install -r requirements.txt`（后端依赖），再按上面 2)→4) 执行。E2E 缺 Playwright 模块或浏览器二进制时**默认硬失败（退出码 1）**并打印可直接复制的修复命令（`bun install` + `npx playwright install chromium`，浏览器约百兆；也可用 `TSB_E2E_CHROME` 复用本机 Chrome 免下载）；应急或 CI 可选步骤可设 `TSB_E2E_ALLOW_SKIP=1`，此时打印 `SKIP: <原因>` 并退出 0，原因同时写进 `report.json`。
