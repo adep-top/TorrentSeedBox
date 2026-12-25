@@ -223,12 +223,14 @@
               :key="job.id"
               class="job-row"
             >
-              <div class="meta-row">
+              <div class="job-row-head">
                 <n-tag :type="jobStateType(job.state)" size="small" :bordered="false">{{ jobStateLabel(job.state) }}</n-tag>
-                <span>{{ job.title || `任务 #${job.torrent_task_id}` }}</span>
-                <span v-if="job.file_name" class="mono">{{ job.file_name }}</span>
-                <span class="muted">平台下载 {{ fmtPct(job.progress) }} · {{ fmtBytes(job.downloaded_bytes) }} / {{ fmtBytes(job.total_size) }}</span>
-                <span class="muted">{{ fmtTime(job.updated_at) }}</span>
+                <span class="job-row-title">{{ job.title || `任务 #${job.torrent_task_id}` }}</span>
+                <span v-if="job.file_name" class="mono job-row-file">{{ job.file_name }}</span>
+              </div>
+              <div class="job-row-meta muted">
+                <span>平台下载 {{ fmtPct(job.progress) }} · {{ fmtBytes(job.downloaded_bytes) }} / {{ fmtBytes(job.total_size) }}</span>
+                <span>{{ fmtTime(job.updated_at) }}</span>
               </div>
               <div v-if="job.convert_state === 'converting'" class="meta-row" style="margin-top: 2px">
                 <span class="muted">
@@ -236,7 +238,7 @@
                 </span>
               </div>
               <n-progress
-                v-if="job.state !== 'failed'"
+                v-if="jobInFlight(job.state)"
                 type="line"
                 style="margin-top: 4px"
                 :percentage="Math.round((job.progress || 0) * 1000) / 10"
@@ -1360,6 +1362,11 @@ function activeJobsOf(deviceId) {
   return jobsOf(deviceId).filter((job) => !['done', 'failed', 'canceled'].includes(job.state))
 }
 
+// P3：终态任务不再画满宽进度条（百分比已在文本里），只给在途任务画，降低折叠面板视觉噪音
+function jobInFlight(state) {
+  return ['downloading', 'converting', 'dispatching', 'dispatched'].includes(String(state || ''))
+}
+
 function filteredJobsOf(deviceId) {
   const jobs = jobsOf(deviceId)
   const filter = jobFilter.value[deviceId] || 'all'
@@ -2177,6 +2184,39 @@ onBeforeUnmount(() => {
 }
 .job-row:first-child {
   border-top: none;
+}
+/* P3：任务行两段式排版——标题行走状态/标题/文件，第二行只放进度与时间，窄屏不挤成一行 */
+.job-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.job-row-head > * {
+  flex: none;
+}
+.job-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.job-row-file {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--muted, #888);
+}
+.job-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  font-size: 12px;
+}
+.job-row-meta > span:last-child {
+  margin-left: auto;
 }
 .job-timeline-actions {
   margin-top: 4px;

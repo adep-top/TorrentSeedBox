@@ -642,6 +642,8 @@ class ObservabilityService:
         "suspect_stale": "心跳已过期且未见轮询停摆证据，可能刚休眠或断网，暂按可疑提示",
         "backlog": "任务能正常拾取，但回包/执行偏慢，疑似服务端或任务执行积压",
     }
+    # P2 窗口语义：告警与前端提示固定用 30 分钟窗口，接口要显式说明「结论只对该窗口成立」
+    _CHANNEL_WINDOW_DEFAULT_MIN = 30
     _CHANNEL_SUGGEST = {
         "ok": "无需处置",
         "sleeping": "唤醒主机即可；长期如此可关闭休眠或降低巡检频率",
@@ -816,11 +818,36 @@ class ObservabilityService:
             },
         }
 
+    def _channel_window_note(self, window_min: int) -> str:
+        """P2：说明本结论只对请求的窗口成立，并点明告警/前端提示用的是 30 分钟窗口。"""
+        default = self._CHANNEL_WINDOW_DEFAULT_MIN
+        if window_min == default:
+            return (
+                f"窗口口径：本结论只统计最近 {default} 分钟窗口内的轮询/回包样本，即当下现场；"
+                f"告警与前端提示同样使用 {default} 分钟窗口，更长时间尺度的历史样本不计入。"
+            )
+        return (
+            f"窗口口径：本结论只统计最近 {window_min} 分钟窗口内的样本，是该时间尺度的历史统计，"
+            "不是当下现场；已恢复的历史休眠/停摆间隔（如 1848s 轮询暂停）也会被计入而显示 suspect。"
+            f"判断当前是否正常请对照 {default} 分钟窗口，告警也只按 {default} 分钟窗口评估。"
+        )
+
     def _aggregate_channel_health(
-        self, conn: sqlite3.Connection, window_min: int, cfg: dict[str, Any]
+        self,
+        conn: sqlite3.Connection,
+        window_min: int,
+        cfg: dict[str, Any],
+        *,
+        with_baseline: bool = True,
     ) -> dict[str, Any]:
-        """M1：每设备通道健康（ok/sleeping/suspect/backlog）+ 窗口 poll_gap 统计。"""
+        """M1：每设备通道健康（ok/sleeping/suspect/backlog）+ 窗口 poll_gap 统计。
+
+        P2：返回显式 ``window_min`` / ``window_note``；请求窗口≠默认 30 分钟时额外给出
+        ``baseline``（同一时刻 30 分钟窗口的结论与差异设备），避免大窗口被误读成当前故障。
+        """
         now = _now()
+        lo, hi = _LATENCY_WINDOW_MIN_RANGE
+        window_min = _clamp(int(window_min or self._CHANNEL_WINDOW_DEFAULT_MIN), lo, hi)
         start = now - window_min * 60
         devices = conn.execute("SELECT * FROM devices ORDER BY device_id").fetchall()
         latency_by_device = self._device_latency_phase_summary(conn, start)
@@ -877,8 +904,9 @@ class ObservabilityService:
                     **_clock_hint,
                 }
             )
-        return {
+        payload: dict[str, Any] = {
             "window_min": window_min,
+            "window_note": self._channel_window_note(window_min),
             "thresholds": {
                 key.split(".", 1)[1]: cfg[key]
                 for key in (
@@ -896,6 +924,34 @@ class ObservabilityService:
             "devices": items,
             "note": self._CHANNEL_NOTE,
         }
+        if with_baseline and window_min != self._CHANNEL_WINDOW_DEFAULT_MIN:
+            default = self._CHANNEL_WINDOW_DEFAULT_MIN
+            base = self._aggregate_channel_health(conn, default, cfg, with_baseline=False)
+            base_states = {str(d["device_id"]): d["state"] for d in base["devices"]}
+            changed = [
+                {
+                    "device_id": str(item["device_id"]),
+                    "window_state": item["state"],
+                    "baseline_state": base_states.get(str(item["device_id"])),
+                }
+                for item in items
+                if base_states.get(str(item["device_id"])) != item["state"]
+            ]
+            if changed:
+                note = (
+                    f"近 {default} 分钟窗口结论与 {window_min} 分钟窗口不一致（{len(changed)} 台设备）："
+                    "差异来自窗口之外的历史轮询/回包样本，不代表当前故障。"
+                )
+            else:
+                note = f"近 {default} 分钟窗口与 {window_min} 分钟窗口结论一致。"
+            payload["baseline"] = {
+                "window_min": default,
+                "summary": base["summary"],
+                "differs": bool(changed),
+                "changed": changed,
+                "note": note,
+            }
+        return payload
 
     def _device_latency_phase_summary(
         self, conn: sqlite3.Connection, start: int

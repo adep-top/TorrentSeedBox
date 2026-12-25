@@ -1139,3 +1139,89 @@ def test_time_sync_thresholds_come_from_settings(settings: Settings) -> None:
         strict = _latency_of(client)["time_sync"]
     assert strict["status"] == "warn"
     assert strict["thresholds"]["warn_sec"] == 10
+
+
+# —— P2 通道健康窗口语义（window_min / window_note / baseline）——
+
+
+def test_channel_health_reports_window_and_note_for_each_window(settings: Settings) -> None:
+    """接口显式回带 window_min 与 window_note；默认窗口不带 baseline。"""
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "switch-plain", "online", NOW - 5)
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        default = _channel_health(client)
+        wide = _channel_health(client, window_min=1440)
+    assert default["window_min"] == 30
+    assert "30 分钟" in default["window_note"]
+    assert "告警" in default["window_note"]
+    assert "baseline" not in default
+    assert wide["window_min"] == 1440
+    assert "1440" in wide["window_note"]
+    # 大窗口必须点明「历史统计、不是当下现场、告警按 30 分钟窗口」
+    assert "30 分钟" in wide["window_note"]
+    assert "告警" in wide["window_note"]
+    assert wide["baseline"]["window_min"] == 30
+    assert wide["baseline"]["differs"] is False
+    assert wide["baseline"]["changed"] == []
+
+
+def test_channel_health_window_min_clamped_like_latency(settings: Settings) -> None:
+    """窗口钳制在 1–1440 分钟，客户端传超界值不放大查询范围。"""
+    initialize_database(settings)
+    with TestClient(create_app(settings)) as client:
+        payload = _channel_health(client, window_min=99999)
+    assert payload["window_min"] == 1440
+    assert payload["baseline"]["window_min"] == 30
+
+
+def test_channel_health_wide_window_suspect_but_baseline_ok(settings: Settings) -> None:
+    """生产 #95/#96 现场回放：1848s 休眠 gap 在 1440 窗口判 suspect，30 分钟窗口仍 ok。
+
+    这正是 §O 发现的两处说法不一致：接口需带 baseline 说明差异来自窗口外历史样本。
+    """
+    initialize_database(settings)
+    conn = connect(settings.db_path)
+    try:
+        _seed_device(conn, "sw-qodznsrvkt", "online", NOW - 3)
+        _seed_latency_task(
+            conn,
+            device_id="sw-qodznsrvkt",
+            state="done",
+            created_at=NOW - 4000,
+            updated_at=NOW - 2152,
+            reported_at=NOW - 2152,
+            picked_at=NOW - 2152,
+            poll_gap_sec=1848,
+        )
+        for gap in (16, 3):
+            _seed_latency_task(
+                conn,
+                device_id="sw-qodznsrvkt",
+                state="done",
+                created_at=NOW - 120 + gap,
+                updated_at=NOW - 120 + gap,
+                reported_at=NOW - 120 + gap,
+                picked_at=NOW - 120 + gap,
+                poll_gap_sec=gap,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with TestClient(create_app(settings)) as client:
+        wide = _channel_health(client, window_min=1440)
+        narrow = _channel_health(client)
+    assert _channel_of(wide, "sw-qodznsrvkt")["state"] == "suspect"
+    assert _channel_of(narrow, "sw-qodznsrvkt")["state"] == "ok"
+    baseline = wide["baseline"]
+    assert baseline["differs"] is True
+    assert baseline["summary"]["ok"] == 1
+    assert baseline["changed"] == [
+        {"device_id": "sw-qodznsrvkt", "window_state": "suspect", "baseline_state": "ok"}
+    ]
+    assert "不一致" in baseline["note"]
+    assert "不代表当前故障" in baseline["note"]

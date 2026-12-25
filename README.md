@@ -162,6 +162,13 @@ cd service
 
 # 前端构建 + 只读权限控件级 E2E 回归（Playwright，可用系统 Chrome；详见 service/web/e2e/readonly-audit.mjs）
 cd web && bun run build && bun run e2e:readonly
+
+# 设备健康面板视觉 E2E（隔离临时库种子 + 1440×1000 / 390×844 双视口 + 管理员/只读双身份；
+# 断言通道健康异常置顶、固件分组当前置顶、无截断、console 无 error、只读不可见内部数据）
+cd web && bun run build && bun run e2e:health-panel
+
+# 失败时截图与摘要落 TSB_E2E_ARTIFACTS 指定目录（缺省落临时目录并保留），成功时自动清理不留垃圾
+TSB_E2E_ARTIFACTS=~/.tsb-local-lan/qa/e2e bun run e2e:health-panel
 ```
 
 生成管理员密码哈希（不保存明文密码时使用）：

@@ -92,6 +92,7 @@
       <div class="muted" style="margin-top: 8px">
         设备健康口径：设备离线（device_offline 心跳超时通知）≠ 链路故障——主机休眠时心跳停了会先记为离线并走既有离线通知（冷却期内不重复），
         通道健康再按最近轮询间隔区分「休眠中（正常，唤醒自恢复）」与「可疑（心跳过期且无停摆证据）」；
+        通道健康结论只对卡片标题写的窗口成立，告警固定用 30 分钟窗口，窗口放大后看到的历史间隔升高不代表当前故障；
         设备时钟偏差（time_sync）只是 Switch RTC 与服务器的差值，平台已按 device_now 折算，不影响延迟统计。
       </div>
 
@@ -161,9 +162,9 @@
           </span>
         </div>
         <div class="meta-row" style="margin-top: 8px; flex-wrap: wrap; gap: 8px">
-          <span>当前固件 {{ health.device_latency.current_firmware || '—' }}</span>
+          <span v-if="!latencyFirmwareGroups.length">当前固件 {{ health.device_latency.current_firmware || '—' }}</span>
           <template v-for="g in latencyFirmwareGroups" :key="g.key">
-            <span>
+            <span class="latency-firmware-group" :data-firmware-key="g.key">
               {{ g.label }} · 样本 {{ g.samples }} · 派发→拾取 {{ latencyP50(g.phases.dispatch_to_pickup) }} ·
               拾取→回包 {{ latencyP50(g.phases.pickup_to_report) }} · 总耗时 {{ latencyP50(g.phases.total) }}
             </span>
@@ -178,7 +179,7 @@
             <span>{{ clockOffsetText(health.device_latency.time_sync) }}</span>
             <span class="muted">
               样本 {{ health.device_latency.time_sync.sample_count }} ·
-              最大偏 {{ health.device_latency.time_sync.abs_max_sec }}s
+              单样本绝对值最大 {{ health.device_latency.time_sync.abs_max_sec }}s
               <template v-if="health.device_latency.time_sync.last_at">
                 · 最近 {{ fmtTime(health.device_latency.time_sync.last_at) }}
               </template>
@@ -205,9 +206,21 @@
             积压 {{ health.channel_health.summary?.backlog ?? 0 }}
           </span>
         </div>
+        <div v-if="health.channel_health.window_note" class="muted channel-window-note">
+          {{ health.channel_health.window_note }}
+        </div>
+        <div v-if="health.channel_health.baseline" class="muted channel-window-note">
+          {{ health.channel_health.baseline.note }}
+        </div>
         <div v-if="!channelDevices.length" class="muted" style="margin-top: 4px">暂无设备通道样本。</div>
         <div v-else class="channel-health-list">
-          <div v-for="d in channelDevices" :key="d.device_id" class="channel-health-item">
+          <div
+            v-for="d in channelDevices"
+            :key="d.device_id"
+            class="channel-health-item"
+            :data-device-id="d.device_id"
+            :data-state="d.state"
+          >
             <div class="channel-health-head">
               <n-tag :type="channelTagType(d.state)" size="small" :bordered="false">{{ channelStateLabel(d.state) }}</n-tag>
               <code>{{ d.device_id }}</code>
