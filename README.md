@@ -39,7 +39,8 @@
 
 盒子对外地址可能被墙/被投诉下架，因此对外入口做了一层可随时更换的壳：
 
-- **Cloudflare Worker 反代**（`deploy/cloudflare/`）：`https://tsb-box.842269153.workers.dev` 全路径透传到 `box.adep.top`（Host 重写，WebSocket 原生 101 透传）。源站被封时改 `src/worker.js` 的 `ORIGIN` 重新 `wrangler deploy`，对外 workers.dev 地址不变；部署：`cd deploy/cloudflare && wrangler deploy`（凭据在 `~/.cf-home` 式 HOME 下，见 wrangler OAuth）。
+- **Cloudflare Worker 反代**（`deploy/cloudflare/`）：`https://tsb-box.842269153.workers.dev` 全路径透传到 `box.adep.top`（Host 重写，WebSocket 原生 101 透传，并注入 `x-tsb-shell: 1` 壳标记）。源站被封时改 `src/worker.js` 的 `ORIGIN` 重新 `wrangler deploy`，对外 workers.dev 地址不变；部署：`cd deploy/cloudflare && wrangler deploy`（凭据在 `~/.cf-home` 式 HOME 下，见 wrangler OAuth）。
+- **直连源站只展示引流页**（2026-12-28）：直接访问 `https://box.adep.top/` 下任何页面（`/`、`/games`、`/tasks`、`/s/*` 等 HTML 导航）都由 adep 网关回「关注服务号『云柯驿』→ 发送 `tsb` → 获取最新地址」的单文件引流页（不依赖盒子 Service 存活）；只有经 Cloudflare 壳访问（带 `x-tsb-shell: 1`）才照常进入盒子，`https://tsb-box.842269153.workers.dev/games` 内容与服务不变。`/api/*`、`/assets/*`、`/healthz`、WebSocket 不受门页影响。
 - **服务号关键字引流**：全站顶栏「最新地址」按钮弹窗展示服务号二维码（经 `GET /api/wechat-funnel` 代理 adep Hub 的 follow-gate status，Hub 不可达时回落内置占位图）+ 关键字 **`tsb`**；粉丝给服务号发「tsb」，adep 公众号回调自动回复 `WECHAT_MP_TSB_REAL_URL` 配置的当前生效地址（源站换壳后运营改该环境变量重启即可，粉丝重发关键字拿新址）。
 
 ## 🎮 Switch 远程控制台（新）
