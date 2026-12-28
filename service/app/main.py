@@ -18,6 +18,8 @@ import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -284,7 +286,9 @@ _auth_logger = logging.getLogger("tsb.auth")
 # 访客匿名可读的目录接口（只读 GET/HEAD）：与 Hub 网关公开白名单保持一致；
 # 无网关签名头时按匿名访客处理，其余 /api/* 仍必须携带有效网关身份签名。
 _PUBLIC_CATALOG_READ_RE = re.compile(r"^/api/catalog/games(?:/\d+)?$")
-_PUBLIC_CATALOG_READ_PATHS = frozenset({"/api/catalog/collections", "/api/media/image"})
+_PUBLIC_CATALOG_READ_PATHS = frozenset(
+    {"/api/catalog/collections", "/api/media/image", "/api/wechat-funnel"}
+)
 _DEVICE_DOWNLOAD_RE = re.compile(r"^/api/device-downloads/[A-Za-z0-9_-]{16,128}$")
 _GATEWAY_IDENTITY_HEADERS = (
     "X-Adep-User-Id",
@@ -771,6 +775,43 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
             "service": identity.service,
             "hub_url": resolved.auth_hub_base_url,
             "permissions": permissions,
+        }
+
+    @app.get("/api/wechat-funnel")
+    def api_wechat_funnel() -> dict[str, object]:
+        """服务号引流：代理 Hub 的 follow-gate status（匿名公开端点），取服务号名称 / 二维码图。
+
+        Hub 不可达 / 未配置 / follow-gate 未启用时回 ok=false，前端回落内置占位二维码 +
+        关键字指引；关键字「tsb」的自动回复由 Hub 公众号回调承担（WECHAT_MP_TSB_REAL_URL）。
+        """
+        fallback: dict[str, object] = {
+            "ok": False,
+            "keyword": "tsb",
+            "serviceName": None,
+            "qrImageUrl": None,
+        }
+        base = resolved.auth_hub_base_url
+        if not base:
+            return fallback
+        try:
+            request = urllib.request.Request(
+                f"{base}/api/v1/wechat/follow-gate/status",
+                headers={"Accept": "application/json", "Origin": base},
+            )
+            with urllib.request.urlopen(request, timeout=5.0) as response:  # noqa: S310
+                body: object = json.loads(response.read(65536).decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError, ValueError):
+            return fallback
+        status = body.get("status") if isinstance(body, dict) else None
+        if not isinstance(status, dict):
+            return fallback
+        qr = status.get("qr")
+        return {
+            "ok": True,
+            "keyword": "tsb",
+            "serviceName": status.get("serviceName"),
+            "qrImageUrl": qr.get("imageUrl") if isinstance(qr, dict) else None,
+            "hint": status.get("hint"),
         }
 
     @app.post("/api/auth/login")

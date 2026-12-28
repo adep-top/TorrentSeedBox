@@ -1,0 +1,8 @@
+name = "tsb-box"
+main = "src/worker.js"
+compatibility_date = "2026-12-28"
+
+# 免费 workers.dev 子域：https://tsb-box.842269153.workers.dev
+# 作用：给 box.adep.top 套一层可秒换的壳。源站（adep Hub → TorrentSeedBox Service）
+# 被封/被投诉时，只改这一个 Worker 的 ORIGIN 重新 deploy，公众号关键字回复里
+# 的对外地址可以不变（或换个 worker 名再发一次关键字）。

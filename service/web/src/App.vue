@@ -10,6 +10,7 @@
           </div>
         </div>
         <div class="top-stats">
+          <n-button size="small" quaternary class="funnel-btn" @click="funnelOpen = true">最新地址</n-button>
           <n-tooltip trigger="hover" placement="bottom-end" :delay="150">
             <template #trigger>
               <a
@@ -222,6 +223,8 @@
           </div>
         </template>
       </n-modal>
+
+      <WechatFunnelModal v-model:show="funnelOpen" />
     </div>
   </n-config-provider>
 </template>
@@ -232,6 +235,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { darkTheme } from 'naive-ui'
 import { fmtBytes, fmtRate } from './api'
 import { auth, canWrite, goLogin, loadMe, logout, markGuest } from './auth'
+import WechatFunnelModal from './components/WechatFunnelModal.vue'
 import { live, startWs, stopWs } from './ws'
 import { message } from './ui'
 
@@ -241,6 +245,7 @@ const drawerOpen = ref(false)
 const sessionExpired = ref(false)
 const userMenuOpen = ref(false)
 const accountModalOpen = ref(false)
+const funnelOpen = ref(false)
 const authBusy = ref(false)
 
 const displayName = computed(() => {

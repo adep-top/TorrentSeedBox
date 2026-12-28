@@ -59,3 +59,7 @@ device-agent/**/*.log
 
 # E3 设备升级本地备份/审计（含设备地址，不入库）
 device-agent/sysmodule/backups/
+
+# Cloudflare wrangler 本地凭据与日志（含 OAuth token，不入库）
+.cf-home/
+.wrangler-logs/

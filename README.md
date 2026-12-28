@@ -35,6 +35,13 @@
 - **操作审计**：记录管理写操作与只读账号被拒请求（不保存请求体），`/audit` 页面按操作类型/结果/操作人筛选查看最近 100 条；CLI 历史事件清理等非常驻动作也在审计标签表登记中文名称。
 - **定时维护与存储巡检（F3 / G2）**：白名单平台暂存产物（转换终态过期产物 / cache 临时残留）dry-run 预演优先、执行模式二次确认门禁 + 审计；后台周期 tick 按三开关门控，定时清理固定 dry-run 不自动删除（真实删除仅手动确认门禁），存储/离线巡检开关双关时跳过；设备存储水位/离线巡检告警复用既有通知/去重/冷却，全部开关默认关闭或保守阈值；只读状态接口回显最近清理摘要与活跃问题，不扫种子源/用户正式数据，符号链接与越界/非白名单路径拒绝并记录。
 
+## 🛡 抗封锁：Cloudflare 壳 + 服务号引流
+
+盒子对外地址可能被墙/被投诉下架，因此对外入口做了一层可随时更换的壳：
+
+- **Cloudflare Worker 反代**（`deploy/cloudflare/`）：`https://tsb-box.842269153.workers.dev` 全路径透传到 `box.adep.top`（Host 重写，WebSocket 原生 101 透传）。源站被封时改 `src/worker.js` 的 `ORIGIN` 重新 `wrangler deploy`，对外 workers.dev 地址不变；部署：`cd deploy/cloudflare && wrangler deploy`（凭据在 `~/.cf-home` 式 HOME 下，见 wrangler OAuth）。
+- **服务号关键字引流**：全站顶栏「最新地址」按钮弹窗展示服务号二维码（经 `GET /api/wechat-funnel` 代理 adep Hub 的 follow-gate status，Hub 不可达时回落内置占位图）+ 关键字 **`tsb`**；粉丝给服务号发「tsb」，adep 公众号回调自动回复 `WECHAT_MP_TSB_REAL_URL` 配置的当前生效地址（源站换壳后运营改该环境变量重启即可，粉丝重发关键字拿新址）。
+
 ## 🎮 Switch 远程控制台（新）
 
 同一个仓库里还有一套**把 Switch 变成可远程管理的机器**的设备端工具链（`device-agent/`），
