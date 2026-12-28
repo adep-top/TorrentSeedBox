@@ -72,9 +72,10 @@ export async function logout(options = {}) {
   if (auth.mode === 'gateway') {
     const result = await apiPost('/api/auth/logout', { redirect: next })
     markGuest()
-    const redirectUrl =
-      (result && (result.redirect_url || result.login_url)) || hubLoginUrl(next) || ''
-    return { redirectUrl }
+    // 不再用前端 `hubLoginUrl` 兜底：它按 `window.location.origin` 拼 callbackURL，壳域地址会被
+    // Hub 登录页拒绝并落到 /dashboard。后端未返回地址时交回页面本地收尾（见 App.vue finishLogout）。
+    const redirectUrl = (result && (result.redirect_url || result.login_url)) || ''
+    return { redirectUrl, nextPath: next, hubUrl: (result && result.hub_url) || '' }
   }
   try {
     await apiPost('/api/auth/logout', {})
@@ -85,16 +86,67 @@ export async function logout(options = {}) {
 }
 
 export function goLogin(next = '/tasks') {
-  const path = typeof next === 'string' && next.startsWith('/') ? next : '/tasks'
+  const path =
+    typeof next === 'string' &&
+    next.startsWith('/') &&
+    !next.startsWith('//') &&
+    !next.startsWith('/\\') &&
+    next !== '/login' &&
+    !next.startsWith('/login?')
+      ? next
+      : '/tasks'
   if (auth.mode === 'standalone') {
     window.location.href = `/login?redirect=${encodeURIComponent(path)}`
     return
   }
-  const target = hubLoginUrl(path)
-  if (target) {
-    window.location.href = target
-    return
-  }
-  // adep 网关模式：受保护页面不是网关公开路由，访问会 302 到 Hub 登录页并按该地址回跳
+  // adep 网关模式：直接访问受保护路径，由网关按**当前访问来源**生成登录回跳——
+  // 直连源站时回 `box.<域>`；经 Cloudflare 壳（如 `tsb-box.*.workers.dev`）访问时走 Hub 引导端点
+  // 换发壳域 host-only 会话 Cookie，登录后回到壳域。不要在前端用 `window.location.origin`
+  // 拼 Hub 登录 callbackURL：Hub 登录页只放行同源与 `box.<当前域>`，壳域地址会被丢弃落到 /dashboard。
   window.location.href = path
+}
+
+/**
+ * 网关模式登出后的整页跳转目标。
+ *
+ * 后端返回的 `login_url` 用源站公网地址（`box.adep.top`）拼 `callbackURL`；若浏览器当前在壳域
+ * （Cloudflare 壳 / 其它已登记来源），直接跳过去会在重新登录后回到源站，用户在壳域拿不到会话。
+ * 此时改跳当前源站的受保护路径，让网关按当前来源重新发起「Hub 登录 → 壳域换票」链路。
+ * 同源（直连源站）或 IdP 登出地址（无 `callbackURL`）保持原跳转。
+ */
+export function resolveGatewayLogoutTarget(redirectUrl, nextPath = '/games', hubUrl = '') {
+  if (!redirectUrl || typeof window === 'undefined') return redirectUrl || ''
+  try {
+    const target = new URL(redirectUrl, window.location.origin)
+    const callback = target.searchParams.get('callbackURL')
+    if (callback) {
+      const callbackUrl = new URL(callback, target.origin)
+      if (callbackUrl.host !== window.location.host) {
+        // 仅当浏览器当前来源不在 Hub 同域族（如 `*.workers.dev` 壳域）时才改走网关引导；
+        // 直连源站及其 `box.<域>` 同域族别名保持旧跳转（Hub 登录后回 box.<域> 正常可用）。
+        let hubHost = ''
+        try {
+          hubHost = new URL(hubUrl || redirectUrl).hostname.toLowerCase()
+        } catch {
+          hubHost = ''
+        }
+        const currentHost = window.location.hostname.toLowerCase()
+        const sameHubFamily =
+          hubHost !== '' && (currentHost === hubHost || currentHost.endsWith(`.${hubHost}`))
+        if (!sameHubFamily) {
+          const safeNext =
+            typeof nextPath === 'string' &&
+            nextPath.startsWith('/') &&
+            !nextPath.startsWith('//') &&
+            !nextPath.startsWith('/\\')
+              ? nextPath
+              : '/games'
+          return safeNext === '/games' ? '/tasks' : safeNext
+        }
+      }
+    }
+    return redirectUrl
+  } catch {
+    return redirectUrl
+  }
 }

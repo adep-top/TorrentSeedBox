@@ -234,7 +234,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { darkTheme } from 'naive-ui'
 import { fmtBytes, fmtRate } from './api'
-import { auth, canWrite, goLogin, loadMe, logout, markGuest } from './auth'
+import {
+  auth,
+  canWrite,
+  goLogin,
+  loadMe,
+  logout,
+  markGuest,
+  resolveGatewayLogoutTarget,
+} from './auth'
 import WechatFunnelModal from './components/WechatFunnelModal.vue'
 import { live, startWs, stopWs } from './ws'
 import { message } from './ui'
@@ -379,8 +387,14 @@ async function finishLogout(nextPath, { switching }) {
   try {
     const result = await logout({ next: nextPath })
     if (result && result.redirectUrl) {
-      // 网关模式：整页跳到 Hub（或 IdP）登录/登出页，由 Hub 完成会话销毁与重新登录
-      window.location.href = result.redirectUrl
+      // 网关模式：整页跳到 Hub（或 IdP）登录/登出页，由 Hub 完成会话销毁与重新登录。
+      // 壳域场景下后端拼的 callbackURL 指向源站，改为跳当前源站受保护路径，让网关按当前来源
+      // 重新走「Hub 登录 → 壳域换票」，否则登录后会回到源站引流页。
+      window.location.href = resolveGatewayLogoutTarget(
+        result.redirectUrl,
+        nextPath,
+        result.hubUrl
+      )
       return
     }
     stopWs()
