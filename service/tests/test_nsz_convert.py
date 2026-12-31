@@ -315,13 +315,18 @@ def test_streaming_first_section_overlap_matches_phase_a(tmp_path: Path) -> None
     phase_a = convert_nsz_to_nsp(src, root / "a", root, job_id=282)
     progress: dict[str, int] = {}
     samples: list[int] = []
+
+    def _progress_cb(written: int, total: int) -> None:
+        samples.append(written)
+        progress.update(written=written, total=total)
+
     streaming = convert_nsz_to_nsp_streaming(
         MemorySourceProvider(data),
         root / "b",
         root,
         job_id=283,
         product_stem="overlap",
-        progress_cb=lambda written, total: (samples.append(written), progress.update(written=written, total=total)),
+        progress_cb=_progress_cb,
     )
     assert streaming.nca_hashes == phase_a.nca_hashes
     assert streaming.product_sha256 == phase_a.product_sha256

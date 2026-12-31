@@ -436,10 +436,17 @@ def test_run_scheduled_skips_everything_when_disabled(
     """三开关默认关闭：tick 既不跑清理也不跑巡检。"""
     cleanup_calls: list[dict[str, Any]] = []
     inspect_calls: list[int] = []
-    monkeypatch.setattr(
-        service, "run_cleanup", lambda **kw: cleanup_calls.append(kw) or {"mode": "dry_run"}
-    )
-    monkeypatch.setattr(service, "evaluate_inspection", lambda: inspect_calls.append(1) or {})
+
+    def _run_cleanup(**kw: Any) -> dict[str, Any]:
+        cleanup_calls.append(kw)
+        return {"mode": "dry_run"}
+
+    def _evaluate_inspection() -> dict[str, Any]:
+        inspect_calls.append(1)
+        return {}
+
+    monkeypatch.setattr(service, "run_cleanup", _run_cleanup)
+    monkeypatch.setattr(service, "evaluate_inspection", _evaluate_inspection)
 
     result = service.run_scheduled()
 
@@ -471,7 +478,12 @@ def test_run_scheduled_inspection_gated_by_switches(
     """存储/离线任一开启才调用 evaluate_inspection；双关跳过。"""
     inspect_calls: list[int] = []
     monkeypatch.setattr(service, "run_cleanup", lambda **kw: None)
-    monkeypatch.setattr(service, "evaluate_inspection", lambda: inspect_calls.append(1) or {})
+
+    def _evaluate_inspection() -> dict[str, Any]:
+        inspect_calls.append(1)
+        return {}
+
+    monkeypatch.setattr(service, "evaluate_inspection", _evaluate_inspection)
 
     _set(settings, {"maintenance.storage_enabled": True})
     service.run_scheduled()
@@ -589,6 +601,7 @@ def test_offline_inspection_trigger_cooldown_reminder_resolve(
     fourth = service.evaluate_inspection()
     assert fourth["active_count"] == 0
     state = read_setting(connect(settings.db_path), maintenance_mod._INSPECT_STATE_KEY)
+    assert state is not None
     assert key not in state["active"]
     assert key not in state["sent"]
 
