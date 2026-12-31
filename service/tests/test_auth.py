@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TypedDict
+
 import pytest
 
 from app.auth import (
@@ -14,6 +16,15 @@ from app.errors import ApiError
 from tests.conftest import TEST_SECRET, direct_headers, sign_headers
 
 NOW = 1_800_000_000
+
+
+class _SignatureMismatch(TypedDict):
+    """签名覆盖用例：改任一字段都应使验签失败（verify_gateway_request 的转发参数）。"""
+
+    path_with_query: str
+    method: str
+    secret: str
+    headers: dict[str, str]
 
 
 def test_valid_gateway_signature_returns_identity() -> None:
@@ -72,7 +83,7 @@ def test_bad_timestamp_window_and_signature_are_401() -> None:
         assert (caught.value.status, caught.value.code) == (401, code)
 
     # 签名覆盖 query / 方法 / 密钥 / user id，任一变化都失败
-    cases2 = [
+    cases2: list[_SignatureMismatch] = [
         {"path_with_query": "/api/me?x=1", "method": "GET", "secret": TEST_SECRET, "headers": base},
         {"path_with_query": "/api/me", "method": "POST", "secret": TEST_SECRET, "headers": base},
         {"path_with_query": "/api/me", "method": "GET", "secret": "other-secret", "headers": base},

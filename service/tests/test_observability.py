@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -515,7 +515,7 @@ def test_alert_notifier_not_duplicated_and_offline_not_respammed(tmp_path: Path,
     finally:
         conn.close()
 
-    sent: list[dict[str, Any]] = []
+    sent: list[Mapping[str, Any]] = []
     notifier = NotificationService(settings, sender=lambda url, payload: sent.append(payload))
     svc = ObservabilityService(settings, notifier=notifier)
 

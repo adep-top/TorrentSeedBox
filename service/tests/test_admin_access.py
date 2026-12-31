@@ -75,7 +75,7 @@ def test_admin_email_is_case_and_whitespace_insensitive(client: TestClient) -> N
 
 def test_readonly_identity_blocked_on_all_write_endpoints(client: TestClient) -> None:
     """中间件兜底应覆盖其余写接口类别：只读身份一律 403，不触达业务逻辑。"""
-    writes = [
+    writes: list[tuple[str, str, dict[str, object]]] = [
         ("DELETE", "/api/shares/1", {}),
         ("POST", "/api/catalog/sources", {}),
         ("PUT", "/api/catalog/sources/1", {}),
