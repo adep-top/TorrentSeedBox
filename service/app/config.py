@@ -350,10 +350,14 @@ def load_settings(
     resolved_root = resolved_root.resolve(strict=False)
 
     config = _read_toml(resolved_root / "config" / "config.toml")
-    gateway_section = config.get("gateway") if isinstance(config.get("gateway"), dict) else {}
-    publish_section = config.get("publish") if isinstance(config.get("publish"), dict) else {}
-    alert_section = config.get("alert") if isinstance(config.get("alert"), dict) else {}
-    auth_section = config.get("auth") if isinstance(config.get("auth"), dict) else {}
+    gateway_raw = config.get("gateway")
+    gateway_section = gateway_raw if isinstance(gateway_raw, dict) else {}
+    publish_raw = config.get("publish")
+    publish_section = publish_raw if isinstance(publish_raw, dict) else {}
+    alert_raw = config.get("alert")
+    alert_section = alert_raw if isinstance(alert_raw, dict) else {}
+    auth_raw = config.get("auth")
+    auth_section = auth_raw if isinstance(auth_raw, dict) else {}
 
     gateway_secret_raw = ""
     for name in ("ADEP_GATEWAY_SECRET", "TSB_GATEWAY_SECRET"):
@@ -470,7 +474,8 @@ def load_settings(
     )
     auth_hub_url = _parse_hub_url(hub_raw, hub_source)
 
-    device_section = config.get("device") if isinstance(config.get("device"), dict) else {}
+    device_raw = config.get("device")
+    device_section = device_raw if isinstance(device_raw, dict) else {}
     assets_raw, _assets_source = _env_or_toml(
         source_env, "TSB_DEVICE_ASSETS_DIR", device_section, "assets_dir", ""
     )
@@ -478,7 +483,8 @@ def load_settings(
     if isinstance(assets_raw, str) and assets_raw.strip():
         device_assets_dir = Path(assets_raw.strip()).expanduser().resolve(strict=False)
 
-    media_section = config.get("media") if isinstance(config.get("media"), dict) else {}
+    media_raw = config.get("media")
+    media_section = media_raw if isinstance(media_raw, dict) else {}
     roots_raw, _roots_source = _env_or_toml(
         source_env, "TSB_MEDIA_ALBUM_ROOTS", media_section, "album_roots", DEFAULT_ALBUM_ROOTS
     )
