@@ -151,7 +151,7 @@ def test_normalize_tracker_list_validates_and_dedupes() -> None:
         123,
     ):
         with pytest.raises(TrackerListError):
-            normalize_tracker_list(bad)  # type: ignore[arg-type]
+            normalize_tracker_list(bad)
 
 
 def test_append_trackers_to_magnet_dedupes_and_quotes() -> None:

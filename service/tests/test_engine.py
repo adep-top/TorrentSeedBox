@@ -426,4 +426,7 @@ def test_fake_engine_records_sequential_and_prefix_info() -> None:
     info = fake.prefix_info("abc" * 10)
     assert info is not None
     assert info["contiguous_bytes"] == 3 * 16384
-    assert info["files"][0]["path"] == "game/update.nsz"
+    files = info["files"]
+    assert isinstance(files, list)
+    assert isinstance(files[0], dict)
+    assert files[0]["path"] == "game/update.nsz"

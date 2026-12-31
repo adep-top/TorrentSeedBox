@@ -28,8 +28,27 @@ from tests.conftest import TEST_SECRET, sign_headers
 LOGOUT_PATH = "/api/auth/logout"
 
 
-def _logout_headers(**kwargs: object) -> dict[str, str]:
-    return sign_headers(method="POST", path=LOGOUT_PATH, **kwargs)
+def _logout_headers(
+    *,
+    secret: str = TEST_SECRET,
+    method: str = "POST",
+    path: str = LOGOUT_PATH,
+    user_id: str = "user-1",
+    email: str = "adep@foxmail.com",
+    service: str = "proj/torrentseedbox",
+    ts: int | None = None,
+    signature: str | None = None,
+) -> dict[str, str]:
+    return sign_headers(
+        secret=secret,
+        method=method,
+        path=path,
+        user_id=user_id,
+        email=email,
+        service=service,
+        ts=ts,
+        signature=signature,
+    )
 
 
 def test_gateway_logout_signs_out_hub_relays_cookies_and_returns_login_url(
@@ -236,7 +255,7 @@ class _FakeResponse:
 def test_request_hub_signout_posts_expected_request(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}
 
-    def fake_urlopen(request, timeout: float = 0.0):  # type: ignore[no-untyped-def]
+    def fake_urlopen(request, timeout: float = 0.0):
         captured["url"] = request.full_url
         captured["method"] = request.get_method()
         captured["headers"] = {k.lower(): v for k, v in request.header_items()}
@@ -270,14 +289,14 @@ def test_request_hub_signout_posts_expected_request(monkeypatch: pytest.MonkeyPa
 
 
 def test_request_hub_signout_maps_transport_and_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def raise_url_error(request, timeout: float = 0.0):  # type: ignore[no-untyped-def]
+    def raise_url_error(request, timeout: float = 0.0):
         raise URLError("connection refused")
 
     monkeypatch.setattr("app.auth.urllib.request.urlopen", raise_url_error)
     with pytest.raises(HubSignoutError):
         request_hub_signout("https://adep.top", "c=v")
 
-    def raise_http_error(request, timeout: float = 0.0):  # type: ignore[no-untyped-def]
+    def raise_http_error(request, timeout: float = 0.0):
         raise HTTPError("https://adep.top/api/auth/sign-out", 500, "boom", Message(), io.BytesIO(b""))
 
     monkeypatch.setattr("app.auth.urllib.request.urlopen", raise_http_error)
