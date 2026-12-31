@@ -19,3 +19,4 @@
 | 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 2：1 error**（`conftest.py` 被当作 "conftest" 与 "tests.conftest" 两个模块名，`tests/` 无 `__init__.py`，检查未跑起来）——已装 mypy 2.5.0（uv 装入 `.venv`，venv 本无 pip）；pyproject `[tool.mypy]` 补 `explicit_package_bases = true` + `mypy_path = "."` 解除阻塞 |
 | 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 1：382 errors / 57 files**（app 131 + tests 251）——检查能跑但门红色；已建 `.tasks/type-001.md` 清债，清完前此门不算绿 |
 | 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 0：Success: no issues found in 101 source files**——type-001 全批次（A1–A7 / T1–T6，14 批并行分批落地）清零 382 条；pytest / ruff 同轮 exit 0 |
+| 2026-12-31 | 远端同步与看护 | 本地 main 39 提交推送双远端（Gitea origin 9570a3d→09c19be；GitHub 599740c→09c19be）；GitHub Actions CI run 52913342413 completed success（pytest/ruff/前端构建/文档一致性全过），Release run completed success 未发版（bump=none，v0.37.0 未动）；Gitea push 看护自动化（b7cfb71d，webhook id 3，events=push）已接线，实测触发后回填 |
