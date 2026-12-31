@@ -148,7 +148,12 @@ def test_run_backup_creates_valid_file(service: BackupService, settings: Setting
 
 def test_scheduled_disabled_by_default(service: BackupService, settings: Settings) -> None:
     calls: list[dict[str, Any]] = []
-    service.run_backup = lambda **kw: calls.append(kw) or {"ok": True}  # type: ignore[method-assign]
+
+    def _run_backup(**kw: Any) -> dict[str, Any]:
+        calls.append(kw)
+        return {"ok": True}
+
+    service.run_backup = _run_backup  # type: ignore[method-assign]
     result = service.run_scheduled()
     assert result == {"skipped": "disabled"}
     assert calls == []

@@ -304,7 +304,7 @@ def test_timeout_then_failed_task_classifies_not_found(client: TestClient, monke
     svc = app_for(client).state.devices
     media = _media(client)
 
-    def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
+    def _wait(tid: int, _deadline: float, _poll: float) -> None:
         # 截止时仍未终态；回查前把任务落为 failed（设备侧回包迟到）。
         conn = connect(svc.settings.db_path)
         try:
@@ -854,6 +854,7 @@ def test_shard_budget_persisted_cursor_resumes(client: TestClient, monkeypatch: 
                     _upload_done(client, token, item["transfer_id"], b"a" * 80)
             if terminal["state"] in ("done", "failed") and terminal["pending_count"] == 0:
                 break
+        assert terminal is not None
         assert terminal["state"] == "done"
         # visited 目录不重复下发 LS；队列在游标中排空。
         assert len(called) == len(set(called))
@@ -1117,7 +1118,7 @@ def test_advance_all_skips_device_with_live_driver(client: TestClient, monkeypat
     live.start()
     media._driver_threads[device_id] = live
     calls: list[str] = []
-    media.advance_device = lambda dev: calls.append(dev)  # type: ignore[method-assign]
+    media.advance_device = lambda dev: calls.append(dev)
     try:
         media.advance_all()
     finally:
