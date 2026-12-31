@@ -130,7 +130,11 @@ def test_disabled_tick_does_not_trigger(services: Any, settings: Settings) -> No
     conn.close()
 
     started: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    services.media.start_sync = fake_start
 
     result = services.auto.run_scheduled()
 
@@ -152,13 +156,18 @@ def test_not_due_skips(services: Any, settings: Settings) -> None:
     _set(settings, {"media.auto_sync.state": {"last_run_at": NOW, "last_result": "ok", "devices": {}}})
 
     started: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    services.media.start_sync = fake_start
 
     result = services.auto.run_scheduled()
 
     assert result["skipped"] == "not_due"
     assert started == []
     state = read_setting(connect(settings.db_path), "media.auto_sync.state")
+    assert state is not None
     assert state["last_result"] == "skipped"
     assert state["last_reason"] == "not_due"
 
@@ -181,7 +190,11 @@ def test_due_triggers_online_device(services: Any, settings: Settings, monkeypat
     _set(settings, {"media.auto_sync.state": {"last_run_at": NOW - 400 * 60, "last_result": "ok", "devices": {}}})
 
     started: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    services.media.start_sync = fake_start
 
     result = services.auto.run_scheduled()
 
@@ -192,6 +205,7 @@ def test_due_triggers_online_device(services: Any, settings: Settings, monkeypat
     assert started[0]["actor"] == "scheduled"
 
     state = read_setting(connect(settings.db_path), "media.auto_sync.state")
+    assert state is not None
     assert state["last_run_at"] >= NOW
     assert state["devices"]["sw-1"]["status"] == "triggered"
     status = services.auto.status()
@@ -207,7 +221,11 @@ def test_unlimited_limit_passes_none(services: Any, settings: Settings) -> None:
     _set(settings, {"media.auto_sync_enabled": True, "media.auto_sync_limit": 0})
 
     started: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    services.media.start_sync = fake_start
 
     services.auto.run_scheduled()
 
@@ -226,7 +244,11 @@ def test_in_progress_skipped(services: Any, settings: Settings) -> None:
     _set(settings, {"media.auto_sync_enabled": True})
 
     started: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    services.media.start_sync = fake_start
 
     result = services.auto.run_scheduled()
 
@@ -244,8 +266,16 @@ def test_offline_skips_no_block_no_notify(services: Any, settings: Settings) -> 
 
     started: list[dict[str, Any]] = []
     notifications: list[dict[str, Any]] = []
-    services.media.start_sync = lambda device_id, **kw: started.append({"device_id": device_id, **kw}) or {"queued": True}  # type: ignore[method-assign]
-    services.notifier.notify = lambda **kw: notifications.append(kw) or {"delivery": "sent"}  # type: ignore[method-assign]
+    def fake_start(device_id: str, **kw: Any) -> dict[str, Any]:
+        started.append({"device_id": device_id, **kw})
+        return {"queued": True}
+
+    def fake_notify(**kw: Any) -> dict[str, Any]:
+        notifications.append(kw)
+        return {"delivery": "sent"}
+
+    services.media.start_sync = fake_start
+    services.notifier.notify = fake_notify
 
     result = services.auto.run_scheduled()
 
@@ -275,8 +305,13 @@ def test_failure_does_not_block_and_uses_dedup_key(
             raise ApiError(500, "TSB_SYNC_FAILED", "boom")
         return {"queued": True}
 
-    services.media.start_sync = fake_start  # type: ignore[method-assign]
-    services.notifier.notify = lambda **kw: notifications.append(kw) or {"delivery": "unconfigured"}  # type: ignore[method-assign]
+    services.media.start_sync = fake_start
+
+    def fake_notify(**kw: Any) -> dict[str, Any]:
+        notifications.append(kw)
+        return {"delivery": "unconfigured"}
+
+    services.notifier.notify = fake_notify
 
     result = services.auto.run_scheduled()
 
