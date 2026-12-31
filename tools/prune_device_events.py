@@ -211,6 +211,8 @@ def write_audit(
             detail,
         ),
     )
+    if cursor.lastrowid is None:
+        raise RuntimeError("audit insert did not return lastrowid")
     return int(cursor.lastrowid)
 
 

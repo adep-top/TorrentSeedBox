@@ -42,4 +42,6 @@ warn_unused_ignores = true
 check_untyped_defs = true
 disallow_untyped_defs = false
 explicit_package_bases = true
-mypy_path = "."
+# "."：service/ 包根（app、tests）；"../tools"：仓库根 tools/ 下的本机辅助脚本
+# （tests 经 sys.path.insert 导入 check_docs_consistency、prune_device_events）。
+mypy_path = [".", "../tools"]
