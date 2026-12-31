@@ -125,8 +125,10 @@ def parse_collection_entries(data: bytes) -> list[dict[str, Any]]:
     for item in parsed:
         if not isinstance(item, dict):
             continue
-        title = item.get("title") if isinstance(item.get("title"), str) else ""
-        title_id = item.get("title_id") if isinstance(item.get("title_id"), str) else ""
+        title_raw = item.get("title")
+        title = title_raw.strip() if isinstance(title_raw, str) else ""
+        title_id_raw = item.get("title_id")
+        title_id = title_id_raw.strip() if isinstance(title_id_raw, str) else ""
         if not title and not title_id:
             continue
         metacritic = item.get("metacritic")
@@ -199,11 +201,11 @@ def match_collection_entries(
     matched: list[tuple[int, int, float | None]] = []
     seen_games: set[int] = set()
     for position, entry in enumerate(entries):
-        game_id = _match_one(entry, by_tid, by_title, title_items)
-        if game_id is None or game_id in seen_games:
+        matched_id = _match_one(entry, by_tid, by_title, title_items)
+        if matched_id is None or matched_id in seen_games:
             continue
-        seen_games.add(game_id)
-        matched.append((game_id, position, entry.get("metacritic")))
+        seen_games.add(matched_id)
+        matched.append((matched_id, position, entry.get("metacritic")))
     return matched
 
 
