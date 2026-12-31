@@ -11,7 +11,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from tests.conftest import delete_confirmed, sign_headers
+from tests.conftest import app_for, delete_confirmed, sign_headers
 
 
 def _btih(number: int) -> str:
@@ -186,7 +186,8 @@ def test_catalog_sources_crud_and_validation(client: TestClient, settings: Setti
     )
     assert kept.status_code == 200
     assert kept.json()["source"]["headers"]["X-Plain"] == "updated"
-    row = client.app.state.catalog.get_source_row(secret["id"])
+    app = app_for(client)
+    row = app.state.catalog.get_source_row(secret["id"])
     stored_headers = json.loads(row["headers_json"])
     assert stored_headers["Authorization"] == "Bearer super-secret"
 

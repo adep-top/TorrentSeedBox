@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db import connect
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 from tests.nsz_fixture import write_nsz
 
 _ADMIN = "adep@foxmail.com"
@@ -49,7 +49,8 @@ def _seed_nsp_job(client: TestClient, settings: Settings, engine: Any, device_id
     (save_dir / "demo.nsp").write_bytes(payload)
     engine.set_snapshot(btih, has_metadata=True, name="Timeline Game")
     engine.complete(btih, files=[])
-    stats = client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    stats = app.state.devices.sync_download_jobs()
     assert stats["dispatched"] == 1, stats
 
     pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token})
@@ -151,8 +152,9 @@ def test_timeline_convert_failure_reason_and_job_retry_count(
     bad.write_bytes(raw[:-24])  # 截断 zstd 流 → 解压失败
     engine.set_snapshot(btih, has_metadata=True, name="Bad Pack")
     engine.complete(btih, files=[])
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    app.state.devices.sync_download_jobs()
+    app.state.devices.sync_download_jobs()
 
     resp = _timeline(client, job_id)
     assert resp.status_code == 200, resp.text

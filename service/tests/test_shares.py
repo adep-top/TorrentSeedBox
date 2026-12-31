@@ -12,7 +12,7 @@ from app.db import connect
 from app.engine import FakeTorrentEngine, TorrentFile
 from app.errors import ApiError
 from app.shares import ShareService
-from tests.conftest import delete_confirmed, direct_headers, sign_headers
+from tests.conftest import app_for, delete_confirmed, direct_headers, sign_headers
 
 BTIH = "c" * 40
 MAGNET = f"magnet:?xt=urn:btih:{BTIH}&dn=Demo"
@@ -391,7 +391,8 @@ def test_download_path_traversal_and_symlink_rejected(
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "TSB_SHARE_FILE_NOT_FOUND"
 
-    service = ShareService(settings, client.app.state.tasks)
+    app = app_for(client)
+    service = ShareService(settings, app.state.tasks)
     task_dict = {"btih": BTIH, "save_path": f"data/{BTIH}"}
     for bad in ("../secret.txt", "/etc/passwd", "a//b", "a\\b", "", ".", "a/../b"):
         with pytest.raises(ApiError) as caught:
@@ -531,7 +532,8 @@ def test_per_share_download_limit_validation_and_effective_limit(
     listed = _share_list(client)[0]
     assert listed["download_limit"] == 262144
 
-    service = ShareService(settings, client.app.state.tasks)
+    app = app_for(client)
+    service = ShareService(settings, app.state.tasks)
     plan = service.build_download_plan(token, "speed.bin", {}, count_download=False)
     assert plan.download_limit == 262144
 
@@ -641,7 +643,8 @@ def test_share_concurrency_limit_rejects_excess_and_releases_slot(
     task = _setup_task(client, settings, engine, files={"conc.bin": b"0123456789"})
     share = _create_share(client, task["id"])
     token = share["token"]
-    service = ShareService(settings, client.app.state.tasks)
+    app = app_for(client)
+    service = ShareService(settings, app.state.tasks)
 
     conn = connect(settings.db_path)
     try:
@@ -686,7 +689,8 @@ def test_share_per_share_concurrent_overrides_global(
         conn.close()
 
     scoped = _create_share(client, task["id"], {"max_concurrent": 1})
-    service = ShareService(settings, client.app.state.tasks)
+    app = app_for(client)
+    service = ShareService(settings, app.state.tasks)
     scoped_row, _ = service.resolve_share(scoped["token"])
     assert service.effective_max_concurrent(scoped_row) == 1
 

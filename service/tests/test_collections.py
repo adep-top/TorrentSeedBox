@@ -15,7 +15,7 @@ from app.collections import (
     parse_collection_entries,
 )
 from app.config import Settings
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 
 
 def _btih(number: int) -> str:
@@ -137,7 +137,8 @@ def _seed_collections(client: TestClient, settings: Settings) -> None:
         [{"title": "Dome Keeper"}, {"title": "Port Master Demo"}],
     )
     _write_collection(settings, "new_release", [{"title": "普通角色扮演游戏"}])
-    client.app.state.catalog.rebuild_collections()
+    app = app_for(client)
+    app.state.catalog.rebuild_collections()
 
 
 def test_collections_endpoint_counts_sorting_and_filters(client: TestClient, settings: Settings) -> None:
@@ -215,7 +216,8 @@ def test_refresh_endpoint_fetches_and_falls_back_to_cache(
 ) -> None:
     _seed_catalog(client, settings)
     _write_collection(settings, "top_100", [{"title": "Dome Keeper", "metacritic": 90}])
-    service = client.app.state.catalog
+    app = app_for(client)
+    service = app.state.catalog
 
     def fake_fetch(self: Any, url: str) -> list[dict[str, Any]]:
         if url.endswith("/top_100.json"):

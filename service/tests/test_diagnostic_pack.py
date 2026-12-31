@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from app.acl import INSTALL, VIEW
 from app.diagnostic_pack import LIMITS, LogReadError, redact_str, redact_value
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 
 _ADMIN = "adep@foxmail.com"
 _GUEST = "guest@example.test"
@@ -210,7 +210,8 @@ def test_acl_view_only_forbidden_write_perm_granted_ok(client: TestClient) -> No
 
 def test_section_failure_degrades_to_warning(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     device_id, _ = _seed_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     def _boom(_device_id: str) -> dict[str, Any]:
         raise RuntimeError("apps snapshot boom")
@@ -225,7 +226,8 @@ def test_section_failure_degrades_to_warning(client: TestClient, monkeypatch: py
 
 def test_syslog_missing_file_degrades_to_warning(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     device_id, _ = _seed_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     monkeypatch.setattr(
         svc,
         "read_device_log_tail",
@@ -296,7 +298,8 @@ def test_build_pack_contains_audit_record_for_export_action(client: TestClient) 
 
 
 def _patch_fetcher(client: TestClient, monkeypatch: pytest.MonkeyPatch, result: dict[str, Any] | Exception) -> None:
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     def _fetcher(_device_id: str, **kwargs: Any) -> dict[str, Any]:
         if isinstance(result, Exception):

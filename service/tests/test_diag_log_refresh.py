@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app import diag_log_cache, main
 from app.diagnostic_pack import LIMITS, _syslog_section
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 
 _ADMIN = "adep@foxmail.com"
 _GUEST = "guest@example.test"
@@ -87,7 +87,8 @@ def test_service_refresh_success_stores_redacted(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device_id, _ = _seed(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     diag_log_cache.clear()
     secret = "tsbd_refreshSecretABC1234567890"
 
@@ -115,7 +116,8 @@ def test_service_refresh_failure_stores_reason(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device_id, _ = _seed(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     diag_log_cache.clear()
 
     def _fake_fetch(_device_id: str, **kwargs: Any) -> dict[str, Any]:
@@ -135,7 +137,8 @@ def test_post_refresh_202_and_pack_carries_redacted_cache(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device_id, _ = _seed(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     diag_log_cache.clear()
     secret = "tsbd_httpSecretXYZ1234567890"
 
@@ -196,7 +199,8 @@ def test_readonly_forbidden_on_refresh(client: TestClient) -> None:
 
 def test_refresh_audit_recorded(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     device_id, _ = _seed(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     diag_log_cache.clear()
     monkeypatch.setattr(svc, "read_device_log_tail", lambda _device_id, **kw: {
         "available": False, "reason": "offline", "message": "离线"
@@ -352,7 +356,8 @@ def test_warmer_failure_does_not_break_section() -> None:
 
 def test_kick_refresh_dedup_pending(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     device_id, _ = _seed(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     diag_log_cache.clear()
     started = threading.Event()
     release = threading.Event()

@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.acl import DANGER, INSTALL, TRANSFER, VIEW, AclService, actor_from_identity
 from app.auth import GatewayIdentity
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 
 _ADMIN = "adep@foxmail.com"
 _GUEST = "guest@example.test"
@@ -101,7 +101,8 @@ def test_acl_grant_restricts_device_visibility_and_blocks_idor(client: TestClien
 def test_acl_permission_levels_and_revoke(client: TestClient) -> None:
     device = _make_device(client, "分级设备")
     device_id = device["device_id"]
-    acl: AclService = client.app.state.acl
+    app = app_for(client)
+    acl: AclService = app.state.acl
     actor = actor_from_identity(GatewayIdentity(user_id="g1", email=_GUEST, service="p"))
 
     # 初始无条目：view 放行（现状口径），写权限不放行
