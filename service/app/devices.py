@@ -191,7 +191,7 @@ def _sanitize_task_anchors(
     if picked is not None:
         if dev_now is not None and clock_offset is None:
             picked = None  # 偏差超 ±1h：设备时钟不可信，锚点整体丢弃
-        elif dev_now is not None:
+        elif dev_now is not None and clock_offset is not None:
             picked = picked + int(clock_offset)
         if picked is not None:
             lower = int(created_at) - 1 if created_at is not None else 0
@@ -223,6 +223,33 @@ def _coerce_nonneg_seconds(value: Any) -> int | None:
             return None
         return int(text)
     return None
+
+
+def _prefix_files(info: dict[str, object]) -> list[dict[str, object]]:
+    """按生产者（engine.prefix_info）声明的形状校验 files：`{path, offset, size}` 映射列表。
+
+    生产者返回 `dict[str, object]`，字段未静态承诺；files 非列表或条目非 dict 时
+    按空列表处理（调用方据此回退本地文件大小），不抛异常。
+    """
+    raw = info.get("files")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [entry for entry in raw if isinstance(entry, dict)]
+
+
+def _prefix_int(value: object, default: int = 0) -> int:
+    """按生产者声明的形状把 prefix_info 数值字段（contiguous_bytes/offset/size）收敛为 int。
+
+    与原 `int(x or 0)` 行为一致：int/float/数字串按 int() 解析，None/其他类型取 default。
+    """
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
 
 
 def _validate_done_report(action: str, result_msg: str) -> tuple[bool, str]:
@@ -725,12 +752,12 @@ class DeviceService:
         self._waiters: dict[str, set[asyncio.Event]] = {}
         self._wait_loop: asyncio.AbstractEventLoop | None = None
 
-    def _connect(self):  # type: ignore[no-untyped-def]
+    def _connect(self):
         return connect(self.settings.db_path)
 
     # —— 预配设备（B6 阶段 1.5） ——
 
-    def _new_device_id(self, conn) -> str:  # type: ignore[no-untyped-def]
+    def _new_device_id(self, conn) -> str:
         for _ in range(20):
             candidate = "sw-" + "".join(secrets.choice(_DEVICE_ID_ALPHABET) for _ in range(10))
             if conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (candidate,)).fetchone() is None:
@@ -740,7 +767,7 @@ class DeviceService:
     def _new_token(self) -> str:
         return _TOKEN_PREFIX + secrets.token_urlsafe(32)
 
-    def _get_row(self, conn, device_id: str):  # type: ignore[no-untyped-def]
+    def _get_row(self, conn, device_id: str):
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
         if row is None:
             raise ApiError(404, "TSB_DEVICE_NOT_FOUND", "设备不存在")
@@ -2413,7 +2440,7 @@ class DeviceService:
 
     # —— 阶段 B：流式（边下边转）后台集成 ——
 
-    class _EnginePrefixProvider(SourceProvider):  # type: ignore[misc]
+    class _EnginePrefixProvider(SourceProvider):
         """绑定真实引擎句柄的源前缀提供器：按种子连续前缀折算源文件可读字节。"""
 
         def __init__(self, engine: Any, btih: str, src_abs: Path, src_name: str) -> None:
@@ -2432,7 +2459,7 @@ class DeviceService:
                 return None
 
         def _match_file(self, info: dict[str, object]) -> dict[str, object] | None:
-            for entry in info.get("files") or []:
+            for entry in _prefix_files(info):
                 path = str(entry.get("path") or "")
                 if Path(path).name == self._src_name or path.endswith("/" + self._src_name):
                     return entry
@@ -2442,13 +2469,13 @@ class DeviceService:
             info = self._info()
             if info is None:
                 return 0
-            contiguous = int(info.get("contiguous_bytes") or 0)
+            contiguous = _prefix_int(info.get("contiguous_bytes"))
             entry = self._match_file(info)
             if entry is None:
                 local_size = self._src_abs.stat().st_size if self._src_abs.exists() else 0
                 return max(0, min(contiguous, local_size))
-            start = int(entry.get("offset") or 0)
-            size = int(entry.get("size") or 0)
+            start = _prefix_int(entry.get("offset"))
+            size = _prefix_int(entry.get("size"))
             return max(0, min(contiguous - start, size))
 
         def read_at(self, offset: int, size: int) -> bytes:
@@ -3015,7 +3042,7 @@ class DeviceService:
         finally:
             conn.close()
 
-    def _redact_task_download_tokens(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
+    def _redact_task_download_tokens(self, conn, task_pk: int) -> None:
         row = conn.execute("SELECT nsp_url, command FROM device_tasks WHERE id = ?", (task_pk,)).fetchone()
         if row is None:
             return
@@ -3082,7 +3109,7 @@ class DeviceService:
         )
         return True
 
-    def _revoke_task_ticket(self, conn, task_pk: int) -> None:  # type: ignore[no-untyped-def]
+    def _revoke_task_ticket(self, conn, task_pk: int) -> None:
         """终态撤销：删除关联下载票据哈希、清空 job 内哈希引用，并脱敏任务行明文 URL/命令。
 
         调用方负责提交事务。幂等：票据已撤销时只做脱敏。
@@ -3439,6 +3466,7 @@ class DeviceService:
             else:
                 prev_n = int(existing["point_count"] or 0)
                 cur_n = len(rows)
+                merged_avg: int | None
                 if prev_n and free_avg is not None:
                     merged_avg = round(
                         (int(existing["free_avg"]) * prev_n + free_avg * cur_n) / (prev_n + cur_n)
@@ -3592,7 +3620,7 @@ class DeviceService:
             conn.commit()
             row = self._transfer_row(conn, transfer_id, device_id)
             view = self._transfer_view(row)
-            snapshot = {
+            snapshot: dict[str, Any] = {
                 "direction": str(row["direction"]),
                 "file_name": name,
                 "size": int(row["size"] or 0),
@@ -3942,12 +3970,14 @@ class DeviceService:
         task_ids: list[int] = []
         ls_ms = 0
         get_ms = 0
-        size: int | None = known_size
 
         def _attempt(reason: str | None, available: bool) -> dict[str, Any]:
             return {"ls_ms": ls_ms, "get_ms": get_ms, "reason": reason, "available": available}
 
-        if known_size is None:
+        size: int
+        if known_size is not None:
+            size = known_size
+        else:
             ls_started = time.monotonic()
             ls_id = self._insert_internal_task(
                 device_id, "fs_list", {"path": _DIAG_LOG_DIR}, "诊断包日志目录读取"
@@ -3958,10 +3988,11 @@ class DeviceService:
             if ls_row is None:
                 reason = "timeout"
                 return {"available": False, "reason": reason, "message": "目录列举任务超时，未读取日志。"}, task_ids, None, _attempt(reason, False)
-            size = _parse_ls_entry_size(ls_row["result_msg"], "sys25.log")
-            if size is None:
+            parsed_size = _parse_ls_entry_size(ls_row["result_msg"], "sys25.log")
+            if parsed_size is None:
                 reason = "file_not_found"
                 return {"available": False, "reason": reason, "message": "设备未上报 sys25.log 条目。"}, task_ids, None, _attempt(reason, False)
+            size = parsed_size
 
         remaining = total_deadline - time.monotonic()
         if remaining <= 0.2:
