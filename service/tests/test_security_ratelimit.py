@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,7 +15,7 @@ _ADMIN = "adep@foxmail.com"
 
 
 @pytest.fixture(autouse=True)
-def _reset_limiter() -> None:
+def _reset_limiter() -> Iterator[None]:
     ratelimit.reset()
     yield
     ratelimit.reset()

@@ -3,11 +3,12 @@ from __future__ import annotations
 import dataclasses
 import shutil
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.auth import direct_base_signature, gateway_signature
@@ -47,15 +48,27 @@ def fake_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture()
-def client(settings: Settings, engine: FakeTorrentEngine) -> TestClient:
+def client(settings: Settings, engine: FakeTorrentEngine) -> Iterator[TestClient]:
     with TestClient(create_app(settings, engine=engine)) as test_client:
         yield test_client
+
+
+def app_for(client: TestClient) -> FastAPI:
+    """从 TestClient 取回其背后的 FastAPI 应用实例。
+
+    Starlette 的 TestClient 按 ASGI 可调用协议保存 ``app``，静态类型不承诺 ``state``；
+    ``create_app`` 实际返回 FastAPI，用 isinstance 核对同一实例后收窄，供消费点读 ``app.state``。
+    """
+    app = client.app
+    if not isinstance(app, FastAPI):
+        raise TypeError(f"TestClient.app 不是 FastAPI 实例: {type(app).__name__}")
+    return app
 
 
 @pytest.fixture()
 def landing_fallback_client(
     settings: Settings, tmp_path: Path
-) -> TestClient:
+) -> Iterator[TestClient]:
     """无构建入口的首页回退用客户端：static_dir 指向空临时目录，强制 M1 standalone 页。"""
     empty_static = tmp_path / "empty-static"
     empty_static.mkdir()
