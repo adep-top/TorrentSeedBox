@@ -71,7 +71,7 @@ def normalize_tracker_list(
     for item in values:
         if isinstance(item, str) and not item.strip():
             continue
-        cleaned = validate_tracker_url(item)  # type: ignore[arg-type]
+        cleaned = validate_tracker_url(item)
         key = tracker_key(cleaned)
         if key in seen:
             continue

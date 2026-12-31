@@ -201,10 +201,10 @@ class SettingsService:
         self.tasks = tasks
         self._lock = threading.RLock()
 
-    def _connect(self):  # type: ignore[no-untyped-def]
+    def _connect(self):
         return connect(self.settings.db_path)
 
-    def _read(self, conn) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    def _read(self, conn) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for key in EDITABLE_SETTINGS:
             raw = read_setting(conn, key)

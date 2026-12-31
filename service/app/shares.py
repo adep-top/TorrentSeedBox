@@ -20,7 +20,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .auth import verify_direct_base
 from .config import Settings
@@ -86,7 +86,7 @@ class ShareService:
         # 当前在下载会话计数：token -> 活跃下载数（与密码尝试同为内存口径，单 Worker 有效）
         self._active: dict[str, int] = {}
 
-    def _connect(self):  # type: ignore[no-untyped-def]
+    def _connect(self):
         return connect(self.settings.db_path)
 
     def direct_base_for(self, headers: Mapping[str, str]) -> str | None:
@@ -567,7 +567,7 @@ class ShareService:
                 return candidate
         return None
 
-    def _parse_range(self, raw: str, size: int) -> tuple[int, int] | str | None:
+    def _parse_range(self, raw: str, size: int) -> tuple[int, int] | Literal["unsatisfiable"] | None:
         """返回 (start,end)；非法/多段返回 None（忽略 Range）；不可满足返回 'unsatisfiable'。"""
         trimmed = raw.strip()
         if not trimmed.lower().startswith("bytes="):

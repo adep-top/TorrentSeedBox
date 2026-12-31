@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -245,7 +245,7 @@ async def _ops_scheduler_loop(tasks: TaskService, alerts: AlertService) -> None:
         await asyncio.sleep(_SCHEDULER_TICK_SEC)
 
 
-def origin_form_target(scope: dict) -> str:
+def origin_form_target(scope: Mapping[str, Any]) -> str:
     """从 ASGI scope 还原网关签名的 origin-form 目标：`raw pathname + search`（含 query）。"""
     raw_path = scope.get("raw_path")
     if isinstance(raw_path, (bytes, bytearray)) and raw_path:
@@ -582,7 +582,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return GatewayIdentity(user_id=subject, email="admin", service="torrentseedbox")
 
     @app.middleware("http")
-    async def auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def auth_middleware(request: Request, call_next):
         path = request.url.path
         if _is_protected_api_path(path):
             if _is_device_self_path(request.method, path):
@@ -676,7 +676,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
 
     # 审计中间件注册在鉴权之后（更外层）：既能记录成功写操作，也能记录只读写请求被 403 拒绝。
     @app.middleware("http")
-    async def audit_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def audit_middleware(request: Request, call_next):
         path = request.url.path
         method = request.method.upper()
         if (
@@ -2472,7 +2472,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         return svc.preview(device_id, payload)
 
     @app.post("/api/devices/{device_id}/bundles", status_code=201)
-    async def api_device_bundle_create(device_id: str, request: Request) -> dict[str, Any]:
+    async def api_device_bundle_create(device_id: str, request: Request) -> JSONResponse:
         _require_device_perm(request, device_id, INSTALL)
         _rate_limit("device.bundle_write", request, device_id)
         svc: BundleService = request.app.state.bundles
@@ -2828,7 +2828,7 @@ def create_app(settings: Settings | None = None, *, engine: TorrentEngine | None
         )
         return response
 
-    def _download(token: str, raw_path: str, request: Request, *, head_only: bool):  # type: ignore[no-untyped-def]
+    def _download(token: str, raw_path: str, request: Request, *, head_only: bool):
         share_service: ShareService = request.app.state.shares
         plan = share_service.build_download_plan(
             token,
