@@ -343,6 +343,13 @@ class MaintenanceService:
             conn.close()
         eligible = [i for i in full_items if i["status"] == "eligible"]
         skipped = [i for i in full_items if i["status"] == "skipped"]
+        summary: dict[str, int] = {
+            "scanned": len(full_items),
+            "eligible": len(eligible),
+            "skipped": len(skipped),
+            "bytes_eligible": sum(int(i["size_bytes"]) for i in eligible),
+            "bytes_skipped": sum(int(i["size_bytes"]) for i in skipped),
+        }
         report = {
             "mode": "dry_run" if effective_dry_run else "execute",
             "enabled": bool(cfg["maintenance.cleanup_enabled"]),
@@ -352,13 +359,7 @@ class MaintenanceService:
             "cutoff_at": _now() - retention_days * 86400,
             "generated_at": _now(),
             "items": full_items[:_MAX_REPORT_ITEMS],
-            "summary": {
-                "scanned": len(full_items),
-                "eligible": len(eligible),
-                "skipped": len(skipped),
-                "bytes_eligible": sum(int(i["size_bytes"]) for i in eligible),
-                "bytes_skipped": sum(int(i["size_bytes"]) for i in skipped),
-            },
+            "summary": summary,
         }
 
         deletion: dict[str, int] = {"deleted": 0, "bytes_freed": 0}
@@ -381,7 +382,7 @@ class MaintenanceService:
             "scopes": cfg["maintenance.cleanup_scopes"],
             "retention_days": cfg["maintenance.retention_days"],
             "summary": {
-                **report["summary"],
+                **summary,
                 "deleted": deletion["deleted"],
                 "bytes_freed": deletion["bytes_freed"],
             },
@@ -503,8 +504,10 @@ class MaintenanceService:
                 prev_state = read_setting(conn, _INSPECT_STATE_KEY)
                 if not isinstance(prev_state, dict):
                     prev_state = {}
-                prev_active = prev_state.get("active") if isinstance(prev_state.get("active"), dict) else {}
-                sent = prev_state.get("sent") if isinstance(prev_state.get("sent"), dict) else {}
+                prev_active_raw = prev_state.get("active")
+                prev_active = prev_active_raw if isinstance(prev_active_raw, dict) else {}
+                sent_raw = prev_state.get("sent")
+                sent = sent_raw if isinstance(sent_raw, dict) else {}
                 issues = self._evaluate_inspection(conn, cfg)
             finally:
                 conn.close()

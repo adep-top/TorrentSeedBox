@@ -175,8 +175,10 @@ class AlertService:
                 conn.close()
             if not isinstance(prev, dict):
                 prev = {}
-            prev_active = prev.get("active") if isinstance(prev.get("active"), dict) else {}
-            sent = prev.get("sent") if isinstance(prev.get("sent"), dict) else {}
+            prev_active_raw = prev.get("active")
+            prev_active = prev_active_raw if isinstance(prev_active_raw, dict) else {}
+            sent_raw = prev.get("sent")
+            sent = sent_raw if isinstance(sent_raw, dict) else {}
             webhook = (self.settings.feishu_webhook or "").strip() or None
             events: list[dict[str, Any]] = []
             new_sent = dict(sent)
@@ -267,7 +269,8 @@ class AlertService:
             conn.close()
         if not isinstance(state, dict):
             state = {}
-        active = state.get("active") if isinstance(state.get("active"), dict) else {}
+        active_raw = state.get("active")
+        active = active_raw if isinstance(active_raw, dict) else {}
         return {
             "enabled": enabled,
             "webhook_configured": bool((self.settings.feishu_webhook or "").strip()),

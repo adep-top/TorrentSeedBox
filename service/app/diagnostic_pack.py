@@ -270,12 +270,16 @@ def _syslog_section(
         return fetched
 
     cached_result: dict[str, Any] | None = None
+    cached_fetched_at: Any = None
+    cached_stale = False
     if log_cache is not None and log_cache.get("status") == "success":
         cached_result = log_cache.get("result")
+        cached_fetched_at = log_cache.get("fetched_at")
+        cached_stale = bool(log_cache.get("stale", False))
     if cached_result:
         result = dict(cached_result)
         result["cached"] = True
-        result["fetched_at"] = log_cache.get("fetched_at")
+        result["fetched_at"] = cached_fetched_at
         if await_log and fetched is not None:
             # 实时抓取失败回落缓存：不等 TTL 直接标 stale，附本次失败原因；后台预热一次
             # （预热走后台刷新链路、不在本分区内递归触发；预热失败不影响本次响应）。
@@ -287,7 +291,7 @@ def _syslog_section(
                 except Exception:  # noqa: BLE001 - 预热失败不得拖垮本次诊断包
                     pass
         else:
-            result["stale"] = bool(log_cache.get("stale", False))
+            result["stale"] = cached_stale
         return result
 
     local_path = Path(log_dir) / device_id / "sys25.log" if log_dir is not None else None

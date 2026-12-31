@@ -128,7 +128,8 @@ def summary() -> dict[str, Any]:
         available = 0
         failed = 0
         for device_id, entry in _CACHE.items():
-            result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+            raw_result = entry.get("result")
+            result = raw_result if isinstance(raw_result, dict) else {}
             tail_bytes = result.get("tail_bytes")
             tail_lines = result.get("tail_lines")
             entry_out: dict[str, Any] = {
