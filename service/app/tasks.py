@@ -438,7 +438,7 @@ class TaskService:
     def _view(
         self,
         conn: sqlite3.Connection,
-        row: Mapping[str, Any],
+        row: sqlite3.Row | Mapping[str, Any],
         snapshot: Any | None = None,
         *,
         include_files: bool = False,
@@ -830,7 +830,8 @@ class TaskService:
                     default_file = raw.get("selected_file_path") or raw.get("file_path")
                     selected_file = _validate_selected_file(default_file)
                 if variant_input is not None:
-                    variants = raw.get("variants") if isinstance(raw.get("variants"), list) else []
+                    raw_variants = raw.get("variants")
+                    variants: list[Any] = raw_variants if isinstance(raw_variants, list) else []
                     chosen = None
                     if isinstance(variant_input, int) and not isinstance(variant_input, bool):
                         if 0 <= variant_input < len(variants):

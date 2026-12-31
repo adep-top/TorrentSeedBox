@@ -25,6 +25,7 @@ from typing import Any
 
 from .config import Settings
 from .db import connect, read_setting
+from .errors import ApiError
 
 _logger = logging.getLogger("tsb.notify")
 
@@ -227,7 +228,10 @@ class NotificationService:
                 ),
             )
             conn.commit()
-            event_id = int(cur.lastrowid)
+            event_id = cur.lastrowid
+            if event_id is None:
+                raise ApiError(500, "TSB_EVENT_INSERT_FAILED", "事件写入未返回 lastrowid")
+            event_id = int(event_id)
         finally:
             conn.close()
         return {
