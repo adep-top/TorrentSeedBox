@@ -196,11 +196,13 @@ def _parse_xml_meta(data: bytes) -> tuple[str, int | None, str, int | None] | No
     if len(id_text) != 16 or any(ch not in "0123456789abcdef" for ch in id_text):
         return None
     version: int | None = None
-    if ver_el is not None and (ver_el.text or "").strip():
-        try:
-            version = int(ver_el.text.strip())
-        except ValueError:
-            version = None
+    if ver_el is not None:
+        ver_text = ver_el.text
+        if ver_text is not None and ver_text.strip():
+            try:
+                version = int(ver_text.strip())
+            except ValueError:
+                version = None
     return id_text, version, _XML_TYPE.get(type_name, "unknown"), None
 
 

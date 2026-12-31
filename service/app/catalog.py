@@ -211,7 +211,8 @@ def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     magnet_raw = raw.get("magnet")
     magnet = magnet_raw.strip() if isinstance(magnet_raw, str) else ""
     btih = parse_btih(magnet) if magnet else None
-    size_text = raw.get("size") if isinstance(raw.get("size"), str) else ""
+    size_raw = raw.get("size")
+    size_text = size_raw.strip() if isinstance(size_raw, str) else ""
     screenshots_raw = raw.get("screenshots")
     screenshots = (
         [item for item in screenshots_raw if isinstance(item, str)]
@@ -315,7 +316,8 @@ def _parse_retro_v2_document(parsed: Mapping[str, Any]) -> list[dict[str, Any] |
         if not isinstance(game, Mapping):
             entries.append(game)  # 交给上层计入坏条数
             continue
-        variants_raw = game.get("variants") if isinstance(game.get("variants"), list) else []
+        variants_lookup = game.get("variants")
+        variants_raw = variants_lookup if isinstance(variants_lookup, list) else []
         resolved: list[dict[str, Any]] = []
         seen_variants: set[tuple[str, str]] = set()
         for index, variant in enumerate(variants_raw):
@@ -697,8 +699,11 @@ class CatalogService:
                         now,
                     ),
                 )
+                rowid = cursor.lastrowid
+                if rowid is None:
+                    raise ApiError(500, "TSB_SOURCE_INSERT_FAILED", "插入上游源后未返回 ID")
                 row = conn.execute(
-                    "SELECT * FROM catalog_sources WHERE id = ?", (int(cursor.lastrowid),)
+                    "SELECT * FROM catalog_sources WHERE id = ?", (rowid,)
                 ).fetchone()
                 return self._source_view(row)
             finally:
@@ -2173,22 +2178,22 @@ class CatalogService:
             for row in conn.execute("SELECT id, btih FROM games WHERE btih IS NOT NULL AND btih != ''")
         }
         for task in conn.execute("SELECT btih, state FROM tasks").fetchall():
-            game_id = btih_to_game.get(str(task["btih"]))
-            if game_id is None:
+            task_game_id = btih_to_game.get(str(task["btih"]))
+            if task_game_id is None:
                 continue
             state = str(task["state"] or "")
             bonus = 200.0 if state in ("downloading", "seeding", "fetching_metadata", "checking") else 60.0
-            local_bonus[game_id] = max(local_bonus.get(game_id, 0.0), bonus)
+            local_bonus[task_game_id] = max(local_bonus.get(task_game_id, 0.0), bonus)
         for share in conn.execute(
             "SELECT t.btih AS btih, COUNT(*) AS c FROM share_links s "
             "JOIN tasks t ON t.id = s.task_id "
             "WHERE s.enabled = 1 AND (s.expires_at IS NULL OR s.expires_at > ?) GROUP BY t.btih",
             (now,),
         ).fetchall():
-            game_id = btih_to_game.get(str(share["btih"]))
-            if game_id is None:
+            share_game_id = btih_to_game.get(str(share["btih"]))
+            if share_game_id is None:
                 continue
-            local_bonus[game_id] = local_bonus.get(game_id, 0.0) + min(300.0, float(share["c"] or 0) * 120.0)
+            local_bonus[share_game_id] = local_bonus.get(share_game_id, 0.0) + min(300.0, float(share["c"] or 0) * 120.0)
 
         score_updates: list[tuple[Any, ...]] = []
         for row in rows:
@@ -2286,7 +2291,7 @@ class CatalogService:
                             fetched[collection_id] = (None, str(exc)[:300], 0)
                 results: list[dict[str, Any]] = []
                 for collection_id in REMOTE_COLLECTION_IDS:
-                    entries, error, entry_count = fetched[collection_id]
+                    fetched_entries, error, entry_count = fetched[collection_id]
                     cache_rel = collection_cache_rel(collection_id)
                     cache_path = self.settings.data_root / cache_rel
                     item: dict[str, Any] = {
@@ -2295,8 +2300,8 @@ class CatalogService:
                         "entries": 0,
                         "error": None,
                     }
-                    if entries is not None:
-                        data = json.dumps(entries, ensure_ascii=False).encode("utf-8")
+                    if fetched_entries is not None:
+                        data = json.dumps(fetched_entries, ensure_ascii=False).encode("utf-8")
                         self._write_cache(cache_rel, data)
                         item["ok"] = True
                         item["entries"] = entry_count

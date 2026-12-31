@@ -213,6 +213,7 @@ class LibraryService:
                 if resolved == library_root and child.is_dir() and name == "media":
                     continue
                 is_dir = child.is_dir()
+                entry: dict[str, Any]
                 if is_dir:
                     entry = {"name": name, "path": self._relative(child), "type": "dir"}
                 else:
