@@ -26,7 +26,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, overload
 from zoneinfo import ZoneInfo
 
 from . import __version__
@@ -96,7 +96,15 @@ def _now() -> int:
     return int(time.time())
 
 
-def _clamp(value: int, lo: int, hi: int) -> int:
+@overload
+def _clamp(value: int, lo: int, hi: int) -> int: ...
+
+
+@overload
+def _clamp(value: float, lo: float, hi: float) -> float: ...
+
+
+def _clamp(value: int | float, lo: int | float, hi: int | float) -> int | float:
     return max(lo, min(hi, value))
 
 
@@ -470,7 +478,7 @@ class ObservabilityService:
         }
 
     @staticmethod
-    def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any]]:
+    def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any], dict[str, Any]]:
         """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数 + 真实/代理锚点计数）。
 
         拾取锚点在行内分别累加：``picked_at`` 存在（v49+）计入 real，否则 ``updated_at``
@@ -1771,8 +1779,13 @@ class ObservabilityService:
                 prev_state = read_setting(conn, "device_alert.state")
                 if not isinstance(prev_state, dict):
                     prev_state = {}
-                prev_active = prev_state.get("active") if isinstance(prev_state.get("active"), dict) else {}
-                sent = prev_state.get("sent") if isinstance(prev_state.get("sent"), dict) else {}
+                # 取值一次再判型：两次独立 .get 的判型不保证非空（规划 §3.3 根因）。
+                prev_active = prev_state.get("active")
+                if not isinstance(prev_active, dict):
+                    prev_active = {}
+                sent = prev_state.get("sent")
+                if not isinstance(sent, dict):
+                    sent = {}
                 issues = self._evaluate_rules(conn, cfg)
             finally:
                 conn.close()
@@ -1942,7 +1955,9 @@ class ObservabilityService:
             state = read_setting(conn, "device_alert.state")
             if not isinstance(state, dict):
                 state = {}
-            active = state.get("active") if isinstance(state.get("active"), dict) else {}
+            active = state.get("active")
+            if not isinstance(active, dict):
+                active = {}
             rows = conn.execute(
                 "SELECT id, device_id, event_type, level, message, detail, delivery, created_at"
                 " FROM device_events WHERE event_type = 'device_alert'"
