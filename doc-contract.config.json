@@ -1,0 +1,10 @@
+{
+  "entry": {
+    "file": "AGENTS.md",
+    "maxChars": 8000,
+    "requiredHeadings": [
+      "## 3. 必跑命令",
+      "## 10. 提交说明规范"
+    ]
+  }
+}
