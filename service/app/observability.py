@@ -26,7 +26,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, overload
 from zoneinfo import ZoneInfo
 
 from . import __version__
@@ -96,7 +96,15 @@ def _now() -> int:
     return int(time.time())
 
 
-def _clamp(value: int, lo: int, hi: int) -> int:
+@overload
+def _clamp(value: int, lo: int, hi: int) -> int: ...
+
+
+@overload
+def _clamp(value: float, lo: float, hi: float) -> float: ...
+
+
+def _clamp(value: int | float, lo: int | float, hi: int | float) -> int | float:
     return max(lo, min(hi, value))
 
 
@@ -136,6 +144,11 @@ def _percentile(values: list[float], q: float) -> float | None:
     hi = min(lo + 1, len(ordered) - 1)
     frac = pos - lo
     return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
+
+
+def _round_or_none(value: float | None, ndigits: int = 1) -> float | None:
+    """round 包装：空样本（None）保持 None，有效零值照常舍入（0.0 不被当成缺失）。"""
+    return None if value is None else round(value, ndigits)
 
 
 def _row_value(row: Any, key: str) -> Any:
@@ -465,7 +478,7 @@ class ObservabilityService:
         }
 
     @staticmethod
-    def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any]]:
+    def _latency_summarize(rows: list[sqlite3.Row]) -> tuple[int, dict[str, Any], dict[str, Any]]:
         """把任务行汇总为（终态样本数, 三阶段 p50/p95/max/样本数 + 真实/代理锚点计数）。
 
         拾取锚点在行内分别累加：``picked_at`` 存在（v49+）计入 real，否则 ``updated_at``
@@ -515,14 +528,14 @@ class ObservabilityService:
         ) -> dict[str, Any]:
             merged = real + proxy
             return {
-                "p50_sec": round(_percentile(merged, 0.5), 1) if merged else None,
-                "p95_sec": round(_percentile(merged, 0.95), 1) if merged else None,
+                "p50_sec": _round_or_none(_percentile(merged, 0.5)),
+                "p95_sec": _round_or_none(_percentile(merged, 0.95)),
                 "max_sec": round(max(merged), 1) if merged else None,
                 "sample_count": len(merged),
                 "real_anchor_count": len(real),
                 "proxy_anchor_count": len(proxy),
-                "real_p50_sec": round(_percentile(real, 0.5), 1) if real else None,
-                "proxy_p50_sec": round(_percentile(proxy, 0.5), 1) if proxy else None,
+                "real_p50_sec": _round_or_none(_percentile(real, 0.5)),
+                "proxy_p50_sec": _round_or_none(_percentile(proxy, 0.5)),
                 "note": note,
             }
 
@@ -534,16 +547,16 @@ class ObservabilityService:
                 p2r_real, p2r_proxy, ObservabilityService._LATENCY_PICKUP_NOTE
             ),
             "total": {
-                "p50_sec": round(_percentile(total, 0.5), 1) if total else None,
-                "p95_sec": round(_percentile(total, 0.95), 1) if total else None,
+                "p50_sec": _round_or_none(_percentile(total, 0.5)),
+                "p95_sec": _round_or_none(_percentile(total, 0.95)),
                 "max_sec": round(max(total), 1) if total else None,
                 "sample_count": len(total),
                 "note": "总耗时=终态 reported_at−created_at；在途/超时清理前任务不计入。",
             },
         }
         poll_gap = {
-            "p50_sec": round(_percentile(gaps, 0.5), 1) if gaps else None,
-            "p95_sec": round(_percentile(gaps, 0.95), 1) if gaps else None,
+            "p50_sec": _round_or_none(_percentile(gaps, 0.5)),
+            "p95_sec": _round_or_none(_percentile(gaps, 0.95)),
             "max_sec": round(max(gaps), 1) if gaps else None,
             "sample_count": len(gaps),
             "note": ObservabilityService._LATENCY_POLL_GAP_NOTE,
@@ -1029,19 +1042,20 @@ class ObservabilityService:
         backlog_report = int(cfg["channel.backlog_report_sec"])
         min_samples = int(cfg["channel.min_samples"])
 
-        def _pickup_report(r: sqlite3.Row) -> tuple[float | None, float | None]:
+        def _pickup_report(r: sqlite3.Row) -> tuple[float, float] | None:
+            """成对样本（派发→拾取, 拾取→回包）：锚点不可用时整体返回 None，不拆分口径。"""
             created = int(r["created_at"] or 0)
             reported = _row_value(r, "reported_at")
             picked = _row_value(r, "picked_at")
             updated = int(_row_value(r, "updated_at") or 0)
             if reported is None:
-                return None, None
+                return None
             reported = int(reported)
             if picked is not None and created <= int(picked) <= reported:
                 return float(int(picked) - created), float(reported - int(picked))
             if updated >= created and updated <= reported:
                 return float(updated - created), float(reported - updated)
-            return None, None
+            return None
 
         day_devices: dict[str, list[dict[str, Any]]] = {}
         day_totals: dict[str, dict[str, Any]] = {}
@@ -1069,10 +1083,10 @@ class ObservabilityService:
                         clock.append(float(offset))
                     except (TypeError, ValueError):
                         pass
-                pickup, report = _pickup_report(r)
-                if pickup is not None:
-                    pickups.append(pickup)
-                    reports.append(report)
+                pair = _pickup_report(r)
+                if pair is not None:
+                    pickups.append(pair[0])
+                    reports.append(pair[1])
 
             pickup_p50 = _median(pickups)
             report_p50 = _percentile(reports, 0.5)
@@ -1115,12 +1129,12 @@ class ObservabilityService:
                 "sample_count": classified,
                 "shares": shares,
                 "poll_gap": {
-                    "p50_sec": round(_median(gaps), 1) if gaps else None,
-                    "p95_sec": round(_percentile(gaps, 0.95), 1) if gaps else None,
+                    "p50_sec": _round_or_none(_median(gaps)),
+                    "p95_sec": _round_or_none(_percentile(gaps, 0.95)),
                     "sample_count": len(gaps),
                 },
                 "time_sync": {
-                    "offset_sec": round(_median(clock), 1) if clock else None,
+                    "offset_sec": _round_or_none(_median(clock)),
                     "sample_count": len(clock),
                 },
             }
@@ -1151,12 +1165,12 @@ class ObservabilityService:
                     "sample_count": total["classified"],
                     "shares": day_shares,
                     "poll_gap": {
-                        "p50_sec": round(_median(total["gaps"]), 1) if total["gaps"] else None,
-                        "p95_sec": round(_percentile(total["gaps"], 0.95), 1) if total["gaps"] else None,
+                        "p50_sec": _round_or_none(_median(total["gaps"])),
+                        "p95_sec": _round_or_none(_percentile(total["gaps"], 0.95)),
                         "sample_count": len(total["gaps"]),
                     },
                     "time_sync": {
-                        "offset_sec": round(_median(total["clock"]), 1) if total["clock"] else None,
+                        "offset_sec": _round_or_none(_median(total["clock"])),
                         "sample_count": len(total["clock"]),
                     },
                 }
@@ -1412,7 +1426,7 @@ class ObservabilityService:
         rows: list[sqlite3.Row], sample_rows: list[sqlite3.Row]
     ) -> dict[str, Any]:
         by_direction: dict[str, dict[str, Any]] = {}
-        totals = {"count": 0, "bytes": 0, "duration_sec": 0.0}
+        totals: dict[str, Any] = {"count": 0, "bytes": 0, "duration_sec": 0.0}
         peak_rate = 0.0
         for row in rows:
             direction = str(row["direction"])
@@ -1765,8 +1779,13 @@ class ObservabilityService:
                 prev_state = read_setting(conn, "device_alert.state")
                 if not isinstance(prev_state, dict):
                     prev_state = {}
-                prev_active = prev_state.get("active") if isinstance(prev_state.get("active"), dict) else {}
-                sent = prev_state.get("sent") if isinstance(prev_state.get("sent"), dict) else {}
+                # 取值一次再判型：两次独立 .get 的判型不保证非空（规划 §3.3 根因）。
+                prev_active = prev_state.get("active")
+                if not isinstance(prev_active, dict):
+                    prev_active = {}
+                sent = prev_state.get("sent")
+                if not isinstance(sent, dict):
+                    sent = {}
                 issues = self._evaluate_rules(conn, cfg)
             finally:
                 conn.close()
@@ -1936,7 +1955,9 @@ class ObservabilityService:
             state = read_setting(conn, "device_alert.state")
             if not isinstance(state, dict):
                 state = {}
-            active = state.get("active") if isinstance(state.get("active"), dict) else {}
+            active = state.get("active")
+            if not isinstance(active, dict):
+                active = {}
             rows = conn.execute(
                 "SELECT id, device_id, event_type, level, message, detail, delivery, created_at"
                 " FROM device_events WHERE event_type = 'device_alert'"
