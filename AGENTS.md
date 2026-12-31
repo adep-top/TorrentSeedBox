@@ -23,7 +23,7 @@ TorrentSeedBox 下载加速盒子：把家里 NAS 变成「做种 + 加速」盒
 node scripts/doc-gate.mjs   # 文档契约门（当前配置：budget）
 ```
 
-- 测试门：`cd service && .venv/bin/pytest -q`（全量，exit 0 为准）与 lint 门 `cd service && .venv/bin/ruff check .` 已启用，登记与实跑记录见 `docs/gates.md`。typecheck：`cd service && .venv/bin/mypy .` 已登记但**当前红（382 errors 基线，任务单 `.tasks/type-001.md` 清债中）**——清完前不许声称 typecheck 通过。
+- 测试门：`cd service && .venv/bin/pytest -q`（全量，exit 0 为准）与 lint 门 `cd service && .venv/bin/ruff check .` 已启用，登记与实跑记录见 `docs/gates.md`。typecheck：`cd service && .venv/bin/mypy .` 已绿（382 条基线经 type-001 全部批次清零，101 源文件 Success），登记与实跑记录见 `docs/gates.md`。
 - 文档契约门是单文件 Node 脚本（`scripts/doc-gate.mjs`），与项目语言无关；CI / 本机均需 Node ≥18。
 
 ## 4. 目录与所有权边界

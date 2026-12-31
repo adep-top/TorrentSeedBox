@@ -4,7 +4,7 @@
 |---|---|---|
 | tests | `cd service && .venv/bin/pytest -q` | exit 0（历史基线全量 302 passed） |
 | lint | `cd service && .venv/bin/ruff check .` | exit 0 |
-| typecheck | `cd service && .venv/bin/mypy .` | exit 0 —— **当前红：382 errors / 57 files（app 131 + tests 251）**，已建 `.tasks/type-001.md` 清债（mypy 2.5.0 已装入 .venv，pyproject 已补 explicit_package_bases）；清完前此门不算绿 |
+| typecheck | `cd service && .venv/bin/mypy .` | exit 0 —— 382→0 已清零（101 源文件 Success，type-001 全部批次落地） |
 | doc-gate budget | `node scripts/doc-gate.mjs` | exit 0 且 budget 读数 ≤ 8000 字符 |
 | 静态门 | （未启用：无依赖审计 / e2e 门，按需追加时更新本表并同步 CI 接线） | — |
 
@@ -18,3 +18,4 @@
 | 2026-12-31 | tests | `cd service && .venv/bin/pytest -q` | **exit 0，无 FAILED**（727 collected）——web-001 修复后（commit 2b0b401：landing_fallback_client fixture 固定「缺构建入口回退 M1」场景，SPA 形态由既有 test_settings_ws_spa 用例覆盖；判定依据 `docs/plans/2026-12-31-web-001-landing-page.md`，回写 `docs/13-verification-debt.md` §54） |
 | 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 2：1 error**（`conftest.py` 被当作 "conftest" 与 "tests.conftest" 两个模块名，`tests/` 无 `__init__.py`，检查未跑起来）——已装 mypy 2.5.0（uv 装入 `.venv`，venv 本无 pip）；pyproject `[tool.mypy]` 补 `explicit_package_bases = true` + `mypy_path = "."` 解除阻塞 |
 | 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 1：382 errors / 57 files**（app 131 + tests 251）——检查能跑但门红色；已建 `.tasks/type-001.md` 清债，清完前此门不算绿 |
+| 2026-12-31 | typecheck | `cd service && .venv/bin/mypy .` | **exit 0：Success: no issues found in 101 source files**——type-001 全批次（A1–A7 / T1–T6，14 批并行分批落地）清零 382 条；pytest / ruff 同轮 exit 0 |
