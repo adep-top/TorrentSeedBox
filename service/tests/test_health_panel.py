@@ -64,7 +64,7 @@ def _isolated_diag_cache() -> Iterator[None]:
 
 
 @pytest.fixture()
-def client(settings: Settings) -> TestClient:
+def client(settings: Settings) -> Iterator[TestClient]:
     with TestClient(create_app(settings)) as test_client:
         yield test_client
 

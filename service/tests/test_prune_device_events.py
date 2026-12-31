@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,7 @@ def _count(conn: sqlite3.Connection, where: str, params: list[Any] | None = None
 
 
 @pytest.fixture()
-def conn(tmp_path: Path) -> sqlite3.Connection:
+def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     settings = Settings(data_root=tmp_path / "data", gateway_secret="secret")
     initialize_database(settings)
     conn = connect(settings.db_path)

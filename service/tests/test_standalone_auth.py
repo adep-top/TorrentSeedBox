@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def standalone_settings(tmp_path: Path) -> Settings:
 @pytest.fixture()
 def standalone_client(
     standalone_settings: Settings, engine: FakeTorrentEngine
-) -> TestClient:
+) -> Iterator[TestClient]:
     with TestClient(create_app(standalone_settings, engine=engine)) as test_client:
         yield test_client
 

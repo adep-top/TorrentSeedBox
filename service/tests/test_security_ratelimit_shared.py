@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from app.db import connect
 
 
 @pytest.fixture()
-def shared_db(tmp_path: Path) -> Path:
+def shared_db(tmp_path: Path) -> Iterator[Path]:
     db_path = tmp_path / "app.db"
     ratelimit.configure(db_path)
     yield db_path

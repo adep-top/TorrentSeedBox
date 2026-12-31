@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -124,7 +125,7 @@ def _seed_bundle_item(settings: Settings, *, title_id: str, item_id: int, state:
 
 
 @pytest.fixture()
-def client(settings: Settings, engine: FakeTorrentEngine) -> TestClient:
+def client(settings: Settings, engine: FakeTorrentEngine) -> Iterator[TestClient]:
     with TestClient(create_app(settings, engine=engine)) as test_client:
         yield test_client
 

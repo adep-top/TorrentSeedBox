@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -112,7 +113,7 @@ def _run_child(
 
 
 @pytest.fixture()
-def shared_db(tmp_path: Path) -> Path:
+def shared_db(tmp_path: Path) -> Iterator[Path]:
     db_path = tmp_path / "app.db"
     ratelimit.configure(db_path)
     yield db_path
