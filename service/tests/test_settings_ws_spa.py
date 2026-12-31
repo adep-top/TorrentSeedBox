@@ -131,12 +131,16 @@ def test_settings_disk_threshold_active_limit_and_share_defaults(
     assert queued_task["queue_position"] == 1
     assert queued_task["auto_paused"] is False
     assert queued_task["started_at"] is None
-    assert engine.status(_btih(3)).state == "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state == "paused"
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 3}).status_code == 200
     items = {item["btih"]: item for item in _get(client, "/api/tasks").json()["items"]}
     assert items[_btih(3)]["state"] in ("fetching_metadata", "downloading")
     assert items[_btih(3)]["queue_position"] is None
-    assert engine.status(_btih(3)).state != "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state != "paused"
 
     # share.default_expire_days 作为未传 expires_in_days 时的默认有效期
     assert _put(client, "/api/settings", {"share.default_expire_days": 7}).status_code == 200
@@ -175,8 +179,12 @@ def test_max_active_seeds_limit_enforced_and_rebalanced(
     assert items["Seed 103"]["state"] == "paused"
     assert items["Seed 103"]["auto_paused"] is True
     assert items["Seed 101"]["auto_paused"] is False
-    assert engine.status(_btih(103)).state == "paused"
-    assert engine.status(_btih(101)).state == "seeding"
+    snapshot103 = engine.status(_btih(103))
+    assert snapshot103 is not None
+    assert snapshot103.state == "paused"
+    snapshot101 = engine.status(_btih(101))
+    assert snapshot101 is not None
+    assert snapshot101.state == "seeding"
 
     # 删除一个做种任务释放槽位 → 等待队列中的 Seed 103 自动恢复做种
     delete_path = f"/api/tasks/{created['Seed 101']}"
@@ -187,7 +195,9 @@ def test_max_active_seeds_limit_enforced_and_rebalanced(
     assert items["Seed 102"]["state"] == "seeding"
     assert items["Seed 103"]["state"] == "seeding"
     assert items["Seed 103"]["auto_paused"] is False
-    assert engine.status(_btih(103)).state == "seeding"
+    snapshot103 = engine.status(_btih(103))
+    assert snapshot103 is not None
+    assert snapshot103.state == "seeding"
 
     # 调低上限到 1：较新的 Seed 103 被自动暂停；手工恢复被 409 TSB_MAX_ACTIVE_SEEDS 拒绝
     assert _put(client, "/api/settings", {"bt.max_active_seeds": 1}).status_code == 200
@@ -200,7 +210,9 @@ def test_max_active_seeds_limit_enforced_and_rebalanced(
     blocked = client.post(resume_103, headers=sign_headers(method="POST", path=resume_103))
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "TSB_MAX_ACTIVE_SEEDS"
-    assert engine.status(_btih(103)).state == "paused"
+    snapshot103 = engine.status(_btih(103))
+    assert snapshot103 is not None
+    assert snapshot103.state == "paused"
 
     # 上限 1 时暂停正在做种的 Seed 102 → 释放槽位自动恢复 Seed 103
     pause_102 = f"/api/tasks/{created['Seed 102']}/pause"
@@ -213,7 +225,9 @@ def test_max_active_seeds_limit_enforced_and_rebalanced(
     assert items["Seed 102"]["auto_paused"] is False
     assert items["Seed 103"]["state"] == "seeding"
     assert items["Seed 103"]["auto_paused"] is False
-    assert engine.status(_btih(103)).state == "seeding"
+    snapshot103 = engine.status(_btih(103))
+    assert snapshot103 is not None
+    assert snapshot103.state == "seeding"
 
     # 调高到 2 并恢复 Seed 102（不超限）；再设为 0 不限，所有等待任务恢复
     assert _put(client, "/api/settings", {"bt.max_active_seeds": 2}).status_code == 200

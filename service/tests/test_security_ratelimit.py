@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import ratelimit
+from app.errors import ApiError
 from tests.conftest import sign_headers
 
 _ADMIN = "adep@foxmail.com"
@@ -25,7 +26,7 @@ def test_enforce_allows_up_to_limit_then_429() -> None:
     max_events, _window = ratelimit.LIMITS["device.danger"]
     for _ in range(max_events):
         ratelimit.enforce("device.danger", "actor-1", "dev-1")
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(ApiError) as exc:
         ratelimit.enforce("device.danger", "actor-1", "dev-1")
     assert exc.value.status == 429
     assert exc.value.code == "TSB_RATE_LIMITED"

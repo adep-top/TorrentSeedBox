@@ -10,6 +10,7 @@ import pytest
 
 from app import ratelimit
 from app.db import connect
+from app.errors import ApiError
 
 
 @pytest.fixture()
@@ -38,9 +39,9 @@ def test_rejection_synchronized_across_stores(shared_db: Path) -> None:
     for _ in range(max_events):
         store_a.enforce(bucket, time.time(), max_events, 60)
     # 达阈值后两个独立连接都同步拒绝
-    with pytest.raises(Exception) as exc_a:
+    with pytest.raises(ApiError) as exc_a:
         store_a.enforce(bucket, time.time(), max_events, 60)
-    with pytest.raises(Exception) as exc_b:
+    with pytest.raises(ApiError) as exc_b:
         store_b.enforce(bucket, time.time(), max_events, 60)
     assert exc_a.value.status == 429
     assert exc_a.value.code == "TSB_RATE_LIMITED"

@@ -68,8 +68,12 @@ def test_download_queue_fifo_and_auto_promote_on_pause_and_completion(
     assert t3["started_at"] is None
     assert t4["state"] == "queued"
     assert t4["queue_position"] == 2
-    assert engine.status(_btih(3)).state == "paused"
-    assert engine.status(_btih(4)).state == "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state == "paused"
+    snapshot4 = engine.status(_btih(4))
+    assert snapshot4 is not None
+    assert snapshot4.state == "paused"
 
     items = _items(client)
     assert items[3]["state"] == "queued" and items[3]["queue_position"] == 1
@@ -87,8 +91,12 @@ def test_download_queue_fifo_and_auto_promote_on_pause_and_completion(
     assert items[3]["queue_position"] is None
     assert items[3]["started_at"] is not None
     assert items[4]["state"] == "queued" and items[4]["queue_position"] == 1
-    assert engine.status(_btih(3)).state != "paused"
-    assert engine.status(_btih(4)).state == "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state != "paused"
+    snapshot4 = engine.status(_btih(4))
+    assert snapshot4 is not None
+    assert snapshot4.state == "paused"
 
     # 下载完成进入做种（不再占用下载槽位）→ Q4 自动恢复
     engine.complete(_btih(2))
@@ -96,7 +104,9 @@ def test_download_queue_fifo_and_auto_promote_on_pause_and_completion(
     assert items[2]["state"] == "seeding"
     assert items[4]["state"] in ("fetching_metadata", "downloading")
     assert items[4]["queue_position"] is None
-    assert engine.status(_btih(4)).state != "paused"
+    snapshot4 = engine.status(_btih(4))
+    assert snapshot4 is not None
+    assert snapshot4.state != "paused"
 
     # 队列已空；清理并恢复默认上限
     for task_id in (t1["id"], t2["id"], t3["id"], t4["id"]):
@@ -117,15 +127,21 @@ def test_download_queue_tighten_limit_and_manual_resume(client: TestClient, engi
     assert items[2]["state"] == "queued" and items[2]["queue_position"] == 1
     assert items[3]["state"] == "queued" and items[3]["queue_position"] == 2
     assert items[4]["state"] == "queued" and items[4]["queue_position"] == 3
-    assert engine.status(_btih(2)).state == "paused"
-    assert engine.status(_btih(3)).state == "paused"
+    snapshot2 = engine.status(_btih(2))
+    assert snapshot2 is not None
+    assert snapshot2.state == "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state == "paused"
 
     # 队列中的任务手工恢复：槽位仍满，不报 409，继续排队
     resume_3 = f"/api/tasks/{created[3]['id']}/resume"
     res = _post(client, resume_3)
     assert res.status_code == 200
     assert res.json()["task"]["state"] == "queued"
-    assert engine.status(_btih(3)).state == "paused"
+    snapshot3 = engine.status(_btih(3))
+    assert snapshot3 is not None
+    assert snapshot3.state == "paused"
 
     # 调高上限到 2：队首 Q2 自动恢复，Q3/Q4 依次前移
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 2}).status_code == 200
@@ -164,7 +180,9 @@ def test_download_queue_tighten_limit_and_manual_resume(client: TestClient, engi
     assert resumed_4.status_code == 200
     assert resumed_4.json()["task"]["state"] == "queued"
     assert resumed_4.json()["task"]["queue_position"] == 2
-    assert engine.status(_btih(4)).state == "paused"
+    snapshot4 = engine.status(_btih(4))
+    assert snapshot4 is not None
+    assert snapshot4.state == "paused"
 
     # 设为 0 不限：所有排队任务全部恢复，用户暂停的 Q1 保持暂停
     assert _put(client, "/api/settings", {"bt.max_active_downloads": 0}).status_code == 200
@@ -191,14 +209,18 @@ def test_download_queue_persists_and_promotes_after_restart(settings: Settings) 
         assert items[1]["state"] == "fetching_metadata"
         assert items[2]["state"] == "queued"
         assert items[2]["queue_position"] == 1
-        assert engine2.status(_btih(2)).state == "paused"
+        snapshot2 = engine2.status(_btih(2))
+        assert snapshot2 is not None
+        assert snapshot2.state == "paused"
 
         # 暂停 Q1 释放槽位 → Q2 重启后同样自动恢复
         pause_1 = f"/api/tasks/{ids[0]}/pause"
         assert _post(second, pause_1).status_code == 200
         items = _items(second)
         assert items[2]["state"] in ("fetching_metadata", "downloading")
-        assert engine2.status(_btih(2)).state != "paused"
+        snapshot2 = engine2.status(_btih(2))
+        assert snapshot2 is not None
+        assert snapshot2.state != "paused"
 
         for task_id in ids:
             assert _delete(second, f"/api/tasks/{task_id}").status_code == 200
