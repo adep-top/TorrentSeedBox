@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Literal, Protocol, TypedDict
 
 from .errors import ApiError
 
@@ -108,6 +108,29 @@ class ConvertResult:
     elapsed_sec: float
     #: 每条 NCZ 重建 NCA 的文件名前缀哈希（用于校验留痕）。
     nca_hashes: dict[str, str] = field(default_factory=dict)
+
+
+class _NczPlan(TypedDict):
+    """NCZ 条目计划：段表/可选块表解析结果与解压口径（kind 用于区分计划类型）。"""
+
+    entry: PfsEntry
+    kind: Literal["ncz"]
+    header: bytes
+    sections: list[_Section]
+    use_block: bool
+    block_header: _BlockHeader | None
+    expected_hash: str | None
+    size: int
+    #: zstd 数据流在源文件中的起始偏移（段表/块表之后）。
+    stream_off: int
+
+
+class _PlainPlan(TypedDict):
+    """非 NCZ 条目计划：直通条目，按原始大小写入。"""
+
+    entry: PfsEntry
+    kind: Literal["plain"]
+    size: int
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes:
@@ -330,12 +353,12 @@ class _HashingWriter:
         return self._digest
 
 
-def _make_ncz_reader(stream: BinaryIO, plan: dict[str, object]) -> BinaryIO | _BlockDecompressorReader:
+def _make_ncz_reader(stream: BinaryIO, plan: _NczPlan) -> BinaryIO | _BlockDecompressorReader:
     """按 plan 构造块表随机读或 zstd 顺序流读者。"""
     from zstandard import ZstdDecompressor
 
     if plan["use_block"]:
-        block_header: _BlockHeader | None = plan["block_header"]  # type: ignore[assignment]
+        block_header: _BlockHeader | None = plan["block_header"]
         if block_header is None:
             raise ConvertError(500, "TSB_CONVERT_DECOMPRESS_ERROR", "块压缩 NCZ 缺少块表头")
         return _BlockDecompressorReader(stream, block_header)
@@ -345,7 +368,7 @@ def _make_ncz_reader(stream: BinaryIO, plan: dict[str, object]) -> BinaryIO | _B
 def _decompress_ncz_body(
     reader: BinaryIO | _BlockDecompressorReader,
     out_handle: BinaryIO,
-    plan: dict[str, object],
+    plan: _NczPlan,
     *,
     progress_base: int = 0,
     convert_total: int = 0,
@@ -358,7 +381,7 @@ def _decompress_ncz_body(
     """
     from zstandard import ZstdError
 
-    sections: Sequence[_Section] = plan["sections"]  # type: ignore[assignment]
+    sections: Sequence[_Section] = plan["sections"]
     for section in sections:
         if section.crypto_type not in (_CRYPTO_NONE, _CRYPTO_CTR, _CRYPTO_CTR_EX):
             raise ConvertError(
@@ -367,7 +390,7 @@ def _decompress_ncz_body(
                 f"NCZ 段加密类型 {section.crypto_type} 暂不支持（XTS/未识别变体需显式拒绝）",
             )
 
-    header: bytes = plan["header"]  # type: ignore[assignment]
+    header: bytes = plan["header"]
     digest = hashlib.sha256()
     digest.update(header)
     out_handle.write(header)
@@ -426,12 +449,14 @@ def _decompressed_size(header: bytes, sections: Sequence[_Section]) -> int:
     return end
 
 
-def _build_plans(stream: BinaryIO, entries: list[PfsEntry], data_off: int) -> list[dict[str, object]]:
+def _build_plans(
+    stream: BinaryIO, entries: list[PfsEntry], data_off: int
+) -> list[_NczPlan | _PlainPlan]:
     """第一遍扫描：解析每条 NCZ 段表/可选块表，确定解压后体积与校验口径。
 
     流式与整包转换共用同一套 plan，保证两条路径产物口径一致。
     """
-    plans: list[dict[str, object]] = []
+    plans: list[_NczPlan | _PlainPlan] = []
     for entry in entries:
         suffix = Path(entry.name).suffix.lower()
         if suffix == ".ncz":
@@ -457,7 +482,7 @@ def _build_plans(stream: BinaryIO, entries: list[PfsEntry], data_off: int) -> li
     return plans
 
 
-def _container_prefix(plans: Sequence[dict[str, object]]) -> bytes:
+def _container_prefix(plans: Sequence[_NczPlan | _PlainPlan]) -> bytes:
     """重建 PFS0 容器头部：magic + 条目表 + 字符串表（产物 body 接在其后）。"""
     strtab = bytearray()
     name_offsets: list[int] = []
