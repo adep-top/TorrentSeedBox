@@ -73,10 +73,11 @@ def test_unknown_api_path_is_401_before_404_and_authed_404_is_envelope(client: T
     assert public.json()["error"]["code"] == "TSB_NOT_FOUND"
 
 
-def test_landing_page_standalone_html(client: TestClient) -> None:
-    response = client.get("/")
+def test_landing_page_standalone_html(landing_fallback_client: TestClient) -> None:
+    response = landing_fallback_client.get("/")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-store"
     assert "TorrentSeedBox" in response.text
     assert "/assets/" not in response.text
 

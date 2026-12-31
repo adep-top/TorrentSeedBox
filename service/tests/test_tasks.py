@@ -332,8 +332,8 @@ def test_system_stats_endpoint(client: TestClient) -> None:
     assert stats["free_space"] > 0
 
 
-def test_landing_page_has_minimal_app_ui(client: TestClient) -> None:
-    response = client.get("/")
+def test_landing_page_has_minimal_app_ui(landing_fallback_client: TestClient) -> None:
+    response = landing_fallback_client.get("/")
     assert response.status_code == 200
     assert 'id="add-form"' in response.text
     assert 'id="tasks"' in response.text

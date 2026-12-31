@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import shutil
 import time
 from collections.abc import Mapping
@@ -48,6 +49,19 @@ def fake_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture()
 def client(settings: Settings, engine: FakeTorrentEngine) -> TestClient:
     with TestClient(create_app(settings, engine=engine)) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def landing_fallback_client(
+    settings: Settings, tmp_path: Path
+) -> TestClient:
+    """无构建入口的首页回退用客户端：static_dir 指向空临时目录，强制 M1 standalone 页。"""
+    empty_static = tmp_path / "empty-static"
+    empty_static.mkdir()
+    fallback_settings = dataclasses.replace(settings, static_dir=empty_static)
+    engine = FakeTorrentEngine(fallback_settings)
+    with TestClient(create_app(fallback_settings, engine=engine)) as test_client:
         yield test_client
 
 
