@@ -250,7 +250,10 @@ class BundleService:
                     now,
                 ),
             )
-            bundle_id = int(cur.lastrowid)
+            bundle_id = cur.lastrowid
+            if bundle_id is None:
+                raise ApiError(500, "TSB_BUNDLE_INSERT_FAILED", "合集写入未返回 lastrowid")
+            bundle_id = int(bundle_id)
             for item in plan.items:
                 rel = next((rel for path, rel, _fmt in files if path == item.file_path), "")
                 conn.execute(
@@ -911,6 +914,8 @@ class BundleService:
                 now,
             ),
         )
+        if cur.lastrowid is None:
+            raise ApiError(500, "TSB_BUNDLE_ITEM_JOB_INSERT_FAILED", "下载任务写入未返回 lastrowid")
         return int(cur.lastrowid)
 
     def _finish_item(
