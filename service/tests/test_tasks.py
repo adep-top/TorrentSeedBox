@@ -189,7 +189,9 @@ def test_task_pause_resume_recheck_patch_and_errors(
     paused = client.post(pause_path, headers=_signed("POST", pause_path))
     assert paused.status_code == 200
     assert paused.json()["task"]["state"] == "paused"
-    assert engine.status(BTIH).state == "paused"
+    snapshot = engine.status(BTIH)
+    assert snapshot is not None
+    assert snapshot.state == "paused"
 
     resume_path = f"/api/tasks/{task_id}/resume"
     engine.set_snapshot(BTIH, has_metadata=True, progress=0.3)
