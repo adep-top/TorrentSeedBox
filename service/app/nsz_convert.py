@@ -133,7 +133,27 @@ class _PlainPlan(TypedDict):
     size: int
 
 
-def _read_exact(stream: BinaryIO, size: int) -> bytes:
+class _Reader(Protocol):
+    """按 read/seek/tell 使用的最小读接口：文件句柄、zstd 流读者与可增长前缀流都满足。
+
+    read 的 size 带默认值以兼容 zstandard `_Readable`（stream_reader 的入参协议）；
+    seek 返回 int | None：文件 seek 返回新位置，前缀流忽略返回值。
+    """
+
+    def read(self, size: int = -1) -> bytes: ...
+
+    def seek(self, pos: int) -> int | None: ...
+
+    def tell(self) -> int: ...
+
+
+class _Writer(Protocol):
+    """按 write 使用的最小写接口：真实文件句柄与哈希包装器都满足。"""
+
+    def write(self, data: bytes) -> int: ...
+
+
+def _read_exact(stream: _Reader, size: int) -> bytes:
     """读满 `size` 字节；兼容会短读的可增长前缀流（`_PrefixReader`），EOF 时返回已读部分。"""
     chunks = bytearray()
     while len(chunks) < size:
@@ -144,7 +164,7 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
     return bytes(chunks)
 
 
-def _read_cstr(stream: BinaryIO) -> str:
+def _read_cstr(stream: _Reader) -> str:
     chars = bytearray()
     while True:
         chunk = stream.read(1)
@@ -154,7 +174,7 @@ def _read_cstr(stream: BinaryIO) -> str:
     return chars.decode("utf-8", "replace")
 
 
-def parse_pfs0(stream: BinaryIO) -> tuple[list[PfsEntry], int]:
+def parse_pfs0(stream: _Reader) -> tuple[list[PfsEntry], int]:
     """解析 PFS0 外层容器，返回条目列表与数据区起始偏移。
 
     非 PFS0 容器抛 `TSB_CONVERT_FORMAT_UNSUPPORTED`。
@@ -178,7 +198,7 @@ def parse_pfs0(stream: BinaryIO) -> tuple[list[PfsEntry], int]:
     return entries, data_off
 
 
-def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHeader | None]:
+def _parse_ncz(stream: _Reader) -> tuple[bytes, list[_Section], bool, _BlockHeader | None]:
     """解析 NCZ 头/段表/可选块表，返回保留头、段列表、是否块压缩、块表头。"""
     header = _read_exact(stream, NCA_HEADER_SIZE)
     if len(header) != NCA_HEADER_SIZE:
@@ -234,6 +254,12 @@ def _parse_ncz(stream: BinaryIO) -> tuple[bytes, list[_Section], bool, _BlockHea
     return header, sections, use_block, block_header
 
 
+class _Cipher(Protocol):
+    """AES-CTR 加密器的最小接口：pycryptodome 的 Cipher 对象结构满足（encrypt 原地分块调用）。"""
+
+    def encrypt(self, data: bytes) -> bytes: ...
+
+
 class _CtrCipher:
     """AES-CTR 重加密；nonce 取段计数器前 8 字节，初始计数器 = 偏移 >> 4（16 字节粒度）。
 
@@ -244,7 +270,7 @@ class _CtrCipher:
     def __init__(self, key: bytes, counter: bytes) -> None:
         self._key = key
         self._nonce = counter
-        self._aes: object | None = None
+        self._aes: _Cipher | None = None
         self._offset: int | None = None
 
     def seek(self, offset: int) -> None:
@@ -271,7 +297,7 @@ class _BlockDecompressorReader:
     缓冲不超过两个解压块。
     """
 
-    def __init__(self, stream: BinaryIO, header: _BlockHeader) -> None:
+    def __init__(self, stream: _Reader, header: _BlockHeader) -> None:
         from zstandard import ZstdDecompressor
 
         self._stream = stream
@@ -353,7 +379,7 @@ class _HashingWriter:
         return self._digest
 
 
-def _make_ncz_reader(stream: BinaryIO, plan: _NczPlan) -> BinaryIO | _BlockDecompressorReader:
+def _make_ncz_reader(stream: _Reader, plan: _NczPlan) -> BinaryIO | _BlockDecompressorReader:
     """按 plan 构造块表随机读或 zstd 顺序流读者。"""
     from zstandard import ZstdDecompressor
 
@@ -366,8 +392,8 @@ def _make_ncz_reader(stream: BinaryIO, plan: _NczPlan) -> BinaryIO | _BlockDecom
 
 
 def _decompress_ncz_body(
-    reader: BinaryIO | _BlockDecompressorReader,
-    out_handle: BinaryIO,
+    reader: _Reader | _BlockDecompressorReader,
+    out_handle: _Writer,
     plan: _NczPlan,
     *,
     progress_base: int = 0,
@@ -450,7 +476,7 @@ def _decompressed_size(header: bytes, sections: Sequence[_Section]) -> int:
 
 
 def _build_plans(
-    stream: BinaryIO, entries: list[PfsEntry], data_off: int
+    stream: _Reader, entries: list[PfsEntry], data_off: int
 ) -> list[_NczPlan | _PlainPlan]:
     """第一遍扫描：解析每条 NCZ 段表/可选块表，确定解压后体积与校验口径。
 
@@ -695,11 +721,15 @@ class _PrefixReader:
                 raise ConvertError(504, TSB_CONVERT_STREAM_TIMEOUT, "等待下载前缀超时，未能继续流式转换")
             time.sleep(self._poll)
 
-    def read(self, size: int) -> bytes:
+    def read(self, size: int = -1) -> bytes:
         # 至少可读 1 字节即可返回；接近源尾时按可用前缀短读（对齐 stream_reader 语义）。
+        # size 省略/为负时按「读到前缀尾」处理（与文件 read(-1) 口径对齐）；现有调用点均传正数。
         self._wait(self._pos + 1)
         avail = self._p.available_bytes()
-        size = min(size, max(0, avail - self._pos))
+        if size is None or size < 0:
+            size = max(0, avail - self._pos)
+        else:
+            size = min(size, max(0, avail - self._pos))
         data = self._p.read_at(self._pos, size)
         self._pos += size
         return data
