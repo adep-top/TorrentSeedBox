@@ -27,7 +27,7 @@ from app.db import connect, initialize_database, read_setting, write_settings
 from app.errors import ApiError
 from app.main import create_app
 from app.maintenance import MaintenanceService
-from tests.conftest import TEST_SECRET, sign_headers
+from tests.conftest import TEST_SECRET, app_for, sign_headers
 
 NOW = int(time.time())
 OLD = NOW - 30 * 86400
@@ -149,7 +149,8 @@ def test_maintenance_defaults_are_conservative(client: TestClient) -> None:
 
 def test_maintenance_old_config_compat(client: TestClient) -> None:
     # 旧版本已落库的未知键不被清掉；PUT 只更新本次传入的键。
-    conn = connect(client.app.state.settings.db_path)
+    app = app_for(client)
+    conn = connect(app.state.settings.db_path)
     write_settings(conn, {"legacy.unknown_key": "keep-me"})
     conn.commit()
     conn.close()
@@ -159,7 +160,7 @@ def test_maintenance_old_config_compat(client: TestClient) -> None:
         headers=sign_headers(method="PUT", path="/api/settings"),
     )
     assert resp.status_code == 200
-    conn = connect(client.app.state.settings.db_path)
+    conn = connect(app.state.settings.db_path)
     row = conn.execute("SELECT value FROM settings WHERE key = 'legacy.unknown_key'").fetchone()
     conn.close()
     assert row is not None

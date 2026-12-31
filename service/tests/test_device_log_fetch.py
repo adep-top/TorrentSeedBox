@@ -18,6 +18,7 @@ from app.devices import (
     _parse_get_result,
     _parse_ls_entry_size,
 )
+from tests.conftest import app_for
 from tests.test_devices import _admin_post
 
 _HEARTBEAT_MINIMAL = {"machine_state": "idle"}
@@ -86,7 +87,8 @@ def test_parse_get_result_rejects_bad_header() -> None:
 def test_offline_device_degrades_without_dispatching(client: TestClient) -> None:
     created = _admin_post(client, "/api/devices", {"name": "离线设备"}).json()
     device_id = created["device"]["device_id"]
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     result = svc.read_device_log_tail(device_id)
     assert result["available"] is False
@@ -114,7 +116,8 @@ def test_ls_missing_file_degrades_to_file_not_found(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     def _ls(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
         return {"id": tid, "state": "done", "result_msg": "OK\nEND", "result_code": 0}
@@ -129,7 +132,8 @@ def test_get_timeout_degrades_without_blocking(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     # 调用顺序：首轮 LS → 首轮 GET(超时) → 第二轮复用大小跳过 LS → GET(超时)。
     queue: list[dict[str, Any] | None] = [_ls_ok(), None, None]
     calls: list[str] = []
@@ -149,7 +153,8 @@ def test_get_bad_response_degrades_to_device_error(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     bad = {"id": 0, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
     queue: list[dict[str, Any] | None] = [_ls_ok(), bad, bad]
     calls: list[str] = []
@@ -187,7 +192,8 @@ def test_first_ls_timeout_retries_once_and_succeeds(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     secret = "sys25-retry-secret-zx98765"
     # 调用顺序：首轮 LS(超时) → 第二轮 LS(成功) → 第二轮 GET(成功)。
     queue: list[dict[str, Any] | None] = [None, _ls_ok(), _get_ok(secret)]
@@ -219,7 +225,8 @@ def test_retry_reuses_ls_size_only_one_fs_list(
 ) -> None:
     """首轮 LS 成功、GET 可重试失败；第二轮复用首轮大小跳过 LS，仅补 GET。"""
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     secret = "sys25-reuse-size-secret-987"
     bad = {"id": 0, "state": "failed", "result_msg": "ERR open 0x00000002", "result_code": 1}
     # 调用顺序：首轮 LS → 首轮 GET(失败) → 第二轮 GET(成功，复用大小不重跑 LS)。
@@ -252,7 +259,8 @@ def test_success_path_exposes_attempt_timing(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
         if tid % 2 == 1:
@@ -274,7 +282,8 @@ def test_two_rounds_both_fail_degrades_without_blocking(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     # 两轮 LS 均超时；GET 未被派发。
     queue: list[dict[str, Any] | None] = [None, None]
     calls: list[str] = []
@@ -300,7 +309,8 @@ def test_retry_stays_within_total_budget(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
 
     deadlines: list[float] = []
     total_budget = 6.0
@@ -327,7 +337,8 @@ def test_retry_does_not_dispatch_write_command(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     queue: list[dict[str, Any] | None] = [None, _ls_ok(), _get_ok("x")]
 
     def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any] | None:
@@ -346,7 +357,8 @@ def test_success_path_parses_tail_and_scrubs_stored_result(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, _ = _online_device(client)
-    svc = client.app.state.devices
+    app = app_for(client)
+    svc = app.state.devices
     secret = "sys25-secret-token-abc12345"
 
     def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:

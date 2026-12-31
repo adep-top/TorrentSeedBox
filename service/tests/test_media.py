@@ -17,7 +17,7 @@ from app.media import (
     normalize_image_url,
     process_image,
 )
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 
 RAW_URL = "https://raw.githubusercontent.com/Langegen/switch-game-collection/main/covers/6953089.jpg"
 
@@ -180,7 +180,8 @@ def test_media_endpoint_signed_and_error_cases(client: TestClient, settings: Set
     def fake_fetch(url: str, timeout: float):
         return raw_bytes, "image/png"
 
-    client.app.state.media.fetcher = fake_fetch
+    app = app_for(client)
+    app.state.media.fetcher = fake_fetch
     encoded = urllib.parse.quote(RAW_URL, safe="")
     path = f"/api/media/image?u={encoded}&w=240"
     response = client.get(path, headers=sign_headers(path=path))

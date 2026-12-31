@@ -16,7 +16,7 @@ from app.db import connect, write_settings
 from app.engine import FakeTorrentEngine
 from app.errors import ApiError
 from app.main import create_app
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 from tests.nsz_fixture import NCA_HEADER_SIZE, write_nsz
 
 
@@ -776,7 +776,8 @@ def test_magnet_job_downloads_to_switch_and_serves_ticket(client: TestClient, se
     engine.set_snapshot(btih, has_metadata=True, name="Demo Switch Game")
     engine.complete(btih, files=[])
 
-    stats = client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    stats = app.state.devices.sync_download_jobs()
     assert stats["dispatched"] == 1
 
     jobs = client.get(
@@ -860,13 +861,14 @@ def test_magnet_job_converts_nsz_then_dispatch(client: TestClient, settings: Set
     engine.set_snapshot(btih, has_metadata=True, name="Boomerang Fu")
     engine.complete(btih, files=[])
 
-    client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    app.state.devices.sync_download_jobs()
     job = _get_job(client, job_id)
     assert job["state"] == "converting"
     assert job["source_format"] == "nsz"
     assert job["convert_state"] == "pending"
 
-    client.app.state.devices.sync_download_jobs()
+    app.state.devices.sync_download_jobs()
     job = _get_job(client, job_id)
     assert job["state"] == "dispatched"
     assert job["convert_state"] == "done"
@@ -942,7 +944,8 @@ def test_staged_streaming_product_dispatches_without_phase_a(
     engine.set_snapshot(btih, has_metadata=True, name="Streamed Fu")
     engine.complete(btih, files=[])
 
-    client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    app.state.devices.sync_download_jobs()
     job = _get_job(client, job_id)
     assert job["state"] == "dispatched"
     assert job["convert_mode"] == "streaming"
@@ -974,7 +977,8 @@ def test_convert_eta_only_when_converting_and_progress_positive(
     )
     assert resp.status_code == 201, resp.text
     job_id = resp.json()["job"]["id"]
-    devices = client.app.state.devices
+    app = app_for(client)
+    devices = app.state.devices
 
     def set_row(**fields: Any) -> None:
         conn = connect(settings.db_path)
@@ -1080,8 +1084,9 @@ def test_magnet_job_nsz_failure_marks_convert_failed_and_retry(
     engine.set_snapshot(btih, has_metadata=True, name="Bad Pack")
     engine.complete(btih, files=[])
 
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    app.state.devices.sync_download_jobs()
+    app.state.devices.sync_download_jobs()
     job = _get_job(client, job_id)
     assert job["state"] == "failed"
     assert job["convert_state"] == "convert_failed"
@@ -1117,7 +1122,8 @@ def test_magnet_job_unsupported_format_rejected(client: TestClient, settings: Se
     engine.set_snapshot(btih, has_metadata=True, name="Xci Pack")
     engine.complete(btih, files=[])
 
-    client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    app.state.devices.sync_download_jobs()
     job = _get_job(client, job_id)
     assert job["state"] == "failed"
     assert job["error"] == "暂不支持该容器格式（XCI/XCZ 或未知安装包）"
@@ -1571,7 +1577,8 @@ def _dispatch_magnet_ticket(
     (save_dir / "d22.nsp").write_bytes(b"TICKET-BODY-" * 200)
     engine.set_snapshot(btih, has_metadata=True, name="D22 Game")
     engine.complete(btih, files=[])
-    stats = client.app.state.devices.sync_download_jobs()
+    app = app_for(client)
+    stats = app.state.devices.sync_download_jobs()
     assert stats["dispatched"] == 1
     pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
     install = next(item for item in pending if item["action"] == "install")
@@ -1670,7 +1677,8 @@ def test_download_ticket_expired_and_maintenance_sweep_redacts(
         assert row["job_ticket"] == ""
     finally:
         conn.close()
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["timed_out"] >= 0
     assert token_exp
 
@@ -1871,7 +1879,8 @@ def test_maintenance_legacy_history_not_replayed(client: TestClient, settings: S
 
     # 模拟旧版配置：开关开启但没有策略生效快照 → 不回放历史 failed
     _write_settings(settings, {"automation.retry_failed": True, "automation.max_retries": 1})
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["retried"] == 0
     states = _task_states(settings, [task["id"]])
     assert states[task["id"]] == {"state": "failed", "retries": 0}
@@ -1923,7 +1932,8 @@ def test_maintenance_retries_only_in_scope_eligible(client: TestClient, settings
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["retried"] == 1
     states = _task_states(settings, [t1["id"], t2["id"], t3["id"], t4["id"], t5["id"], t6["id"]])
     assert states[t1["id"]] == {"state": "dispatched", "retries": 1}
@@ -1958,7 +1968,8 @@ def test_maintenance_respects_concurrent_budget(client: TestClient, settings: Se
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["retried"] == 0
     states = _task_states(settings, [t1["id"], t2["id"]])
     assert states[t1["id"]] == {"state": "failed", "retries": 0}
@@ -2131,7 +2142,8 @@ def test_download_ticket_revoked_on_timeout_cleanup(
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["timed_out"] >= 1
 
     # 超时终态：票据哈希已删除、任务行明文 URL 已脱敏
@@ -2206,7 +2218,8 @@ def test_timeout_cleanup_skips_online_installing_device(client: TestClient, sett
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["timed_out"] >= 1
 
     conn = connect(settings.db_path)
@@ -2237,7 +2250,8 @@ def test_automation_offline_threshold_follows_alert_setting(
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    app = app_for(client)
+    stats = app.state.devices.automation_maintenance()
     assert stats["offline"] == 0
     conn = connect(settings.db_path)
     try:
@@ -2252,7 +2266,7 @@ def test_automation_offline_threshold_follows_alert_setting(
     finally:
         conn.close()
 
-    stats = client.app.state.devices.automation_maintenance()
+    stats = app.state.devices.automation_maintenance()
     assert stats["offline"] == 1
     conn = connect(settings.db_path)
     try:
@@ -2487,7 +2501,8 @@ def test_legacy_terminal_tasks_redacted_once(client: TestClient, settings: Setti
     finally:
         conn.close()
 
-    changed = client.app.state.devices.redact_legacy_terminal_tasks()
+    app = app_for(client)
+    changed = app.state.devices.redact_legacy_terminal_tasks()
     assert changed == 1  # 仅终态安装行被改动
 
     conn = connect(settings.db_path)
@@ -2505,7 +2520,7 @@ def test_legacy_terminal_tasks_redacted_once(client: TestClient, settings: Setti
     assert rows[active_install]["command"].startswith("PUSH https://")
 
     # 幂等：二次调用不再改动任何行
-    assert client.app.state.devices.redact_legacy_terminal_tasks() == 0
+    assert app.state.devices.redact_legacy_terminal_tasks() == 0
 
 
 def test_download_transfer_keeps_staged_sha_when_device_omits(client: TestClient) -> None:
@@ -2839,7 +2854,8 @@ def test_streaming_pipeline_progress_and_hash_during_incomplete_download(
         "contiguous_bytes": int(len(nsz_bytes) * 0.6),
         "files": [{"path": "update.nsz", "offset": 0, "size": len(nsz_bytes)}],
     }
-    devices = client.app.state.devices
+    app = app_for(client)
+    devices = app.state.devices
     try:
         devices.sync_download_jobs()
 
@@ -3000,7 +3016,8 @@ def test_wait_param_is_clamped() -> None:
 def test_long_poll_woken_by_dispatch_and_registry_cleared(client: TestClient) -> None:
     _register(client, "sw-lp-4")
     device_id = "sw-lp-4"
-    svc: Any = client.app.state.devices
+    app = app_for(client)
+    svc: Any = app.state.devices
 
     async def scenario() -> list[dict[str, Any]]:
         task = asyncio.create_task(svc.wait_for_tasks(device_id, 5))
