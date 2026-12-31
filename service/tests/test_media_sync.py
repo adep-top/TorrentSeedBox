@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from app import media_sync as media_sync_mod
 from app.db import connect
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 from tests.test_devices import _admin_post
 
 _ALBUM_ROOT = "/emuMMC/SD00/Nintendo/Album"
@@ -92,7 +92,7 @@ def _media_status(client: TestClient, device_id: str) -> dict[str, Any]:
 
 def _media(client: TestClient) -> Any:
     """取媒体同步服务并关闭后台驱动线程，让测试推进步骤确定（生产由 _kick_driver 驱动）。"""
-    svc = client.app.state.media_sync
+    svc = app_for(client).state.media_sync
     svc._auto_driver = False
     return svc
 
@@ -104,7 +104,7 @@ def test_first_sync_archives_new_files_and_advances_cursor(
     client: TestClient, monkeypatch: Any
 ) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     replies = {
@@ -170,7 +170,7 @@ def test_first_sync_archives_new_files_and_advances_cursor(
 
 def test_incremental_dedup_and_only_pulls_new(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     _patch_ls(monkeypatch, svc, {
@@ -213,7 +213,7 @@ def test_incremental_dedup_and_only_pulls_new(client: TestClient, monkeypatch: A
 
 def test_restart_resumes_without_re_enumeration(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F a.jpg 80\nF b.jpg 80\nEND"})
@@ -262,7 +262,7 @@ def test_offline_start_rejected(client: TestClient) -> None:
 
 def test_timeout_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     def _none(_tid: int, _deadline: float, _poll: float) -> None:
@@ -283,7 +283,7 @@ def test_timeout_degrades_to_failed(client: TestClient, monkeypatch: Any) -> Non
 def test_empty_album_completes_with_zero(client: TestClient, monkeypatch: Any) -> None:
     """真实空目录（END 无条目）按正常完成处理，0 归档，不误报失败。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "END"})
     client.post(
@@ -301,7 +301,7 @@ def test_empty_album_completes_with_zero(client: TestClient, monkeypatch: Any) -
 def test_timeout_then_failed_task_classifies_not_found(client: TestClient, monkeypatch: Any) -> None:
     """等待超时后回查：任务已终态失败（ERR 0x202）按目录不存在收口，不误记 timeout。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     def _wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
@@ -338,7 +338,7 @@ def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatc
     from dataclasses import replace
 
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     media.settings = replace(
         media.settings,
@@ -390,7 +390,7 @@ def test_dead_root_cached_and_other_root_succeeds(client: TestClient, monkeypatc
 def test_missing_directory_degrades_to_failed(client: TestClient, monkeypatch: Any) -> None:
     """目录不存在（ERR 0x202）才落 failed 并记录原因。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "ERR 0x202 NOT FOUND"})
     client.post(
@@ -409,7 +409,7 @@ def test_missing_directory_degrades_to_failed(client: TestClient, monkeypatch: A
 
 def test_oversize_file_skipped(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     huge = 64 * 1024 * 1024 + 1
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: f"F huge.jpg {huge}\nEND"})
@@ -431,7 +431,7 @@ def test_oversize_file_skipped(client: TestClient, monkeypatch: Any) -> None:
 
 def test_repeated_trigger_conflict(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F slow.jpg 50\nEND"})
     first = client.post(
         f"/api/devices/{device_id}/media-sync",
@@ -453,7 +453,7 @@ def test_repeated_trigger_conflict(client: TestClient, monkeypatch: Any) -> None
 
 def test_subdir_and_limit_restrict_plan(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     pinned = f"{_ALBUM_ROOT}/2026/12"
     _patch_ls(monkeypatch, svc, {pinned: "F a.jpg 100\nF b.jpg 120\nF c.jpg 140\nEND"})
@@ -493,7 +493,7 @@ def test_subdir_and_limit_restrict_plan(client: TestClient, monkeypatch: Any) ->
 
 def test_subdir_traversal_and_limit_rejected(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F a.jpg 100\nEND"})
 
     bad_subdirs = ["../secret", "/emuMMC/SD00/Nintendo/Album", "a/../../b", "a\\..\\b"]
@@ -528,7 +528,7 @@ def test_subdir_traversal_and_limit_rejected(client: TestClient, monkeypatch: An
 def test_slow_enumeration_within_budget_completes(client: TestClient, monkeypatch: Any) -> None:
     """回包慢但落在放宽后的枚举预算内：正常完成，不得误报超时失败。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
 
     def _slow_wait(tid: int, _deadline: float, _poll: float) -> dict[str, Any]:
@@ -561,7 +561,7 @@ def test_slow_enumeration_within_budget_completes(client: TestClient, monkeypatc
 
 def test_permission_denied_classified(client: TestClient, monkeypatch: Any) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "ERR 0x203 EACCES DENIED"})
     client.post(
@@ -579,7 +579,7 @@ def test_permission_denied_classified(client: TestClient, monkeypatch: Any) -> N
 
 def test_cleanup_requires_confirmed_and_only_platform(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F keep.jpg 90\nEND"})
     client.post(
@@ -634,7 +634,7 @@ def test_cleanup_requires_confirmed_and_only_platform(client: TestClient, monkey
 
 def test_readonly_permission_boundary(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F perm.jpg 70\nEND"})
     client.post(
@@ -680,7 +680,7 @@ def test_readonly_permission_boundary(client: TestClient, monkeypatch: Any) -> N
 
 def test_path_traversal_and_symlink_rejected(client: TestClient, monkeypatch: Any, tmp_path: Path) -> None:
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F locked.jpg 40\nEND"})
     client.post(
@@ -736,7 +736,7 @@ def test_path_traversal_and_symlink_rejected(client: TestClient, monkeypatch: An
 
 def test_audit_labels_recorded(client: TestClient, monkeypatch: Any) -> None:
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F aud.jpg 60\nEND"})
     client.post(
@@ -796,7 +796,7 @@ _TREE_REPLIES = {
 def test_full_sync_layered_walk_year_month_day(client: TestClient, monkeypatch: Any) -> None:
     """全量模式按 根 → 年 → 月 → 日 分层展开，每目录独立 LS，空年目录 visited 跳过。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, _TREE_REPLIES)
     called = _capture_ls_paths(monkeypatch, svc)
@@ -833,7 +833,7 @@ def test_full_sync_layered_walk_year_month_day(client: TestClient, monkeypatch: 
 def test_shard_budget_persisted_cursor_resumes(client: TestClient, monkeypatch: Any) -> None:
     """单分片目录数受限：队列持久化在 DB，跨片续跑，已访问目录不重复枚举。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, _TREE_REPLIES)
     called = _capture_ls_paths(monkeypatch, svc)
@@ -877,7 +877,7 @@ def test_shard_budget_persisted_cursor_resumes(client: TestClient, monkeypatch: 
 def test_restart_resumes_walk_without_re_enumeration(client: TestClient, monkeypatch: Any) -> None:
     """进程重启后凭 walk 游标续跑：已访问目录不重复 LS，在途传输继续收口。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, _TREE_REPLIES)
     called = _capture_ls_paths(monkeypatch, svc)
@@ -910,7 +910,7 @@ def test_restart_resumes_walk_without_re_enumeration(client: TestClient, monkeyp
 def test_empty_dirs_visited_not_re_probed_next_round(client: TestClient, monkeypatch: Any) -> None:
     """空目录列举一次即入 visited；第二轮再次触发不回扫空目录。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {
         _ALBUM_ROOT: "D empty_year\nEND",
@@ -940,7 +940,7 @@ def test_empty_dirs_visited_not_re_probed_next_round(client: TestClient, monkeyp
 def test_non_base_transient_failure_isolated_and_continues(client: TestClient, monkeypatch: Any) -> None:
     """非基目录瞬时失败记入 failed_dirs 隔离，不阻塞其余目录素材归档。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     replies = {
         _ALBUM_ROOT: "D 2020\nEND",
@@ -979,7 +979,7 @@ def test_non_base_transient_failure_isolated_and_continues(client: TestClient, m
 def test_transient_timeout_retried_once_then_succeeds(client: TestClient, monkeypatch: Any) -> None:
     """H2 真机回归：设备单次 LS 超时（设备异步通道 3–19s）在游标里重试一轮，不应直接判整体失败。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     replies = {
         _ALBUM_ROOT: "D 2020\nEND",
@@ -1021,7 +1021,7 @@ def test_transient_timeout_retried_once_then_succeeds(client: TestClient, monkey
 def test_full_sync_idempotent_no_repeat_transfers(client: TestClient, monkeypatch: Any) -> None:
     """全量重复触发：已归档且大小一致幂等跳过，不产生新传输。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, _TREE_REPLIES)
     client.post(
@@ -1083,7 +1083,7 @@ def test_progress_fields_present_on_idle(client: TestClient) -> None:
 def test_advance_all_drives_running_device_without_driver(client: TestClient, monkeypatch: Any) -> None:
     """无在途驱动线程时，advance_all 兜底推进一轮 running 设备（重启后恢复路径）。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)  # auto_driver=False
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
     client.post(
@@ -1104,7 +1104,7 @@ def test_advance_all_drives_running_device_without_driver(client: TestClient, mo
 def test_advance_all_skips_device_with_live_driver(client: TestClient, monkeypatch: Any) -> None:
     """已有在途驱动线程时，advance_all 不重复抢占推进（避免双驱动并发派发）。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
     client.post(
@@ -1129,8 +1129,9 @@ def test_advance_all_skips_device_with_live_driver(client: TestClient, monkeypat
 def test_driver_thread_starts_and_exits_after_done(client: TestClient, monkeypatch: Any) -> None:
     """start_sync 起后台守护线程；终态后线程自行退出并摘除记录，不留悬挂线程。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
-    media = client.app.state.media_sync
+    app = app_for(client)
+    svc = app.state.devices
+    media = app.state.media_sync
     media._auto_driver = True
     monkeypatch.setattr(media_sync_mod, "_DRIVER_POLL_SEC", 0.05)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F m.jpg 70\nEND"})
@@ -1162,7 +1163,7 @@ def test_driver_thread_starts_and_exits_after_done(client: TestClient, monkeypat
 def test_walk_cursor_queue_persists_mid_walk(client: TestClient, monkeypatch: Any) -> None:
     """分片预算内未展开目录持久化在 walk_cursor；进度 dirs_queued 与游标队列一致。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, _TREE_REPLIES)
     orig_budget = media_sync_mod._ENUM_TICK_DIRS
@@ -1194,7 +1195,7 @@ def test_walk_cursor_queue_persists_mid_walk(client: TestClient, monkeypatch: An
 def test_cleanup_resets_walk_cursor(client: TestClient, monkeypatch: Any) -> None:
     """清理平台副本后 walk_cursor 一并清零，新一轮重新初始化遍历。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _patch_ls(monkeypatch, svc, {_ALBUM_ROOT: "F c.jpg 60\nEND"})
     client.post(
@@ -1249,7 +1250,7 @@ def test_album_root_probe_written_to_cursor_and_summary(client: TestClient, monk
     from dataclasses import replace
 
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     media.settings = replace(
         media.settings,
@@ -1301,7 +1302,7 @@ def test_album_root_probe_written_to_cursor_and_summary(client: TestClient, monk
 def test_restart_recovery_reuses_album_root_without_reprobe(client: TestClient, monkeypatch: Any) -> None:
     """重启/新一轮复用游标命中根：失效候选不再被探测，dead_dirs 不增加。"""
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _two_root_settings(media)
     alive_root = "/Nintendo/Album"
@@ -1349,7 +1350,7 @@ def test_restart_recovery_reuses_album_root_without_reprobe(client: TestClient, 
 def test_selected_root_later_failure_falls_back_to_next_candidate(client: TestClient, monkeypatch: Any) -> None:
     """选中根后续枚举失效（不存在/无权限）：回落下一候选并记录原因，不记 dead_dirs 噪声。"""
     device_id, _ = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     _two_root_settings(media)
     alive_root = "/Nintendo/Album"
@@ -1408,7 +1409,7 @@ def test_legacy_cursor_without_album_root_keys_compatible(client: TestClient, mo
     from dataclasses import replace
 
     device_id, token = _provision_online(client)
-    svc = client.app.state.devices
+    svc = app_for(client).state.devices
     media = _media(client)
     alive_root = "/Nintendo/Album"
     media.settings = replace(media.settings, album_roots=(alive_root,))
