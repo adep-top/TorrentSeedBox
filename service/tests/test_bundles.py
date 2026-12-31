@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from app.contentmeta import build_plan, parse_container
 from app.db import connect
 from app.engine import FakeTorrentEngine
-from tests.conftest import sign_headers
+from tests.conftest import app_for, sign_headers
 from tests.nsz_fixture import write_nsz
 
 BASE_TID = "0100123400000000"
@@ -460,6 +460,7 @@ def _report_install_done(client: TestClient, token: str, result_msg: str = "PUSH
 def test_bundle_create_sync_complete_installs_in_order(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
+    app = app_for(client)
     reg = _register(client, "switch-bundle-ok")
     token = reg["token"]
     bundle = _create_bundle(client, settings, engine, "switch-bundle-ok")
@@ -469,17 +470,17 @@ def test_bundle_create_sync_complete_installs_in_order(
 
     # 逐项推进：合集编排创建首项 job，设备链路派发票据；回写完成后再进入下一项。
     for expected in ("base", "patch", "dlc", "dlc"):
-        client.app.state.bundles.sync_bundles()
-        client.app.state.devices.sync_download_jobs()
-        fresh = client.app.state.bundles.get_bundle(bundle["id"])
+        app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        fresh = app.state.bundles.get_bundle(bundle["id"])
         active = [item for item in fresh["items"] if item["state"] in ("planned", "installing")]
         assert active, "合集应始终存在未完成项"
         assert active[0]["content_type"] == expected
         _report_install_done(client, token)
-        client.app.state.devices.sync_download_jobs()
-        client.app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        app.state.bundles.sync_bundles()
 
-    final = client.app.state.bundles.get_bundle(bundle["id"])
+    final = app.state.bundles.get_bundle(bundle["id"])
     assert final["state"] == "done"
     assert all(item["state"] == "done" for item in final["items"])
     for item in final["items"]:
@@ -492,6 +493,7 @@ def test_bundle_item_nsz_converts_through_existing_pipeline(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """合集内 NSZ 条目复用既有阶段 A/B 转换链路，转换产物签票据并安装。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-nsz")
     token = reg["token"]
     btih = "e" * 40
@@ -504,37 +506,37 @@ def test_bundle_item_nsz_converts_through_existing_pipeline(
     engine.complete(btih, files=[])
     _seed_app_list_snapshot(settings, reg["device_id"])
 
-    bundle = client.app.state.bundles.create_bundle(
+    bundle = app.state.bundles.create_bundle(
         reg["device_id"], {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "NSZ Bundle"}
     )
     assert [item["content_type"] for item in bundle["items"]] == ["base", "patch"]
 
     # 本体直通安装完成。
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
     _report_install_done(client, token)
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
 
     # 补丁 NSZ：进入转换子状态，下一轮转换完成后派发票据。
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
-    jobs = client.app.state.devices.list_download_jobs(reg["device_id"])
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    jobs = app.state.devices.list_download_jobs(reg["device_id"])
     nsz_job = next(job for job in jobs if job["source_file_rel"].endswith(".nsz"))
     assert nsz_job["source_format"] == "nsz"
-    client.app.state.devices.sync_download_jobs()
+    app.state.devices.sync_download_jobs()
     _report_install_done(client, token)
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
 
-    final = client.app.state.bundles.get_bundle(bundle["id"])
+    final = app.state.bundles.get_bundle(bundle["id"])
     assert final["state"] == "done"
     patch_item = next(item for item in final["items"] if item["content_type"] == "patch")
     assert patch_item["state"] == "done"
     assert patch_item["product_sha256"]
     assert patch_item["device_task_id"]
     # NSZ 补丁安装完成后，其 job 唯一临时推送文件同样由自动清理 fs_delete 下发。
-    all_tasks = client.app.state.devices.device_tasks(reg["device_id"])
+    all_tasks = app.state.devices.device_tasks(reg["device_id"])
     nsz_cleanups = [t for t in all_tasks if t["action"] == "fs_delete"]
     assert len(nsz_cleanups) == 2  # 本体 + NSZ 补丁各一条
 
@@ -553,6 +555,7 @@ def test_bundle_install_per_item_cleanup_and_no_shutdown(
     - 全链路不下发 `reboot`/`shutdown`（`on_install_done_action=none` 保持）；
     - 逐项终态 `done`、`result_code=0`、源/产物哈希与设备任务 ID 落库。
     """
+    app = app_for(client)
     reg = _register(client, "switch-bundle-cleanup")
     token = reg["token"]
     bundle = _create_bundle(client, settings, engine, "switch-bundle-cleanup")
@@ -560,9 +563,9 @@ def test_bundle_install_per_item_cleanup_and_no_shutdown(
 
     cleaned_paths: list[str] = []
     for expected in ("base", "patch", "dlc", "dlc"):
-        client.app.state.bundles.sync_bundles()
-        client.app.state.devices.sync_download_jobs()
-        fresh = client.app.state.bundles.get_bundle(bundle["id"])
+        app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        fresh = app.state.bundles.get_bundle(bundle["id"])
         active = [item for item in fresh["items"] if item["state"] in ("planned", "installing")]
         assert active, "合集应始终存在未完成项"
         assert active[0]["content_type"] == expected
@@ -584,14 +587,14 @@ def test_bundle_install_per_item_cleanup_and_no_shutdown(
             headers={"X-Device-Token": token},
         )
         assert rep.status_code == 200, rep.text
-        client.app.state.devices.sync_download_jobs()
-        client.app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        app.state.bundles.sync_bundles()
 
         pending = _pending(client, token)
         fs_items = [item for item in pending if item["action"] == "fs_delete"]
         assert any(str(item["params"]["path"]) == push_path for item in fs_items), pending
 
-    final = client.app.state.bundles.get_bundle(bundle["id"])
+    final = app.state.bundles.get_bundle(bundle["id"])
     assert final["state"] == "done"
     assert all(item["state"] == "done" for item in final["items"])
     for item in final["items"]:
@@ -602,7 +605,7 @@ def test_bundle_install_per_item_cleanup_and_no_shutdown(
 
     # 每条临时推送路径唯一，清理任务与各 job 一一对应。
     assert len(set(cleaned_paths)) == 4
-    all_tasks = client.app.state.devices.device_tasks(reg["device_id"])
+    all_tasks = app.state.devices.device_tasks(reg["device_id"])
     cleanups = [t for t in all_tasks if t["action"] == "fs_delete"]
     assert len(cleanups) == 4
     assert sorted(str(t["params"]["path"]) for t in cleanups) == sorted(cleaned_paths)
@@ -613,20 +616,21 @@ def test_bundle_install_per_item_cleanup_and_no_shutdown(
 def test_bundle_failure_isolated_and_retryable(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
+    app = app_for(client)
     reg = _register(client, "switch-bundle-fail")
     token = reg["token"]
     bundle = _create_bundle(client, settings, engine, "switch-bundle-fail")
 
     # 首项安装成功。
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
     _report_install_done(client, token)
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
 
     # 第二项安装失败：其余项不被污染，合集聚合为 failed。
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
     pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
     install = next(item for item in pending if item["action"] == "install")
     rep = client.post(
@@ -635,10 +639,10 @@ def test_bundle_failure_isolated_and_retryable(
         headers={"X-Device-Token": token},
     )
     assert rep.status_code == 200
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
 
-    failed = client.app.state.bundles.get_bundle(bundle["id"])
+    failed = app.state.bundles.get_bundle(bundle["id"])
     assert failed["state"] == "failed"
     item_states = [item["state"] for item in failed["items"]]
     assert item_states[0] == "done"
@@ -660,12 +664,12 @@ def test_bundle_failure_isolated_and_retryable(
 
     # 重试后逐项推进直到合集闭环（剩余补丁 + 两个 DLC）。
     for _ in range(3):
-        client.app.state.bundles.sync_bundles()
-        client.app.state.devices.sync_download_jobs()
+        app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
         _report_install_done(client, token)
-        client.app.state.devices.sync_download_jobs()
-        client.app.state.bundles.sync_bundles()
-    final = client.app.state.bundles.get_bundle(bundle["id"])
+        app.state.devices.sync_download_jobs()
+        app.state.bundles.sync_bundles()
+    final = app.state.bundles.get_bundle(bundle["id"])
     assert final["state"] == "done"
     assert all(item["state"] == "done" for item in final["items"])
 
@@ -673,18 +677,19 @@ def test_bundle_failure_isolated_and_retryable(
 def test_bundle_item_retry_targets_single_item(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
+    app = app_for(client)
     reg = _register(client, "switch-bundle-retry")
     token = reg["token"]
     bundle = _create_bundle(client, settings, engine, "switch-bundle-retry")
 
     # 跑通首项；第二项失败。
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
     _report_install_done(client, token)
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
-    client.app.state.bundles.sync_bundles()
-    client.app.state.devices.sync_download_jobs()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
+    app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
     pending = client.get("/api/devices/me/tasks", headers={"X-Device-Token": token}).json()["items"]
     install = next(item for item in pending if item["action"] == "install")
     rep = client.post(
@@ -693,10 +698,10 @@ def test_bundle_item_retry_targets_single_item(
         headers={"X-Device-Token": token},
     )
     assert rep.status_code == 200
-    client.app.state.devices.sync_download_jobs()
-    client.app.state.bundles.sync_bundles()
+    app.state.devices.sync_download_jobs()
+    app.state.bundles.sync_bundles()
 
-    failed_bundle = client.app.state.bundles.get_bundle(bundle["id"])
+    failed_bundle = app.state.bundles.get_bundle(bundle["id"])
     failed_item = next(item for item in failed_bundle["items"] if item["state"] == "failed")
 
     item_retry = client.post(
@@ -759,6 +764,7 @@ def test_bundle_retry_requires_confirmed(client: TestClient, settings: Any, engi
 def test_bundle_preview_returns_plan_without_persisting(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
+    app = app_for(client)
     reg = _register(client, "switch-bundle-preview")
     btih = "d" * 40
     save_dir = settings.data_root / "data" / btih
@@ -767,7 +773,7 @@ def test_bundle_preview_returns_plan_without_persisting(
     engine.complete(btih, files=[])
 
     # 先建立既有下载任务（模拟此前已下载）；preview 必须复用该任务，不新建任何 DB 行。
-    existing, _duplicate = client.app.state.tasks.create_task(
+    existing, _duplicate = app.state.tasks.create_task(
         {"magnet": f"magnet:?xt=urn:btih:{btih}", "title": "Preview Bundle"}
     )
     conn = connect(settings.db_path)
@@ -852,6 +858,7 @@ def test_bundle_creates_plan_after_download_completes(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """创建时源文件未落盘：合集先 queued，下载完成后后台解析计划并逐项安装，不误标 done。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-async")
     token = reg["token"]
     btih = "f" * 40
@@ -871,31 +878,31 @@ def test_bundle_creates_plan_after_download_completes(
     assert bundle["items"] == []
 
     # 下载尚未落盘：同步一轮仍无计划项，不提前建 item、不误标 done。
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert fresh["state"] == "queued"
     assert fresh["items"] == []
 
     # 下载完成、源文件出现：后台解析计划并落库计划项。
     _make_collection(save_dir)
     engine.complete(btih, files=[])
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert [item["content_type"] for item in fresh["items"]] == ["base", "patch", "dlc", "dlc"]
 
     # 逐项安装闭环（同既有端到端用例）。
     for expected in ("base", "patch", "dlc", "dlc"):
-        client.app.state.bundles.sync_bundles()
-        client.app.state.devices.sync_download_jobs()
-        fresh = client.app.state.bundles.get_bundle(bundle["id"])
+        app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        fresh = app.state.bundles.get_bundle(bundle["id"])
         active = [item for item in fresh["items"] if item["state"] in ("planned", "installing")]
         assert active, "合集应始终存在未完成项"
         assert active[0]["content_type"] == expected
         _report_install_done(client, token)
-        client.app.state.devices.sync_download_jobs()
-        client.app.state.bundles.sync_bundles()
+        app.state.devices.sync_download_jobs()
+        app.state.bundles.sync_bundles()
 
-    final = client.app.state.bundles.get_bundle(bundle["id"])
+    final = app.state.bundles.get_bundle(bundle["id"])
     assert final["state"] == "done"
     assert all(item["state"] == "done" for item in final["items"])
 
@@ -904,6 +911,7 @@ def test_bundle_failed_task_marks_bundle_failed(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """下载任务失败且无文件：合集明确 failed，原因落到 bundle.error。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-download-fail")
     btih = "9" * 40
     engine.set_snapshot(btih, has_metadata=True, name="Fail Bundle")
@@ -928,8 +936,8 @@ def test_bundle_failed_task_marks_bundle_failed(
     finally:
         conn.close()
 
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert fresh["state"] == "failed"
     assert "tracker 不可达" in fresh["error"]
 
@@ -938,6 +946,7 @@ def test_bundle_needs_review_blocks_auto_install(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """设备应用列表未同步：全部 needs_review，不自动建 job 安装，合集 failed 并写明复核数量。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-review")
     btih = "a" * 40
     save_dir = settings.data_root / "data" / btih
@@ -955,8 +964,8 @@ def test_bundle_needs_review_blocks_auto_install(
     bundle = resp.json()["bundle"]
     assert all(item["state"] == "needs_review" for item in bundle["items"])
 
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert fresh["state"] == "failed"
     assert "待人工复核" in fresh["error"]
     assert all(item["device_download_job_id"] is None for item in fresh["items"])
@@ -1222,18 +1231,19 @@ def test_app_list_snapshot_auto_releases_review_items(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """D37：APP LIST 快照回传后，可判定的待复核项自动解除（已装跳过 / 否则进入计划），无需人工放行。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-review-auto")
     bundle = _create_review_bundle(client, settings, engine, reg["device_id"])
     # 无快照：合集聚合为 failed，写明复核数量。
-    client.app.state.bundles.sync_bundles()
-    blocked = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    blocked = app.state.bundles.get_bundle(bundle["id"])
     assert blocked["state"] == "failed"
     assert "待人工复核" in blocked["error"]
 
     # 回传一份空 APP LIST 快照：所有条目无已装记录 → 自动回到 planned。
     _seed_app_list_snapshot(settings, reg["device_id"])
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert all(i["state"] != "needs_review" for i in fresh["items"])
     assert any(i["state"] == "planned" for i in fresh["items"])
 
@@ -1245,6 +1255,7 @@ def test_bundle_stalled_source_task_times_out(
     client: TestClient, settings: Any, engine: FakeTorrentEngine
 ) -> None:
     """源任务卡在下载类状态超过 timeout_cleanup_sec 仍无文件：合集 failed 并写明超时原因。"""
+    app = app_for(client)
     reg = _register(client, "switch-bundle-timeout")
     btih = "c" * 40
     engine.set_snapshot(btih, has_metadata=True, name="Timeout Bundle")
@@ -1271,9 +1282,9 @@ def test_bundle_stalled_source_task_times_out(
         def config(self) -> dict[str, Any]:
             return {"timeout_cleanup_sec": 1}
 
-    client.app.state.bundles.notifier = _FakeCfg()
-    client.app.state.bundles.sync_bundles()
-    fresh = client.app.state.bundles.get_bundle(bundle["id"])
+    app.state.bundles.notifier = _FakeCfg()
+    app.state.bundles.sync_bundles()
+    fresh = app.state.bundles.get_bundle(bundle["id"])
     assert fresh["state"] == "failed"
     assert "下载超时" in fresh["error"]
 
