@@ -1,14 +1,16 @@
 ---
 id: type-001
 title: 清零 mypy 基线并启用 typecheck 门
-status: pending
+status: done
 owner: unassigned
 depends_on: []
 touches:
   - service/app
   - service/tests
   - service/pyproject.toml
+  - tools/
   - docs/gates.md
+  - AGENTS.md
 forbidden: []
 context:
   docs:
