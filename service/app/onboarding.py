@@ -142,7 +142,7 @@ def render_conf_template(
     *,
     platform_url: str,
     device_id: str,
-    poll_interval: int = DEVICE_POLL_INTERVAL_SEC,
+    poll_interval: int | str = DEVICE_POLL_INTERVAL_SEC,
     token_placeholder: str = PLACEHOLDER_TOKEN,
 ) -> str:
     """渲染占位符 conf 文本；token 恒为占位符，不接收也不输出真实凭据。"""

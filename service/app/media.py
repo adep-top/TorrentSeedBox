@@ -216,7 +216,7 @@ def process_image(raw: bytes, width: int) -> tuple[bytes, int, int]:
 
 
 class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
             _validate_image_url(newurl)
         except MediaError as cause:
